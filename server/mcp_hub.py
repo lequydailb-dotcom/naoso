@@ -3253,8 +3253,28 @@ def codex_profile_name():
     return "naota" if p == 7777 else f"naota-{p}"
 
 
+def codex_home_dir() -> Path:
+    """The Codex home Naota runs account 1 with, so the profile lands where Codex reads it.
+
+    Same rule as claude_cli.codex_env (every Codex spawn) and plan_accounts.default_home (the folder an extra
+    ChatGPT account copies its `*.toml` from): CODEX_HOME when set, else `<home>/.codex`. The Windows install sets
+    CODEX_HOME to a folder under the install, and writing the profile to ~/.codex then left `codex -p naota` with
+    no hub at all."""
+    env = (os.environ.get("CODEX_HOME") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    try:
+        import claude_cli   # lazy: claude_cli is heavy and mcp_hub loads early
+        home = claude_cli._home_dir()
+        if str(home) not in ("", "."):
+            return home / ".codex"
+    except Exception:
+        pass
+    return Path.home() / ".codex"
+
+
 def codex_profile_path():
-    return Path.home() / ".codex" / f"{codex_profile_name()}.config.toml"
+    return codex_home_dir() / f"{codex_profile_name()}.config.toml"
 
 
 # The hub entry pre-approves its own tool calls in Codex. Naota never runs Codex interactively: `codex exec`

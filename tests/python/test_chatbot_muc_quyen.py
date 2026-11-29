@@ -239,6 +239,10 @@ class _EngineAdminGia:
         self.instructions = kw.get("instructions", "")
         self.system_prompt = kw.get("system_prompt", "")
         self.tag = kw.get("tag", "")
+        # Codex takes its thinking level as `-c model_reasoning_effort=...` here (claude_cli.CodexCLI). Since the default
+        # level became "high" a turn with no settings reaches that code, as it does on a real machine.
+        self.extra_config = []
+        self.effort = None
 
     def is_available(self):
         return True

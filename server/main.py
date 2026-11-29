@@ -2652,14 +2652,15 @@ def _routing_key_fields() -> dict:
 
 
 def _routing_defaults() -> dict:
-    """Each provider's starting config (spec 2.4.2): plan and CLI cards run the provider's own default model with no
-    reasoning parameter; an API card runs the first model this app ships for it (OpenRouter: the free auto-pick)."""
+    """Each provider's starting config (spec 2.4.2): plan and CLI cards run the provider's own default model; an API
+    card runs the first model this app ships for it (OpenRouter: the free auto-pick). Every card starts at
+    model_routing.DEFAULT_LEVEL ("high"; a model without reasoning levels still runs as "off")."""
     out = {}
     for p in PROVIDER_DEFS:
         model = ""
         if p["kind"] == "api" and p["id"] != "openrouter":
             model = (p.get("default_models") or [""])[0]
-        out[p["id"]] = {"model": model, "reasoning": "off"}
+        out[p["id"]] = {"model": model, "reasoning": model_routing.DEFAULT_LEVEL}
     return out
 
 
@@ -3979,9 +3980,11 @@ def _chat_provider(mcfg):
 def _chat_reasoning(mcfg, prov) -> str:
     """Effort of the card a chat turn runs on (effort belongs to each card, MAIN's mirrors `reasoning`)."""
     if prov == model_routing.main_provider(mcfg):
-        return _reasoning_level(mcfg)
-    r = model_routing.profile(mcfg, prov).get("reasoning")
-    return r if r in engine.REASONING_LEVELS else "off"
+        r = (mcfg or {}).get("reasoning")
+        if r in engine.REASONING_LEVELS:
+            return r
+        # No mirror yet (settings written by hand or by a test): the card's own level, before the default.
+    return model_routing.level_or_default(model_routing.profile(mcfg, prov).get("reasoning"))
 
 
 def _session_reasoning(mcfg, row, prov) -> str:
@@ -3992,7 +3995,7 @@ def _session_reasoning(mcfg, row, prov) -> str:
     2. The chat's own effort (`pinned_reasoning`, set by the effort chip of that chat window). One window never
        changes another, and an assistant's chat never rewrites the assistant's own setting.
     3. An assistant's chat: the level pinned for chatting with that assistant (the last level picked in
-       any chat with it), else the assistant's own level (default medium). A Naota Core chat: Naota Core's level.
+       any chat with it), else the assistant's own level (default high). A Naota Core chat: Naota Core's level.
     4. Otherwise the effort of the card the turn runs on."""
     row = row or {}
     prov = str(prov or "")
@@ -6223,15 +6226,15 @@ def _api_label(prov):
             "muse": "Muse"}.get(prov, prov)
 
 def _reasoning_level(mcfg):
-    r = (mcfg or {}).get("reasoning", "off")
-    return r if r in engine.REASONING_LEVELS else "off"
+    return model_routing.level_or_default((mcfg or {}).get("reasoning"))
 
 
 # Default: medium.
 # Each assistant keeps its own reasoning level in its frontmatter (`reasoning`), used by its chat and its team
 # turns. An assistant that never set one thinks at "medium" there, not at the main chat's level. A workflow step uses
 # the level only when the assistant set one (see _agent_own_reasoning).
-AGENT_REASONING_DEFAULT = "medium"
+# The default is "high", like every other default level.
+AGENT_REASONING_DEFAULT = model_routing.DEFAULT_LEVEL
 
 
 def _agent_reasoning(meta) -> str:
@@ -6897,9 +6900,14 @@ async def _routing_migrate_on_start():
     def _run():
         with cfgmod._SETTINGS_LOCK:
             cfg = cfgmod.read_settings()
-            if _routing_migrate(cfg):
+            moved = _routing_migrate(cfg)
+            raised = model_routing.raise_default_reasoning(cfg.setdefault("model", {}))
+            if moved or raised:
                 cfgmod.write_settings(cfg)
+            if moved:
                 print("[routing] settings moved to the usage order", file=sys.stderr)
+            if raised:
+                print(f"[routing] default reasoning raised to {model_routing.DEFAULT_LEVEL} once", file=sys.stderr)
     try:
         await asyncio.to_thread(_run)
     except Exception as e:  # noqa: BLE001 - routing still works on the old fields until the next start
@@ -9255,7 +9263,8 @@ async def _fetch_provider_models(provider, m):
     if provider == "anthropic-compat":
         return await _anthropic_compat_models(m)
     if provider == muse.PROVIDER:
-        return [muse.MODEL]   # the gateway serves one model
+        # What the gateway lists on /v1/models, its default first; only the default when it cannot be read.
+        return await asyncio.to_thread(muse.models, m) if muse.connected(m) else [muse.MODEL]
     if provider == "ollama":
         key = m.get("ollama_key")
         if not key:
@@ -17176,6 +17185,14 @@ async def _webhook_run_workflow(brain, slug, prompt, level):
     file writes, full has every tool), and the same event handling as a Kanban `wf:` route."""
     tools = None if level == "full" else (SAFE_FILE_TOOLS if level == "auto" else READONLY_TOOLS)
     result, error, needs_input = "", "", False
+    if turn_context.current() is None:
+        # A webhook runs as a background job, never as the owner's chat (owner-only tools such as the Mine tab read the
+        # turn to tell them apart). Same as reminders._run_task for the webhook "task" action.
+        tok = turn_context.bind(turn_context.make("background"))
+        try:
+            return await _webhook_run_workflow(brain, slug, prompt, level)
+        finally:
+            turn_context.reset(tok)
     async for ev in execute_workflow(_brain_root(brain), slug, prompt, tools, source="webhook", mode=level):
         kind = ev.get("type")
         if kind == "done":
@@ -25036,7 +25053,7 @@ def _gate_chat_model(sid: str) -> dict:
     row = get_store().get_session(sid) or {}
     mcfg = cfgmod.read_settings().get("model", {})
     v = _route_view(mcfg, row)
-    effort = v.get("reasoning") or "off"     # _session_reasoning: the chat's own, the assistant's, or the card's
+    effort = v.get("reasoning") or model_routing.DEFAULT_LEVEL     # _session_reasoning: the chat's own, the assistant's, or the card's
     pinned = bool(_core_pin(mcfg)) if naota_core.is_core_channel(row.get("channel")) \
         else bool(str(row.get("pinned_provider") or "").strip())
     return {"provider": v["selected_provider"], "model": v["selected_model"], "name": v["selected_name"],
@@ -32938,9 +32955,11 @@ def _github_reviewer_spec(provider: str, settings: dict = None) -> dict:
     m = s.get("model", {}) or {}
     bg = model_routing.background_spec(m)
     if bg.get("provider") == provider and bg.get("model"):
-        return {"provider": provider, "model": bg["model"], "reasoning": bg.get("reasoning") or "off"}
+        return {"provider": provider, "model": bg["model"],
+                "reasoning": model_routing.level_or_default(bg.get("reasoning"))}
     pr = model_routing.profile(m, provider)
-    return {"provider": provider, "model": pr.get("model") or "", "reasoning": pr.get("reasoning") or "off"}
+    return {"provider": provider, "model": pr.get("model") or "",
+            "reasoning": model_routing.level_or_default(pr.get("reasoning"))}
 
 
 def _github_reviewer_label(provider: str, model: str = "") -> str:
@@ -35615,7 +35634,7 @@ tasks_feature.deps.agent_persona = _agent_persona
 
 def _agent_job_spec(root, slug, agent_key=None, tag="kanban"):
     """{provider, model, reasoning} for the work of a Kanban job given to an assistant (an assistant
-    working on its own uses the model and the level set on it). Its own model at its level (default medium); an
+    working on its own uses the model and the level set on it). Its own model at its level (default high); an
     assistant left on "Default" model keeps the background model, at its own level when it set one. None: the job
     runs as a plain Kanban job (no such assistant, or the slug now belongs to another assistant).
 

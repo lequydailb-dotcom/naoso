@@ -165,7 +165,11 @@ async def _goi(conn: dict, tool: str, args: dict) -> Any:
     spec = mcp_client._conn_spec(conn)
     raw = await mcp_client.pool.call_tool(spec, tool, args or {})
     if isinstance(raw, str) and raw.startswith("ERROR:"):
-        raise RuntimeError(raw[6:].strip()[:300])
+        # naota-zalo prints why it exited LAST, after a long "[mcp] Config loaded: {...}" line. Cutting the first
+        # 300 characters kept the config line and threw the reason away, so the bot card read "...(non-fatal): No"
+        # instead of "Not logged in". Drop the config line and keep the tail when it is long.
+        msg = _DONG_CAU_HINH.sub("", raw[6:].strip()).strip()
+        raise RuntimeError(msg if len(msg) <= 1200 else msg[:300] + " ... " + msg[-900:])
     return _json_cua(raw)
 
 
