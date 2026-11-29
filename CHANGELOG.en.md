@@ -4,6 +4,11 @@
 
 NAOTA release history. Newest first.
 
+## [1.60.5] - 2026-11-29
+### Improved
+- **3D office: each assistant's desk shows their role** so you can see who does what at a glance.
+- **3D office: each automated job's desk shows its last run time** so you know when it last ran without opening its card.
+
 ## [1.60.4] - 2026-11-23
 ### Fixed
 - **The display name NAOTA is now NAOSO everywhere users see it:** the interface, notifications, chat bubbles, exports, docs, the browser notification title and accessibility labels.

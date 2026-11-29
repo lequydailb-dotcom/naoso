@@ -6,6 +6,11 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.60.5] - 2026-11-29
+### Cải thiện
+- **Văn phòng 3D: mỗi nhân viên có chức danh ngay trên bàn** để nhìn là biết ai làm việc gì.
+- **Văn phòng 3D: bàn của mỗi việc tự động hiện lần chạy cuối** để biết việc đã chạy khi nào mà không cần mở thẻ.
+
 ## [1.60.4] - 2026-11-23
 ### Sửa lỗi
 - **Đổi tên hiển thị NAOTA thành NAOSO ở mọi nơi người dùng thấy:** giao diện, thông báo, bong bóng chat, lệnh xuất, tài liệu, tên trên thông báo trình duyệt và nhãn trợ năng.
