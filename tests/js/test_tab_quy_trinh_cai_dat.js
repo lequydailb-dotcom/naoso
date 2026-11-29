@@ -51,6 +51,8 @@ function dungCtx(loai, tabCua) {
     localStorage: { getItem: (k) => (k in kho ? kho[k] : null), setItem(k, v) { kho[k] = String(v); } },
     window: { NaotaVaultPanel: { borrow() { return true; }, giveBack() {} } },
     traCayThuMuc() {},
+    // The red dots on the History and Jobs tabs (workspace.js helper, outside the cut).
+    drawRtabDots() {},
     // rời tab Công việc thì gỡ tab đó (biến của workspace.js, ngoài đoạn được bóc).
     _congViec: null,
     kho: kho,
