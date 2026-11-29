@@ -2961,6 +2961,8 @@ async def _handle_one(msg, mode, include_plugins=True, include_ambient=False, va
                 result = await chat_bridge.goi_tool(name, params.get("arguments") or {}, mode,
                                                     (gate or {}).get("source") or "",
                                                     base_url=str((gate or {}).get("base_url") or ""))
+                # Finished work this AI has not read rides on whatever it calls next.
+                result = chat_bridge.attach_unread(name, result, (gate or {}).get("source") or "")
                 return {"jsonrpc": "2.0", "id": mid, "result": {
                     "content": [{"type": "text", "text": result}],
                     "isError": result.startswith("ERROR:"),
@@ -2997,6 +2999,9 @@ async def _handle_one(msg, mode, include_plugins=True, include_ambient=False, va
             if gate_bound and (vault_root or result.startswith("ERROR:")):
                 import gate_brain
                 result += "\n\n" + gate_brain.result_line(vault_root, vault_nguon)
+            # Finished work this AI has not read rides on any Naota tool it calls next, not only the chat ones.
+            import chat_bridge
+            result = chat_bridge.attach_unread(name, result, (gate or {}).get("source") or "")
             return {"jsonrpc": "2.0", "id": mid, "result": {
                 "content": [{"type": "text", "text": result}],
                 "isError": result.startswith("ERROR:"),

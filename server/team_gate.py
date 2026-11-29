@@ -32,6 +32,7 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
+import own_writes
 import team_approval
 import turn_context
 
@@ -179,9 +180,13 @@ def _trim(args: Any) -> Any:
 
 def decide(g: Gate, kind: str, name: str, args: Any, label: str) -> tuple:
     """(True, "") when the owner approved this exact call for this step (the approval's fingerprint is consumed now, so
-    the effect can never happen twice), else (False, note) and the call is recorded for the approval card."""
+    the effect can never happen twice), or approved it as a read for this whole job (`job_wide_read`), else
+    (False, note) and the call is recorded for the approval card."""
     fp = team_approval.fingerprint(kind, name, args)
     aid = g.store.consume_fingerprint(g.step_id, fp) if (g.store is not None and g.step_id) else None
+    if not aid and g.store is not None and g.task_id and job_wide_read(kind, name, args):
+        # A read the owner approved in another step (or earlier in this one) of the same job: no new card.
+        aid = g.store.reuse_job_read(g.team_id, g.task_id, fp, g.step_id)
     with g.lock:
         if aid:
             g.passed.append({"fp": fp, "approval_id": aid, "kind": kind, "name": name})
@@ -306,7 +311,62 @@ def _native_args(tool: str, inp: dict) -> Any:
     background flag vary between runs of the same command)."""
     if tool in SHELL_TOOLS:
         return {"command": str((inp or {}).get("command") or "")}
+    if tool == "WebFetch":
+        # The question asked about a page changes from one step to the next, the page fetched does not.
+        return {"url": str((inp or {}).get("url") or "")}
     return {k: v for k, v in (inp or {}).items() if k not in ("description",)}
+
+
+# Words in an address that may make a GET act (a bot's sendMessage, a delete link, an Apps Script /exec,
+# an ntfy publish, a key in the query). Only a fetch of an address with none of them is approved for the whole job.
+# Matching is on the fully percent-decoded, lower-cased path and query; a false match only means the approval stays
+# bound to its step, as before, so the list errs on the side of matching.
+_ACTION_WORDS = ("bot", "send", "token", "webhook", "hook", "delete", "remove", "post", "publish", "order", "pay",
+                 "charge", "update", "create", "write", "upload", "submit", "key", "secret", "auth", "password",
+                 "login", "logout", "subscribe", "confirm", "approve", "cancel", "reset", "exec", "run", "trigger",
+                 "macro", "invoke", "rpc", "graphql", "mutat", "notify", "alert", "message", "mail", "sms", "push",
+                 "deploy", "start", "stop", "kill", "fire", "action", "command", "cmd", "callback", "redirect")
+# The only query keys a job-wide read may carry: paging, search and display. Any other key (message=, chat_id=,
+# row=, job=...) is what makes a GET endpoint act, so such a fetch stays approved per step.
+_NAV_QUERY_KEYS = frozenset({"page", "p", "q", "query", "search", "s", "lang", "hl", "locale", "tab", "sort",
+                             "order_by", "limit", "offset", "per_page", "version", "v", "view", "section", "format"})
+
+
+def _fully_unquoted(text: str) -> str:
+    from urllib.parse import unquote
+    for _ in range(5):
+        nxt = unquote(text)
+        if nxt == text:
+            break
+        text = nxt
+    return text
+
+
+def job_wide_read(kind: str, name: str, args: Any) -> bool:
+    """True for an outside call that only reads, so the owner's approval of it holds for every step of the same job
+    (a public page approved in one step was stopped again in the next). Only a native WebFetch of a plain
+    http(s) address qualifies: WebFetch only GETs, the decoded path has no action word, and the query has only paging,
+    search or display keys. Every other call that reaches the gate (hub tools classed write or danger, plugin tools
+    above read-only, shell commands outside the read-only list, file writes, connector actions) may act, so its
+    approval stays bound to its step and is used once."""
+    if kind != "native" or name != "WebFetch" or not isinstance(args, dict):
+        return False
+    from urllib.parse import parse_qsl, urlparse
+    try:
+        u = urlparse(str(args.get("url") or ""))
+    except Exception:  # noqa: BLE001
+        return False
+    if u.scheme not in ("http", "https") or not u.netloc or "@" in u.netloc or u.params or u.fragment:
+        return False
+    path = _fully_unquoted(u.path).lower()
+    query = _fully_unquoted(u.query).lower()
+    if any(w in path or w in query for w in _ACTION_WORDS):
+        return False
+    try:
+        keys = [k for k, _ in parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query))]
+    except ValueError:
+        return False
+    return all(k in _NAV_QUERY_KEYS for k in keys)
 
 
 def is_native(tool: str) -> bool:
@@ -368,6 +428,43 @@ def native_check(gate_id: Optional[str], tool: str, inp: dict) -> tuple:
 
 PROTECT_MAX_FILES = 2000
 _PROTECT_SKIP = ("Naota", ".naota")
+# The server commits the brain on its own (auto-learn, GitHub sync), so files git rewrites on every commit
+# (index, HEAD, refs, logs, COMMIT_EDITMSG...) stopped steps for changes nobody in the team made. Those are left out.
+# Everything else in a git dir stays watched: config and hooks run code, and so can a planted `commondir` or `gitdir`
+# (git then reads config and hooks from the folder it names). The rule is "watch all, skip known noise", never the
+# other way round, so a file git learns to read tomorrow is watched by default. It applies to every git dir inside
+# .git: the main one, each submodule (.git/modules/<x>/) and each linked worktree (.git/worktrees/<x>/).
+_GIT_NOISE_DIRS = frozenset({"objects", "lfs", "logs", "refs", "rr-cache"})
+_GIT_NOISE_FILES = frozenset({
+    "index", "HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE",
+    "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "COMMIT_EDITMSG", "packed-refs", "description", "shallow",
+    "gc.log", "gc.pid"})
+_GIT_NESTED = ("modules", "worktrees")
+
+
+def _git_inner(parts: tuple) -> tuple:
+    """Path parts below `.git/` -> the parts below the innermost git dir they sit in (a submodule's or a worktree's)."""
+    i = 0
+    while len(parts) - i > 2 and parts[i] in _GIT_NESTED:
+        nested = parts[i]
+        i += 2
+        if nested == "worktrees":
+            break
+    return parts[i:]
+
+
+def _git_noise_dir(rel_parts: tuple) -> bool:
+    """rel_parts: a folder below `.git/`. True for objects/, refs/, logs/... directly in a git dir."""
+    inner = _git_inner(rel_parts)
+    return len(inner) == 1 and inner[0] in _GIT_NOISE_DIRS
+
+
+def _git_watched(rel_parts: tuple) -> bool:
+    """rel_parts: a file below `.git/`. False only for files git rewrites on every commit."""
+    inner = _git_inner(rel_parts)
+    if len(inner) == 1 and (inner[0] in _GIT_NOISE_FILES or inner[0].endswith(".lock")):
+        return False
+    return True
 
 
 def _protected_files(root: Path) -> list:
@@ -380,11 +477,17 @@ def _protected_files(root: Path) -> list:
             continue
         base = root / name
         if base.is_dir():
+            is_git = name == ".git"
             for dp, dns, fns in os.walk(base):
                 rel = Path(dp).relative_to(root)
-                dns[:] = [d for d in dns if d not in ("node_modules", "__pycache__", "objects", "lfs", "logs")
-                          and not (rel == Path(".claude") and d == "skills")]
+                if is_git:
+                    dns[:] = [d for d in dns if not _git_noise_dir(rel.parts[1:] + (d,))]
+                else:
+                    dns[:] = [d for d in dns if d not in ("node_modules", "__pycache__", "objects", "lfs", "logs")
+                              and not (rel == Path(".claude") and d == "skills")]
                 for fn in fns:
+                    if is_git and not _git_watched(rel.parts[1:] + (fn,)):
+                        continue
                     out.append(Path(dp) / fn)
                     if len(out) >= PROTECT_MAX_FILES:
                         return out
@@ -409,8 +512,11 @@ def protect_snapshot(roots: list) -> dict:
 
 
 def protect_changes(roots: list, snap: dict) -> list:
+    """Watched files that changed since `snap`. A file the server itself rewrote (an engine's MCP config, see
+    own_writes.py) is left out, unless someone else changed it as well."""
     now = protect_snapshot(roots)
-    return sorted(p for p in set(now) | set(snap) if now.get(p) != snap.get(p))
+    return sorted(p for p in set(now) | set(snap)
+                  if now.get(p) != snap.get(p) and not own_writes.settled(p, snap.get(p), now.get(p)))
 
 
 # ---- providers ----

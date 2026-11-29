@@ -3961,9 +3961,8 @@
       const head = p.tu_cai === "failed" ? t("models.cli_auto_failed", { ten }) : t("models.cli_install");
       return `<div class="prov-steps"><div>${esc(head)}<br><code>${esc(p.cai_lenh || "")}</code></div></div>`;
     };
-    // Muse: connected by pasting a Muse account's cookie, like a plan card has accounts. The
-    // accounts and their cookies live in Muse Gateway (server/muse.py), so the list comes from the gateway; one model,
-    // no Effort. Not connected: a name, the cookie, Connect, then "where is the cookie" and "gateway elsewhere" folded.
+    // Muse: accounts are pasted cookies kept by Muse Gateway (server/muse.py); no Effort. Extra
+    // model names go in the gateway sheet. Not connected: name, cookie, Connect, help and gateway folded.
     const MUSE_IC = { ready: "circle-check", rest: "circle-alert", off: "pause" };
     const museRows = (list) => list.map(a => {
       const cls = !a.enabled ? "off" : (a.error && !a.online) ? "rest" : "ready";
@@ -4423,7 +4422,7 @@
       if (msg) msg.innerHTML = Icons.warn((r && r.error) || t("models.not_works"));
       setTimeout(() => renderModelsCloudTab(el), 1500);
     };
-    // ---- Muse: one account from a pasted cookie (the gateway checks it live) ----
+    // ---- Muse: connect with one pasted cookie ----
     const mcn = el.querySelector("[data-muse-connect]");
     if (mcn) mcn.onclick = async () => {
       const box = (k) => el.querySelector(`[data-muse-f="${k}"]`);
@@ -4445,8 +4444,7 @@
       if (r.warn && window.NaotaToast) window.NaotaToast(r.warn);
       renderModelsCloudTab(el);
     };
-    // The card draws the gateway's accounts from a short-lived copy on the server; when there is none yet, ask once
-    // for a fresh one and draw again.
+    // No cached gateway view yet: ask once for a fresh one, then draw again.
     const museP = providers.find(p => p.id === "muse");
     if (museP && museP.muse && museP.muse.checking && !el._museAsked) {
       el._museAsked = true;
@@ -4822,7 +4820,7 @@
     el.querySelectorAll("[data-addkey]").forEach(b => b.onclick = () => (isGw(b.dataset.addkey)
       ? advSheet(b, null, b.dataset.addkey) : addKeySheet(b, b.dataset.addkey)));
 
-    // ---- Muse: the accounts live in Muse Gateway, every change goes through the /provider/muse/ routes ----
+    // ---- Muse: every change goes through /provider/muse/ ----
     const museInfo = () => cardOf("muse").muse || {};
     const musePost = (url, body) => postJson(url, body, 180000);
     const museAddSheet = (btn) => formSheet(btn, t("models.pacct_add"), "Muse", [
@@ -4838,9 +4836,12 @@
     const museGwSheet = (btn) => formSheet(btn, t("models.muse_gw_t"), museInfo().base || "", [
       { f: "base", ph: t("models.muse_base_ph"), mode: "url", value: cardOf("muse").muse_base || "" },
       { f: "key", ph: t(museInfo().key_from === "page" ? "models.muse_key_keep" : "models.muse_key_ph"), type: "password" },
+      { f: "models", ph: t("models.muse_models_ph"), value: (cardOf("muse").muse_models || []).join(", ") },
     ], t("common.save"), async (v) => {
-      const r = await musePost("/provider/muse/gateway", { base: v("base"), key: v("key") });
+      const r = await musePost("/provider/muse/gateway", { base: v("base"), key: v("key"), models: v("models") });
       if (!r || !r.ok) return (r && r.error) || t("app.err_cap");
+      forgetModelLists();
+      try { await fetch("/provider/models?provider=muse&refresh=1"); } catch (e) {}
       setTimeout(c.again, 0);
     }, t("models.muse_gw_note"));
     const museCookieSheet = (btn, a) => formSheet(btn, t("models.muse_recookie"), a.label || "Muse", [
@@ -6014,13 +6015,7 @@
       + (c.is_default ? ' <span class="cstar">' + ic("star", { cls: "ic-fill" }) + '</span>' : "") + " " + permChip(c.perm) + '</button>';
   }
 
-  // ── Sức khoẻ kết nối (khối A): tô chấm màu chip theo /connect/health + nút Kết nối lại ──
-  // `checked_at` là giây kiểu Unix (`connect_health.py` dùng `time.time()`).
-  //
-  // Hàm này thay `zlAgo` - một cái tên còn sót lại từ module Zalo đã gỡ, KHÔNG hề được định
-  // nghĩa ở đâu. Nó ném ReferenceError ngay giữa vòng tô chấm, mà `forEach` thì không bắt lỗi,
-  // nên mọi kết nối SAU cái đầu tiên có `checked_at` đều không được tô - và vòng làm mới 60
-  // giây lại ném thêm một lần nữa. Hỏng lặng lẽ: chấm cứ xám, không ai biết vì sao.
+  // ── Connection health: chip dots from /connect/health + Reconnect button. `checked_at` is Unix seconds. ──
   function _lucNao(ts) {
     const s = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts || 0)));
     if (s < 60) return window.t("noti.ago_now");
@@ -6041,7 +6036,8 @@
       const rec = h[chip.dataset.conn];
       dot.classList.remove("hok", "herr", "hunk");
       if (!rec) { dot.classList.add("hunk"); chip.title = window.t("cs.cn_h_unchecked"); return; }
-      const when = rec.checked_at ? " · " + window.t("cs.cn_h_checked") + " " + _lucNao(rec.checked_at) : "";
+      let when = rec.checked_at ? " · " + window.t("cs.cn_h_checked") + " " + _lucNao(rec.checked_at) : "";
+      if (rec.expiry_note) when += " · " + rec.expiry_note;   // a sign-in Naota cannot renew (oauth_expiry.py)
       if (rec.ok) {
         dot.classList.add("hok");
         chip.title = window.t("cs.cn_h_ok", { so: rec.tools || 0 }) + when;
@@ -6058,7 +6054,7 @@
     el.querySelectorAll(".conn-fix").forEach(b => b.remove());
     (conns || []).forEach(c => {
       const rec = h[c.id];
-      if (!rec || rec.ok || rec.kind !== "auth" || !c.enabled) return;
+      if (!rec || !c.enabled || !((!rec.ok && rec.kind === "auth") || rec.expires_soon)) return;
       const chip = el.querySelector('.conn-chip[data-conn="' + c.id + '"]');
       if (!chip) return;
       const fix = document.createElement("button");

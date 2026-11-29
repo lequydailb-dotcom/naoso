@@ -84,6 +84,7 @@ _record_boot_version = update_state.record_boot_version
 _update_outcome = update_state.update_outcome
 import git_brain
 import backup_github   # brain backup on the signed-in GitHub account (20/11/2026)
+import backup_alert   # bell notice when the GitHub brain sync keeps failing
 import engine
 import vision_input
 import borrowed_eyes   # mắt mượn: bộ não khác xem hộ ảnh khi model của bot không xem được
@@ -2799,6 +2800,7 @@ def _providers_view(cfg):
             # that draws the page, so it never waits on the network (the page asks /provider/muse/status after).
             item["muse"] = muse.cached_view(m)
             item["muse_base"] = str(m.get("muse_base") or "")   # the address saved on this page, "" = default
+            item["muse_models"] = muse.typed_models(m)   # model names the owner typed, shown in the box
         if p["id"] == "grok-cli":
             _k = grok_cli.auth_status()
             item["cli_found"] = bool(grok_cli.find_grok_cli())
@@ -8879,6 +8881,9 @@ def _do_backup(brain: str = "") -> dict:
         "conflicts": (res.get("conflicts") or [])[:20], "restored": bool(res.get("restored")),
         "error": (res.get("error") or "")[:200],
     }
+    # Failures in a row ring the bell once a day: a status line on the Self-learning page alone let a backup
+    # stay broken for weeks unnoticed.
+    backup_alert.record(cfg["backup"], res)
     cfgmod.write_settings(cfg)
     return res
 
@@ -26608,6 +26613,19 @@ def _muse_gateway_fields(data: dict) -> dict:
     key = str(data.get("key") or "").strip()
     if key and not key.startswith("••••"):
         out["muse_key"] = key
+    if "models" in data:
+        names, bad = muse.parse_models(data.get("models"))
+        over = [b for b in bad if muse.valid_model_name(b)]
+        invalid = [b for b in bad if b not in over]
+        if invalid:
+            raise muse.GatewayError(localefmt.chu(f"Tên model không hợp lệ: {', '.join(invalid)}",
+                                                  f"Not a valid model name: {', '.join(invalid)}"))
+        if over:
+            n = muse.MAX_TYPED_MODELS
+            raise muse.GatewayError(localefmt.chu(f"Chỉ lưu được tối đa {n} model, hãy bớt: {', '.join(over)}",
+                                                  f"At most {n} models can be saved, remove: {', '.join(over)}"))
+        if names != muse.typed_models(m):
+            out["muse_models"] = names
     return out
 
 
@@ -26630,6 +26648,8 @@ async def muse_gateway(request: Request):
         except muse.GatewayError as e:
             return {"ok": False, "error": str(e)}
         m = _muse_settings(**fields) if fields else (cfgmod.read_settings().get("model") or {})
+        if "muse_models" in fields:
+            _PROV_MODELS_CACHE.pop(muse.PROVIDER, None)   # the picker shows the new names right away
     v = await asyncio.to_thread(muse.view, m)
     return {"ok": v["ok"], "error": v["error"], "base": v["base"], "key_from": v["key_from"]}
 

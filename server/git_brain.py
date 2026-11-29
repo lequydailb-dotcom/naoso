@@ -64,6 +64,13 @@ def _git_env() -> dict:
     return {**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
 
 
+# The backup steps that touch the whole mirror tree (add, commit, fetch, push). 30 seconds is plenty for a few hundred
+# notes, but a first sync of a large brains folder (about 14,500 files, 175 MB, Windows) spends longer
+# than that just hashing in `git add -A`, and the step was killed every time, so nothing was ever backed up. This is an
+# upper bound, not a wait: a small tree still finishes in a second or two. Short git calls keep their 30 s default.
+BULK_GIT_TIMEOUT = 900
+
+
 def _git(root: str, *args, timeout: int = 30) -> subprocess.CompletedProcess:
     """Chạy git trong <root>. KHÔNG raise; caller đọc returncode/stdout."""
     return subprocess.run(
@@ -593,6 +600,43 @@ _BACKUP_SKIP_SUBSTR = ("/memory/conversations/", "/Memory/conversations/",
                        "/.grok/")
 
 
+# Folders that hold scratch or regenerable build output (temporary folders made up most of a 14,500 file
+# backup). Matched on a whole folder name anywhere in the path. They follow the `_raw_kept_out` rule: not copied into
+# the mirror, never pruned from it, never applied back, so a copy an older version already pushed stays.
+# Build output is never knowledge, so everything under it is left out, and the walk does not even enter it.
+BUILD_DIR_NAMES = frozenset({"__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+                             ".venv", "venv"})
+# These names are also what a person may call their own folder ("Work/Temp/meeting.md"), so a note (.md) under them is
+# still backed up and restored; only the rest (engine scratch files, downloads, images) is left out.
+SCRATCH_DIR_NAMES = frozenset({"tmp", "temp", ".tmp", ".temp", ".cache"})
+
+
+def _in_scratch_dir(rel: str) -> bool:
+    parts = rel.replace("\\", "/").split("/")
+    dirs = [d.lower() for d in parts[:-1]]
+    if any(d in BUILD_DIR_NAMES for d in dirs):
+        return True
+    return any(d in SCRATCH_DIR_NAMES for d in dirs) and not parts[-1].lower().endswith(".md")
+
+
+def _derived_skill_copy(rel: str, brains_root) -> bool:
+    """True for a file under `<brain>/.claude/skills/<slug>/` when `<brain>/skills/<slug>/SKILL.md` exists.
+
+    `system_sync.mirror_skills` regenerates that folder from `skills/` (the canonical copy) on every chat turn, so
+    backing it up stored every skill twice. A `.claude/skills/<slug>` with no canonical twin is a legacy
+    skill that only lives there, and it is still backed up. Out of scope both ways like `_raw_kept_out`: an older copy
+    already in the repo is neither pruned nor applied back, so a machine on an older version never loses its own
+    mirror (which only regenerates when its `skills/` changes)."""
+    parts = rel.replace("\\", "/").split("/")
+    for i in range(len(parts) - 3):
+        if parts[i] == ".claude" and parts[i + 1] == "skills":
+            slug = parts[i + 2]
+            if not slug or slug.startswith("."):
+                return False
+            return (Path(brains_root).joinpath(*parts[:i]) / "skills" / slug / "SKILL.md").is_file()
+    return False
+
+
 def _raw_kept_out(rel: str) -> bool:
     """Raw material that never goes to the GitHub backup even though it is text:
     agent run logs (`memory/agents/<slug>/runs/`) and text files under an attachments folder (the text Naota extracts
@@ -605,6 +649,8 @@ def _raw_kept_out(rel: str) -> bool:
     into the mirror, never pruned from it, never applied back. Copies an older version already pushed stay in the
     repo: removing them would make a machine still on an older version delete its own local copies on the next merge.
     """
+    if _in_scratch_dir(rel):
+        return True
     parts = rel.replace("\\", "/").split("/")
     dirs = parts[:-1]
     for i in range(len(dirs) - 3):
@@ -668,10 +714,13 @@ def _sync_mirror(src: str, mirror: str, sync_images: bool = False) -> dict:
     anh_rels: List[str] = []
     tran_anh = anh_max_bytes()
     for dirpath, dirnames, filenames in os.walk(src):
-        dirnames[:] = [d for d in dirnames if d not in _BACKUP_SKIP_DIRS]
+        # Never walk into scratch folders (node_modules alone can be tens of thousands of files).
+        dirnames[:] = [d for d in dirnames if d not in _BACKUP_SKIP_DIRS and d.lower() not in BUILD_DIR_NAMES]
         for fn in filenames:
             full = Path(dirpath) / fn
             rel = str(full.relative_to(src))
+            if _derived_skill_copy(rel, src):
+                continue
             if _backup_skip(rel, sync_images):
                 if not la_file_chu(fn):
                     bo_qua += 1
@@ -721,8 +770,8 @@ def _sync_mirror(src: str, mirror: str, sync_images: bool = False) -> dict:
             rel = str(full.relative_to(mirror)).replace("\\", "/")
             if rel in keep:
                 continue
-            if _raw_kept_out(rel):
-                continue   # out of scope: never pruned, see _raw_kept_out
+            if _raw_kept_out(rel) or _derived_skill_copy(rel, src):
+                continue   # out of scope: never pruned, see _raw_kept_out and _derived_skill_copy
             if la_anh(fn) and not la_file_chu(fn):
                 if not sync_images:
                     continue
@@ -796,10 +845,10 @@ def _merge_with_policy(root: str) -> dict:
     """Merge FETCH_HEAD vào HEAD của mirror. Conflict xử lý theo chính sách:
     bản có commit MỚI HƠN thắng, bản thua lưu thành file .conflict-* cạnh đó (không mất gì);
     sửa thắng xoá. Trả {merged, conflicts:[{path, winner, saved?}]} hoặc {error}."""
-    m = _git(root, "merge", "--no-edit", "FETCH_HEAD", timeout=120)
+    m = _git(root, "merge", "--no-edit", "FETCH_HEAD", timeout=BULK_GIT_TIMEOUT)
     if m.returncode != 0 and "unrelated histories" in ((m.stderr or "") + (m.stdout or "")):
         # 2 máy khởi tạo mirror độc lập → lịch sử không chung gốc; merge chéo lần đầu là hợp lệ
-        m = _git(root, "merge", "--no-edit", "--allow-unrelated-histories", "FETCH_HEAD", timeout=120)
+        m = _git(root, "merge", "--no-edit", "--allow-unrelated-histories", "FETCH_HEAD", timeout=BULK_GIT_TIMEOUT)
     if m.returncode == 0:
         return {"merged": True, "conflicts": []}
     # Không phải trạng thái conflict (lỗi khác) → dọn và báo
@@ -852,9 +901,9 @@ def _integrate_remote(root: str, pre_head: Optional[str]) -> dict:
     """Hoà FETCH_HEAD vào mirror: chưa có commit local → nhận nguyên bản remote (khôi phục);
     remote đã nằm trong local → thôi; local nằm trong remote → fast-forward; lệch → merge policy."""
     if pre_head is None:
-        r = _git(root, "reset", "--hard", "FETCH_HEAD")
+        r = _git(root, "reset", "--hard", "FETCH_HEAD", timeout=BULK_GIT_TIMEOUT)
         if r.returncode != 0:   # nhánh chưa sinh (repo rỗng) trên vài bản git → fallback checkout
-            r = _git(root, "checkout", "-f", "-B", "naota-sync", "FETCH_HEAD")
+            r = _git(root, "checkout", "-f", "-B", "naota-sync", "FETCH_HEAD", timeout=BULK_GIT_TIMEOUT)
             if r.returncode != 0:
                 return {"error": _c("nhận bản remote lỗi: ", "taking the remote copy failed: ")
                         + ((r.stderr or "?").strip())[:200]}
@@ -864,7 +913,7 @@ def _integrate_remote(root: str, pre_head: Optional[str]) -> dict:
     if head == fh or _git(root, "merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD").returncode == 0:
         return {"merged": False, "conflicts": []}
     if _git(root, "merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD").returncode == 0:
-        r = _git(root, "merge", "--ff-only", "FETCH_HEAD")
+        r = _git(root, "merge", "--ff-only", "FETCH_HEAD", timeout=BULK_GIT_TIMEOUT)
         if r.returncode != 0:
             return {"error": _c("fast-forward lỗi: ", "fast-forward failed: ") + ((r.stderr or "?").strip())[:200]}
         return {"merged": True, "conflicts": []}
@@ -894,6 +943,8 @@ def _apply_back(mirror: str, brains_dir: str, changed: set, sync_start: float,
     # với máy đó, cả hai chiều. Trần dung lượng KHÔNG soát ở chiều nhận: máy khác đã đẩy lên
     # được thì cứ nhận, trần chỉ là van tiết kiệm ở chiều đẩy.
     todo = [p for p in sorted(changed) if p and not _backup_skip(p, sync_images)]
+    # The regenerated skill copy is out of scope here too: this machine rebuilds its own from skills/.
+    todo = [p for p in todo if not _derived_skill_copy(p, brains)]
     if not todo:
         return rep
     locks = []
@@ -1083,15 +1134,30 @@ def sync_brains(brains_dir: str, mirror_dir: str, repo_url: str, token: str, bra
         return {"ok": False, "error": _c(f"Thư mục brains không tồn tại: {brains_dir}",
                                          f"The brains folder does not exist: {brains_dir}")}
     if not _SYNC_LOCK.acquire(blocking=False):
-        return {"ok": False, "error": _c("Đang có phiên đồng bộ khác chạy - thử lại sau",
-                                         "Another sync is running - try again later")}
+        return {"ok": False, "busy": True, "error": _c("Đang có phiên đồng bộ khác chạy - thử lại sau",
+                                                       "Another sync is running - try again later")}
     try:
         return _sync_brains_locked(str(brains_dir), str(mirror_dir), repo_url, token, branch,
                                    trash_dir, protected_names, sync_images)
+    except subprocess.TimeoutExpired as e:
+        return {"ok": False, "error": _timeout_message(e, token)}
     except Exception as e:
         return {"ok": False, "error": _redact(f"{type(e).__name__}: {e}", token)}
     finally:
         _SYNC_LOCK.release()
+
+
+def _timeout_message(e: subprocess.TimeoutExpired, token: str = "") -> str:
+    """A git step that ran out of time, in words: which step, how long, what to do. The raw TimeoutExpired text is a
+    command line (a report showed `Command '[git, -C, ..., add, -A]' timed out after 30 seconds`)."""
+    cmd = [str(x) for x in (e.cmd or [])]
+    step = next((x for x in cmd[3:] if not x.startswith("-")), "git") if len(cmd) > 3 else "git"
+    minutes = max(1, int(round(float(e.timeout or 0) / 60)))
+    return _redact(_c(
+        f"Lệnh git {step} chạy quá {minutes} phút nên bị dừng. Thư mục brains có quá nhiều file "
+        f"(thường là thư mục tạm hay bản chép). Dọn bớt rồi bấm Đồng bộ ngay để thử lại.",
+        f"git {step} ran longer than {minutes} minutes and was stopped. The brains folder has too many files "
+        f"(often temporary folders or copies). Clean some up, then click Sync now to try again."), token)
 
 
 def _sync_brains_locked(brains_dir: str, mirror_dir: str, repo_url: str, token: str, branch: str,
@@ -1128,7 +1194,7 @@ def _sync_brains_locked(brains_dir: str, mirror_dir: str, repo_url: str, token: 
         snap = _sync_mirror(brains_dir, mirror_dir, sync_images)
         anh_rels = snap.pop("image_rels", [])
         rep.update(snap)
-        _git(mirror_dir, "add", "-A")
+        _git(mirror_dir, "add", "-A", timeout=BULK_GIT_TIMEOUT)
         # .gitignore của từng brain (khối allowlist chỉ-chữ) cũng được chép sang mirror và git
         # TÔN TRỌNG nó lồng theo thư mục, nên `add -A` bỏ qua ảnh vừa chép. Force-add ĐÚNG danh
         # sách ảnh mình chủ đích chép (không phải -f cả cây - làm thế thì log thô bị ignore ở
@@ -1136,7 +1202,7 @@ def _sync_brains_locked(brains_dir: str, mirror_dir: str, repo_url: str, token: 
         if sync_images and anh_rels:
             _force_add_anh(mirror_dir, anh_rels)
         c = _git(mirror_dir, "commit", "-m",
-                 f"backup: {time.strftime('%Y-%m-%d %H:%M:%S')} ({_host_tag()})")
+                 f"backup: {time.strftime('%Y-%m-%d %H:%M:%S')} ({_host_tag()})", timeout=BULK_GIT_TIMEOUT)
         rep["committed"] = c.returncode == 0
     else:
         rep["restored"] = True   # brains trống → chỉ nhận từ remote, không ghi nhận xoá
@@ -1146,7 +1212,7 @@ def _sync_brains_locked(brains_dir: str, mirror_dir: str, repo_url: str, token: 
     au = _auth_url(repo_url, token)
 
     for attempt in (1, 2):
-        f = _git(mirror_dir, "fetch", au, branch, timeout=180)
+        f = _git(mirror_dir, "fetch", au, branch, timeout=BULK_GIT_TIMEOUT)
         remote_missing = f.returncode != 0 and \
             "couldn't find remote ref" in ((f.stderr or "") + (f.stdout or "")).lower()
         if f.returncode != 0 and not remote_missing:
@@ -1194,7 +1260,7 @@ def _sync_brains_locked(brains_dir: str, mirror_dir: str, repo_url: str, token: 
         if hv2.returncode != 0:
             rep["ok"] = True   # cả local lẫn remote đều trống → không có gì để đồng bộ
             return rep
-        p = _git(mirror_dir, "push", au, f"HEAD:refs/heads/{branch}", timeout=180)
+        p = _git(mirror_dir, "push", au, f"HEAD:refs/heads/{branch}", timeout=BULK_GIT_TIMEOUT)
         if p.returncode == 0:
             rep["ok"] = True
             rep["pushed"] = True

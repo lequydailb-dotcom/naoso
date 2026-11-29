@@ -800,6 +800,52 @@ def credentials_env(conn_id, mapping):
     return out
 
 
+def renewable(ent) -> bool:
+    """Whether the end date of this sign-in should be left alone (True) or shown and reminded (False). Only Meta is
+    reminded: its ~60-day token can only be re-exchanged while still valid, often with the same end date.
+    Other providers either hold a refresh token or store a guessed one-hour `expires_at` (no `expires_in`
+    in their reply) that says nothing about when the sign-in really stops, so reminding them raised false alarms."""
+    return (ent or {}).get("provider") != "meta"
+
+
+def expiry_info(conn_id) -> dict:
+    """{"expires_at": seconds, "renewable": bool} of a signed-in OAuth connection, {} when not signed in. Never holds a
+    token. A renewable sign-in's `expires_at` is only its short access token (often one hour), not a date to show."""
+    ent = _load().get(conn_id) or {}
+    if not ent.get("access_token"):
+        return {}
+    return {"expires_at": float(ent.get("expires_at") or 0), "renewable": renewable(ent)}
+
+
+async def try_extend(conn_id) -> dict:
+    """Try once to push back a non-renewable expiry (Meta: fb_exchange_token while the token is still valid). Returns
+    expiry_info afterwards. Shares the per-connection lock with auth_headers so it never races a refresh."""
+    ent = _load().get(conn_id)
+    if not ent or not ent.get("access_token"):
+        return {}
+    lock = _refresh_locks.setdefault(conn_id, asyncio.Lock())
+    async with lock:
+        ent = _load().get(conn_id) or ent
+        old_end = float(ent.get("expires_at") or 0)
+        if ent.get("provider") == "meta" and time.time() < old_end:
+            try:
+                cur = secrets_store.decrypt(ent.get("access_token", ""))
+                cs = mcp_store.connection_secrets(conn_id).get("client_secret")
+                ll = await _meta_longlive(ent.get("token_endpoint"), ent.get("client_id"), cs, cur)
+                # Move the end date only when Meta states a real, later one. Without `expires_in` the old code guessed
+                # 60 days, which silenced the reminder while the token still died on its old date; and the same
+                # remaining time measured again each day would shift the date by seconds and ring the bell daily.
+                new_end = time.time() + float(ll["expires_in"]) if ll and ll.get("expires_in") else 0
+                if ll and ll.get("access_token") and new_end > old_end + 86400:
+                    ent.update(access_token=secrets_store.encrypt(ll["access_token"]), expires_at=new_end)
+                    store = _load()
+                    store[conn_id] = ent
+                    _save(store)
+            except Exception as e:  # noqa: BLE001
+                print(f"[oauth extend] {type(e).__name__}", file=sys.stderr)
+    return expiry_info(conn_id)
+
+
 def status(conn_id):
     ent = _load().get(conn_id) or {}
     rep = scope_report(conn_id)
