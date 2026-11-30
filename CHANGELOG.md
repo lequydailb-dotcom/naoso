@@ -6,6 +6,26 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.85.0] - 2026-12-01
+### Thêm mới
+- **Dòng trạng thái trên cùng.** Viên "đang chạy ngầm" dời từ trên khung nhập lên khoảng trống giữa thanh trên cùng, dài hết dòng, trang nào cũng thấy. Bấm vào thì danh sách việc thả xuống, mỗi việc một dòng. Việc kẹt hiện tam giác vàng kèm nút bật tự vận hành ngay tại chỗ.
+- **Tin mới trượt xuống phủ dòng đó vài giây,** chỉ có chữ, bấm vào là mở. Chỉ tin cần bạn mới trượt. Kết quả của hội thoại đang mở thì không trượt, vì nó đã hiện trong khung chat. Từ 3 tin trở lên thì gộp thành một dòng.
+- **Đếm ngược lịch hẹn.** Từ lúc nhắc tới lúc bắt đầu, dòng hiện "Họp nhóm K9 · 19:30 · còn 12 phút". Nhắc nhở của Việc của tôi bấm vào là mở đúng việc đó.
+### Sửa lỗi
+- **Máy Windows đăng nhập Claude Code được trở lại.** Bấm **Kết nối Claude** không còn báo "Máy này không chạy được bước lấy token tự động": trên Windows nút này đăng nhập claude.ai đầy đủ, tài khoản phụ cũng vậy. Token dự phòng vẫn dán được bằng nút **Dán token**.
+- **Claude Code cũ tự được cập nhật lúc đăng nhập.** Máy còn Claude Code cũ hơn 2.1.126 thì thẻ báo dòng vàng, và bấm Kết nối Claude là Naota cập nhật trước rồi mới đưa link, kể cả khi tắt tự cập nhật mỗi ngày.
+- **Thẻ không còn kẹt ở "Chưa đăng nhập" vì Claude Code quá cũ.** Không hỏi được trạng thái thì thẻ nói là chưa kiểm được, không báo nhầm là đã đăng xuất.
+- **Bước 1 hỏng thì có lối ra.** Đăng nhập claude.ai không xong thì cạnh lời báo có nút **Dùng token thay**, Claude Code vẫn chạy được.
+- **Việc nền chạy bằng ChatGPT đọc ghi được file trên VPS cài thẳng (không Docker).** Ubuntu 24.04 chặn rào sandbox riêng của Codex y như trong Docker, nên mọi lệnh đọc ghi file của nó đều hỏng. `install.sh` nay chạy thử rào đó, và chỉ khi rào hỏng mới ghi `NAOTA_CODEX_SANDBOX=off` vào `.env`, kèm lời nói rõ đánh đổi. Giá trị bạn đã tự đặt thì giữ nguyên.
+- **Cài Naota trên Windows không còn dừng ở bước 4 với lỗi "Failed building wheel for cryptography".** Thư viện cryptography giờ chỉ có bản dựng sẵn cho Python 64-bit, nên máy có sẵn Python 32-bit hay bản ARM thì bước cài thư viện luôn hỏng, chạy lại Setup cũng vậy. Setup nay chỉ nhận Python 64-bit: máy chỉ có bản khác thì cài thêm Python 3.12 64-bit riêng cho Naota (bản cũ để nguyên), và tự dựng lại thư mục `.venv` hỏng từ lần cài trước. Cài thư viện, cả lúc cập nhật, cũng ưu tiên bản dựng sẵn.
+- Hộp thư tự lấy tên hiển thị từ hồ sơ Zalo cho chat riêng còn trống tên, kể cả khi khách chưa nhắn lại.
+### Cải thiện
+- **Chuông thông báo gộp một danh sách, có nút lọc.** Bỏ ba tab Của tôi, Tin tức, Bộ lọc. Tin xếp theo Hôm nay, Hôm qua, Trước đó; bấm "Tất cả" để xem riêng Cần bạn xử lý, Kết quả việc, Nhắc hẹn hoặc Tin từ Naota, mỗi loại kèm số tin chưa đọc.
+- **Mỗi tin một cột, chữ chạy hết bề ngang,** dễ đọc trên điện thoại. Loại tin chỉ là một chấm màu nhỏ: đỏ cần bạn, xanh lá kết quả, xanh dương nhắc hẹn, tím tin từ Naota. Tin cần bạn có nút chính ngay trên thẻ, như "Trả lời khách".
+- **Nút ⋯ trên mỗi tin** gom các việc phụ: đánh dấu đã đọc, "Tin này có ích", "Không cần báo loại này" (Naota Core vẫn học từ đó), xoá. Tin Naota Core đã lọc bớt và cài đặt bộ lọc nằm cuối menu lọc. "Đọc hết" đọc đúng loại đang xem.
+- **Thông báo "rào sandbox của Codex không khởi động được" chỉ đúng cách sửa.** Câu cũ chỉ bảo "đặt biến môi trường" và gọi mọi máy là container. Câu mới nói thêm dòng nào vào tệp `.env`, khởi động lại Naota, và tắt rào thì đánh đổi gì. Tài liệu cũng bỏ lời dặn sai "chạy ngoài Docker thì để auto".
+- **Chuông chỉ còn biểu tượng** ở mọi màn hình, nhường chỗ cho dòng trạng thái.
+
 ## [1.84.0] - 2026-11-30
 ### Thêm mới
 - **Biết trước khi kết nối Facebook hết hạn.** Thẻ kết nối Facebook Trang và Meta Ads giờ ghi đăng nhập dùng được tới ngày nào. Còn dưới 7 ngày thì chuông báo một lần và thẻ hiện sẵn nút Kết nối lại, thay vì các công cụ đột nhiên báo lỗi.

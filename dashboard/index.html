@@ -40,9 +40,9 @@
   <!-- Biến --ic-* cho icon dùng trong content: của CSS. Phải đứng TRƯỚC style.css
        vì style.css tham chiếu các biến này. -->
   <link rel="stylesheet" href="/static/vendor/lucide-icons.css?v=1">
-  <link rel="stylesheet" href="/static/style.css?v=202">
+  <link rel="stylesheet" href="/static/style.css?v=203">
   <link rel="stylesheet" href="/static/pin-bar.css?v=1">
-  <link rel="stylesheet" href="/static/console.css?v=187">
+  <link rel="stylesheet" href="/static/console.css?v=188">
   <!-- Áp tông đã lưu TRƯỚC khi vẽ để không nháy tối rồi mới đổi sang sáng.
        Giá trị cũ "dim" (tông tối-nhạt, gỡ) quy về tối; theme.js sẽ ghi đè lại.
        Chưa chọn gì thì SÁNG (NAOTA 1.0.0). Chế độ "auto" (chỉ khi người dùng tự chọn) tính theo khung giờ "HH:MM-HH:MM", cùng quy tắc với
@@ -88,11 +88,20 @@
            (panel ghim right:18px, để nút ở giữa thì bấm một nơi hộp bung nơi khác). -->
       <div class="hud-center-title">
         <span class="engine-banner" id="engineBanner" hidden></span>
+        <!-- the empty middle of the header is a status line, like a phone's. Running background work
+             (the background-work pill fills #bgStrip, hidden when nothing runs) spans the whole line; a new notice slides
+             over it for a few seconds and an appointment about to start counts down on it. -->
+        <div class="status-line" id="statusLine">
+          <button type="button" class="status-appt" id="statusAppt" hidden></button>
+          <div class="bg-strip" id="bgStrip" hidden></div>
+          <div class="status-notice" id="statusNotice" role="status" aria-live="polite" hidden></div>
+        </div>
       </div>
       <!-- NHÓM PHẢI: chuông Thông báo + nút đổi tông (LUÔN hiện) + cụm nút cockpit (ẩn ở trang quản lý) -->
       <div class="hud-top-right">
         <button class="notification-trigger" id="notificationTrigger" type="button"
-                aria-haspopup="dialog" aria-expanded="false" title="Mở hộp thư Thông báo" data-i18n-title="top.notifications">
+                aria-haspopup="dialog" aria-expanded="false" title="Mở hộp thư Thông báo" data-i18n-title="top.notifications"
+                aria-label="Mở hộp thư Thông báo" data-i18n-aria="top.notifications">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"></path>
             <path d="M10 21h4"></path>
@@ -176,29 +185,19 @@
     <div class="notification-shade" id="notificationShade" hidden></div>
     <aside class="notification-panel" id="notificationPanel" role="dialog"
            aria-modal="false" aria-label="Hộp thư Thông báo" data-i18n-aria="top.notifications" aria-hidden="true" hidden>
+      <!-- one list with a filter button instead of the three tabs. bell-panel.js (lazy) draws the
+           filter menu and the list; notifications.js owns the data and the actions. -->
       <div class="noti-head">
-        <div>
-          <div class="noti-title" data-i18n="noti.label">Thông báo</div>
-          <div class="noti-sub" id="notificationSummary" data-i18n="noti.summary">Cập nhật mới và tin từ NAOTA</div>
-        </div>
-        <div class="noti-head-actions">
-          <button class="noti-text-btn" id="notificationReadAll" type="button" data-i18n="noti.read_all">Đọc tất cả</button>
-          <button class="noti-close" id="notificationClose" type="button" aria-label="Đóng" data-i18n-aria="common.close">×</button>
-        </div>
+        <div class="noti-title" data-i18n="noti.label">Thông báo</div>
+        <span class="noti-count" id="notificationCount" hidden>0</span>
+        <span class="noti-sp"></span>
+        <button class="noti-close" id="notificationClose" type="button" aria-label="Đóng" data-i18n-aria="common.close">×</button>
       </div>
-      <!-- Hai tab: thư RIÊNG của người dùng và tin PHÁT CHUNG. Gộp một danh sách thì kết quả
-           công việc thật bị chôn dưới mấy dòng changelog, mà đó mới là thứ cần đọc ngay. -->
-      <div class="noti-tabs" role="tablist">
-        <button class="noti-tab active" id="notiTabMine" type="button" role="tab" aria-selected="true">
-          <span data-i18n="noti.tab_mine">Của tôi</span><span class="noti-tab-count" id="notiTabMineCount" hidden>0</span>
-        </button>
-        <button class="noti-tab" id="notiTabNews" type="button" role="tab" aria-selected="false">
-          <span data-i18n="noti.tab_news">Tin tức</span><span class="noti-tab-count" id="notiTabNewsCount" hidden>0</span>
-        </button>
-        <!-- Naota Core's notification filter (each group's mode, per-kind rules, undo). -->
-        <button class="noti-tab noti-tab-filter" id="notiTabFilter" type="button" role="tab" aria-selected="false">
-          <span data-i18n="noti.filter_btn">Bộ lọc</span>
-        </button>
+      <div class="noti-bar">
+        <button class="noti-filter-btn c-all" id="notiFilterBtn" type="button" aria-haspopup="menu" aria-expanded="false"
+                aria-controls="notiFilterMenu"><span class="noti-fdot"></span><span id="notiFilterLabel" data-i18n="noti.cat_all">Tất cả</span><i data-ic="chevron-down"></i></button>
+        <button class="noti-text-btn primary" id="notificationReadAll" type="button" data-i18n="noti.read_all_f">Đọc hết</button>
+        <div class="noti-menu" id="notiFilterMenu" role="menu" hidden></div>
       </div>
       <div class="noti-list" id="notificationList">
         <div class="noti-loading" data-i18n="noti.loading">Đang tải thông báo…</div>
@@ -618,12 +617,6 @@
         </details>
       </aside>
     </div>
-
-    <!-- Việc nền đang sống của hội thoại này (app.js NaotaBackground bơm nội dung, ẩn khi rỗng).
-         Nằm NGAY trên khung nhập vì đó là chỗ mắt người dùng đang ở lúc họ tự hỏi "nó có chạy
-         thật không". Được đăng ký trong CHAT_NODE_IDS (console.js) nên sang trang Trò chuyện
-         là nó đi theo, không bị bỏ lại như thanh #toolBar cũ. -->
-    <div class="bg-strip" id="bgStrip" hidden></div>
 
     <!-- Thanh MỤC TIÊU của /goal (chat-goal.js): mục tiêu đang theo đuổi, đồng hồ, nút xoá, tạm dừng,
          xem chi tiết; nhiều mục tiêu thì có số ở đầu, bấm xổ danh sách. Ẩn khi không có mục tiêu. Nằm trong
@@ -1088,6 +1081,12 @@
   <!-- Code của từng trang nạp khi cần (nap-cham.js): các file LỚN chỉ một trang dùng không còn chặn lúc mở app.
        Nhóm nào trang nào cần: console.js renderPage. Trang rảnh thì nạp nốt ở nền theo đúng thứ tự dưới đây. -->
   <script id="naota-lazy" type="application/json">{
+ "bellpanel": [
+  "/static/bell-panel.js?v=1"
+ ],
+ "statusline": [
+  "/static/status-line.js?v=1"
+ ],
  "congviec": [
   "/static/improvement-candidates.css?v=3",
   "/static/agent-jobs.js?v=8",
@@ -1248,7 +1247,7 @@
        window.NaotaChatPinHost. -->
   <script src="/static/chat-pins.js?v=1"></script>
   <!-- Sau app.js: dải việc nền đọc window.NaotaSessions (app.js dựng) để biết phiên + brain. -->
-  <script src="/static/background-strip.js?v=4"></script>
+  <script src="/static/background-strip.js?v=5"></script>
   <!-- Thân bảng chọn model dùng chung: phải đứng TRƯỚC model-picker.js (thanh chat) và
        studio.js (ô Model của trợ lý) vì cả hai gọi window.NaotaModelList lúc vẽ. -->
   <script src="/static/model-list.js?v=4"></script>
@@ -1315,7 +1314,7 @@
   <script src="/static/login-vault.js?v=3"></script>
   <!-- messenger-connect.js loads with the lazy group "packs": only the Connections page draws it. -->
   <script src="/static/voice-catalog.js?v=1"></script>
-  <script src="/static/console.js?v=252"></script>
+  <script src="/static/console.js?v=253"></script>
   <script src="/static/mobile-chat.js?v=24"></script>
   <script src="/static/brain-view.js?v=1"></script>
   <script src="/static/push.js?v=5"></script>
@@ -1323,7 +1322,7 @@
   <!-- Mời tặng sao GitHub: thẻ hiện ở khoảnh khắc vui, xem server/star_nudge.py. -->
   <link rel="stylesheet" href="/static/star-nudge.css?v=6">
   <script src="/static/star-nudge.js?v=5"></script>
-  <script src="/static/notifications.js?v=20"></script>
+  <script src="/static/notifications.js?v=21"></script>
   <script src="/static/rail-unread.js?v=2"></script>
   <!-- Linh vật ở mép màn hình. Nạp SAU app.js vì nó chỉ được app.js gọi vào
        (setOrbState -> NaotaPet.setState), và sau console.js để trang Cài đặt vẽ được thẻ chọn. -->

@@ -88,7 +88,9 @@ Bấm **Kết nối Claude** là Naota làm **2 bước liền nhau**:
 - **Bước 1: đăng nhập claude.ai đầy đủ** (`claude auth login`). Phiên này mang theo Gmail, Lịch, Drive... bạn đã thêm trên claude.ai, và Claude Code chạy bằng nó.
 - **Bước 2: token dài hạn làm dự phòng** (`claude setup-token`). Phiên đăng nhập có thể hết hạn giữa chừng, báo đã hết thời hạn và không gia hạn được. Khi đó Naota tự chuyển sang token, bot và việc nền không dừng.
 
-Không gộp được thành một lần đăng nhập: Anthropic chỉ cho token dài hạn quyền chat, không mang được kết nối claude.ai. Sang bước 2 thì claude.ai đã đăng nhập sẵn, chỉ cần bấm **Authorize** rồi dán mã. Trên **Mac** (phiên đăng nhập nằm trong Keychain, Naota không đọc được) và **Windows** (không tự chạy được `setup-token`), thẻ vẫn chỉ có một đường vào là token, như trước.
+Không gộp được thành một lần đăng nhập: Anthropic chỉ cho token dài hạn quyền chat, không mang được kết nối claude.ai. Sang bước 2 thì claude.ai đã đăng nhập sẵn, chỉ cần bấm **Authorize** rồi dán mã. Trên **Mac** (phiên đăng nhập nằm trong Keychain, Naota không đọc được) thẻ chỉ có một đường vào là token, như trước. Trên **Windows** **Kết nối Claude** là bước 1 đăng nhập claude.ai đầy đủ, không có bước 2 vì Windows không tự chạy được `setup-token`; token dự phòng thì tự lấy bằng lệnh rồi bấm **Dán token** (xem bên dưới).
+
+**Claude Code cũ tự được cập nhật lúc đăng nhập**. Đăng nhập trên thẻ cần Claude Code từ bản **2.1.126** trở lên (bản đầu tiên nhận mã dán vào khi đăng nhập). Máy còn bản cũ hơn thì thẻ hiện dòng vàng "Claude Code bản ... đã cũ", và bấm **Kết nối Claude** là Naota chạy `claude update` trước (1 đến 2 phút) rồi mới đưa link, dù công tắc **Tự cập nhật Claude Code mỗi ngày** đang tắt. Việc cập nhật chạy nền, thẻ tự hỏi lại vài giây một lần nên không bị ngắt giữa chừng. Không cập nhật được (Claude Code cài bằng Homebrew, npm thiếu quyền, máy đặt `NAOTA_CLAUDE_AUTO_UPDATE=0`) thì đăng nhập claude.ai dừng lại và thẻ nói đúng lệnh cần gõ; riêng lấy token dài hạn vẫn chạy tiếp, vì `setup-token` dùng được trên bản cũ.
 
 1. Vào **Models**, tìm card **Claude Code** (chưa kết nối thì nó nằm sau nút **＋ Kết nối thêm nhà cung cấp** ở cuối trang).
 2. Nếu chưa kết nối, card báo **○ Chưa đăng nhập** và có ô **Tên tài khoản** cùng các nút **Kết nối Claude**, **Dán token** và **↻ Kiểm tra lại**. Nếu máy chạy Naota chưa có lệnh `claude`, card báo **○ Chưa cài Claude Code**, hiện một khung hướng dẫn cài (bản Docker: cập nhật Naota; bản cài tay: một lệnh để chép) và chỉ có nút **↻ Kiểm tra lại**.
@@ -98,11 +100,11 @@ Không gộp được thành một lần đăng nhập: Anthropic chỉ cho toke
 6. Thẻ tự sang "**Bước 2/2: token dự phòng, dùng 1 năm**" với một link mới. Mở link, bấm **Authorize**, dán mã như bước 5. Muốn làm sau thì bấm **Để sau**.
 7. Khi xong, Naota lưu token (đã mã hoá). Card đổi sang **● Đã kết nối**, bên dưới có dòng **Token ••••** kèm bốn ký tự cuối của token và dòng **Kết nối claude.ai đang bật**.
 
-Bấm **Để sau** ở bước 2 thì Claude Code vẫn chạy, nhưng thẻ hiện dòng vàng **Chưa có token dự phòng** kèm nút **Lấy token dự phòng**, và sau chừng 15 đến 25 phút Naota nhắc một lần trong chuông. Trên Mac và Windows các bước 3 đến 7 chỉ có phần token: thẻ hiện "**1)** Mở link này, đăng nhập claude.ai để tạo token:" (Mac) hoặc chỉ có nút **Dán token** (Windows).
+Bấm **Để sau** ở bước 2 thì Claude Code vẫn chạy, nhưng thẻ hiện dòng vàng **Chưa có token dự phòng** kèm nút **Lấy token dự phòng**, và sau chừng 15 đến 25 phút Naota nhắc một lần trong chuông. Bước 1 hỏng (không lấy được link, phiên kết thúc, mã bị từ chối) thì cạnh lời báo lỗi có nút **Dùng token thay**: Claude Code chạy bằng token, chỉ thiếu kết nối claude.ai. Trên Mac các bước 3 đến 7 chỉ có phần token: thẻ hiện "**1)** Mở link này, đăng nhập claude.ai để tạo token:". Trên Windows chỉ có bước 1, không có dòng "Bước 1/2".
 
 Khi đã kết nối bằng token, card có các nút **Lấy token mới**, **Dán token** và **Ngắt**. Bấm **Ngắt** là ngắt kết nối và Naota quên luôn token. Nút **↻ Kiểm tra lại** chỉ có ở trạng thái chưa kết nối, dùng khi bạn vừa làm gì đó bằng terminal và muốn Naota nhìn lại.
 
-**Dán token làm ở nơi khác.** Nút nhỏ **Dán token** nhận một token bạn đã tạo bằng lệnh `claude setup-token` trên bất kỳ máy nào (token bắt đầu bằng `sk-ant-oat01-`). Dán vào ô rồi bấm **Lưu token**. Trên **Windows** không có bước tự động nên thẻ không có nút Kết nối Claude: mở terminal, gõ `claude setup-token`, làm theo, rồi dán token vào ô trên thẻ.
+**Dán token làm ở nơi khác.** Nút nhỏ **Dán token** nhận một token bạn đã tạo bằng lệnh `claude setup-token` trên bất kỳ máy nào (token bắt đầu bằng `sk-ant-oat01-`). Dán vào ô rồi bấm **Lưu token**. Trên **Windows** Naota không tự lấy được token: mở PowerShell trên chính máy đó, gõ `claude setup-token`, bấm **Authorize** trên trang vừa mở, chép token lệnh in ra rồi bấm **Dán token** trên thẻ. (Trước 30/11/2026 thẻ trên Windows vẫn hiện nút Kết nối Claude chạy `setup-token`, bấm vào chỉ báo "Máy này không chạy được bước lấy token tự động". Nay nút đó là đăng nhập claude.ai.)
 
 **Token dùng được 1 năm.** Anthropic cho mỗi token chạy một năm, Naota không đổi được điều đó. Thẻ hiện ngày hết hạn và số ngày còn lại, chuyển màu vàng trong hai tuần cuối, và từ một tuần trước Naota để một thông báo mỗi ngày trong chuông. Bấm **Lấy token mới** trên thẻ, đăng nhập claude.ai thêm một lần là có thêm một năm. Token vẫn chạy bằng gói Claude của bạn, nên lưu ý về chạy nền trên gói vẫn giữ nguyên.
 
@@ -516,7 +518,8 @@ Trở về trước có lỗi ở đúng chỗ này: chỉ mạch của ChatGPT/
 | **＋ Kết nối thêm nhà cung cấp (N)** | Cuối trang | Hiện N nhà chưa kết nối để đăng nhập / dán key |
 | **○ Chưa đăng nhập** | Card Claude Code | Claude Code chưa được kết nối trên máy này |
 | **○ Chưa cài Claude Code** | Card Claude Code | Máy chạy Naota chưa có lệnh `claude`, làm theo khung hướng dẫn cài trên card |
-| **Kết nối Claude** | Card Claude Code (chưa kết nối) | Bước 1 đăng nhập claude.ai đầy đủ (mang theo kết nối claude.ai), bước 2 lấy token dài hạn dùng 1 năm làm dự phòng. Mac và Windows: chỉ có phần token |
+| **Kết nối Claude** | Card Claude Code (chưa kết nối) | Bước 1 đăng nhập claude.ai đầy đủ (mang theo kết nối claude.ai), bước 2 lấy token dài hạn dùng 1 năm làm dự phòng. Mac: chỉ có phần token. Windows: chỉ có bước 1. Claude Code cũ hơn 2.1.126 thì Naota cập nhật trước |
+| **Dùng token thay** | Card Claude Code, khi bước 1 hỏng | Bỏ qua đăng nhập claude.ai, lấy token dài hạn (chạy được, chỉ thiếu kết nối claude.ai) |
 | **Lấy token dự phòng** / **Để sau** | Card Claude Code (đã đăng nhập, chưa có token) | Lấy token dài hạn làm dự phòng cho phiên đăng nhập; Để sau bỏ qua bước này, thẻ hiện dòng vàng nhắc |
 | **Xác nhận mã** | Card Claude Code, sau khi bấm Kết nối Claude | Gửi mã trang claude.ai đưa cho bạn |
 | **Dán token** / **Lưu token** | Card Claude Code | Dán token làm bằng `claude setup-token` ở nơi khác (bắt đầu bằng `sk-ant-oat01-`) rồi lưu |

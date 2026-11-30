@@ -4990,10 +4990,17 @@
       go.disabled = true;
       msg.textContent = t("models.opening");
       let r;
-      try {
-        r = await postJson("/plan-accounts/login-start", { provider: pid, account_id: box.dataset.re || "",
-          label: box.querySelector('[data-f="label"]').value.trim() }, 60000);
-      } catch (e) { r = { ok: false, error: String(e) }; }
+      const tUpd = Date.now();
+      for (;;) {
+        try {
+          r = await postJson("/plan-accounts/login-start", { provider: pid, account_id: box.dataset.re || "",
+            label: box.querySelector('[data-f="label"]').value.trim() }, 60000);
+        } catch (e) { r = { ok: false, error: String(e) }; }
+        // An old Claude Code is updated in the background first; the sheet asks again every few seconds.
+        if (!(r && r.updating) || !box.isConnected || Date.now() - tUpd > 8 * 60 * 1000) break;
+        msg.textContent = r.error || t("models.opening");
+        await new Promise((res) => setTimeout(res, 4000));
+      }
       go.disabled = false;
       msg.textContent = "";
       if (!r || !r.ok) { msg.innerHTML = WARN_ICON + " " + esc((r && r.error) || t("app.err_cap")); return; }
@@ -5567,17 +5574,20 @@
     const auto = d.auth_token_auto !== false;
     // Full sign-in first, the token as its backup (server: claude_auth.login_then_token)
     const first = d.auth_login_first === true;
-    const help = infoBody(`${esc(t(mode === "switch" ? (first ? "models.tok_backup_info" : "models.tok_switch_info")
+    // Where `setup-token` cannot run from here (Windows), Connect Claude is the full sign-in and the token
+    // is made in a terminal on this machine, then pasted.
+    const help = infoBody(`${esc(t(!auto ? (mode === "gate" ? "models.tok_info_manual" : "models.tok_info_manual_on")
+      : mode === "switch" ? (first ? "models.tok_backup_info" : "models.tok_switch_info")
       : first && mode === "gate" ? "models.tok_first_info" : "models.tok_info"))}
       <div class="prov-cmd"><code>claude setup-token</code></div>
       <div>${esc(t("models.tok_info_plan"))}</div>`);
-    const paste = `<div class="prov-action prov-code" id="cliTokPaste"${auto ? " hidden" : ""}>
+    const paste = `<div class="prov-action prov-code" id="cliTokPaste" hidden>
         <input class="js-input" id="cliTokIn" type="password" placeholder="${esc(t("models.tok_ph"))}"
           autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done">
         <button class="gcard-btn ghost" type="button" data-tok-save="1">${esc(t("models.tok_save"))}</button>
       </div>`;
     const disc = inOrd ? "" : `<button class="gcard-btn ghost danger" type="button" id="cliLogout">${esc(t("models.disconnect"))}</button>`;
-    const pasteBtn = auto ? `<button class="gcard-btn ghost" type="button" data-tok-paste="1">${esc(t("models.tok_paste"))}</button>` : "";
+    const pasteBtn = `<button class="gcard-btn ghost" type="button" data-tok-paste="1">${esc(t("models.tok_paste"))}</button>`;
     if (mode === "saved") {
       // Anthropic ends each token after a year and only a new sign-in makes another, so the card shows the date (owner
       // 22/11/2026: "since it is the rule, keep showing the date"), turns amber in the last two weeks, and the bell
@@ -5613,8 +5623,11 @@
         ${paste}
         <div id="cliTokMsg" class="prov-msg"></div>`;
     }
-    return `<div class="prov-action">
-        ${acctNameField("anthropic-cli")}${auto ? `<button class="gcard-btn" type="button" data-tok-get="1">${esc(t("models.tok_connect"))}</button>` : ""}
+    // A Claude Code too old to sign in (claude_update.MIN_SIGNIN): Connect Claude updates it first, the row says so.
+    const oldRow = d.cli_outdated ? `<div class="prov-tok-row warn">${ic("triangle-alert")}
+        <span>${esc(t("models.cc_old", { v: d.cli_version || "?" }))}</span></div>` : "";
+    return `${oldRow}<div class="prov-action">
+        ${acctNameField("anthropic-cli")}<button class="gcard-btn" type="button" data-tok-get="1">${esc(t("models.tok_connect"))}</button>
         ${pasteBtn}
         <button class="gcard-btn ghost" type="button" id="cliRecheck">${esc(t("models.recheck"))}</button>${infoBtn()}
       </div>
@@ -5666,7 +5679,11 @@
       const name = takeAcctName(el, "anthropic-cli");
       if (name === null) return;
       try { await savePlanName("anthropic-cli", name); } catch (e) {}
-      startClaudeToken(el, box, mode === "gate" && d.auth_login_first === true ? "first" : "token");
+      // Linux: full sign-in, then the token. A Mac: the token. No pseudo-terminal (Windows): the full sign-in alone,
+      // the one way in that runs there (`setup-token` needs a terminal).
+      const auto = d.auth_token_auto !== false;
+      const flow = mode === "gate" && d.auth_login_first === true ? "first" : auto ? "token" : "signin";
+      startClaudeToken(el, box, flow, d.cli_outdated ? (d.cli_version || "?") : "");
     };
     const connBtn = box.querySelector("[data-conn-login]");
     if (connBtn) connBtn.onclick = () => startClaudeToken(el, box, "login");
@@ -5682,17 +5699,41 @@
   // Connect Claude = full sign-in, then the token (claude.ai already signed in: one Authorize)
   CLAUDE_FLOWS.first = { ...CLAUDE_FLOWS.login, s1: "models.conn_s1_first", step: "models.tok_step1", next: "backup" };
   CLAUDE_FLOWS.backup = { ...CLAUDE_FLOWS.token, s1: "models.tok_s1_backup", step: "models.tok_step2", later: true };
+  // No pseudo-terminal (Windows): Connect Claude is the full sign-in alone
+  CLAUDE_FLOWS.signin = { ...CLAUDE_FLOWS.login, s1: "models.conn_s1_first" };
 
-  async function startClaudeToken(el, box, flow) {
+  // `oldVer`: the installed Claude Code is too old to sign in; the server updates it before the link (1-2 minutes).
+  async function startClaudeToken(el, box, flow, oldVer) {
     const F = CLAUDE_FLOWS[flow] || CLAUDE_FLOWS.token;
     const m0 = box.querySelector("#cliTokMsg") || box.querySelector("#cliTokMsg2");
-    if (m0) m0.textContent = t("models.getting_link");
+    if (m0) m0.textContent = oldVer ? t("models.cc_upd_first", { v: oldVer }) : t("models.getting_link");
+    // Step 1 of Connect Claude (the full sign-in) did not go through: the token alone still runs Claude Code, without
+    // the claude.ai connectors, so it is one button away instead of a dead end.
+    let halt = null;   // the running sign-in's poll, stopped when the owner moves to the token
+    const skipTo = (m) => {
+      if (!m || flow !== "first") return;
+      m.insertAdjacentHTML("beforeend", `<div class="prov-action"><button class="gcard-btn ghost" type="button" data-tok-skip="1">${esc(t("models.tok_skip"))}</button></div>`);
+      const b = m.querySelector("[data-tok-skip]");
+      if (b) b.onclick = () => { if (halt) halt(); startClaudeToken(el, box, "token"); };
+    };
+    // An old Claude Code is updated in the background before the sign-in (`updating`): ask again every few seconds, so
+    // no request waits minutes (a tunnel cuts it at about 100 s).
     let r;
-    try { r = await (await fetch(F.start, { method: "POST" })).json(); }
-    catch (e) { if (m0) m0.textContent = t("common.net_err"); return; }
-    if (!r || !r.ok) { if (m0) m0.innerHTML = Icons.warn((r && r.error) || t("models.cant_start")); return; }
+    const tUpd = Date.now();
+    for (;;) {
+      try { r = await (await fetch(F.start, { method: "POST" })).json(); }
+      catch (e) { if (m0) m0.textContent = t("common.net_err"); return; }
+      if (!(r && r.updating) || !el.isConnected || Date.now() - tUpd > 8 * 60 * 1000) break;
+      if (m0) m0.textContent = t("models.cc_upd_first", { v: r.version || oldVer || "?" });
+      await new Promise((res) => setTimeout(res, 4000));
+    }
+    if (!r || !r.ok) {
+      if (m0) { m0.innerHTML = Icons.warn((r && r.error) || t("models.cant_start")); skipTo(m0); }
+      return;
+    }
     box.innerHTML = `
       <div class="prov-note" style="line-height:1.7">
+        ${r.cli_updated ? `<div class="prov-tok-row">${ic("circle-check")}<span>${esc(t("models.cc_upd_signin", { truoc: r.cli_updated.from || "?", sau: r.cli_updated.to || "" }))}</span></div>` : ""}
         ${F.step ? `<b>${esc(t(F.step))}</b><br>` : ""}
         <b>1)</b> ${esc(t(F.s1))}<br>
         <a href="${esc(safeHref(r.url))}" target="_blank" rel="noopener" style="color:var(--link-ink);word-break:break-all">${esc(r.url || t("models.no_link"))}</a><br>
@@ -5717,6 +5758,7 @@
       stopped = true; clearTimeout(timer);
       window.removeEventListener("focus", now); document.removeEventListener("visibilitychange", now);
     };
+    halt = stop;
     const poll = async () => {
       if (stopped || busy) return;
       clearTimeout(timer);
@@ -5726,7 +5768,7 @@
       busy = false;
       if (stopped) return;
       if (F.done(d)) { stop(); finish(); return; }
-      if (d && d.ended) { stop(); if (m2) m2.innerHTML = Icons.warn(d.error || t("models.login_incomplete")); return; }
+      if (d && d.ended) { stop(); if (m2) { m2.innerHTML = Icons.warn(d.error || t("models.login_incomplete")); skipTo(m2); } return; }
       timer = setTimeout(poll, 2500);
     };
     const now = () => { if (!document.hidden) poll(); };
@@ -5756,6 +5798,7 @@
           + `<div class="prov-action"><button class="gcard-btn ghost" type="button" data-tok-again="1">${esc(t("models.tok_again"))}</button></div>`;
         const again = m2.querySelector("[data-tok-again]");
         if (again) again.onclick = () => { stop(); startClaudeToken(el, box, flow); };
+        skipTo(m2);
       }
     };
   }
@@ -9577,7 +9620,8 @@
   // rời trang. Cùng một cuộc trò chuyện hiển thị ở cả màn Naota lẫn tab này.
   // ============================================
   // attachBar lives INSIDE #hudVoice so it is no longer borrowed on its own.
-  const CHAT_NODE_IDS = ["callBar", "chatArea", "bgStrip", "goalBar", "modelBar", "hudVoice"];
+  // bgStrip left this list: it lives in the header status line now, the same on every page.
+  const CHAT_NODE_IDS = ["callBar", "chatArea", "goalBar", "modelBar", "hudVoice"];
   let _chatSlots = [];        // vị trí gốc từng node để trả về đúng chỗ trong HUD
 
   function _injectChatCss() {
@@ -9677,7 +9721,6 @@
       .chatpage-main.edit-on > .chatpage-slot > *{ max-width:none; }
       .chatpage-main.edit-on > .chatpage-slot > .transcript{ grid-row:2; grid-column:2;
         min-height:0; overflow-y:auto; border-left:1px solid var(--border); padding-left:12px; }
-      .chatpage-main.edit-on > .chatpage-slot > .bg-strip{ grid-row:3; grid-column:1 / -1; }
       .chatpage-main.edit-on > .chatpage-slot > .attach-bar{ grid-row:4; grid-column:1 / -1; }
       .chatpage-main.edit-on > .chatpage-slot > .model-bar{ grid-row:5; grid-column:1 / -1; }
       .chatpage-main.edit-on > .chatpage-slot > .hud-voice{ grid-row:6; grid-column:1 / -1; }

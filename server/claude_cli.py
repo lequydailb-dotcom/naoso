@@ -842,6 +842,23 @@ def _ten_goi_dong(goi: str, email: str = "", folder=None, chi_ten_that: bool = F
         return "" if chi_ten_that else goi
 
 
+def _auth_status_json(r) -> dict:
+    """The JSON `claude auth status --json` printed. Raises when it printed none, so the caller reports "unknown",
+    never "signed out": a Claude Code older than 2.1.41 has no `auth` command at all and prints only an error, which
+    the card used to read as signed out forever, however often the owner signed in."""
+    out = (getattr(r, "stdout", "") or "").strip()
+    i = out.find("{")
+    if i < 0:
+        said = " ".join(((getattr(r, "stderr", "") or "") + " " + out).split())[:200]
+        raise ValueError(localefmt.chu("Claude Code không trả lời lệnh kiểm tra đăng nhập (có thể là bản cũ)",
+                                       "Claude Code did not answer the sign-in check (it may be an old version)")
+                         + (f": {said}" if said else ""))
+    d = json.loads(out[i:])
+    if not isinstance(d, dict):
+        raise ValueError("claude auth status: not a JSON object")
+    return d
+
+
 def auth_status(bo_qua_cache: bool = False):
     """Trạng thái đăng nhập Claude Code: {connected, email, plan, org}.
 
@@ -889,7 +906,7 @@ def auth_status(bo_qua_cache: bool = False):
                            encoding="utf-8", errors="replace",
                            timeout=25 if bo_qua_cache else 8, creationflags=_no_window(),
                            env=({**os.environ, **_env} if _env else None))
-        d = json.loads((r.stdout or "").strip() or "{}")
+        d = _auth_status_json(r)
         goi = d.get("subscriptionType", "") or ""
         am = str(d.get("authMethod", "") or "")
         ra = {"connected": bool(d.get("loggedIn")), "email": d.get("email", ""),
@@ -938,7 +955,7 @@ def auth_status_folder(folder) -> dict:
     try:
         r = subprocess.run([cli, "auth", "status", "--json"], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=15, creationflags=_no_window(), env=env)
-        d = json.loads((r.stdout or "").strip() or "{}")
+        d = _auth_status_json(r)
         return {"connected": bool(d.get("loggedIn")), "email": d.get("email", ""),
                 "plan": _ten_goi_dong(d.get("subscriptionType", "") or "", d.get("email", ""), folder=folder)}
     except Exception as e:  # noqa: BLE001
@@ -1866,18 +1883,23 @@ def codex_mcp_open_login_terminal(name):
 _SANDBOX_HONG = re.compile(r"bwrap:|Failed to make / slave", re.I)
 
 _NOTE_SANDBOX_HONG = (
-    "⚠ Naota tự kiểm: rào sandbox riêng của Codex (ChatGPT) KHÔNG khởi động được trong môi "
-    "trường này, nên mọi lệnh đọc/ghi file của nó đều bị chặn ngay từ đầu. Đây là giới hạn của "
-    "container chứ không phải lỗi của lượt chạy, và thử lại bao nhiêu lần cũng vậy. Hai lối ra: "
-    "đặt biến môi trường NAOTA_CODEX_SANDBOX=off để Codex chạy không có rào riêng (chính "
-    "container vẫn là rào), hoặc chuyển việc nền này sang bộ não Claude."
+    "⚠ Naota tự kiểm: rào sandbox riêng của Codex (ChatGPT) KHÔNG khởi động được trên máy này (hệ "
+    "điều hành chặn user namespace, hay gặp trong container và trên Ubuntu 24.04), nên mọi lệnh đọc/ghi "
+    "file của nó đều bị chặn ngay từ đầu. Đây là giới hạn của máy chứ không phải lỗi của lượt chạy, và "
+    "thử lại bao nhiêu lần cũng vậy. Hai lối ra: thêm dòng NAOTA_CODEX_SANDBOX=off vào tệp .env trong "
+    "thư mục Naota (bản Docker tự dựng: vào mục environment của compose) rồi khởi động lại Naota, hoặc "
+    "chuyển việc nền này sang bộ não Claude. Tắt rào thì việc nền ChatGPT ở mức chỉ đọc không còn bị "
+    "chặn ghi file; rào tiền, đơn, đăng bài, gửi tin nằm ở MCP Hub nên vẫn giữ nguyên."
 )
 _NOTE_SANDBOX_HONG_EN = (
-    "⚠ Naota self-check: Codex's own sandbox (ChatGPT) CANNOT start in this "
-    "environment, so every file read/write command it runs is blocked from the start. This is a limit of "
-    "the container, not a failure of this run, and retrying will not change it. Two ways out: "
-    "set the environment variable NAOTA_CODEX_SANDBOX=off so Codex runs without its own sandbox (the "
-    "container itself is still the sandbox), or move this background work to the Claude brain."
+    "⚠ Naota self-check: Codex's own sandbox (ChatGPT) CANNOT start on this machine (the system "
+    "blocks user namespaces, common inside a container and on Ubuntu 24.04), so every file read/write "
+    "command it runs is blocked from the start. This is a limit of the machine, not a failure of this run, "
+    "and retrying will not change it. Two ways out: add the line NAOTA_CODEX_SANDBOX=off to the .env file "
+    "in the Naota folder (a self-built Docker setup: under environment in compose), then restart Naota, or "
+    "move this background work to the Claude brain. With the sandbox off, a ChatGPT background job at the "
+    "read-only level is no longer stopped from writing files; the money, order, posting and messaging "
+    "guards live in the MCP Hub and stay in place."
 )
 
 

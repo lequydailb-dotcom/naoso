@@ -1039,9 +1039,9 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
   .hud-top .brand, .hud-top .navbar-brain,
   .hud-top #themeToggle, .hud-top #soundToggle, .hud-top #studioOpenBtn,
   .hud-top #settingsBtn, .hud-top #ttsToggle, .hud-top #resetBtn { display: none; }
-  .hud-center-title { display: none; }                /* mobile: ẩn tên workspace + ngày */
-  /* The model chip left the header for the composer, next to the Effort chip as on a computer. The
-     header centre is empty now, so the + button pushes itself to the right edge. */
+  /* The middle is the status line (background work, new notices, an appointment countdown), between the menu
+     and the bell; the + button stays on the right. */
+  .hud-center-title { flex: 1 1 auto; min-width: 0; justify-content: flex-start; }
   .hud-top .new-chat-btn { margin-left: auto; }
   .hud-top .notification-trigger {
     flex: 0 0 34px; width: 34px; min-width: 34px; height: 34px; padding: 0;
@@ -1160,10 +1160,8 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
      khung 228px bớt tệ, chứ 228px thì không bao giờ là chỗ xem đồ thị tử tế. */
   body.brain-max .hud-center { flex: 1 1 auto; height: auto; min-height: 0; }
   body.brain-max .hud-right { display: none; }
-  /* Dải việc nền là thông tin trạng thái, thu não lại là thấy ngay - giấu đi để lấy chỗ.
-     Chip ĐÍNH KÈM thì KHÔNG giấu: giấu là người dùng vừa gắn file xong không thấy nó đâu,
-     tưởng gắn hụt. */
-  body.brain-max .bg-strip { display: none; }
+  /* The background-work pill sits in the header status line , so it takes no room from the brain and
+     stays. Chip ĐÍNH KÈM thì KHÔNG giấu: giấu là người dùng vừa gắn file xong không thấy nó đâu, tưởng gắn hụt. */
   .hud-right {
     flex: 1 1 auto; min-height: 0; overflow: hidden;
     padding: 8px 10px 4px;
