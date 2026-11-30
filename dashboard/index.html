@@ -40,9 +40,9 @@
   <!-- Biến --ic-* cho icon dùng trong content: của CSS. Phải đứng TRƯỚC style.css
        vì style.css tham chiếu các biến này. -->
   <link rel="stylesheet" href="/static/vendor/lucide-icons.css?v=1">
-  <link rel="stylesheet" href="/static/style.css?v=203">
+  <link rel="stylesheet" href="/static/style.css?v=204">
   <link rel="stylesheet" href="/static/pin-bar.css?v=1">
-  <link rel="stylesheet" href="/static/console.css?v=188">
+  <link rel="stylesheet" href="/static/console.css?v=189">
   <!-- Áp tông đã lưu TRƯỚC khi vẽ để không nháy tối rồi mới đổi sang sáng.
        Giá trị cũ "dim" (tông tối-nhạt, gỡ) quy về tối; theme.js sẽ ghi đè lại.
        Chưa chọn gì thì SÁNG (NAOTA 1.0.0). Chế độ "auto" (chỉ khi người dùng tự chọn) tính theo khung giờ "HH:MM-HH:MM", cùng quy tắc với
@@ -1092,15 +1092,15 @@
   "/static/agent-jobs.js?v=8",
   "/static/agent-pulse.js?v=5",
   "/static/agent-lessons-ui.js?v=4",
-  "/static/agent-judge-ui.js?v=2",
+  "/static/agent-judge-ui.js?v=3",
   "/static/improvement-experiments.js?v=1",
   "/static/improvement-candidates.js?v=3",
   "/static/studio.js?v=54",
-  "/static/workspace.js?v=52"
+  "/static/workspace.js?v=53"
  ],
  "teams": [
   "/static/team-github.js?v=5",
-  "/static/teams.js?v=42"
+  "/static/teams.js?v=43"
  ],
  "packs": [
   "/static/messenger-connect.js?v=7",
@@ -1108,7 +1108,7 @@
   "/static/packs.js?v=12"
  ],
  "hoithoai": [
-  "/static/inbox-v5.css?v=18",
+  "/static/inbox-v5.css?v=19",
   "/static/inbox-compact.css?v=15",
   "/static/date-range.css?v=1",
   "/static/chatbots-reply-policy.js?v=1",
@@ -1116,7 +1116,7 @@
   "/static/chatbots.js?v=28",
   "/static/conversations-filters.js?v=10",
   "/static/date-range.js?v=1",
-  "/static/inbox-v5.js?v=7",
+  "/static/inbox-v5.js?v=8",
   "/static/inbox-channels.js?v=5",
   "/static/inbox-stats.js?v=4",
   "/static/conversations.js?v=48"
@@ -1147,7 +1147,7 @@
   <!-- Start-up screen logic: right after the dictionary, before the page modules. -->
   <script src="/static/boot-splash.js?v=2"></script>
   <script src="/static/vendor/lucide-icons.js?v=20"></script>
-  <script src="/static/icons.js?v=4"></script>
+  <script src="/static/icons.js?v=5"></script>
   <script src="/static/info-tip.js?v=2"></script>
   <!-- Timezone picker shared by the first-run setup and Settings (tz-picker.js). -->
   <script src="/static/tz-picker.js?v=1"></script>
@@ -1167,7 +1167,7 @@
   <script src="/static/mic-test.js?v=2" defer></script>
   <script src="/static/voice-chunker.js?v=2"></script>
   <script src="/static/voice-lang.js?v=2"></script>
-  <script src="/static/voice.js?v=32"></script>
+  <script src="/static/voice.js?v=33"></script>
   <script src="/static/graph.js?v=18"></script>
   <script src="/static/pan-zoom.js?v=1"></script>
   <script src="/static/chat-render.js?v=32"></script>
@@ -1216,13 +1216,13 @@
   <!-- Long paste: preview the whole text, then paste inline or attach .txt. Before app.js and teams.js. -->
   <script src="/static/chat-paste.js?v=1"></script>
   <!-- Sáu reaction dùng chung: nạp TRƯỚC chat-reactions.js, app.js, teams.js và mobile-chat.js. -->
-  <script src="/static/reactions.js?v=3"></script>
+  <script src="/static/reactions.js?v=4"></script>
   <!-- Nhấn giữ tin trên điện thoại: nạp TRƯỚC chat-reactions.js và teams.js. -->
   <script src="/static/msg-press.js?v=5"></script>
   <!-- Vuốt tin sang trái để trích dẫn trên điện thoại: nạp TRƯỚC chat-reactions.js. -->
   <script src="/static/msg-swipe.js?v=1"></script>
-  <script src="/static/chat-reactions.js?v=7"></script>
-  <script src="/static/chat-marks.js?v=5"></script>
+  <script src="/static/chat-reactions.js?v=8"></script>
+  <script src="/static/chat-marks.js?v=6"></script>
   <!-- Khối tiến trình từng bước trong khung chat: phải đứng TRƯỚC app.js vì app.js gọi
        window.NaotaSteps ngay khi khung tool_call đầu tiên về. -->
   <script src="/static/chat-steps.js?v=5"></script>
@@ -1242,7 +1242,7 @@
   <script src="/static/screen-awake.js?v=1"></script>
   <script src="/static/incoming-call.js?v=1"></script>
   <script src="/static/call-bar.js?v=1"></script>
-  <script src="/static/app.js?v=184"></script>
+  <script src="/static/app.js?v=185"></script>
   <!-- Pinned answers bar above the main chat, Partners and Chat (chat-pins.js). After app.js: it reads
        window.NaotaChatPinHost. -->
   <script src="/static/chat-pins.js?v=1"></script>
@@ -1274,7 +1274,7 @@
   <!-- One roomy box to write or fix a short text (notes, lessons, document descriptions). Before sessions-ui.js and
        teams.js, which open it instead of prompt(). -->
   <script src="/static/text-edit-dialog.js?v=2"></script>
-  <script src="/static/sessions-ui.js?v=40"></script>
+  <script src="/static/sessions-ui.js?v=41"></script>
   <script src="/static/agent-picker.js?v=1"></script>
   <!-- studio.js (with the skill review it opens), workspace.js and the improvement files load with the lazy group
        "congviec": only the Skills, partners and Teams pages run them. window.openStudio and the Studio button,
@@ -1302,7 +1302,7 @@
   <script src="/static/folder-picker.js?v=2"></script>
   <!-- Trang Coding (nhóm Code): mượn khung chat của app, nên nạp TRƯỚC console.js y như
        workspace.js để renderCoding uỷ quyền được. -->
-  <script src="/static/coding.js?v=14"></script>
+  <script src="/static/coding.js?v=15"></script>
   <!-- Console layer: console.js đăng ký store TRƯỚC khi Alpine khởi động (defer) -->
   <!-- Phần đọc cấu hình của form "Tự thêm MCP" (thuần, có test node). Nạp TRƯỚC console.js. -->
   <script src="/static/mcp-form-parse.js?v=1"></script>

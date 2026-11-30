@@ -2094,7 +2094,7 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
    màn cùng một luật, đúng luật mà màn hẹp vẫn chạy từ trước. */
 .ws-main.edit-on > .ws-slot { display: none; }
 .ws-main.edit-on > .ws-onboard { display: none; }
-.ws-main.edit-on > .ws-bar, .ws-main.edit-on > .ws-id { display: none; }
+.ws-main.edit-on > .ws-bar, .ws-main.edit-on > .ws-idrow { display: none; }
 .ws-right { width: 320px; flex: none; overflow: hidden; padding: 14px 12px;
   display: flex; flex-direction: column; gap: 8px;
   border-left: 1px solid var(--glass-brd); background: var(--surface-1); }
@@ -2202,9 +2202,17 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
 /* Tên + vai trò của cộng sự CẮT BỚT bằng ba chấm, tuyệt đối không xuống dòng. Vai trò trong
    file agent là cả một câu, nên để nó tự ngắt dòng là thanh tiêu đề cao mấy trăm pixel và
    ĐẨY Ô NHẬP RỚT KHỎI MÀN HÌNH (đo thật ở màn 1024px: ô nhập nằm ở y=850/768). */
-.ws-id { flex: none; min-width: 0; display: flex; align-items: center; gap: 8px; overflow: hidden; margin: 0 2px 8px; }
+/* The name row: the partner's name, then (on a phone) the chat's outline button at the right end (chat-marks.js). */
+.ws-idrow { flex: none; min-width: 0; display: flex; align-items: center; gap: 8px; margin: 0 2px 8px; }
+.ws-marks-host { flex: none; margin-left: auto; display: inline-flex; }
+.ws-marks-host:empty { display: none; }
+.ws-id { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; overflow: hidden; }
 .ws-id:has(.ws-err) { flex-wrap: wrap; }
 #wsRightBtn { margin-left: auto; }
+/* The chat's project chip sits at the right edge, just before the panel toggle. */
+.ws-bar .ws-proj-host { margin-left: auto; min-width: 0; }
+.ws-bar .ws-proj-host:empty { display: none; }
+.ws-bar .ws-proj-host:not(:empty) + #wsRightBtn { margin-left: 0; }
 .ws-id > svg, .ws-id > .ic { flex: none; }
 .ws-id > div { min-width: 0; }
 .ws-id strong, .ws-id small, .ws-id .ws-err { display: block; overflow: hidden;
@@ -2304,7 +2312,8 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
    chứa phải là flex dọc CÓ chiều cao, vì .cside-list bên trong tự cuộn - nhét vào một khung
    cao tự do thì nó không bao giờ cuộn mà đẩy dài cả cột phải. */
 .ws-chatside { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; }
-/* `.cside-gon` = chế độ gọn của chính module đó (không có hàng tab, không có thanh project).
+/* `.cside-gon` = chế độ gọn của chính module đó (không có hàng tab; thanh project có
+   ở lịch sử của một trợ lý, không có ở lịch sử quy trình).
    Nhắm vào nó chứ vào khung chứa: luật đi theo CHẾ ĐỘ, nên chỗ nào gắn kiểu này cũng đúng. */
 .cside-gon .cside-pane { flex: 1 1 auto; min-height: 0; gap: 8px; }
 /* Cột phải hẹp hơn cột lịch sử trang Trò chuyện: hàng giờ / số tin / nút nép sát lại cho khỏi
@@ -3570,14 +3579,38 @@ body.on-teams .cview-head { display: none; }
   line-height: 1.45; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   overflow-wrap: anywhere; }
 .tm-quote b { display: block; color: var(--text); font-weight: 600; }
-/* Read-only reaction chips of assistants: small, like the reaction counters of a chat app. */
-.tm-msgs .tm-react-agent { font-size: 13px; padding: 0 8px; border-style: solid; background: var(--bg); }
-.tm-msgs .tm-react-agent .tm-react-emoji { font-size: 14px; margin-right: 3px; }
 @media (hover: hover) { .tm-team-wrap:hover .tm-team-time, .tm-team-wrap.is-menu .tm-team-time { visibility: hidden; } }
-.tm-react-agents { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; flex: 1 1 100%; }
+/* Reactions of assistants, like Zalo: one pill on the bubble's bottom edge, the emoji and how many
+   reacted; hover (a tap on a phone) opens a plain card of who reacted. An assistant bubble keeps the owner's like corner
+   at its right, so the pill sits just left of it, as on Zalo. */
+.tm-bubble > .tm-react-agents { position: absolute; right: 12px; bottom: -13px; z-index: 2; display: flex; }
+.tm-msg-agent .tm-bubble > .tm-react-agents { right: 30px; }
+.tm-msg:has(.tm-bubble > .tm-react-agents) { margin-bottom: 12px; }
 .tm-react-agents[hidden] { display: none; }
-.tm-react-agent { display: inline-flex; align-items: center; border: 1px dashed var(--border); border-radius: 999px; padding: 1px 10px;
-  font-size: 16px; line-height: 1.4; color: var(--text2); cursor: default; }
+.tm-react-agent { position: relative; display: inline-flex; border-radius: 999px; outline: none; cursor: default;
+  -webkit-tap-highlight-color: transparent; }
+.tm-react-pill { display: inline-flex; align-items: center; gap: 1px; height: 24px; padding: 0 8px 0 5px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg); box-shadow: 0 1px 3px rgba(0, 0, 0, .12); font-size: 13px;
+  line-height: 1; color: var(--text2); white-space: nowrap; }
+.tm-react-pill .tm-react-emoji { font-size: 15px; line-height: 1;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.tm-react-n { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.tm-react-agent:focus-visible .tm-react-pill { box-shadow: 0 0 0 2px var(--accent); }
+.tm-react-who { position: absolute; right: 0; bottom: calc(100% + 6px); display: flex; flex-direction: column; gap: 6px;
+  width: max-content; max-width: min(280px, 80vw); padding: 8px 12px; border-radius: 12px; background: var(--bg);
+  border: 1px solid var(--border); box-shadow: 0 6px 20px rgba(0, 0, 0, .18); font-size: 14px; line-height: 1.35;
+  color: var(--text); visibility: hidden; opacity: 0; transform: translateY(3px); z-index: 5;
+  transition: opacity .12s ease .15s, transform .12s ease .15s, visibility 0s linear .27s; }
+@media (hover: hover) {
+  .tm-react-agent:hover .tm-react-who { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+}
+.tm-react-agent:focus .tm-react-who { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+.tm-react-row { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
+.tm-react-row .tm-react-emoji { flex: none; width: 18px; font-size: 16px; line-height: 1.2; text-align: center;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.tm-react-row .tm-react-name { min-width: 0; }
+.tm-react-note { display: block; color: var(--text3); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .tm-react-who { transition: none; } }
 .tm-react-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%);
   white-space: nowrap; }
 .tm-pin { display: inline-flex; align-items: center; }

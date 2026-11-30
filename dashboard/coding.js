@@ -313,7 +313,9 @@
   async function moPhienMoi() {
     var ticket = ++opening;
     try {
-      var n = await api("/sessions/new", { method: "POST", body: fd({ brain: brain(), channel: S.kenh }) });
+      // The project picked in the history column: the new chat is born in it, as on the Chat page.
+      var pid = (W.NaotaProjects && W.NaotaProjects.forChannel) ? W.NaotaProjects.forChannel(S.kenh) : "";
+      var n = await api("/sessions/new", { method: "POST", body: fd({ brain: brain(), channel: S.kenh, project_id: pid || "" }) });
       if (!active || ticket !== opening) return false;
       // Câu lỗi của server nói về khuôn dữ liệu bên trong, không nói người dùng phải làm gì,
       // và không đi qua từ điển. Ghi console cho người sửa lỗi, màn hình dùng câu của mình.

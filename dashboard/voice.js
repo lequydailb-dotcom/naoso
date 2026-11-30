@@ -1216,6 +1216,10 @@ class NaotaVoice {
 
   _cleanForTTS(text) {
     return text
+      // Naota's hidden blocks (<!-- NAOTA_... -->, even half-streamed) and an assistant's marker lines
+      // (NAOTA_REACT, NAOTA_LESSON) are never read aloud; the server strips them only after the stream.
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+      .replace(/^[ \t]*`?NAOTA_[A-Z_]+:.*$/gm, "")
       .replace(/```[\s\S]*?```/g, " ")        // bỏ code block
       .replace(/\*\*(.+?)\*\*/g, "$1")
       .replace(/\*(.+?)\*/g, "$1")

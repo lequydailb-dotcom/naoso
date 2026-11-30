@@ -75,7 +75,10 @@
          thành chữ đen trên nền đen. --- */
   --field-bg: rgba(22, 26, 33, 0.85);      /* ô nhập, select, nút chìm */
   --panel-bg: rgba(16, 19, 25, 0.8);     /* khay/thẻ mờ trôi trên nền */
-  --panel-solid: rgba(14, 17, 22, 0.97);  /* panel đặc (ngăn kéo, popup) */
+  /* Panel đặc (ngăn kéo, popup). Đặc THẬT: ở độ đục 0,97 chữ của trang bên dưới vẫn lộ mờ qua bảng chọn kênh Chatbot
+     và mọi popup tối, trái luật "thẻ đặc, không trong suốt" (docs/dev/design-style.md, mục 4). Cùng một màu, chỉ bỏ
+     phần trong. */
+  --panel-solid: #0e1116;
   --scrim: rgba(5, 6, 9, 0.8);            /* màn che sau modal */
 
   /* --- Hộp thoại thông tin (xanh) --- */
@@ -1287,7 +1290,40 @@ li.task-done > .dv-ttext { text-decoration: line-through; text-decoration-color:
 @media (prefers-reduced-motion: reduce) { .jr-rx-pick, .jr-rx-btn { transition: none; } }
 /* The row of small buttons under the bubble starts below the corner, so the two never overlap. */
 .msg-naota > .jr-chat + .msg-acts { margin-top: 8px; }
-.jr-react-emoji { font-size: 18px; margin-right: 4px; }
+/* The chat's assistant reacted to the owner's message, shown like Zalo: one pill
+   on the bubble's bottom edge, near its right corner, the emoji and how many reacted. A zero-height anchor right after the
+   bubble holds it there, as the answer's like corner does; the row of small buttons under the bubble moves down. */
+.msg-user > .jr-user-agents { position: relative; height: 0; align-self: stretch; z-index: 2; }
+.jr-user-agents .jr-react-agents { position: absolute; right: 12px; top: -13px; }
+.msg-user > .jr-user-agents + .msg-acts { margin-top: 12px; }
+.msg-user:has(> .jr-user-agents) { margin-bottom: 10px; }
+/* The pill and its card, shared by the owner bubble (here) and nothing else on this page. */
+.jr-react-agents { display: flex; justify-content: flex-end; }
+.jr-react-agent { position: relative; display: inline-flex; border-radius: 999px; outline: none; cursor: default;
+  -webkit-tap-highlight-color: transparent; }
+.jr-react-pill { display: inline-flex; align-items: center; gap: 1px; height: 24px; padding: 0 8px 0 5px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg); box-shadow: 0 1px 3px rgba(0, 0, 0, .12); font-size: 13px;
+  line-height: 1; color: var(--text2); white-space: nowrap; }
+.jr-react-pill .jr-react-emoji { font-size: 15px; line-height: 1;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.jr-react-n { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.jr-react-agent:focus-visible .jr-react-pill { box-shadow: 0 0 0 2px var(--accent); }
+/* Who reacted: a plain card above the pill, one row per assistant (emoji, name). Hover shows it; a tap (focus) on a phone. */
+.jr-react-who { position: absolute; right: 0; bottom: calc(100% + 6px); display: flex; flex-direction: column; gap: 6px;
+  width: max-content; max-width: min(280px, 80vw); padding: 8px 12px; border-radius: 12px; background: var(--bg);
+  border: 1px solid var(--border); box-shadow: 0 6px 20px rgba(0, 0, 0, .18); font-size: 14px; line-height: 1.35;
+  color: var(--text); visibility: hidden; opacity: 0; transform: translateY(3px); z-index: 5;
+  transition: opacity .12s ease .15s, transform .12s ease .15s, visibility 0s linear .27s; }
+@media (hover: hover) {
+  .jr-react-agent:hover .jr-react-who { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+}
+.jr-react-agent:focus .jr-react-who { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+.jr-react-row { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
+.jr-react-row .jr-react-emoji { flex: none; width: 18px; font-size: 16px; line-height: 1.2; text-align: center;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.jr-react-row .jr-react-name { min-width: 0; }
+.jr-react-note { display: block; color: var(--text3); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .jr-react-who { transition: none; } }
 .jr-react-err { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 18px; font-size: 16px;
   color: var(--danger, var(--text2)); }
 .jr-react-err[hidden] { display: none; }
@@ -1506,9 +1542,9 @@ li.task-done > .dv-ttext { text-decoration: line-through; text-decoration-color:
 /* Điện thoại: nút đứng TRÊN HÀNG NHÃN (JS cắm vào .panel-acts hoặc .chatpage-bar), không
    còn là lớp dính trong khung cuộn - xem ngoại lệ ở đầu chat-marks.js. Ở đó khối bọc phải là
    một ô bình thường trên hàng, và nút không được định vị tuyệt đối nữa. */
-.panel-acts > #chatMarks, .chatpage-bar > #chatMarks {
+.panel-acts > #chatMarks, .chatpage-bar > #chatMarks, .ws-marks-host > #chatMarks {
   position: static; height: auto; width: auto; align-self: auto; display: inline-flex; }
-.panel-acts > #chatMarks .cm-nut, .chatpage-bar > #chatMarks .cm-nut {
+.panel-acts > #chatMarks .cm-nut, .chatpage-bar > #chatMarks .cm-nut, .ws-marks-host > #chatMarks .cm-nut {
   position: static; box-shadow: none; opacity: 1; padding: 3px 8px 3px 7px; font-size: 11px; }
 
 @media (max-width: 860px) {
@@ -4914,6 +4950,12 @@ div.cb-quyen > svg { flex: none; margin-top: 2px; }
 .aa-upload-msg.pet-upload-msg { text-align: left; margin: 6px 0 0; font-size: 15px; }
 .pet-favicon { display: flex; align-items: center; gap: 10px; margin: 10px 0 0; font-size: 16px; color: var(--text2); cursor: pointer; }
 .pet-favicon input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+/* The look editor is also drawn inside forms that style every <label> (.editor-box on the agent page: block, 12px
+   margin, 13px text; .ws-form: 8px margin). The custom swatch, the colour-code row and the tab-icon switch are labels,
+   so there the rainbow dot sat 8-12px under the other swatches and the code row lost its flex. Scoped to .pet-editor so these win over any such form rule. */
+.pet-picker { align-items: center; }
+.pet-editor .pet-swatch-custom { display: inline-block; margin: 0; font-size: inherit; font-weight: 400; color: inherit; }
+.pet-editor .pet-hex, .pet-editor .pet-favicon { display: flex; margin: 10px 0 0; font-size: 16px; font-weight: 400; color: var(--text2); }
 @media (pointer: coarse) { .pet-upload .gcard-btn { min-height: 44px; } }
 /* Thanh trượt Kích cỡ / Cỡ mắt, hai đầu có nhãn để biết kéo bên nào là to ra. */
 .pet-range-row { display: flex; align-items: center; gap: 12px; margin-top: 8px; font-size: 16px; color: var(--text3); }
