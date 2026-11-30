@@ -4,6 +4,21 @@
 
 NAOTA release history. Newest first.
 
+## [1.87.0] - 2026-12-01
+### Added
+- **Talk to the agent right inside the chat.** The Conversations page's right panel gets an "Ask the agent" tab (and a quick button in the chat head): ask the agent behind the bot how to handle the customer, have it write a message, or teach the bot. The agent has already read the chat and the customer profile; the customer never sees this.
+- **One click puts the agent's message in the reply box**, and you still press Send. A lesson you teach is saved for every customer (the bot follows it from the next message, and it shows under the agent's Learned) or for this customer only (the bot uses it in that chat alone; see or remove it in the Info panel), with Undo.
+- Each customer has their own discussion, back when you reopen the customer, and the agent learns from these chats like from any private chat.
+- **The inbox shows each marketplace's own logo and name.** Chats coming through a Store pack channel now carry the Shopee, Lazada, LINE, Bluesky, Reddit... logo and a proper name such as "TikTok Shop", in the chat list. The pack declares the logos, filtered for safety; a network Naota already draws keeps its own logo.
+### Fixed
+- **The A.I. reply button is back in the "Message privately" composer of a comment thread.** The A.I. writes the private message to that commenter (from what you typed, or on its own with an empty box) and puts it in the box for you to check before sending; it is no longer written like a public answer under the post.
+- **Jobs Claude or ChatGPT send through Naota Gate now open a new chat.** The send tool used to require an existing chat, so the outside AI picked the newest one and the message landed in the chat you had open, unrelated or not. A new job now opens its own named chat; it goes into an existing chat only when that chat is the one meant.
+- **Comment threads are named after the customer**, and every comment shows who wrote it. Each comment has Reply (answer right under that comment) and Message privately (opens the private chat with that person instead of writing into the comment thread).
+- **Inbox channels installed from the Store work at once, no Naota restart needed.** Before, the inbox dropped the customer messages of a channel just installed and a bot created on it was saved as a Telegram bot, until the next restart.
+### Improved
+- **The "Ask the agent" panel shows the agent's own avatar.** Its head and each answer now carry the avatar of the agent behind the bot (the face picked or the picture uploaded on the Partners page), no longer the bot's icon.
+- **The inbox uses less data while it stays open.** The 5-second refresh no longer downloads the channel list and the networks' logos again, since they only change when a pack is installed or removed. Opening the page or changing a filter still fetches them.
+
 ## [1.86.0] - 2026-12-01
 ### Added
 - **An assistant on the Partners page puts an emoji on your message on its own**, the way a person presses on a message, when the message calls for one (thanks, praise, good or bad news, a joke). It shows right under your message and stays after a reload.

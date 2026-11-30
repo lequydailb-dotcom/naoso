@@ -202,8 +202,9 @@ check("Read only still lists both (they only read)", "naota_chat_models" in sug 
 props = full["naota_chat_send"]["inputSchema"]["properties"]
 check("naota_chat_send takes model and effort, effort on Naota's ladder",
       "model" in props and props["effort"].get("enum") == list(engine.REASONING_LEVELS), props.get("effort"))
-check("naota_chat_send keeps id and message as the only required fields",
-      full["naota_chat_send"]["inputSchema"]["required"] == ["id", "message"])
+# Id is optional too; leaving it out opens a new chat (test_naota_gate_chat.py).
+check("naota_chat_send keeps message as the only required field",
+      full["naota_chat_send"]["inputSchema"]["required"] == ["message"])
 check("the tools never show on Naota's own engines", "naota_chat_models" not in ten_tool("full", None))
 
 txt, loi = goi("naota_chat_models", {"id": WEB})

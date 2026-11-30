@@ -6,6 +6,21 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.87.0] - 2026-12-01
+### Thêm mới
+- **Bàn với Agent ngay trong cuộc chat.** Cột phải trang Hội thoại có thêm tab "Bàn với Agent" (và nút mở nhanh ở đầu cuộc chat): hỏi Agent đứng sau bot cách xử lý khách, nhờ soạn tin, hoặc dạy bot. Agent đã đọc sẵn cuộc chat và hồ sơ khách, khách không thấy phần này.
+- **Một chạm đưa tin Agent soạn vào ô trả lời**, bạn vẫn là người bấm Gửi. Bài học bạn dạy lưu cho mọi khách (bot làm theo từ tin sau, hiện ở mục Đã học của Agent) hoặc chỉ khách này (bot chỉ dùng ở cuộc chat đó, xem và bỏ ở bảng Thông tin), có Hoàn tác.
+- Mỗi khách có một cuộc bàn riêng, mở lại khách là thấy lại, và Agent tự học từ các cuộc bàn này như mọi cuộc chat riêng.
+- **Hộp thư hiện đúng logo và tên của từng sàn.** Cuộc chat đi qua một kênh của gói Store giờ mang logo Shopee, Lazada, LINE, Bluesky, Reddit... và tên chuẩn như "TikTok Shop" ở danh sách hội thoại. Logo do gói khai, đã lọc an toàn; mạng có sẵn logo trong Naota thì giữ logo gốc.
+### Sửa lỗi
+- **Nút A.I. trả lời đã quay lại ở khung Nhắn riêng của hội thoại bình luận.** A.I. soạn tin nhắn riêng gửi tới đúng người bình luận (theo lệnh bạn gõ, hoặc tự soạn khi ô trống) và đặt vào ô để bạn xem trước khi gửi; tin không bị viết kiểu trả lời công khai dưới bài.
+- **Việc Claude hay ChatGPT gửi qua Naota Gate giờ mở hội thoại mới.** Trước đây tool gửi bắt buộc phải chọn một hội thoại có sẵn, nên AI bên ngoài lấy luôn hội thoại mới nhất và tin chen vào khung chat đang mở dù không liên quan. Nay việc mới tự mở một hội thoại riêng có tên; chỉ khi bạn chỉ đúng hội thoại nào thì mới gửi vào hội thoại đó.
+- **Hội thoại bình luận mang tên khách**, và mỗi bình luận hiện tên người viết. Mỗi bình luận có nút Trả lời (đáp ngay dưới bình luận đó) và Nhắn riêng (mở chat riêng với khách, không ghi chung vào hội thoại bình luận nữa).
+- **Kênh Hộp thư cài từ Store chạy ngay, không cần khởi động lại Naota.** Trước đây tin khách của kênh vừa cài bị Hộp thư bỏ qua và bot tạo trên kênh đó bị lưu nhầm thành bot Telegram, cho tới lần khởi động lại.
+### Cải thiện
+- **Khung Bàn với Agent hiện đúng avatar của agent.** Đầu khung và cạnh mỗi câu trả lời giờ là avatar của agent nối với bot (hình đã chọn hoặc ảnh tự tải lên ở trang Cộng sự), không còn là icon của bot.
+- **Hộp thư tốn ít dung lượng mạng hơn khi để mở.** Nhịp tự làm mới 5 giây không tải lại danh sách kênh và logo các mạng nữa, vì chúng chỉ đổi khi cài hay gỡ gói. Mở trang hay đổi bộ lọc vẫn tải đủ.
+
 ## [1.86.0] - 2026-12-01
 ### Thêm mới
 - **Trợ lý ở trang Cộng sự tự thả cảm xúc vào tin của bạn**, như người thật bấm giữ tin, khi tin đáng có (cảm ơn, khen, tin vui buồn, câu đùa). Emoji hiện ngay dưới tin của bạn và vẫn còn khi tải lại trang.

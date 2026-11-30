@@ -49,8 +49,17 @@ DB_PATH = STATE_DIR / "customer_conversations.sqlite3"
 # (kèm vài kênh "chừa chỗ" chưa có adapter); nay thêm kênh là thêm một module ở sổ, kho tự nhận.
 import channels as _channels   # noqa: E402  (nhẹ: sổ không kéo httpx hay MCP lúc import)
 
+# Snapshots of the registry when this module loaded, kept for old callers. Never check a channel against them: a Store
+# pack can add a channel while Naota runs, and its messages must reach the inbox without a restart. Ask the
+# registry instead (`_channels.ids()`, `channel_label`), which follows pack changes.
 KENH = _channels.ids()
 KENH_NHAN = _channels.nhan_theo_id()
+
+
+def channel_label(channel: str) -> str:
+    """The display name of a channel, read live from the registry (a pack channel added after start-up included)."""
+    c = str(channel or "")
+    return _channels.nhan_theo_id().get(c, c)
 NGUOI_GUI = ("customer", "ai", "human", "system")
 LOAI_TIN = ("text", "image", "file", "audio", "video", "sticker", "reaction", "other")
 # "draft": the bot writes its reply but does not send it; the reply waits in the conversation's
@@ -314,7 +323,7 @@ def chuan_hoa(ev: dict) -> dict:
     ev = dict(ev or {})
     kenh = _s(ev.get("channel"), 32).strip().lower()
     chat = _s(ev.get("external_chat_id"), 200).strip()
-    if kenh not in KENH:
+    if kenh not in _channels.ids():
         return {"loi": f"kênh '{kenh}' không nằm trong danh sách kho hiểu"}
     if not chat:
         return {"loi": "thiếu external_chat_id"}
@@ -994,6 +1003,7 @@ def _conv_public(r: dict) -> dict:
                           if _channels.spec(d.get("channel") or "") else (d.get("channel") or ""))
     # How a rename from the inbox reaches the platform: "title", "alias" or "" (Naota only). See `channels.rename_kind`.
     d["rename_remote"] = _channels.rename_kind(d.get("channel") or "", d.get("chat_type") or "")
+    _comment_title(d)
     if not d.get("title"):
         if d.get("chat_type") == "group":
             # KHÔNG mượn tên khách: khách gắn với cuộc chat là NGƯỜI NHẮN ĐẦU TIÊN, nên nhóm
@@ -1068,6 +1078,128 @@ BOT_KHONG_CO = "-"      # giá trị `bot_id` của bộ lọc để chỉ lấy
 
 # A Facebook post id as typed in the search box (the ad card's "Comments" button looks one up).
 _POST_ID_RE = re.compile(r"\d{5,25}_\d{5,25}")
+
+
+def is_comment_chat(conv: dict) -> bool:
+    """Whether a conversation row (`channel_account_id`, `external_chat_id`) is a public comment thread."""
+    c = conv or {}
+    channel = str(c.get("channel_account_id") or "").split(":", 1)[0]
+    if channel == "threads":
+        return True
+    return channel == "messenger" and str(c.get("external_chat_id") or "").startswith(("cmt:", "igc:"))
+
+
+def _comment_title(d: dict) -> None:
+    """A comment thread is named after the customer who wrote its top-level comment. The channel names a thread after
+    its post ("Bình luận: <post>"); that name moves to `thread_title` and the customer's name takes `title`. A name the owner
+    gave the thread (title differs from the channel's) stays. The customer of a thread is its first writer, which is
+    the top-level comment's author whenever the thread started there. No name known: the post name stays."""
+    if not is_comment_chat(d):
+        return
+    title = str(d.get("title") or "")
+    name = str(d.get("customer_name") or "").strip()
+    auto = not title or title == str(d.get("channel_title") or title)
+    if auto and name and name != title:
+        d["thread_title"] = title
+        d["title"] = name
+
+
+def set_message_meta(message_id: int, patch: dict) -> bool:
+    """Merge `patch` into one message's metadata (a key set to None is removed). False when there is no such message."""
+    if not isinstance(patch, dict) or not patch:
+        return False
+    with _lock:
+        db = _conn()
+        r = db.execute("SELECT metadata_json FROM messages WHERE id=?", (int(message_id),)).fetchone()
+        if r is None:
+            return False
+        meta = _loads(r["metadata_json"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+        for k, v in patch.items():
+            if v is None:
+                meta.pop(k, None)
+            else:
+                meta[k] = v
+        db.execute("UPDATE messages SET metadata_json=? WHERE id=?", (_json(meta), int(message_id)))
+        db.commit()
+    return True
+
+
+def private_chat_of_comment(account_key: str, comment_id: str) -> int:
+    """The private chat (Messenger or Instagram direct messages) that a private reply to comment `comment_id` opened,
+    or 0. Newer replies mark the comment itself (`metadata.private_dm`); older ones only left `from_comment` on the
+    first message of that private chat."""
+    cid = str(comment_id or "").strip()
+    if not cid:
+        return 0
+    with _lock:
+        db = _conn()
+        rows = db.execute(
+            "SELECT m.metadata_json FROM messages m JOIN conversations c ON c.id=m.conversation_id"
+            " WHERE c.channel_account_id=? AND m.external_message_id=? AND m.sender_type='customer'",
+            (str(account_key), cid)).fetchall()
+        for r in rows:
+            meta = _loads(r["metadata_json"], {})
+            dm = int((meta or {}).get("private_dm") or 0) if isinstance(meta, dict) else 0
+            if dm and db.execute("SELECT 1 FROM conversations WHERE id=?", (dm,)).fetchone():
+                return dm
+        r = db.execute(
+            "SELECT m.conversation_id FROM messages m JOIN conversations c ON c.id=m.conversation_id"
+            " WHERE c.channel_account_id=? AND m.metadata_json LIKE ? ORDER BY m.id DESC LIMIT 1",
+            (str(account_key), f'%"from_comment": {_json(cid)}%')).fetchone()
+    return int(r[0]) if r else 0
+
+
+# Rules the owner taught for ONE chat (inbox "Bàn với Agent", "Chỉ khách này"). Kept apart from the customer
+# profile: the profile is model-written data the bot is told never to take orders from, and a group or a comment thread
+# has no profile the bot reads. These are the owner's own words, read on every bot turn of that chat.
+TAUGHT_RULES_MAX = 20
+TAUGHT_RULE_CHARS = 300
+
+
+def taught_rules(conv: dict) -> List[dict]:
+    """[{key, text, at}] of a conversation row (`metadata.taught_rules`), oldest first."""
+    v = ((conv or {}).get("metadata") or {}).get("taught_rules")
+    return [r for r in v if isinstance(r, dict) and str(r.get("text") or "").strip()] if isinstance(v, list) else []
+
+
+def add_taught_rule(conversation_id: int, key: str, text: str) -> bool:
+    """Keep one owner rule on a chat (the same key once). False when there is no such conversation or the chat already
+    holds `TAUGHT_RULES_MAX` rules."""
+    c = chi_tiet(int(conversation_id))
+    if not c:
+        return False
+    rules = [r for r in taught_rules(c) if r.get("key") != key]
+    if len(rules) >= TAUGHT_RULES_MAX:
+        return False
+    rules.append({"key": str(key), "text": " ".join(str(text or "").split())[:TAUGHT_RULE_CHARS], "at": _now()})
+    return _set_meta_key(int(conversation_id), "taught_rules", rules)
+
+
+def remove_taught_rule(conversation_id: int, key: str) -> bool:
+    """Drop one owner rule of a chat. True when it was there."""
+    c = chi_tiet(int(conversation_id))
+    rules = taught_rules(c or {})
+    left = [r for r in rules if r.get("key") != key]
+    if not c or len(left) == len(rules):
+        return False
+    return _set_meta_key(int(conversation_id), "taught_rules", left or None)
+
+
+def taught_rules_of_chat(channel: str, account_id: str, external_chat_id: str) -> List[str]:
+    """The owner's rules for one chat by its channel key, for the bot's prompt. [] on any miss; never raises."""
+    try:
+        with _lock:
+            r = _conn().execute("SELECT metadata_json FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
+                                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
+        meta = _loads(r["metadata_json"], {}) if r else {}
+        return [str(x["text"]) for x in taught_rules({"metadata": meta if isinstance(meta, dict) else {}})]
+    except Exception as ex:      # noqa: BLE001
+        print(f"[conversations] taught rules read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        return []
+
+
 
 
 def danh_sach(channel: str = "", bot_id: str = "", account_id: str = "", q: str = "",
@@ -2099,7 +2231,7 @@ def tai_khoan() -> List[dict]:
     out = []
     for r in rows:
         d = _row(r)
-        d["channel_label"] = KENH_NHAN.get(d.get("channel") or "", d.get("channel") or "")
+        d["channel_label"] = channel_label(d.get("channel"))
         out.append(d)
     return out
 
@@ -2430,7 +2562,7 @@ def _khach_public(r: dict) -> dict:
     d = dict(r)
     d["tags"] = _loads(d.pop("tags_json", "[]"), [])
     d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-    d["channel_label"] = KENH_NHAN.get(d.get("channel") or "", d.get("channel") or "")
+    d["channel_label"] = channel_label(d.get("channel"))
     d["first_seen_at"] = d.get("created_at")
     d["last_seen_at"] = d.get("updated_at")
     return d

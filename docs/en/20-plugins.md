@@ -334,7 +334,7 @@ tools Naota already has, that door carries five tools only the outside AI sees (
 |---|---|---|
 | `naota_chat_find` | Find chats by title (accents ignored) or content | Any |
 | `naota_chat_read` | Read the last messages of a chat | Any |
-| `naota_chat_send` | Post into a chat as if the owner typed it, wait for the answer | Full only |
+| `naota_chat_send` | Post into a chat as if the owner typed it (no `id` opens a new chat), wait for the answer | Full only |
 | `naota_chat_result` | Read the answer when Naota takes long | Any |
 | `naota_chat_note` | Save a note of the outside chat: what the owner said and decided | Draft, Full |
 | `naota_sync_setup` | Turn on Naota Sync on a coding agent's machine: returns one install command the AI runs | Draft, Full |

@@ -435,6 +435,17 @@ def comment_note(post: str = "", instagram: bool = False) -> str:
               "khách nhắn tin cho " + ("tài khoản Instagram" if instagram else "Page") + ".]")
 
 
+def private_reply_note(name: str = "", instagram: bool = False) -> str:
+    """What the model is told before writing the private message to a commenter (Meta's Private Reply):
+    the opposite of `comment_note`, so it does not answer like a public comment. Model prompt, so Vietnamese only."""
+    who = " ".join(str(name or "").split())[:60] or "người bình luận"
+    return ("[Đây là TIN NHẮN RIÊNG từ " + ("tài khoản Instagram" if instagram else "Page") + " gửi qua "
+            + ("tin nhắn Instagram" if instagram else "Messenger") + f" tới {who}, người vừa bình luận dưới bài viết "
+            "(bình luận ở dưới). Chỉ người đó đọc được, không phải trả lời công khai: viết như tin mở đầu cuộc trò "
+            "chuyện riêng, nhắc tới bình luận của họ, đưa thông tin họ cần; đừng mời họ nhắn tin cho Page vì đây "
+            "chính là tin nhắn đó.]")
+
+
 def post_id_of_comment(comment_id: str, page_id: str) -> str:
     """The post a Page comment sits under, from the comment id alone: a comment on a Page post is `<post>_<comment>`
     and the post's full id is `<page id>_<post>`. Empty when the id has another shape."""
@@ -758,16 +769,35 @@ class MessengerBot(HangLuot):
                     print(f"[messenger send] {d.get('error')}", file=sys.stderr)
                     return
 
-    async def send_text(self, chat, text):
+    async def send_text(self, chat, text, reply_comment=None):
+        """`reply_comment` ({"id", "name"}): the owner pressed Reply on one comment of a comment thread.
+        Facebook: the answer goes under that comment (a reply to a reply still lands in the same thread), and under the
+        thread's top comment when Graph refuses it. Instagram only answers under the top comment, so the answer starts
+        with the person's @username, which Instagram turns into a mention."""
         text = md_to_plain(str(text or "").strip())
         if not text:
             return False, "empty message"
         if not (self.token and self.page_id):
             return False, localefmt.chu("thiếu Page id hoặc Page access token Messenger",
                                         "missing the Messenger Page id or Page access token")
+        target = str((reply_comment or {}).get("id") or "") if is_comment_chat(chat) else ""
+        if target and str(chat).startswith(IG_COMMENT_PREFIX):
+            name = str((reply_comment or {}).get("name") or "").strip().lstrip("@")
+            if name and " " not in name and not text.startswith("@"):
+                text = f"@{name} {text}"
+            target = ""
+        if target == raw_chat_id(chat):
+            target = ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
             for chunk in _chunks(text, MAX_COMMENT if is_comment_chat(chat) else MAX_MSG):
-                d = await self._send_one(client, chat, chunk)
+                d = {}
+                if target:
+                    d = await self._post_json(client, f"{target}/comments", {"message": chunk})
+                    if not d.get("ok"):
+                        print(f"[messenger] reply under comment {target} refused ({d.get('code')}), "
+                              "answering under the thread", file=sys.stderr)
+                if not d.get("ok"):
+                    d = await self._send_one(client, chat, chunk)
                 if not d.get("ok"):
                     return False, d.get("error", "")
         return True, ""
@@ -1177,6 +1207,26 @@ class MessengerBot(HangLuot):
             "platform": "messenger", "ts": time.time(), "customer_name": name})
 
     # ---- Page comments -------------------------------------------------------
+    async def _comment_author(self, client, com) -> str:
+        """The name of whoever wrote a Facebook comment, read from Graph when the webhook left it out. Cached per
+        person like Messenger names; "" when Graph refuses (the thread then keeps its post name)."""
+        who = str(com.get("from_id") or "")
+        if who and self._names.get("c" + who):
+            return self._names["c" + who]
+        d, why = await self._graph_read(client, str(com.get("comment_id") or ""), {"fields": "from{id,name}"})
+        frm = d.get("from") if isinstance(d.get("from"), dict) else {}
+        name = str(frm.get("name") or "").strip()
+        if not com.get("from_id") and frm.get("id"):
+            com["from_id"] = str(frm["id"])
+            who = com["from_id"]
+        if name and who and str(who) != str(self.page_id):
+            if len(self._names) > MAX_NAMES:
+                self._names.clear()
+            self._names["c" + who] = name
+        elif why:
+            print(f"[messenger] comment author not readable: {why}", file=sys.stderr)
+        return name if str(who) != str(self.page_id) else ""
+
     async def _safe_comment(self, com):
         try:
             await self._on_comment(com)
@@ -1302,6 +1352,10 @@ class MessengerBot(HangLuot):
         text = "\n".join(x for x in parts if x).strip()
         if not text:
             return
+        if not com.get("from_name") and not ig:
+            # A comment thread is named after its customer. Some feed changes come without `from`; the
+            # Page token can still read who wrote the comment.
+            com["from_name"] = await self._comment_author(client, com)
         card = await self._post_card(client, chat, com.get("post_id", ""), com.get("permalink", ""))
         post = str(card.get("text") or "")
         short = (post[:60] + "...") if len(post) > 60 else post

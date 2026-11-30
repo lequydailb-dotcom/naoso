@@ -336,7 +336,7 @@ cụ Naota đã có, cửa này có thêm năm công cụ chỉ AI bên ngoài t
 |---|---|---|
 | `naota_chat_find` | Tìm hội thoại theo tên (không phân biệt dấu) hoặc nội dung | Mọi mức |
 | `naota_chat_read` | Đọc các tin cuối của một hội thoại | Mọi mức |
-| `naota_chat_send` | Nhắn vào hội thoại như chủ gõ, chờ câu trả lời | Chỉ Toàn quyền |
+| `naota_chat_send` | Nhắn vào hội thoại như chủ gõ (không đưa `id` thì mở hội thoại mới), chờ câu trả lời | Chỉ Toàn quyền |
 | `naota_chat_result` | Đọc câu trả lời khi Naota làm lâu | Mọi mức |
 | `naota_chat_note` | Ghi lại cuộc chat bên ngoài: chủ nói gì, đã chốt gì | Ghi nháp, Toàn quyền |
 | `naota_sync_setup` | Bật Naota Sync trên máy của AI viết code: trả về một lệnh cài, AI tự chạy | Ghi nháp, Toàn quyền |

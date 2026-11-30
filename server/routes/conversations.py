@@ -212,7 +212,8 @@ async def _fill_post_card(c: dict) -> None:
         _POST_FILLING.discard(cid)
 
 
-async def _gui_tin(c: dict, txt: str, tieng_vong: bool = False, reply_to: Optional[dict] = None):
+async def _gui_tin(c: dict, txt: str, tieng_vong: bool = False, reply_to: Optional[dict] = None,
+                   reply_comment: Optional[dict] = None):
     """Gửi một tin chữ vào cuộc chat qua năng lực `gui` của kênh. Trả (ok, lỗi). Dùng chung cho chủ gõ tay và cho lượt
     nhờ bot trả lời, để hai đường không lệch nhau ở cách dựng tài khoản gửi.
 
@@ -221,7 +222,10 @@ async def _gui_tin(c: dict, txt: str, tieng_vong: bool = False, reply_to: Option
     mình trong nhóm). Câu CHỦ gõ ở Hộp thư cũng bật cờ này: Naota đã tự ghi câu đó, và từ naota-zalo 1.3.0 tin của
     chính tài khoản quay về vòng đọc kèm `isSelf`, nên không nhớ thì Hộp thư hiện câu chủ gõ HAI lần.
 
-    `reply_to` (tin khách bot đang trả lời): trong nhóm Zalo cá nhân, câu của bot tag đúng người gửi tin đó, y như bot tự trả lời."""
+    `reply_to` (tin khách bot đang trả lời): trong nhóm Zalo cá nhân, câu của bot tag đúng người gửi tin đó, y như bot tự trả lời.
+
+    `reply_comment` ({"id", "name"}): in a Facebook or Instagram comment thread, the owner pressed Reply on
+    one comment, so the answer goes under that comment (Instagram: under the thread, naming the person)."""
     kenh = str(c.get("channel") or "")
     raw = _tk_goc(c)
     if tieng_vong and kenh == "zalo_personal":
@@ -238,6 +242,9 @@ async def _gui_tin(c: dict, txt: str, tieng_vong: bool = False, reply_to: Option
     extra = {}
     if tieng_vong and kenh == "zalo_personal" and reply_to and str(c.get("chat_type") or "") == "group":
         extra["mention"] = {"uid": reply_to.get("sender_id"), "name": reply_to.get("sender_name")}
+    if (kenh == "messenger" and reply_comment and str(reply_comment.get("id") or "")
+            and str(c.get("external_chat_id") or "").startswith(("cmt:", "igc:"))):
+        extra["reply_comment"] = {"id": str(reply_comment.get("id")), "name": str(reply_comment.get("name") or "")}
     kq = await channels.gui(kenh, tk, str(c.get("external_chat_id") or ""), txt, str(c.get("chat_type") or "private"), **extra)
     if tieng_vong and kq and kq[0]:
         _mark_owner_answered(c)
@@ -272,12 +279,13 @@ def _mark_owner_answered(c: dict) -> None:
 
 
 async def owner_reply(conv_id: int, text: str, sender_name: str = "Bạn", via: str = "",
-                      take_over: bool = True) -> dict:
+                      take_over: bool = True, reply_to: int = 0) -> dict:
     """Send `text` into conversation `conv_id` as the owner, on whatever channel it lives (Messenger, Instagram,
     Telegram, Zalo...), the same path as typing in the inbox. Records it as a `human` message and takes the chat over
     from its bot. `via` marks who sent it (`"tool"` when an engine called `inbox_reply`). `take_over=False` (the
     `inbox_reply` tool) leaves the bot running: the owner asked Naota to pass on one message, not to mute the bot for
-    that customer. Returns a dict with `ok`."""
+    that customer. `reply_to` (a message id of this chat): in a comment thread, answer under that comment.
+    Returns a dict with `ok`."""
     c = conversations.chi_tiet(int(conv_id or 0))
     if not c:
         return {"ok": False, "code": "not_found",
@@ -290,12 +298,15 @@ async def owner_reply(conv_id: int, text: str, sender_name: str = "Bạn", via: 
                 "error": localefmt.chu(f"tin dài quá {conversations.MAX_CHU} ký tự",
                                        f"message longer than {conversations.MAX_CHU} characters")}
     kenh = str(c.get("channel") or "")
-    ok, loi = await _gui_tin(c, txt, tieng_vong=True)
+    target = _comment_of(c, reply_to)
+    ok, loi = await _gui_tin(c, txt, tieng_vong=True, reply_comment=target)
     if not ok:
         return {"ok": False, "code": "send_failed", "error": loi or localefmt.chu("không gửi được", "could not send")}
     meta = {"tu_naota": True}
     if via:
         meta["via"] = via
+    if target:
+        meta.update(reply_to_comment=target["id"], reply_to_name=target["name"], reply_to_text=target["text"])
     r = conversations.ghi_su_kien({
         "channel": kenh, "account_id": _tk_goc(c), "account_name": c.get("account_name") or "",
         "bot_id": c.get("bot_id") or "",
@@ -312,6 +323,22 @@ async def owner_reply(conv_id: int, text: str, sender_name: str = "Bạn", via: 
     conversations.clear_draft(c["id"])
     return {"ok": True, "message_id": r.get("message_id"), "tiep_quan": tiep_quan,
             "conversation": conversations.chi_tiet(c["id"])}
+
+
+def _comment_of(c: dict, message_id: int) -> Optional[dict]:
+    """The customer's comment `message_id` of comment thread `c`, as {"id", "name", "text"} for a Reply under it, or
+    None (not a comment thread, not one of its customer comments, or no id given)."""
+    if not message_id or not conversations.is_comment_chat(c):
+        return None
+    try:
+        rows = conversations.tin_nhan(int(c["id"]), limit=500)
+    except Exception:      # noqa: BLE001 - no target: the reply still goes under the thread
+        return None
+    m = next((x for x in rows if int(x.get("id") or 0) == int(message_id)), None)
+    if not m or m.get("sender_type") != "customer" or not str(m.get("external_message_id") or ""):
+        return None
+    return {"id": str(m["external_message_id"]), "name": str(m.get("sender_name") or ""),
+            "text": " ".join(str(m.get("text") or "").split())[:160]}
 
 
 async def rename_conversation(conv_id: int, name: str) -> dict:
@@ -508,7 +535,7 @@ def register(app, deps: ConversationsDeps):
                                  sort: str = "", account_ids: str = "", who: str = "", tags_any: str = "",
                                  tags_none: str = "", date_from: str = Query("", alias="from"),
                                  date_to: str = Query("", alias="to"), last_by: str = "", pinned: int = 0,
-                                 brain: str = ""):
+                                 brain: str = "", channels: int = 1):
         """Danh sách hội thoại mới nhất trước, kèm vài con số đầu trang (cùng bộ lọc).
 
         Thêm `status` (unread | need_reply | human) và `chat_type` (group | private); mỗi hàng có `bot_name`;
@@ -531,7 +558,8 @@ def register(app, deps: ConversationsDeps):
 
         `brain` leaves out the conversations of channel accounts assigned to another brain, in the list, the
         counts and the facets, by the same rule as the Channels tab (`channel_accounts.keys_of_other_brains`). Without
-        it, every brain's conversations come back, as before (internal callers and "all brains")."""
+        it, every brain's conversations come back, as before (internal callers and "all brains").
+        `channels=0` leaves the channel list out of the first page: the inbox's 5-second tick already holds it."""
         # The store work runs in a worker thread (the Chatbot page loaded slowly): this list is asked
         # every 5 seconds, and done on the event loop it held up every other request of the server while it counted.
         others = channel_accounts.keys_of_other_brains(brain) if str(brain or "").strip() else []
@@ -549,6 +577,10 @@ def register(app, deps: ConversationsDeps):
                 status=status, chat_type=chat_type, hesitant=hesitant, **extra))
             await run_in_threadpool(_attach_state, items, ctx)
         head = await run_in_threadpool(_first_page_extras, items, hesitant, bot_id, channel, account_id, others)
+        if not channels:
+            # The inbox's 5-second refresh already holds the channel list (it changes only when a pack is installed),
+            # and with pack logos it is the heaviest part of the first page, so a tick asks without it.
+            head.pop("channels", None)
         return {"ok": True, "items": items, "who_counts": who_counts, "total": total, **head, "phone_lookup": phone_lookup}
 
     def _list_rows(channel, bot_id, account_id, q, mode, limit, offset, status, chat_type, tag, has_contact, sort,
@@ -826,7 +858,7 @@ def register(app, deps: ConversationsDeps):
         return {"ok": True, "tags": tags} if tags is not None else _404()
 
     @router.post("/conversations/{conv_id}/reply")
-    async def conversations_reply(conv_id: int, text: str = Form(...)):
+    async def conversations_reply(conv_id: int, text: str = Form(...), reply_to: int = Form(0)):
         """Chủ trả lời khách ngay từ Hộp thư (Chatbot V2 bản V1.2).
 
         Gửi qua năng lực `gui` của kênh trong sổ đăng ký: bot Telegram/Zalo gửi bằng token của
@@ -835,7 +867,7 @@ def register(app, deps: ConversationsDeps):
         `human`): người vừa nhắn tay mà bot chen vào câu sau là khách đọc hai giọng một lúc.
         Trả `tiep_quan: true` để giao diện nói ra điều đó.
         """
-        r = await owner_reply(conv_id, text)
+        r = await owner_reply(conv_id, text, reply_to=reply_to)
         if r.get("ok"):
             return r
         return JSONResponse(r, status_code=404 if r.get("code") == "not_found" else 400)
@@ -844,6 +876,9 @@ def register(app, deps: ConversationsDeps):
         """The comment a private message answers : `wanted` when it is one of the customer's comments in this
         thread, else the newest customer comment that has not had one yet. Returns (comment, all_used)."""
         used = {str((m.get("metadata") or {}).get("private_reply_to") or "") for m in msgs if m.get("sender_type") == "human"}
+        # A private reply marks the comment itself (`private_sent`) instead of writing a bubble in the thread.
+        used |= {str(m.get("external_message_id") or "") for m in msgs
+                 if m.get("sender_type") == "customer" and (m.get("metadata") or {}).get("private_sent")}
         mine = [m for m in msgs if m.get("sender_type") == "customer" and str(m.get("external_message_id") or "")]
         if wanted:
             hit = [m for m in mine if str(m.get("external_message_id")) == wanted]
@@ -892,25 +927,49 @@ def register(app, deps: ConversationsDeps):
         base = {"channel": "messenger", "account_id": raw, "account_name": c.get("account_name") or "",
                 "bot_id": c.get("bot_id") or "", "sender_type": "human", "sender_name": "Bạn", "message_type": "text",
                 "text": txt}
-        conversations.ghi_su_kien({**base, "external_chat_id": chat, "chat_type": c.get("chat_type") or "private",
-                                   "metadata": {"tu_naota": True, "private_reply_to": cid}})
+        # The private message lives in the private chat only. The comment keeps a mark (`private_sent`,
+        # and `private_dm` once that chat exists) so its "Message privately" button opens that chat from then on.
         dm_id = 0
         psid = r.get("recipient_id") or ""
         if psid and instagram:
             # The Instagram chat it opens carries the same `ig:` id the webhook gives the person's answer.
             psid = "ig:" + psid
         if psid:
-            who = str(c.get("customer_name") or target.get("sender_name") or "")
+            who = str(target.get("sender_name") or c.get("customer_name") or "")
             d = conversations.ghi_su_kien({**base, "external_chat_id": psid, "chat_type": "private", "chat_title": who,
                                            "external_message_id": r.get("message_id") or "",
-                                           "metadata": {"tu_naota": True, "from_comment": cid}}, dem_chua_doc=False)
+                                           "metadata": {"tu_naota": True, "from_comment": cid,
+                                                        "from_comment_text": str(target.get("text") or "")[:300],
+                                                        "from_comment_chat": int(conv_id)}}, dem_chua_doc=False)
             dm_id = int(d.get("conversation_id") or 0)
             if dm_id and c.get("bot_id"):
                 dm = conversations.chi_tiet(dm_id) or {}
                 if str(dm.get("mode") or "ai") == "ai":
                     conversations.dat_che_do(dm_id, "human")
+        if target.get("id"):
+            conversations.set_message_meta(int(target["id"]), {"private_sent": True, "private_dm": dm_id or None})
         return {"ok": True, "comment_id": cid, "dm_conversation_id": dm_id,
                 "conversation": conversations.chi_tiet(conv_id)}
+
+    @router.get("/conversations/{conv_id}/private-chat")
+    async def conversations_private_chat(conv_id: int, comment_id: str = ""):
+        """The private chat a comment's "Message privately" button opens: `dm_conversation_id` when the
+        commenter already has one from a private reply to this comment, else 0 and `can_send` (one private message per
+        comment, Meta's rule). Only Facebook and Instagram comment threads have one."""
+        c = conversations.chi_tiet(conv_id)
+        if not c:
+            return _404()
+        chat = str(c.get("external_chat_id") or "")
+        if c.get("channel") != "messenger" or not chat.startswith(("cmt:", "igc:")):
+            return {"ok": True, "dm_conversation_id": 0, "can_send": False}
+        msgs = conversations.tin_nhan(conv_id, limit=200)
+        cid = str(comment_id or "").strip()
+        target, _all_used = _private_target(msgs, cid)
+        dm = conversations.private_chat_of_comment(str(c.get("channel_account_id") or ""), cid) if cid else 0
+        sent = bool(dm) or any(str((m.get("metadata") or {}).get("private_reply_to") or "") == cid for m in msgs) or \
+            bool(target and (target.get("metadata") or {}).get("private_sent"))
+        return {"ok": True, "dm_conversation_id": dm, "can_send": bool(target) and not sent,
+                "name": str((target or {}).get("sender_name") or c.get("customer_name") or "")}
 
     # ---- Profile, block, delete (what each platform allows is in `conversation_actions`) ----
     @router.get("/conversations/{conv_id}/profile")
@@ -1007,13 +1066,13 @@ def register(app, deps: ConversationsDeps):
 
     @router.post("/conversations/{conv_id}/ai-reply")
     async def conversations_ai_reply(conv_id: int, mode: str = Form("send"), instruction: str = Form(""),
-                                     stream: str = Form("")):
+                                     stream: str = Form(""), private_to: str = Form("")):
         """See `_ai_reply`. `stream=1` (the inbox, 2026-11-18): a `text/event-stream` of `{"type": "stage", "stage":
         code}` lines while the A.I. works, then one `{"type": "done", "status": <http status>, "body": <the JSON
         answer>}`. A draft takes many seconds; without the stages the owner stared at a still button and wondered
         whether it had broken. The work is never cancelled when the page leaves: the draft is still saved."""
         if str(stream).strip() not in ("1", "true"):
-            status, body = await _ai_reply(conv_id, mode, instruction, None)
+            status, body = await _ai_reply(conv_id, mode, instruction, None, private_to)
             return body if status == 200 else JSONResponse(body, status_code=status)
         queue: asyncio.Queue = asyncio.Queue()
 
@@ -1022,7 +1081,7 @@ def register(app, deps: ConversationsDeps):
 
         async def run():
             try:
-                status, body = await _ai_reply(conv_id, mode, instruction, progress)
+                status, body = await _ai_reply(conv_id, mode, instruction, progress, private_to)
             except Exception as e:      # noqa: BLE001 - the error must reach the page, not hang it
                 status, body = 500, {"ok": False, "code": "engine", "error": f"{type(e).__name__}: {str(e)[:200]}"}
             await queue.put({"type": "done", "status": status, "body": body})
@@ -1042,7 +1101,7 @@ def register(app, deps: ConversationsDeps):
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    async def _ai_reply(conv_id: int, mode: str, instruction: str, progress) -> tuple:
+    async def _ai_reply(conv_id: int, mode: str, instruction: str, progress, private_to: str = "") -> tuple:
         """Chủ nhờ BOT trả lời ngay từ Hộp thư. `mode=send`: bot trả lời tin khách cuối và câu đó được gửi luôn; cuộc chat
         vẫn ở chế độ Tự động. `mode=draft`: bot chỉ soạn, trả chữ về để đổ vào ô nhập, không gửi và không để lại dấu vết.
 
@@ -1050,8 +1109,14 @@ def register(app, deps: ConversationsDeps):
         `no_bot`, `already_answered` (tin cuối không phải của khách), `busy`, `no_message`, `send_failed`, `engine`.
 
         `instruction` (Chatbot v5, "A.I. reply"): what the owner typed as an order for the reply. It always means a draft:
-        the owner reviews the result before anything is sent."""
-        if str(instruction or "").strip():
+        the owner reviews the result before anything is sent.
+
+        `private_to` (owner: the "Message privately" composer of a comment thread had lost its A.I. button):
+        the external id of the comment a private message answers. The A.I. writes that private message (to the
+        commenter's Messenger or Instagram inbox, not a public answer under the comment) as a suggestion only: the text
+        comes back for the composer and is NOT kept as the thread's draft, whose Send would post it publicly."""
+        priv = str(private_to or "").strip()
+        if str(instruction or "").strip() or priv:
             mode = "draft"
         if mode not in ("send", "draft"):
             return 400, {"ok": False, "code": "bad_mode", "error": localefmt.chu("mode phải là send hoặc draft",
@@ -1066,7 +1131,13 @@ def register(app, deps: ConversationsDeps):
         if not bot_id:
             return 400, {"ok": False, "code": "no_bot", "error": localefmt.chu("Cuộc chat này không có bot trực",
                                                                                            "No bot is on duty in this chat")}
-        msgs = conversations.tin_nhan(conv_id, limit=30)
+        if priv:
+            msgs = _private_draft_context(c, priv)
+            if not msgs:
+                return 400, {"ok": False, "code": "no_comment", "error": localefmt.chu(
+                    "Không tìm thấy bình luận để nhắn riêng", "The comment to message privately was not found")}
+        else:
+            msgs = conversations.tin_nhan(conv_id, limit=30)
         send = mode == "send"
         if send:
             # Tin cuối phải là của khách: bot đã đáp (hay bạn đã đáp) rồi thì "trả lời giúp" là nói lần hai.
@@ -1081,12 +1152,16 @@ def register(app, deps: ConversationsDeps):
         lenh = str(instruction or "").strip()
         # `progress` only when the page streams: a caller (or a stand-in) without it keeps the old call.
         kw = {"progress": progress} if progress else {}
+        if priv:
+            kw["private"] = True
         r = await (_DEPS.manual_answer(c, msgs, not send, lenh, **kw) if lenh else _DEPS.manual_answer(c, msgs, not send, **kw))
         if not r.get("ok"):
             status = 409 if r.get("code") == "busy" else 400 if r.get("code") in ("no_bot", "no_message") else 502
             return status, {"ok": False, "code": r.get("code") or "engine", "error": r.get("error") or localefmt.chu("Bot không soạn được", "The bot could not draft a reply")}
         if r.get("silent"):
             return 200, {"ok": True, "silent": True, "text": ""}
+        if priv:
+            return 200, {"ok": True, "silent": False, "text": r["text"], "private": True}
         if not send:
             # Kept as the chat's waiting draft (Chatbot v5), so it survives a reload and is sent or dropped through
             # /draft like a draft the bot wrote in "drafts" mode.
@@ -1102,6 +1177,19 @@ def register(app, deps: ConversationsDeps):
         done = _DEPS.manual_done(c, msgs, r["text"], r["meta"]) if _DEPS.manual_done else {}
         return 200, {"ok": True, "silent": False, "text": r["text"], "taught": bool((done or {}).get("taught")),
                 "conversation": conversations.chi_tiet(conv_id)}
+
+    def _private_draft_context(c: dict, comment_id: str) -> list:
+        """What the A.I. reads to suggest a private message for one comment: the thread up to that comment, so its
+        words are the message being answered (`manual_answer(private=True)` says it is a private message). [] when
+        the chat is not a Facebook or Instagram comment thread or the comment is not in it."""
+        chat = str(c.get("external_chat_id") or "")
+        if c.get("channel") != "messenger" or not chat.startswith(("cmt:", "igc:")):
+            return []
+        msgs = conversations.tin_nhan(int(c["id"]), limit=200)
+        target, _all_used = _private_target(msgs, comment_id)
+        if not target:
+            return []
+        return msgs[:msgs.index(target) + 1][-30:]
 
     def _detail_with_state(conv_id: int) -> Optional[dict]:
         """`chi_tiet` plus the "who is handling it" fields (Chatbot v5)."""
