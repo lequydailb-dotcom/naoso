@@ -242,6 +242,146 @@ def _nang_cap(db: sqlite3.Connection) -> None:
         # Row menu like Zalo's: "Hide conversation" takes a chat out of the normal inbox list; the
         # "Hidden" filter shows it again. A NEW customer message clears it (`ghi_su_kien`), so a customer is never missed.
         db.execute("ALTER TABLE conversations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+    _live_schema(db)
+
+
+# ============================================================
+# Live inbox: a change log the server watches to push "this chat changed" to open pages
+# ============================================================
+# The inbox page used to ask for the whole
+# list and the open chat every 5 seconds whether anything changed or not. Now every change to what the inbox shows
+# leaves one row here, written by SQLite TRIGGERS, so no writer can forget it: each channel adapter (Zalo, Messenger,
+# Telegram, Zalo OA, a Store pack channel), the bot's replies, the owner's actions, plugins and a process outside the
+# server all go through these tables. `inbox_live.py` reads the log about once a second and tells the open pages which
+# chats changed. One row per conversation (the newest change only), so the table never grows past the number of chats;
+# `conversation_id` 0 means "something every chat shows" (a tag renamed, an account renamed).
+#
+# A trigger skips an update that changes nothing the inbox shows: every message read again by a channel poll rewrites
+# `updated_at` (and the account's and customer's), and firing on that would push an event per poll for nothing.
+#
+# The body deletes and then inserts instead of using INSERT OR REPLACE: a trigger takes the conflict rule of the
+# statement that fired it, so an outer INSERT OR IGNORE would quietly turn the REPLACE into IGNORE and lose the change.
+_CONV_SEEN = ("channel_account_id", "customer_id", "bot_id", "external_chat_id", "chat_type", "title", "status", "mode",
+              "last_message", "last_message_at", "last_sender_type", "unread_count", "message_count", "metadata_json",
+              "pinned", "contact", "channel_title", "hidden")
+_CUSTOMER_SEEN = ("name", "avatar_url", "tags_json", "note", "metadata_json", "phone", "channel_name")
+_MESSAGE_SEEN = ("conversation_id", "external_message_id", "sender_type", "sender_id", "sender_name", "message_type",
+                 "text", "metadata_json", "created_at", "seq")
+_ACCOUNT_SEEN = ("channel", "external_account_id", "display_name", "bot_id", "status")
+LIVE_ALL = 0          # conversation_id meaning "every chat"
+
+
+def _live_mark(expr: str) -> str:
+    """Trigger body lines marking the conversation(s) `expr` changed. `expr` is a value or a SELECT of ids."""
+    if expr.lstrip().upper().startswith("SELECT"):
+        return (f"DELETE FROM inbox_changes WHERE conversation_id IN ({expr}); "
+                f"INSERT INTO inbox_changes(conversation_id) {expr};")
+    return (f"DELETE FROM inbox_changes WHERE conversation_id=({expr}); "
+            f"INSERT INTO inbox_changes(conversation_id) VALUES(({expr}));")
+
+
+def _live_changed(cols) -> str:
+    return " OR ".join(f"NEW.{c} IS NOT OLD.{c}" for c in cols)
+
+
+def _live_triggers() -> Dict[str, str]:
+    """name -> CREATE TRIGGER statement. Rebuilt on every start (see `_live_schema`), so a column added to the inbox
+    later only needs adding to the lists above."""
+    conv_of_customer = "SELECT id FROM conversations WHERE customer_id=NEW.id"
+    t = {
+        "inbox_live_conv_ins": f"AFTER INSERT ON conversations BEGIN {_live_mark('NEW.id')} END",
+        "inbox_live_conv_upd": f"AFTER UPDATE ON conversations WHEN {_live_changed(_CONV_SEEN)} BEGIN {_live_mark('NEW.id')} END",
+        "inbox_live_conv_del": f"AFTER DELETE ON conversations BEGIN {_live_mark('OLD.id')} END",
+        "inbox_live_msg_ins": f"AFTER INSERT ON messages BEGIN {_live_mark('NEW.conversation_id')} END",
+        "inbox_live_msg_upd": (f"AFTER UPDATE ON messages WHEN {_live_changed(_MESSAGE_SEEN)} BEGIN"
+                               f" {_live_mark('NEW.conversation_id')} END"),
+        "inbox_live_msg_del": f"AFTER DELETE ON messages BEGIN {_live_mark('OLD.conversation_id')} END",
+        "inbox_live_cus_upd": (f"AFTER UPDATE ON customers WHEN {_live_changed(_CUSTOMER_SEEN)} BEGIN"
+                               f" {_live_mark(conv_of_customer)} END"),
+        "inbox_live_ctag_ins": f"AFTER INSERT ON conversation_tags BEGIN {_live_mark('NEW.conversation_id')} END",
+        "inbox_live_ctag_del": f"AFTER DELETE ON conversation_tags BEGIN {_live_mark('OLD.conversation_id')} END",
+        "inbox_live_tag_ins": f"AFTER INSERT ON inbox_tags BEGIN {_live_mark(str(LIVE_ALL))} END",
+        "inbox_live_tag_upd": f"AFTER UPDATE ON inbox_tags BEGIN {_live_mark(str(LIVE_ALL))} END",
+        "inbox_live_tag_del": f"AFTER DELETE ON inbox_tags BEGIN {_live_mark(str(LIVE_ALL))} END",
+        "inbox_live_acc_upd": (f"AFTER UPDATE ON channel_accounts WHEN {_live_changed(_ACCOUNT_SEEN)} BEGIN"
+                               f" {_live_mark(str(LIVE_ALL))} END"),
+        "inbox_live_acc_del": f"AFTER DELETE ON channel_accounts BEGIN {_live_mark(str(LIVE_ALL))} END",
+    }
+    return {name: f"CREATE TRIGGER {name} {body}" for name, body in t.items()}
+
+
+def _live_schema(db: sqlite3.Connection) -> None:
+    """The change log table and its triggers. Old `inbox_live_*` triggers are dropped first, so the set always matches
+    this file (a trigger an older version left behind would otherwise keep firing on columns no longer listed)."""
+    db.execute("CREATE TABLE IF NOT EXISTS inbox_changes("
+               "rev INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_inbox_changes_conv ON inbox_changes(conversation_id)")
+    # Lookups the triggers and `touch_chat` make on every change.
+    db.execute("CREATE INDEX IF NOT EXISTS ix_conv_customer ON conversations(customer_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_conv_chat ON conversations(external_chat_id)")
+    for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'inbox_live_%'"
+                              ).fetchall():
+        db.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+    for sql in _live_triggers().values():
+        db.execute(sql)
+
+
+def change_rev() -> int:
+    """The newest change number of the log (0 when nothing has changed yet)."""
+    with _lock:
+        r = _conn().execute("SELECT COALESCE(MAX(rev), 0) FROM inbox_changes").fetchone()
+    return int(r[0] or 0)
+
+
+def changes_since(rev: int, limit: int = 200) -> dict:
+    """What changed after change number `rev`: {"rev": newest, "ids": [conversation ids], "all": bool}.
+
+    `all` is True when the caller should reload everything: a change every chat shows (id 0), more changed chats than
+    `limit`, or a log older than `rev` (the store file was replaced), in which case `rev` starts again from the log."""
+    rev = int(rev or 0)
+    with _lock:
+        db = _conn()
+        top = int(db.execute("SELECT COALESCE(MAX(rev), 0) FROM inbox_changes").fetchone()[0] or 0)
+        if top < rev:
+            return {"rev": top, "ids": [], "all": True}
+        if top == rev:
+            return {"rev": rev, "ids": [], "all": False}
+        rows = db.execute("SELECT conversation_id FROM inbox_changes WHERE rev>? ORDER BY rev LIMIT ?",
+                          (rev, int(limit) + 1)).fetchall()
+    ids = [int(r[0]) for r in rows]
+    every = len(ids) > int(limit) or LIVE_ALL in ids
+    return {"rev": top, "ids": [] if every else ids, "all": every}
+
+
+def touch(conversation_id: int = LIVE_ALL) -> None:
+    """Mark a conversation changed for a reason the store does not hold (the bot's reply decision, its pending queue).
+    `LIVE_ALL` marks every chat. Never raises: a missed nudge only waits for the page's slow safety refresh."""
+    try:
+        cid = int(conversation_id or 0)
+        with _lock:
+            db = _conn()
+            db.execute("DELETE FROM inbox_changes WHERE conversation_id=?", (cid,))
+            db.execute("INSERT INTO inbox_changes(conversation_id) VALUES(?)", (cid,))
+            db.commit()
+    except Exception as ex:      # noqa: BLE001
+        print(f"[conversations] touch: {type(ex).__name__}: {ex}", file=sys.stderr)
+
+
+def touch_chat(bot_id: str, external_chat_id: str) -> None:
+    """`touch` for the chat a bot knows by its channel chat id. Never raises."""
+    try:
+        with _lock:
+            db = _conn()
+            ids = [int(r[0]) for r in db.execute(
+                "SELECT id FROM conversations WHERE external_chat_id=? AND bot_id=?",
+                (str(external_chat_id or ""), str(bot_id or ""))).fetchall()]
+            for cid in ids:
+                db.execute("DELETE FROM inbox_changes WHERE conversation_id=?", (cid,))
+                db.execute("INSERT INTO inbox_changes(conversation_id) VALUES(?)", (cid,))
+            if ids:
+                db.commit()
+    except Exception as ex:      # noqa: BLE001
+        print(f"[conversations] touch_chat: {type(ex).__name__}: {ex}", file=sys.stderr)
 
 
 def close() -> None:
@@ -294,6 +434,18 @@ def _row(r) -> dict:
 # ============================================================
 # Sự kiện chuẩn (normalized event) - khế ước chung cho MỌI kênh
 # ============================================================
+AVATAR_URL_MAX = 2000
+
+
+def avatar_url(v: Any) -> str:
+    """A profile picture link as the store keeps it: https only, no whitespace, at most AVATAR_URL_MAX characters, else
+    "". Facebook and Zalo give https CDN links; anything else is not fetched (`image_vision.url_allowed`) anyway."""
+    u = str(v or "").strip()
+    if not u.startswith("https://") or len(u) > AVATAR_URL_MAX or any(ch.isspace() for ch in u):
+        return ""
+    return u
+
+
 def chuan_hoa(ev: dict) -> dict:
     """Ép một sự kiện adapter gửi vào về đúng khuôn, điền mặc định, cắt trần.
 
@@ -309,6 +461,8 @@ def chuan_hoa(ev: dict) -> dict:
         sender_type          customer | ai | human | system
         sender_id            id người gửi phía kênh (khách) - rỗng với ai/human/system
         sender_name          tên người gửi
+        sender_avatar        https link of the sender's profile picture, when the channel gave one (optional,
+                             see customer_avatar.py)
         message_type         text | image | file | audio | video | sticker | reaction | other
         text                 nội dung chữ (hoặc mô tả media)
         external_message_id  id tin phía kênh, dùng chống trùng (tuỳ chọn)
@@ -359,6 +513,7 @@ def chuan_hoa(ev: dict) -> dict:
         "sender_type": sender_type,
         "sender_id": _s(ev.get("sender_id"), 200).strip(),
         "sender_name": _s(ev.get("sender_name"), MAX_TEN).strip(),
+        "sender_avatar": avatar_url(ev.get("sender_avatar")),
         "message_type": loai,
         "text": _s(ev.get("text")),
         "external_message_id": _s(ev.get("external_message_id"), 200).strip(),
@@ -441,14 +596,17 @@ def ghi_su_kien(ev: dict, dem_chua_doc: bool = True, late: bool = False, seq: Op
                     if uid:
                         db.execute(
                             "INSERT INTO customers(channel_account_id, external_user_id, name, channel_name,"
-                            " created_at, updated_at) VALUES(?,?,?,?,?,?)"
+                            " avatar_url, created_at, updated_at) VALUES(?,?,?,?,?,?,?)"
                             " ON CONFLICT(channel_account_id, external_user_id) DO UPDATE SET"
                             " updated_at=excluded.updated_at,"
+                            # A picture link the channel gave replaces the stored one; a message without one keeps it.
+                            " avatar_url=CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url"
+                            " ELSE customers.avatar_url END,"
                             f" name=CASE WHEN {_NEW_NAME.format(v='name', old='customers.name', seen='customers.channel_name')}"
                             " THEN excluded.name ELSE customers.name END,"
                             f" channel_name=CASE WHEN {_NEW_NAME.format(v='name', old='customers.name', seen='customers.channel_name')}"
                             " THEN excluded.name ELSE customers.channel_name END",
-                            (tk_id, uid, e["sender_name"], e["sender_name"], now, now))
+                            (tk_id, uid, e["sender_name"], e["sender_name"], e["sender_avatar"], now, now))
                         customer_id = db.execute(
                             "SELECT id FROM customers WHERE channel_account_id=? AND external_user_id=?",
                             (tk_id, uid)).fetchone()[0]
@@ -2269,6 +2427,7 @@ _NO_BOT = "no_bot:"
 
 def set_no_bot(account_key: str, on: bool) -> None:
     ghi_trang_thai(_NO_BOT + str(account_key), "1" if on else "")
+    touch(LIVE_ALL)       # kept outside the chat tables, so the triggers do not see it: the open inbox reloads
 
 
 def set_account_bot(account_key: str, bot_id: str) -> int:
@@ -2809,6 +2968,47 @@ def profile_of_chat(channel: str, account_id: str, external_chat_id: str) -> str
     except Exception as ex:      # noqa: BLE001
         print(f"[conversations] profile read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
         return ""
+
+
+def customer_avatar(channel: str, account_id: str, external_chat_id: str) -> Optional[dict]:
+    """The customer of a PRIVATE chat with what is known of their profile picture (customer_avatar.py), None when the
+    chat is not a one-person chat (a group, a comment thread), is unknown, or has no customer yet:
+    `{customer_id, name, url, look, conversation_id, channel, channel_account_id, external_chat_id, chat_type}`, where
+    `url` is the stored picture link ("" when none) and `look` the stored result of looking at it (`{}` when none)."""
+    with _lock:
+        r = _conn().execute(
+            "SELECT c.id AS conversation_id, c.channel_account_id, c.external_chat_id, c.chat_type, k.id AS customer_id,"
+            " k.name, k.avatar_url, k.metadata_json FROM conversations c JOIN customers k ON k.id=c.customer_id"
+            f" WHERE c.channel_account_id=? AND c.external_chat_id=? AND {_PROFILE_CHAT_SQL}",
+            (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
+    if r is None:
+        return None
+    look = _loads(r["metadata_json"], {}).get("avatar_look")
+    return {"customer_id": int(r["customer_id"]), "name": str(r["name"] or ""), "url": str(r["avatar_url"] or ""),
+            "look": look if isinstance(look, dict) else {}, "conversation_id": int(r["conversation_id"]),
+            "channel": channel, "channel_account_id": str(r["channel_account_id"]),
+            "external_chat_id": str(r["external_chat_id"]), "chat_type": str(r["chat_type"] or "private"),
+            "customer_name": str(r["name"] or "")}
+
+
+def set_customer_avatar(customer_id: int, url: Optional[str] = None, look: Optional[dict] = None) -> bool:
+    """Store a picture link found on demand (`url`, ignored unless `avatar_url` accepts it) and/or the result of
+    looking at it (`look`, kept whole under the customer's `metadata.avatar_look`). True when the row exists."""
+    with _lock:
+        db = _conn()
+        r = db.execute("SELECT metadata_json FROM customers WHERE id=?", (int(customer_id),)).fetchone()
+        if r is None:
+            return False
+        if url is not None and avatar_url(url):
+            db.execute("UPDATE customers SET avatar_url=? WHERE id=?", (avatar_url(url), int(customer_id)))
+        if look is not None:
+            meta = _loads(r["metadata_json"], {})
+            meta = meta if isinstance(meta, dict) else {}
+            meta["avatar_look"] = dict(look)
+            db.execute("UPDATE customers SET metadata_json=? WHERE id=?",
+                       (json.dumps(meta, ensure_ascii=False), int(customer_id)))
+        db.commit()
+    return True
 
 
 def profile_read(conversation_id: int) -> Optional[dict]:

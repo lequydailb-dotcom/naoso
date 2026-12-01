@@ -150,6 +150,7 @@ import phien_am       # từ tiếng Anh -> cách đọc kiểu Việt (đọc l
 import voice_privacy
 voice_privacy.install()
 import zalo_login
+import qr_login       # QR sign-in for connectors with their own sign-in command
 import oauth_mcp
 import system_sync   # tầng năng lực HỆ THỐNG (skill/loop mặc định) - update theo phiên bản app
 import agent_rules   # mục Luật chủ dặn / Bổ sung (tự học) + chốt chặn giữ dòng của chủ
@@ -238,6 +239,7 @@ import brain_ident       # one brain, many spellings ("brain", absolute path)
 import channels          # sổ đăng ký kênh của Hộp thư hội thoại
 import conversations     # Hộp thư hội thoại khách: kho khách -> hội thoại -> tin (Chatbot V2)
 import customer_profile  # what a bot remembers about one customer, written by the background model (2026-11-12)
+import customer_avatar  # a bot looks at a customer's profile picture once, to address them right
 import zalo_personal_channel   # Hộp thư hội thoại: đọc tin Zalo cá nhân từ MCP theo cursor
 import zalo_push               # naota-zalo wakes the read loop when a message arrives (no timer)
 import deploy_info              # Naota đang đứng ở đâu (docker/native) - xem _deploy_mode
@@ -8231,6 +8233,29 @@ async def connect_zalo_status(sid: str = Query(...)):
 async def connect_zalo_cancel(request: Request):
     data = await request.json()
     return zalo_login.cancel(data.get("sid"))
+
+
+# ---- QR sign-in declared by a connector (`auth.login`, e.g. a Store pack) ----
+@app.post("/connect/qr/start")
+async def connect_qr_start(request: Request):
+    data = await request.json()
+    return await asyncio.to_thread(qr_login.start, str(data.get("connector_id") or "").strip(),
+                                   (data.get("label") or "").strip() or None)
+
+
+@app.get("/connect/qr/status")
+async def connect_qr_status(sid: str = Query(...)):
+    st = qr_login.status(sid)
+    if st.get("state") == "done":
+        mcp_hub.invalidate_cache()
+        _write_codex_profile()
+    return st
+
+
+@app.post("/connect/qr/cancel")
+async def connect_qr_cancel(request: Request):
+    data = await request.json()
+    return qr_login.cancel(str(data.get("sid") or ""))
 
 
 # ---- OAuth chuẩn MCP: Naota tự giữ token, không cần terminal ----
@@ -19113,6 +19138,10 @@ async def _start_scheduler():
         customer_profile.wire(ask=_customer_profile_ask, get_bot=chatbot_store.get_bot,
                               is_notice=chatbot_runtime.engine_notice)
         customer_profile.start()
+        # A brain that can see looks once at a customer's profile picture (the borrowed-eyes brains), and
+        # the inbox's "View profile" lookup finds the picture of a chat whose channel did not give it.
+        customer_avatar.wire(look=_customer_avatar_look, profile=_customer_avatar_profile,
+                             can_look=lambda: bool(_mat_muon_ung_vien("", "")))
         kq = chatbot_runtime.sync_all()
         if kq.get("errors"):
             print(f"[chatbot] bật lỗi: {kq['errors']}", file=__import__('sys').stderr)
@@ -29424,6 +29453,22 @@ async def _bot_xem_ho(images, text, prov, api_model, chat_id=""):
     return "", "", why
 
 
+async def _customer_avatar_look(path):
+    """One look at a customer's profile picture for customer_avatar.py, by the brains that may look at a customer's
+    photo (borrowed_eyes order: main brain, ChatGPT plan, Claude Code)."""
+    return await borrowed_eyes.ask([path], customer_avatar.INSTRUCTIONS, customer_avatar.PROMPT_ASK,
+                                   _mat_muon_ung_vien("", ""), _mat_muon_stream, timeout_s=customer_avatar.LOOK_TIMEOUT_S,
+                                   max_chars=200)
+
+
+async def _customer_avatar_profile(row):
+    """The platform profile of the person in a chat (the inbox's "View profile"), for its `picture` link."""
+    import conversation_actions
+    if "profile" not in conversation_actions.capabilities(row):
+        return {}
+    return await conversation_actions.profile(row)
+
+
 async def _bot_anh_mat_muon(messages, lich_su, text, images, prov, api_model, chat_id, ly_do):
     """The bot's own model cannot see this turn's photos: let another brain describe them.
 
@@ -33118,6 +33163,16 @@ conversations_routes.register(app, conversations_routes.ConversationsDeps(
     manual_meta=chatbot_runtime.manual_meta,
     learn_owner=chatbot_runtime.learn_from_owner,
 ))
+
+
+@app.on_event("startup")
+async def _inbox_live():
+    """Live inbox: push `conversations_changed` to the open pages when a customer chat changes, so
+    the inbox reloads on a change instead of every 5 seconds. See server/inbox_live.py."""
+    import inbox_live
+    # Held on app.state: the event loop keeps only a weak reference to a task.
+    app.state.inbox_live_task = asyncio.create_task(inbox_live.run(_CHAT_RUNTIME.publish, ui_bridge.has_clients))
+
 
 # Trang Coding: sổ repo, ràng buộc phiên, worktree, điểm hồi. Không có deps - kho
 # `coding_store` đứng một mình, không cần gì từ main. Chiều phụ thuộc ngược lại thì có:
