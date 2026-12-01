@@ -3427,7 +3427,8 @@ def _resonance_engine(system_prompt: str, tag: str = "resonance"):
     """Engine cho MỘT lượt Resonance (M1): đúng engine việc nền người dùng chọn, CHỈ CHỮ, KHÔNG chuỗi dự phòng.
 
     Dựng như người phán xử nhóm (thư mục trống riêng, không MCP, cổng `can_use_tool` từ chối mọi công cụ), swap
-    theo model việc nền ở mức suggest, `strip_tools` lột hub/MCP của mắt khác Claude, rồi
+    theo model việc nền ở mức suggest, `strip_tools` lột hub/MCP của mắt khác Claude (Codex còn tắt công cụ native và
+    chạy sandbox chỉ đọc), rồi
     `resonance.pick_text_only_link` giữ ĐÚNG mắt đầu. Mắt đầu không phải provider đã chọn thì trả (None, lý do):
     swap ở mức dưới full tự thêm Claude, bộ não chính, OpenRouter free làm mắt sau, và Resonance không được tự đổi
     provider. Trả (engine | None, info). Resonance mặc định tắt: ngoài test, chưa có đường chạy nào gọi hàm này.
@@ -3791,6 +3792,7 @@ _RESONANCE_API_DEPS = resonance_api.ResonanceApiDeps(
     broadcast=lambda ev: _CHAT_RUNTIME.publish(ev))
 resonance_api.register(app, _RESONANCE_API_DEPS)
 _RESONANCE_TICK_BUSY = [False]
+_RESONANCE_STUCK_CHECK = [0.0]
 
 
 async def _resonance_notify(goal, kind, text, card="", quiet=False) -> bool:
@@ -3849,6 +3851,11 @@ async def _resonance_tick():
     try:
         store = _resonance_store()
         await resonance.tick(store, time.time(), _resonance_deps)
+        # Dead-end blocks (background engine, budget) close by themselves after a few days, with a notice; checked at
+        # most every 10 minutes. The notice goes out through the outbox drain right below.
+        if time.time() - _RESONANCE_STUCK_CHECK[0] >= 600:
+            _RESONANCE_STUCK_CHECK[0] = time.time()
+            await asyncio.to_thread(store.close_stuck)
         await resonance.drain_outbox(store, _resonance_notify, already=_resonance_reported)
     except Exception as e:  # noqa: BLE001
         print(f"[resonance tick] {type(e).__name__}: {e}", file=sys.stderr)

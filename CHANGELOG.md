@@ -6,6 +6,18 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.88.0] - 2026-12-02
+### Sửa lỗi
+- **Việc Auto chạy được khi bộ não việc nền là ChatGPT (Codex).** Trước đây mục tiêu dừng ngay với lý do "còn công cụ native" và chưa gọi model lượt nào. Giờ Naota chạy Codex ở chế độ chỉ chữ: tắt công cụ chạy lệnh, web, ghi file, không MCP, sandbox chỉ đọc. Lời khuyên trên thẻ việc cũng nêu ChatGPT là một lựa chọn chạy được.
+- **Nút thu khung chat khi đang mở file bấm được trở lại.** Trước đây dải mục lục ở mép phải phủ lên nút này, nên rê chuột vào là mục lục bung ra và bấm không trúng nút. Giờ nút nằm trên dải mục lục, rê vào không còn mở mục lục.
+- **Ô tìm hội thoại không còn bị trình duyệt tự điền.** Trước đây Chrome có thể tự điền tên đăng nhập đã lưu vào ô tìm ở cột trái, nên danh sách bị lọc và mỗi dòng hiện một đoạn trích thay cho tên hội thoại. Giờ ô tìm luôn để trống khi mở trang, danh sách hiện đủ tên như thường.
+### Cải thiện
+- **Thẻ việc Auto kẹt vì bộ não việc nền giờ nói rõ cách gỡ.** Thẻ ghi cần đổi sang Claude Code hoặc một API, có nút **Đổi bộ não** mở thẳng trang Models và nút **Thử lại** chạy lại việc thật.
+- **Việc kẹt không gỡ được thì Naota tự đóng sau 3 ngày**, kèm một tin báo trong chat. Thẻ ghi trước điều này để bạn biết.
+- **"Giao kiểm chứng" đổi thành "Nhờ kiểm tra lại".** Nút vẫn có trên mọi việc như trước.
+### Bảo mật
+- **Các lượt chỉ chữ chạy trên Codex không còn giữ shell.** Lượt phán xử nhóm, chính sách trả lời và các lượt đọc chữ người lạ chạy trên Codex trước đây chỉ bị gỡ MCP. Giờ chúng dùng chung công thức chỉ chữ đã kiểm của lượt nhóm.
+
 ## [1.87.0] - 2026-12-01
 ### Thêm mới
 - **Bàn với Agent ngay trong cuộc chat.** Cột phải trang Hội thoại có thêm tab "Bàn với Agent" (và nút mở nhanh ở đầu cuộc chat): hỏi Agent đứng sau bot cách xử lý khách, nhờ soạn tin, hoặc dạy bot. Agent đã đọc sẵn cuộc chat và hồ sơ khách, khách không thấy phần này.

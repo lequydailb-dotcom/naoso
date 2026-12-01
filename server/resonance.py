@@ -187,11 +187,12 @@ def pick_text_only_link(engine: Any, base: Any, requested: dict, chain_type: typ
     - Mắt đầu không phải provider đã chọn: swap/strip_tools đã lặng lẽ lùi về Claude (provider chưa sẵn
       sàng, hoặc không tắt được công cụ, như Antigravity). Không chạy thay, vì như thế là tự đổi provider.
     - Mắt Claude nhưng không có `allowed_tools`: thiếu cổng `can_use_tool` thì không có gì chặn công cụ.
-    - Mắt khác Claude mà không mang `no_tools`: Codex và Grok còn công cụ NATIVE (đọc, ghi file, chạy lệnh).
-      `strip_tools` chỉ gỡ MCP của chúng, và `NAOTA_CODEX_SANDBOX=off` còn bỏ cả sandbox. Đếm tool_call sau
-      lượt chạy không phải là chặn: công cụ native có thể đã tác động trước khi receipt được trả.
-    Hai cơ chế chỉ chữ M1 nhận: Claude với cổng `can_use_tool` (allowed_tools không khớp công cụ nào), và
-    engine API với `no_tools` (không hỏi hub, model không được đưa công cụ nào).
+    - Mắt khác Claude chưa được tắt công cụ thật: Grok còn công cụ NATIVE (đọc file, chạy lệnh) mà `strip_tools` chỉ
+      gỡ được MCP. Đếm tool_call sau lượt chạy không phải là chặn: công cụ native có thể đã tác động trước khi
+      receipt được trả.
+    Ba cơ chế chỉ chữ được nhận: Claude với cổng `can_use_tool` (allowed_tools không khớp công cụ nào), engine API với
+    `no_tools` (không hỏi hub, model không được đưa công cụ nào), và Codex qua `claude_cli.codex_text_only` (từ
+    cờ tắt công cụ native, không MCP, sandbox chỉ đọc; `codex_is_text_only` kiểm lại đúng cấu hình đó).
     """
     if chain_type is not None and isinstance(engine, chain_type):
         links = list(engine._all())
@@ -225,12 +226,24 @@ def pick_text_only_link(engine: Any, base: Any, requested: dict, chain_type: typ
         if not getattr(first, "allowed_tools", None):
             info["blocked"] = "engine Claude không có cổng chặn công cụ (allowed_tools trống), không bảo đảm chỉ chữ"
             return None, info
-    elif getattr(first, "no_tools", False) is not True:
+    elif getattr(first, "no_tools", False) is not True and not _codex_text_only(first):
         info["blocked"] = (f"engine {actual_prov} còn công cụ native, chưa có cơ chế chỉ chữ được kiểm; "
-                           "Resonance M1 chỉ nhận Claude (cổng can_use_tool) và engine API (no_tools)")
+                           "Resonance chỉ nhận Claude (cổng can_use_tool), ChatGPT/Codex (chế độ chỉ chữ) "
+                           "và engine API (no_tools)")
         return None, info
     info["text_only"] = True
     return first, info
+
+
+def _codex_text_only(engine: Any) -> bool:
+    """Codex đã qua `claude_cli.codex_text_only` và vẫn giữ đúng cấu hình đó. Không phải Codex thì False."""
+    if type(engine).__name__ != "CodexCLI":
+        return False
+    try:
+        from claude_cli import codex_is_text_only
+        return bool(codex_is_text_only(engine))
+    except Exception:  # noqa: BLE001 - không kiểm được thì không nhận
+        return False
 
 
 @dataclass
@@ -1037,7 +1050,9 @@ PREV_OUTPUT_CHARS = 3000
 INTENT_CHAIN_MAX = 5
 NOTIFY_KINDS = ("goal.succeeded", "goal.maintained", "goal.discovery_done", "goal.failed", "goal.blocked",
                 "goal.guard", "goal.waiting_human", "goal.publish_conflict", "goal.stalled", "goal.deadline_passed",
-                "goal.monitoring_lost", "goal.method_changed")
+                "goal.monitoring_lost", "goal.method_changed", "goal.expired")
+# Blocks caused by the background engine, not by the goal: the owner fixes them on the Models page, then presses Retry.
+ENGINE_BLOCKS = ("engine_blocked", "engine_build")
 WORK_SYSTEM = (SYSTEM_PROMPT + " Viết TOÀN BỘ sản phẩm cuối, đúng các tiêu chí được nêu. "
                "Không dùng ký tự gạch dài.")
 
@@ -3790,9 +3805,14 @@ def notice_text(goal: GoalRecord, kind: str, payload: dict, presentation: Option
                       "chưa biết điều kiện đó còn đúng")
             why_en = (f"a protective condition cannot be checked yet ({detail}); Naota will not publish or report done "
                       "while it is unknown")
-        elif code in ("engine_blocked", "engine_build"):
-            why_vi = f"engine việc nền đang chọn không chạy được ở chế độ chỉ chữ, Naota không tự đổi provider ({detail})"
-            why_en = f"the selected background engine cannot run text-only, and Naota does not switch providers ({detail})"
+        elif code in ENGINE_BLOCKS:
+            # Say the fix, not the mechanism; the raw detail stays in the goal events.
+            why_vi = ("bộ não chạy việc nền đang chọn chưa làm được việc Auto. Vào trang Mô hình, đổi bộ não việc nền "
+                      "sang Claude Code, ChatGPT (Codex) hoặc một bộ não API, rồi bấm Thử lại trên thẻ việc. Chưa gỡ "
+                      "thì Naota tự đóng việc này sau 3 ngày")
+            why_en = ("the selected background engine cannot run Auto work. On the Models page, switch the background "
+                      "engine to Claude Code, ChatGPT (Codex) or an API engine, then press Retry on the job card. If "
+                      "nothing changes, Naota closes this job by itself after 3 days")
         elif (payload or {}).get("final"):
             why_vi = f"engine báo lỗi {code}: {detail}. Naota ngừng tự thử lại; góp ý hay sửa cách hiểu thì Naota thử lại"
             why_en = (f"the engine reported {code}: {detail}. Naota stopped retrying by itself; give feedback or "
@@ -3801,6 +3821,12 @@ def notice_text(goal: GoalRecord, kind: str, payload: dict, presentation: Option
             why_vi = f"engine báo lỗi {code}: {detail}. Naota sẽ thử lại sau, không lặp liên tục"
             why_en = f"the engine reported {code}: {detail}. Naota will retry later, not in a loop"
         return _t(f"Mục tiêu tạm dừng: {u}. Lý do: {why_vi}.", f"Goal paused: {u}. Reason: {why_en}.")
+    if kind == "goal.expired":
+        days = int((payload or {}).get("days") or 3)
+        return _t(f"Naota đã tự đóng việc: {u}. Việc kẹt {days} ngày ở chỗ Naota không tự gỡ được. Muốn làm lại thì "
+                  "nhắn lại yêu cầu trong chat.",
+                  f"Naota closed this job by itself: {u}. It was stuck for {days} days on something Naota cannot clear "
+                  "on its own. To try again, send the request in chat again.")
     return _t(f"Cập nhật mục tiêu: {u}.", f"Goal update: {u}.")
 
 
@@ -3948,7 +3974,8 @@ def apply_feedback(store, owner, goal_id: str, kind: str, payload: dict, brain_r
     return store.record_feedback(owner, goal_id, exp, kind, data, idem)
 
 
-def apply_command(store, owner, goal_id: str, command: str, payload: dict, brain_root: str) -> dict:
+def apply_command(store, owner, goal_id: str, command: str, payload: dict, brain_root: str,
+                  engine_probe: Optional[Callable[[], str]] = None) -> dict:
     """Lệnh của người dùng: pause / resume / cancel / drop_directive. Pause, resume, cancel là can thiệp luôn có hiệu
     lực (spec 2.3) nên KHÔNG đòi khớp revision; revision người dùng đang nhìn vẫn được ghi lại. drop_directive (bỏ
     hạn, chỉ tiêu, ràng buộc hay guard) là SỬA chỉ dẫn nên đòi đúng revision đang hiện. Resume mở lại guard đã nhảy chỉ khi guard
@@ -4022,6 +4049,24 @@ def apply_command(store, owner, goal_id: str, command: str, payload: dict, brain
                 "reason": "cách hiểu đang bị đánh dấu chưa đúng; nói rõ hơn trong khung chat để Naota sửa cách hiểu"}
     elif reason in ("budget",):
         return {"ok": False, "status": "blocked", "reason": "đã hết hạn mức lượt gọi của mục tiêu"}
+    elif reason in ENGINE_BLOCKS:
+        # Retry after the owner changed the background engine: check it can run text-only NOW, then open a real work
+        # turn ("user_retry"). Plain "resumed" would only re-check and the job would stay stuck.
+        why = ""
+        if engine_probe is not None:
+            try:
+                why = str(engine_probe() or "")
+            except Exception as e:  # noqa: BLE001
+                why = f"{type(e).__name__}: {e}"
+        if why:
+            msg = _t("Bộ não việc nền vẫn chưa chạy được việc Auto. Ở trang Mô hình, đổi bộ não việc nền sang Claude "
+                     "Code, ChatGPT (Codex) hoặc một bộ não API rồi thử lại.",
+                     "The background engine still cannot run Auto work. On the Models page, switch the background "
+                     "engine to Claude Code, ChatGPT (Codex) or an API engine, then retry.")
+            return {"ok": False, "status": "blocked", "code": "engine_blocked", "reason": msg, "error": msg,
+                    "detail": why[:200]}
+        store.clear_block(owner, goal_id, reason, wake="user_retry")
+        return {"ok": True, "status": "retried"}
     return {"ok": True, "status": "resumed"}
 
 
