@@ -28444,9 +28444,10 @@ _TG_BOT = None
 
 
 def tool_trace_on(settings=None) -> bool:
-    """Owner chat channels show the tool trail under answers. On unless the owner turned it off."""
+    """Owner chat channels show the tool trail under answers. Off unless the owner turned it on
+    (see bot_gateway._trace_default)."""
     s = settings if settings is not None else cfgmod.read_settings()
-    return (s.get("chat") or {}).get("tool_trace", True) is not False
+    return (s.get("chat") or {}).get("tool_trace", False) is True
 
 
 import bot_gateway  # noqa: E402 - the trail switch below is read by every owner chat channel
@@ -31890,6 +31891,7 @@ def _ms_account_view(a: dict) -> dict:
             "page_name": meta.get("bot_name", ""), "app_id": meta.get("app_id", ""),
             "brain": a.get("brain", ""), "comments": messenger_bot.comment_mode(a.get("id", "")),
             "instagram": messenger_bot.instagram_of(a.get("id", "")),
+            "private_reply": messenger_bot.private_reply_on(a.get("id", "")),
             "bots": [{"id": b["id"], "name": b.get("name"), "enabled": bool(b.get("enabled"))} for b in bots]}
 
 
@@ -32174,6 +32176,26 @@ async def messenger_comments_mode(request: Request):
         return JSONResponse({"ok": False, "error": localefmt.chu("Chế độ bình luận không hợp lệ",
                                                                  "Invalid comment mode")}, status_code=400)
     ok, loi = channel_accounts.update_account(aid, {"meta": {**(a.get("meta") or {}), "comments": mode}})
+    if not ok:
+        return JSONResponse({"ok": False, "error": loi}, status_code=400)
+    return {"ok": True, "account": _ms_account_view(channel_accounts.get_account(aid) or a)}
+
+
+@app.post("/messenger/private-reply")
+async def messenger_private_reply_setting(request: Request):
+    """Turn on or off one Page's bot sending a commenter one private message (bot_private_reply).
+    Only used while the Page's comments are answered by the bot ("reply")."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    aid = str(body.get("account_id") or "").strip()
+    a = channel_accounts.get_account(aid)
+    if not a or a.get("channel") != "messenger":
+        return JSONResponse({"ok": False, "error": localefmt.chu("Không có tài khoản Messenger này",
+                                                                 "No such Messenger account")}, status_code=404)
+    value = "on" if body.get("on") in (True, 1, "1", "on", "true") else "off"
+    ok, loi = channel_accounts.update_account(aid, {"meta": {**(a.get("meta") or {}), "private_reply": value}})
     if not ok:
         return JSONResponse({"ok": False, "error": loi}, status_code=400)
     return {"ok": True, "account": _ms_account_view(channel_accounts.get_account(aid) or a)}
@@ -37138,6 +37160,17 @@ def _inbox_agent_file(root, slug):
     return _read_md(f) if f is not None else None
 
 
+def _inbox_staged_file(path):
+    """A file the panel's + uploaded (`/upload` puts it straight in STAGING): its resolved path, "" for anything else."""
+    try:
+        f = Path(str(path or "")).resolve()
+        if f.parent == Path(STAGING).resolve() and f.is_file():
+            return str(f)
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 inbox_agent_chat.register_routes(app, inbox_agent_chat.Deps(
     answer=_inbox_agent_answer,
     brain_root=lambda b: _brain_key(b),
@@ -37146,7 +37179,12 @@ inbox_agent_chat.register_routes(app, inbox_agent_chat.Deps(
     lesson_store=lambda create: _pulse_store() or (_resonance_store() if create else None),
     sessions=get_store,
     turn_session=lambda chat_key, agent: str((_TG_SESS.get(_agent_sess_key(chat_key, agent)) or {}).get("sid") or ""),
-    refuse=lambda text: project_context.blocked_reason(text)))
+    refuse=lambda text: project_context.blocked_reason(text),
+    # A reply card's Send: the inbox's own Send, so the message goes out and is recorded as when typed in the box.
+    send=lambda conv_id, text: conversations_routes.owner_reply(conv_id, text),
+    staged_file=_inbox_staged_file,
+    # Stop: the engine processes of the turn carry the tag Telegram's /stop kills (`telegram:<chat_id>`).
+    cancel=lambda chat_key: cancel_all(f"telegram:{chat_key}")))
 chatbot_runtime.wire_customer_rules(inbox_agent_chat.customer_rules_for_bot)
 
 @app.get("/model/fast-state")

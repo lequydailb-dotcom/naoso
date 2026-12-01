@@ -17,6 +17,10 @@ Guarded, in order of what would hurt most if it broke:
      the model-written profile, which the bot is told not to take orders from); undo takes either back.
   7. The discussion belongs to the agent it was held with: a bot moved to another agent starts a new one.
   6. A chat without a bot (or whose bot lost its agent) says so instead of running anything.
+  8. Files from the panel's +: only uploads in staging go in, listed in the block for the agent to open, and read back
+     for the owner's bubble; a path anywhere else is refused before the engine runs.
+  9. Stop cancels the running turn and kills its engine; the next turn sends the whole customer chat again. A cancel
+     that is not the owner's Stop (the server shutting down) still propagates.
 """
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -183,6 +187,62 @@ check("Put it in the reply box: the chat's waiting draft", r.status_code == 200 
 check("nothing was sent to the customer",
       not [m for m in conversations.tin_nhan(conv) if m.get("sender_type") in ("ai", "human")])
 
+# Send from the card (second pass): the words in the card, edited or not, go straight to the customer.
+check("a reply card carries its key and starts unsent",
+      parts[1].get("key") == iac.reply_key(parts[1]["text"]) and parts[1].get("state") == "new", parts[1])
+check("the panel sends through the inbox's own Send", iac._DEPS.send is not None)
+r = cl.post(f"/conversations/{conv}/agent-chat/send", data={"text": "Dạ anh gửi em địa chỉ nhé", "key": parts[1]["key"]})
+h = cl.get(f"/conversations/{conv}/agent-chat").json()
+check("a send that fails (here: the test Page has no token) says so and leaves the card unsent",
+      r.status_code == 400 and r.json().get("error")
+      and h["messages"][1]["parts"][1]["state"] == "new", (r.status_code, r.json()))
+SENT = []
+_real_send = iac._DEPS.send
+
+
+async def fake_send(conv_id, text):
+    SENT.append((conv_id, text))
+    return {"ok": True, "message_id": 991, "tiep_quan": True, "conversation": conversations.chi_tiet(conv_id)}
+
+
+RACE_RULE = "Quy tắc lưu trong lúc tin đang gửi"
+
+
+async def fake_send(conv_id, text):
+    SENT.append((conv_id, text))
+    # While the message is on its way, the owner presses a rule card's button (that route runs in a thread).
+    iac.rule_action(conv_id, RACE_RULE, "drop")
+    return {"ok": True, "message_id": 991, "tiep_quan": True, "conversation": conversations.chi_tiet(conv_id)}
+
+
+iac._DEPS.send = fake_send
+edited = "Dạ anh lấy combo 2 hộp giá 420k ạ. Anh cho em xin địa chỉ nhé."
+r = cl.post(f"/conversations/{conv}/agent-chat/send", data={"text": edited, "key": parts[1]["key"]})
+j = r.json()
+check("Send sends the edited words to this customer", r.status_code == 200 and SENT == [(conv, edited)], (r.status_code, j, SENT))
+check("and answers with the sent state", j.get("state") == "sent" and j.get("sent_text") == edited and j.get("tiep_quan"), j)
+h = cl.get(f"/conversations/{conv}/agent-chat").json()
+p1 = h["messages"][1]["parts"][1]
+check("read again, the card stays sent with the words that went out",
+      p1.get("state") == "sent" and p1.get("sent_text") == edited and p1.get("text") == parts[1]["text"], p1)
+rs = iac.state_of(conversations.chi_tiet(conv)).get("rules") or {}
+check("a rule saved while the message was on its way is kept (the Send never writes back an older state)",
+      (rs.get(iac.rule_key(RACE_RULE)) or {}).get("status") == "dropped", rs)
+r = cl.post(f"/conversations/{conv}/agent-chat/send", data={"text": edited, "key": parts[1]["key"]})
+check("a second Send of the same card sends nothing", r.status_code == 409 and len(SENT) == 1, (r.status_code, SENT))
+r = cl.post(f"/conversations/{conv}/agent-chat/send", data={"text": "x", "key": "../../etc"})
+check("a key that is not a card's is refused", r.status_code == 400 and len(SENT) == 1, r.json())
+r = cl.post(f"/conversations/{conv}/agent-chat/send", data={"text": "   ", "key": iac.reply_key("khác")})
+check("empty words are refused", r.status_code == 400 and len(SENT) == 1, r.json())
+iac._DEPS.send = _real_send
+_cmt = {"id": 0, "channel": "messenger", "channel_account_id": "messenger:page1", "external_chat_id": "cmt:1_2",
+        "title": "Chị Lan"}
+_blk = iac.context_block(_cmt, [], "", [], {"bot_name": "Kim Khí"}, True)
+check("on a comment thread the agent is told its customer-reply is posted publicly, with no private details",
+      "PUBLIC comment thread" in _blk and "posted publicly" in _blk and "no private details" in _blk, _blk[:600])
+check("a private chat gets no such line", "PUBLIC comment thread" not in iac.context_block(
+    conversations.chi_tiet(conv), [], "", [], {"bot_name": "Kim Khí"}, True))
+
 # ============================================================
 # 5. The rule card
 # ============================================================
@@ -260,6 +320,93 @@ check("its first turn opens a new discussion, labelled for that agent",
       and CALLS[-1].get("conv_sid") == new_sid, (new_sid, sid, CALLS[-1].get("conv_sid")))
 check("the old agent's discussion is left as it was",
       [m["role"] for m in main.get_store().get_messages(sid)].count("user") == 4, len(main.get_store().get_messages(sid)))
+
+# ============================================================
+# 8. Files attached from the panel's +
+# ============================================================
+up = cl.post("/upload", files={"file": ("bao-gia.png", b"\x89PNG\r\n\x1a\n" + b"0" * 64, "image/png")}).json()
+staged = up.get("staged") or ""
+check("the + uploads to staging like every chat box", up.get("ok") and staged and Path(staged).is_file(), up)
+ANSWER["text"] = "Em đã xem báo giá."
+n_calls = len(CALLS)
+r = cl.post(f"/conversations/{conv}/agent-chat", data={"text": "Xem giúp báo giá này", "files": main.json.dumps([staged])})
+txt = CALLS[-1]["text"] if len(CALLS) > n_calls else ""
+check("a turn with a file answers", r.status_code == 200 and r.json().get("ok"), r.json())
+check("the agent is told to open the file, by its path, in the block",
+      iac.FILES_HEAD in txt and ("- " + str(Path(staged).resolve())) in txt and "not from the customer" in txt, txt[-500:])
+check("the block still ends exactly once, before the owner's words",
+      txt.count("]\n\n") == 1 and main.share_render.chu_nguoi_go(txt) == "Xem giúp báo giá này", txt[-200:])
+h = cl.get(f"/conversations/{conv}/agent-chat").json()
+last_user = [m for m in h.get("messages") or [] if m["role"] == "user"][-1]
+check("read back, the owner's bubble keeps its words and its picture",
+      last_user.get("text") == "Xem giúp báo giá này" and last_user.get("files") == [
+          {"name": Path(staged).name, "kind": "image", "url": "/upload/raw?name=" + Path(staged).name}], last_user)
+r = cl.post(f"/conversations/{conv}/agent-chat", data={"text": "", "files": main.json.dumps([staged])})
+txt = CALLS[-1]["text"]
+check("files without a word are sent, the agent told to read them",
+      r.status_code == 200 and "without a word" in txt and main.share_render.chu_nguoi_go(txt) == "", r.json())
+h = cl.get(f"/conversations/{conv}/agent-chat").json()
+last_user = [m for m in h.get("messages") or [] if m["role"] == "user"][-1]
+check("and the bubble shows the file alone", last_user.get("text") == "" and len(last_user.get("files") or []) == 1, last_user)
+n_calls = len(CALLS)
+r = cl.post(f"/conversations/{conv}/agent-chat",
+            data={"text": "Đọc file này", "files": main.json.dumps([str(BRAIN / "agents" / "sale-ha-loc.md")])})
+check("a path outside staging is refused before anything runs",
+      r.status_code == 400 and r.json().get("code") == "bad_files" and len(CALLS) == n_calls, r.json())
+check("files_of reads nothing from a message without a block", iac.files_of("hi") == [])
+
+# ============================================================
+# 9. Stop
+# ============================================================
+import asyncio  # noqa: E402
+
+GATE = {"started": False}
+
+
+async def slow_engine(text, meta, progress, **kw):
+    CALLS.append({"text": text, "meta": dict(meta or {}), "conv_sid": kw.get("conv_sid")})
+    GATE["started"] = True
+    await asyncio.sleep(30)
+    return {"text": "muộn", "files": []}
+
+
+KILLED = []
+_real_cancel = iac._DEPS.cancel
+iac._DEPS.cancel = lambda chat_key: KILLED.append(chat_key)
+main._tg_answer_engine = slow_engine
+check("Stop with nothing running stops nothing", iac.stop(conv) == {"ok": True, "stopped": False})
+
+
+async def stop_case(by_owner=True):
+    GATE["started"] = False
+    task = asyncio.create_task(iac.turn(conv, "Phân tích dài giúp anh"))
+    for _ in range(300):
+        await asyncio.sleep(0.01)
+        if GATE["started"]:
+            break
+    if by_owner:
+        got = iac.stop(conv)
+        return got, await task
+    task.cancel()
+    try:
+        await task
+        return None, "not cancelled"
+    except asyncio.CancelledError:
+        return None, "cancelled"
+
+
+got, res = asyncio.run(stop_case())
+check("Stop cancels the running turn", got == {"ok": True, "stopped": True} and res.get("code") == "stopped", (got, res))
+check("and kills that chat's engine processes", KILLED == [f"inbox:{conv}"], KILLED)
+check("the chat is free again", conv not in iac._busy and conv not in iac._tasks and conv not in iac._stopping)
+_, res = asyncio.run(stop_case(by_owner=False))
+check("a cancel that is not the owner's Stop still propagates", res == "cancelled", res)
+main._tg_answer_engine = fake_engine
+iac._DEPS.cancel = _real_cancel
+ANSWER["text"] = "Dạ em đây."
+r = cl.post(f"/conversations/{conv}/agent-chat", data={"text": "Tiếp nhé"})
+check("after a Stop the next turn runs and reads the whole customer chat again",
+      r.status_code == 200 and "Còn hàng không shop" in CALLS[-1]["text"], CALLS[-1]["text"][:300])
 
 # ---- pure helpers ----
 p = iac.parts_of("Chỉ chữ thôi")

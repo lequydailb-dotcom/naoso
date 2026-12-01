@@ -10,11 +10,18 @@
    5-second redraw of the chat and switching tabs never lose it.
 
    The composer follows the shared chat box rules (docs/quy-uoc-dev.md "Khung chat"): the `.ib-cin textarea` box, so
-   chat-list.js continues numbered lists; Enter as the main chat (NaotaActs.enterSends); the mic through NaotaDictate. */
+   chat-list.js continues numbered lists; Enter as the main chat (NaotaActs.enterSends); the mic through NaotaDictate;
+   + and the file chips of the customer reply box (.ib-plus, .ib-files), files uploaded to /upload as the main chat does
+   (pasting a picture works too); while the agent answers, Send turns into Stop (the main chat's red stop button). */
 (function () {
   "use strict";
 
-  var S = {};                // conversation id -> { loaded, loading, agent, reason, messages, busy, stage, start, typed, err }
+  var S = {};                // conversation id -> { loaded, loading, agent, reason, messages, busy, stage, start, typed, err,
+                             //   edits: {reply card key -> the owner's words}, sending: the key of the card going out,
+                             //   atts: [{name, kind, size, url, path, busy, err, file}] waiting above the box,
+                             //   stopping: Stop pressed, stopped: the last turn ended by Stop }
+  var MAX_FILES = 10;                   // inbox_agent_chat.MAX_FILES
+  var MAX_FILE = 25 * 1024 * 1024;      // as the customer reply box
   var STAGES = { read: "ib.aiw_read", think: "ib.aiw_think", tool: "ib.aiw_tool", write: "ib.aiw_write" };
   var QUICK = [["ib.ag_q1", "ib.ag_q1_t"], ["ib.ag_q2", "ib.ag_q2_t"], ["ib.ag_q3", "ib.ag_q3_t"], ["ib.ag_q4", "", "ib.ag_q4_fill"]];
   var D = null;              // the deps of the last mount (helpers from conversations.js)
@@ -37,7 +44,7 @@
     return '<span class="ag-ava' + sm + '" aria-hidden="true">' +
       D.ic(n && (!window.Icons || !window.Icons.has || window.Icons.has(n)) ? n : "sparkles") + '</span>';
   }
-  function st(id) { return S[id] || (S[id] = { id: id, loaded: false, loading: false, messages: [], busy: false, typed: "" }); }
+  function st(id) { return S[id] || (S[id] = { id: id, loaded: false, loading: false, messages: [], busy: false, typed: "", edits: {}, sending: "", atts: [] }); }
   function el() { return D && D.host ? D.host() : null; }
   function pane(id) { var h = el(); return h ? h.querySelector('.ag-pane[data-conv="' + id + '"]') : null; }
 
@@ -52,14 +59,19 @@
       '<div class="ag-chips" role="group" aria-label="' + D.esc(t("ib.ag_quick")) + '">' + QUICK.map(function (q, i) {
         return '<button type="button" class="ag-qc" data-q="' + i + '">' + D.esc(t(q[0])) + '</button>';
       }).join("") + '</div>' +
-      '<div class="ag-compose"><div class="ib-cbox"><div class="ib-cin">' +
+      '<div class="ag-compose"><div class="ib-cbox"><div class="ib-files ag-files" hidden></div><div class="ib-cin">' +
         '<textarea rows="1" placeholder="' + D.esc(t("ib.ag_ph")) + '" aria-label="' + D.esc(t("ib.ag_ph")) + '"></textarea>' +
         '<button type="button" class="s-btn-ghost ib-mic ag-mic" title="' + D.esc(t("ib.mic")) + '" aria-label="' + D.esc(t("ib.mic")) + '">' + D.ic("mic") + '</button>' +
-        '<button type="button" class="s-btn ht-send ib-icon-btn ag-send" title="' + D.esc(t("ht.gui")) + '" aria-label="' + D.esc(t("ht.gui")) + '">' + D.ic("send") + '</button>' +
+        // + as in the customer reply box: left of the box on a computer, left of the second row on a phone (CSS order).
+        '<button type="button" class="s-btn-ghost ib-plus ag-plus" title="' + D.esc(t("ht.file_add")) + '" aria-label="' + D.esc(t("ht.file_add")) + '">' + D.ic("plus") + '</button>' +
+        // In the page, not created on the fly: iOS drops a detached picker while it prepares several photos.
+        '<input type="file" class="ag-plus-in" hidden multiple>' +
+        '<button type="button" class="s-btn ht-send ib-icon-btn ag-send"></button>' +
       '</div></div></div>' +
       '<div class="ag-foot">' + D.ic("lock") + '<span>' + D.esc(t("ib.ag_foot")) + '</span></div>';
     paintHead(c);
     paintMsgs(c.id);
+    paintAtts(c.id);
     wire(box, c);
     // Read again on every opening, not once per visit: the agent's name and face follow a change made on the Partners
     // page meanwhile. What was drawn stays on screen until the answer comes.
@@ -90,10 +102,25 @@
 
   function partHtml(part, i, mi, c) {
     if (part.type === "reply") {
-      return '<div class="ag-card ag-reply" data-mi="' + mi + '" data-pi="' + i + '">' +
-        '<div class="ag-card-h">' + D.ic("reply") + '<span>' + D.esc(t("ib.ag_reply_h")) + '</span></div>' +
-        '<p class="ag-q">' + D.esc(part.text) + '</p>' +
-        '<div class="ag-acts"><button type="button" class="s-btn ag-use">' + D.ic("arrow-left") + '<span>' + D.esc(t("ib.ag_use")) + '</span></button>' +
+      // The message for the customer (second pass): edited right in the card and sent from it, no detour
+      // through the reply box. Once sent the card stays, faded, with the words that went out and a "Sent" mark.
+      var s0 = st(c.id), k = part.key || "", sent = part.state === "sent";
+      // On a comment thread the Send answers publicly under the comment: the card says so (review).
+      var pub = !!(D.isPublic && D.isPublic(c));
+      var head = '<div class="ag-card-h">' + D.ic("reply") + '<span>' + D.esc(t("ib.ag_reply_h")) + '</span></div>';
+      if (sent) {
+        return '<div class="ag-card ag-reply sent" data-mi="' + mi + '" data-pi="' + i + '">' + head +
+          '<p class="ag-q">' + D.esc(part.sent_text || part.text) + '</p>' +
+          '<div class="ag-sent">' + D.ic("circle-check") + '<span>' + D.esc(t(pub ? "ib.ag_sent_pub" : "ib.ag_sent")) +
+            (part.sent_at ? ' · ' + D.esc(D.time(part.sent_at)) : "") + '</span></div></div>';
+      }
+      var words = k && s0.edits && s0.edits[k] != null ? s0.edits[k] : part.text;
+      var going = !!(k && s0.sending === k);
+      return '<div class="ag-card ag-reply" data-mi="' + mi + '" data-pi="' + i + '">' + head +
+        '<textarea class="ag-q ag-edit" rows="2" aria-label="' + D.esc(t("ib.ag_edit")) + '"' + (going ? " disabled" : "") + '>' +
+          D.esc(words) + '</textarea>' +
+        '<div class="ag-acts"><button type="button" class="s-btn ag-sendc"' + (going || !k ? " disabled" : "") + '>' +
+          (going ? D.ic("loader", { cls: "ic-spin" }) : D.ic("send")) + '<span>' + D.esc(t(going ? "ib.ag_sending" : pub ? "ib.ag_send_pub" : "ib.ag_send")) + '</span></button>' +
         '<button type="button" class="s-btn-ghost ag-copy">' + D.ic("copy") + '<span>' + D.esc(t("ib.ag_copy")) + '</span></button></div></div>';
     }
     if (part.type === "rule") {
@@ -126,7 +153,7 @@
 
   function msgHtml(m, mi, c) {
     if (m.role === "user") {
-      return '<div class="ag-m me"><div class="ag-bub">' + D.esc(m.text) + '</div>' +
+      return '<div class="ag-m me">' + filesSentHtml(m.files) + (m.text ? '<div class="ag-bub">' + D.esc(m.text) + '</div>' : "") +
         (m.ts ? '<time>' + D.esc(D.time(m.ts)) + '</time>' : "") + '</div>';
     }
     var a = st(c.id).agent || {};
@@ -135,6 +162,19 @@
       '<div class="ag-who">' + agentFace(c.id, 24) + '<b>' + D.esc(a.name || "Agent") + '</b>' +
         (m.ts ? '<time>' + D.esc(D.time(m.ts)) + '</time>' : "") + '</div>' +
       '<div class="ag-body">' + parts.map(function (p, i) { return partHtml(p, i, mi, c); }).join("") + '</div></div>';
+  }
+
+  // The files of a message the owner sent: pictures as thumbnails that open full size, other files as a named chip.
+  function filesSentHtml(files) {
+    if (!files || !files.length) return "";
+    return '<div class="ag-mfiles">' + files.map(function (f) {
+      var url = String(f.url || "");
+      if (f.kind === "image" && url) {
+        return '<a class="ag-mimg" href="' + D.esc(url) + '" target="_blank" rel="noopener" title="' + D.esc(f.name) + '">' +
+          '<img src="' + D.esc(url) + '" alt="' + D.esc(f.name) + '" loading="lazy"></a>';
+      }
+      return '<span class="ag-mfile" title="' + D.esc(f.name) + '">' + D.ic("paperclip") + '<span>' + D.esc(f.name) + '</span></span>';
+    }).join("") + '</div>';
   }
 
   function workStage(s) { return t(STAGES[s.stage] || "ib.aiw_read"); }
@@ -158,13 +198,99 @@
     else if (!s.messages.length && !s.busy) html = '<div class="ag-empty">' + D.ic("messages-square") + '<span>' + D.esc(t("ib.ag_empty")) + '</span></div>';
     else html = s.messages.map(function (m, i) { return msgHtml(m, i, c); }).join("");
     if (s.busy) html += workHtml(s);
+    if (s.stopped && !s.busy) html += '<div class="ag-stopped">' + D.ic("square") + '<span>' + D.esc(t("ib.ag_stopped")) + '</span></div>';
     if (s.err) html += '<div class="ag-err">' + D.ic("triangle-alert") + '<span>' + D.esc(t("ib.ag_err", { err: s.err })) + '</span></div>';
+    // A card being edited keeps its caret when an answer arrives and the list is drawn again.
+    var ed = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("ag-edit") &&
+      box.contains(document.activeElement) ? document.activeElement : null;
+    var edCard = ed && ed.closest(".ag-card"), edAt = ed ? [ed.selectionStart, ed.selectionEnd] : null;
+    var edSel = edCard ? '.ag-card[data-mi="' + edCard.getAttribute("data-mi") + '"][data-pi="' + edCard.getAttribute("data-pi") + '"] .ag-edit' : "";
     box.innerHTML = html;
+    box.querySelectorAll(".ag-edit").forEach(grow);
+    var back = edSel && box.querySelector(edSel);
+    if (back) { try { back.focus({ preventScroll: true }); back.setSelectionRange(edAt[0], edAt[1]); } catch (e) { /* ignore */ } }
     if (atEnd || s.busy) box.scrollTop = box.scrollHeight;
     var off = !!s.reason || !s.loaded;
-    p.querySelectorAll(".ag-qc, .ag-send, .ag-mic").forEach(function (b) { b.disabled = off || (s.busy && !b.classList.contains("ag-mic")); });
+    p.querySelectorAll(".ag-qc, .ag-mic, .ag-plus").forEach(function (b) { b.disabled = off || (s.busy && b.classList.contains("ag-qc")); });
     var ta = p.querySelector(".ib-cin textarea");
     if (ta) ta.disabled = off;
+    paintSend(id);
+  }
+
+  // Send, or Stop while the agent answers (the main chat's red stop button): one place, so the two never show together.
+  function paintSend(id) {
+    var p = pane(id), s = st(id);
+    var b = p && p.querySelector(".ag-send");
+    if (!b) return;
+    var stop = !!s.busy, k = stop ? (s.stopping ? "ib.ag_stopping" : "ib.ag_stop") : "ht.gui";
+    var sig = (stop ? "stop" : "send") + (s.stopping ? "1" : "");
+    if (b._sig !== sig) {
+      b._sig = sig;
+      b.innerHTML = stop ? D.ic("square") : D.ic("send");
+      b.title = t(k);
+      b.setAttribute("aria-label", t(k));
+      b.classList.toggle("is-stop", stop);
+    }
+    b.disabled = !!s.reason || !s.loaded || !!s.stopping;
+  }
+
+  // ---------------------------------------------------------------- files waiting above the box
+  function paintAtts(id) {
+    var p = pane(id), s = st(id);
+    var box = p && p.querySelector(".ag-files");
+    if (!box) return;
+    box.hidden = !s.atts.length;
+    box.innerHTML = s.atts.map(function (a, i) {
+      var img = a.kind === "image" && a.url;
+      return '<span class="ib-file' + (a.err ? " is-err" : "") + '" title="' + D.esc(a.err ? a.name + ": " + a.err : a.name) + '">' +
+        (img ? '<img src="' + D.esc(a.url) + '" alt="">' : '<span class="ib-file-ico">' + D.ic(a.err ? "triangle-alert" : "paperclip") +
+          '</span><span class="ib-file-n">' + D.esc(a.name) + '</span>') +
+        (a.busy ? '<span class="ag-file-busy">' + D.ic("loader", { cls: "ic-spin" }) + '</span>' : "") +
+        '<button type="button" class="ib-file-x" data-i="' + i + '" aria-label="' + D.esc(t("ht.file_remove")) + '" title="' +
+          D.esc(t("ht.file_remove")) + '">' + D.ic("x") + '</button></span>';
+    }).join("");
+  }
+
+  function addFiles(c, list) {
+    var s = st(c.id), big = [], over = false;
+    Array.prototype.forEach.call(list || [], function (f) {
+      if (!f) return;
+      if (s.atts.length >= MAX_FILES) { over = true; return; }
+      if (f.size > MAX_FILE) { big.push(f.name); return; }
+      var a = { name: f.name || "file", size: f.size, kind: /^image\//.test(f.type || "") ? "image" : "file", url: "", path: "",
+        busy: true, err: "", file: f };
+      if (a.kind === "image" && window.URL && URL.createObjectURL) { try { a.url = URL.createObjectURL(f); } catch (e) { a.url = ""; } }
+      s.atts.push(a);
+      upload(c, a);
+    });
+    if (big.length) D.toast(t("ht.file_big", { ten: big.join(", "), mb: MAX_FILE / 1048576 }));
+    if (over) D.toast(t("ib.ag_att_max", { n: MAX_FILES }));
+    paintAtts(c.id);
+  }
+
+  // One file to /upload, the staging folder every chat box uses. The chip spins until the server keeps it.
+  async function upload(c, a) {
+    var f = new FormData();
+    f.append("file", a.file, a.name);
+    try {
+      var r = await fetch("/upload", { method: "POST", body: f, credentials: "same-origin" });
+      var j = {};
+      try { j = await r.json(); } catch (e) { j = {}; }
+      if (!r.ok || !j.ok || !j.staged) throw new Error((j && (j.error || j.detail)) || t("cb.loi_ma", { ma: r.status }));
+      a.path = j.staged; a.file = null;
+      // The server's copy shows the picture after the message is sent, and after a reload.
+      if (j.url) { if (a.url && window.URL && URL.revokeObjectURL) { try { URL.revokeObjectURL(a.url); } catch (e) { /* ignore */ } } a.url = a.kind === "image" ? j.url : ""; a.raw = j.url; }
+    } catch (e) {
+      a.err = e.message || String(e);
+    }
+    a.busy = false;
+    paintAtts(c.id);
+  }
+
+  function dropAtt(c, i) {
+    var s = st(c.id), a = s.atts.splice(i, 1)[0];
+    if (a && a.url && /^blob:/.test(a.url) && window.URL && URL.revokeObjectURL) { try { URL.revokeObjectURL(a.url); } catch (e) { /* ignore */ } }
+    paintAtts(c.id);
   }
 
   // Every second while a turn runs: only the stage and the seconds change, the face and the dots keep moving.
@@ -203,7 +329,10 @@
       var s = st(c.id);
       try {
         var d = await D.api("/conversations/" + c.id + "/agent-chat");
-        if (!d.busy) { s.busy = false; s.messages = d.messages || s.messages; s.sid = d.session_id || s.sid; stopTick(); paintMsgs(c.id); return; }
+        if (!d.busy) {
+          if (s.stopping) s.stopped = true;
+          s.busy = false; s.stopping = false; s.messages = d.messages || s.messages; s.sid = d.session_id || s.sid; stopTick(); paintMsgs(c.id); return;
+        }
       } catch (e) { /* try again */ }
       pollWhileBusy(c);
     }, 4000);
@@ -212,17 +341,25 @@
   async function send(c, text) {
     var s = st(c.id);
     var words = String(text || "").trim();
-    if (!words || s.busy || s.reason) return;
-    s.err = "";
-    s.messages.push({ role: "user", text: words, ts: Date.now() / 1000 });
-    s.busy = true; s.stage = "read"; s.start = Date.now(); s.typed = "";
+    if (s.busy || s.reason) return;
+    if (s.atts.some(function (a) { return a.busy; })) { D.toast(t("ib.ag_att_wait")); return; }
+    // A file that failed to upload is never dropped silently: remove it first (the main chat's rule).
+    if (s.atts.some(function (a) { return a.err; })) { D.toast(t("ib.ag_att_failed")); return; }
+    var atts = s.atts.filter(function (a) { return a.path; });
+    if (!words && !atts.length) return;
+    s.err = ""; s.stopped = false; s.stopping = false;
+    s.messages.push({ role: "user", text: words, ts: Date.now() / 1000,
+      files: atts.map(function (a) { return { name: a.name, kind: a.kind, url: a.raw || "" }; }) });
+    s.busy = true; s.stage = "read"; s.start = Date.now(); s.typed = ""; s.atts = [];
     var p = pane(c.id), ta = p && p.querySelector(".ib-cin textarea");
     if (ta) { ta.value = ""; grow(ta); }
+    paintAtts(c.id);
     startTick();
     paintMsgs(c.id);
     var res = { status: 0, body: {} };
     try {
-      var r = await fetch("/conversations/" + c.id + "/agent-chat", { method: "POST", body: D.fd({ text: words, stream: "1" }) });
+      var r = await fetch("/conversations/" + c.id + "/agent-chat", { method: "POST", body: D.fd({ text: words, stream: "1",
+        files: atts.length ? JSON.stringify(atts.map(function (a) { return a.path; })) : null }) });
       res = await D.readStream(r, function (ev) {
         if (ev.type === "stage" && ev.stage) { s.stage = String(ev.stage); paintWork(c.id); }
       });
@@ -233,18 +370,65 @@
     if (res.status === 200 && b.ok && b.message) {
       s.messages.push(b.message);
       if (b.session_id && !s.sid) { s.sid = b.session_id; paintHead(c); }
+    } else if (b.code === "stopped") {
+      s.stopped = true;
+      if (b.session_id && !s.sid) { s.sid = b.session_id; paintHead(c); }
     } else {
       s.err = b.error || t(res.lost ? "ib.aiw_lost" : "cb.loi_ma", { ma: res.status });
     }
+    s.stopping = false;
     paintMsgs(c.id);
   }
 
-  async function useReply(c, text) {
+  // Stop: the server cancels the turn and kills its engine; the stream of send() then ends with "stopped". A turn
+  // started in another tab (pollWhileBusy) stops the same way, its poll sees it end.
+  async function stop(c) {
+    var s = st(c.id);
+    if (!s.busy || s.stopping) return;
+    s.stopping = true;
+    paintSend(c.id);
+    var d = null;
     try {
-      await D.api("/conversations/" + c.id + "/agent-chat/reply", { method: "POST", body: D.fd({ text: text }) });
-    } catch (e) { D.toast(t("ib.ag_err", { err: e.message })); return; }
-    D.toast(t("ib.ag_used"));
-    D.onDraft(c);
+      d = await D.api("/conversations/" + c.id + "/agent-chat/stop", { method: "POST" });
+    } catch (e) {
+      s.stopping = false;
+      paintSend(c.id);
+      D.toast(t("ib.ag_err", { err: e.message }));
+      return;
+    }
+    // Nothing was running any more (the answer was arriving): the stream brings it, nothing to undo.
+    if (d && !d.stopped) { s.stopping = false; paintSend(c.id); }
+  }
+
+  // A reply card's Send: the words in the card go to the customer through the inbox's own Send; every card of the same
+  // proposal turns into its sent form. A refusal (already sent elsewhere) reloads the discussion to show the truth.
+  async function sendCard(c, mi, pi, text) {
+    var s = st(c.id), part = ((s.messages[mi] || {}).parts || [])[pi];
+    var words = String(text || "").trim();
+    if (!part || !part.key || !words || s.sending) return;
+    s.sending = part.key;
+    paintMsgs(c.id);
+    var d;
+    try {
+      d = await D.api("/conversations/" + c.id + "/agent-chat/send", { method: "POST", body: D.fd({ text: words, key: part.key }) });
+    } catch (e) {
+      s.sending = "";
+      paintMsgs(c.id);
+      D.toast(t("ib.ag_err", { err: e.message }));
+      load(c);
+      return;
+    }
+    s.sending = "";
+    s.messages.forEach(function (x) {
+      (x.parts || []).forEach(function (q) {
+        if (q.type === "reply" && q.key === d.key) { q.state = "sent"; q.sent_text = d.sent_text; q.sent_at = d.sent_at; }
+      });
+    });
+    delete s.edits[d.key];
+    paintMsgs(c.id);
+    var pub = !!(D.isPublic && D.isPublic(D.conv(c.id) || c));
+    D.toast(t(pub ? "ib.ag_sent_pub" : d.tiep_quan ? "ib.ag_sent_took" : "ib.ag_sent"));
+    if (D.onSent) D.onSent(c);
   }
 
   async function ruleAct(c, mi, pi, action, where) {
@@ -293,7 +477,21 @@
       if (go) { e.preventDefault(); send(c, ta.value); }
     };
     ta.oninput = function () { s.typed = ta.value; grow(ta); };
-    box.querySelector(".ag-send").onclick = function () { send(c, ta.value); };
+    // A picture pasted into the box joins the files, as in the main chat; pasted text stays plain text.
+    ta.onpaste = function (e) {
+      var items = (e.clipboardData && e.clipboardData.files) || [];
+      if (!items.length) return;
+      e.preventDefault();
+      addFiles(c, items);
+    };
+    box.querySelector(".ag-send").onclick = function () { if (st(c.id).busy) stop(c); else send(c, ta.value); };
+    var plus = box.querySelector(".ag-plus"), plusIn = box.querySelector(".ag-plus-in");
+    plus.onclick = function () { plusIn.value = ""; plusIn.click(); };
+    plusIn.onchange = function () { addFiles(c, Array.prototype.slice.call(plusIn.files || [])); plusIn.value = ""; };
+    box.querySelector(".ag-files").onclick = function (e) {
+      var x = e.target && e.target.closest && e.target.closest(".ib-file-x");
+      if (x) dropAtt(c, Number(x.getAttribute("data-i")) || 0);
+    };
     box.querySelector(".ag-mic").onclick = function () { mic(c, ta, box.querySelector(".ag-mic")); };
     box.querySelectorAll(".ag-qc").forEach(function (b) {
       b.onclick = function () {
@@ -306,15 +504,27 @@
         send(c, t(q[1]));
       };
     });
-    box.querySelector(".ag-msgs").onclick = function (e) {
+    var msgs = box.querySelector(".ag-msgs");
+    // What the owner types in a reply card is kept per card, so a redraw (a new answer, a reload) never loses it.
+    msgs.oninput = function (e) {
+      var ed = e.target;
+      if (!ed || !ed.classList || !ed.classList.contains("ag-edit")) return;
+      var card = ed.closest(".ag-card");
+      var part = card && ((st(c.id).messages[Number(card.getAttribute("data-mi"))] || {}).parts || [])[Number(card.getAttribute("data-pi"))];
+      if (part && part.key) st(c.id).edits[part.key] = ed.value;
+      grow(ed);
+    };
+    msgs.onclick = function (e) {
       var b = e.target && e.target.closest && e.target.closest("button");
       var card = b && b.closest(".ag-card");
       if (!card) return;
       var mi = Number(card.getAttribute("data-mi")), pi = Number(card.getAttribute("data-pi"));
       var part = ((st(c.id).messages[mi] || {}).parts || [])[pi];
       if (!part) return;
-      if (b.classList.contains("ag-use")) useReply(c, part.text);
-      else if (b.classList.contains("ag-copy")) copy(part.text);
+      var ed = card.querySelector(".ag-edit");
+      var words = ed ? ed.value : part.text;
+      if (b.classList.contains("ag-sendc")) sendCard(c, mi, pi, words);
+      else if (b.classList.contains("ag-copy")) copy(words);
       else if (b.classList.contains("ag-save")) {
         var pick = card.querySelector("input[type=radio]:checked");
         ruleAct(c, mi, pi, "save", pick ? pick.value : "all");

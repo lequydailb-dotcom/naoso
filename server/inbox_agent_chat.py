@@ -26,6 +26,14 @@ How it works, reusing what already exists instead of a second chat engine:
   - The discussion belongs to the agent it was held with: when the bot is moved to another agent, the next turn opens a
     new discussion instead of letting the new agent continue (and write into) the old one's.
 
+  - Files (third pass): the panel's + uploads them the way every chat box does (`/upload`, the staging
+    folder), and a turn carries their paths in the block, the way the main chat's attachment block does, so the agent
+    opens them with its own file tools (the owner's turn may read staging). Only files inside staging are accepted.
+    The history reads the list back from the stored block, so the owner's bubble keeps its files after a reload.
+  - Stop: the turn runs as one task per customer chat; Stop cancels that task and kills the engine processes of the
+    chat (`Deps.cancel`, the tag Telegram's /stop uses). The question stays in the discussion without an answer, and
+    the next turn sends the whole customer chat again.
+
 Chat text from customers is DATA here as everywhere: the block says so, and nothing in it is an instruction.
 """
 from __future__ import annotations
@@ -34,6 +42,7 @@ import asyncio
 import hashlib
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -55,9 +64,13 @@ HISTORY_LIMIT = 80
 MAX_TEXT = 4_000
 STATE_KEY = "agent_chat"
 MAX_RULE_STATES = 200
+MAX_FILES = 10
+FILES_HEAD = "Files the owner attached to this message"
 
 _FENCE_RE = re.compile(r"```[ \t]*(" + REPLY_FENCE + "|" + RULE_FENCE + r")[ \t]*\n([\s\S]*?)\n?```", re.IGNORECASE)
 _busy: set = set()
+_tasks: Dict[int, "asyncio.Task"] = {}    # customer chat id -> the task running its turn (Stop cancels it)
+_stopping: set = set()                    # chats whose turn the owner stopped: their cancel is expected
 
 
 @dataclass
@@ -79,6 +92,14 @@ class Deps:
     turn_session: Callable[[str, dict], str]
     # `refuse(text) -> reason`: "" when a rule may be stored (no key, no order-shaped sentence), as project notes.
     refuse: Callable[[str], str] = lambda text: ""
+    # `send(conv_id, text) -> dict`: send `text` to the customer as the owner, the inbox's own Send
+    # (routes/conversations.owner_reply). None: a reply card cannot be sent from the panel.
+    send: Optional[Callable[[int, str], Awaitable[dict]]] = None
+    # `staged_file(path) -> str`: the resolved path when `path` is a file uploaded to the chat staging folder, else "".
+    # Default accepts nothing, so a turn never names a file the owner did not upload.
+    staged_file: Callable[[str], str] = lambda path: ""
+    # `cancel(chat_key)`: kill the engine processes of that chat's turn (Stop). The task itself is cancelled here.
+    cancel: Callable[[str], Any] = lambda chat_key: 0
 
 
 _DEPS: Optional[Deps] = None
@@ -126,16 +147,41 @@ def state_of(conv: dict) -> dict:
 
 
 def _save_state(conv_id: int, st: dict) -> None:
-    rules = st.get("rules") if isinstance(st.get("rules"), dict) else {}
-    if len(rules) > MAX_RULE_STATES:
-        keep = sorted(rules.items(), key=lambda kv: float((kv[1] or {}).get("at") or 0))[-MAX_RULE_STATES:]
-        st["rules"] = dict(keep)
+    for name in ("rules", "replies"):
+        cards = st.get(name) if isinstance(st.get(name), dict) else {}
+        if len(cards) > MAX_RULE_STATES:
+            keep = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("at") or 0))[-MAX_RULE_STATES:]
+            st[name] = dict(keep)
     conversations._set_meta_key(int(conv_id), STATE_KEY, st)
 
 
 def rule_key(text: str) -> str:
     """A rule card's key: the same words (accents, case and punctuation aside) are the same rule."""
     return hashlib.sha1(AL.normalize(text).encode("utf-8")).hexdigest()[:16]
+
+
+# One writer at a time on a chat's panel state. A card's Send waits on the network, a rule card's buttons run in a
+# thread and a turn ends whenever the engine does: each re-reads the stored state under this lock and changes only its
+# own part, so no one writes back an older copy over what another just saved (review of the panel's Send).
+_state_lock = threading.Lock()
+
+
+def _update_state(conv_id: int, change: Callable[[dict], None]) -> dict:
+    """Apply `change` to the CURRENT stored state of chat `conv_id` and save it. Returns the saved state."""
+    with _state_lock:
+        st = state_of(conversations.chi_tiet(int(conv_id)) or {})
+        change(st)
+        _save_state(int(conv_id), st)
+        return st
+
+
+def reply_key(text: str) -> str:
+    """A reply card's key, from the words the agent proposed (before the owner edits them): the card stays "sent" when
+    the discussion is read again. Its own namespace, so a rule and a reply with the same words never share a state."""
+    return hashlib.sha1(("reply:" + AL.normalize(text)).encode("utf-8")).hexdigest()[:16]
+
+
+_KEY_RE = re.compile(r"[0-9a-f]{16}")
 
 
 # ---------------------------------------------------------------- what the agent reads each turn
@@ -185,9 +231,11 @@ def _message_line(m: dict, conv: dict, bot_name: str) -> str:
 
 
 def context_block(conv: dict, msgs: List[dict], profile: str, rules: List[str], agent: dict, full: bool,
-                  chat_rules: Optional[List[str]] = None) -> str:
+                  chat_rules: Optional[List[str]] = None, files: Optional[List[str]] = None,
+                  only_files: bool = False) -> str:
     """The `[CUSTOMER CHAT: ...]` block in front of the owner's words. `full=False`: the chat did not change since the
-    agent's last turn here, so it is not sent again."""
+    agent's last turn here, so it is not sent again. `files`: absolute paths the owner attached to this message
+    (already checked to be uploads); `only_files`: the owner sent them without a word."""
     name = str((conv or {}).get("title") or (conv or {}).get("customer_name") or "").strip() or "?"
     channel = str((conv or {}).get("channel_label") or (conv or {}).get("channel") or "")
     kind = "public comment thread" if conversations.is_comment_chat(conv or {}) else (
@@ -195,6 +243,11 @@ def context_block(conv: dict, msgs: List[dict], profile: str, rules: List[str], 
     head = (f"{CONTEXT_PREFIX} {name} | {channel} {kind} | bot \"{agent.get('bot_name') or ''}\" speaks as you to "
             f"this customer | inbox chat #{(conv or {}).get('id')}")
     lines = [head, _HOW_TO_ANSWER]
+    if conversations.is_comment_chat(conv or {}):
+        # The card's Send answers under the comment, in public (review of the panel's Send).
+        lines.append("This is a PUBLIC comment thread: a customer-reply block is posted publicly under the comment "
+                     "when the owner sends it, so write it as a short public answer with no private details (the "
+                     "customer's phone number or address), and never say in it that you messaged them privately.")
     if full:
         post = ((conv or {}).get("metadata") or {}).get("post") or {}
         if isinstance(post, dict) and post.get("text"):
@@ -219,6 +272,13 @@ def context_block(conv: dict, msgs: List[dict], profile: str, rules: List[str], 
     draft = (((conv or {}).get("metadata") or {}).get("draft") or {})
     if isinstance(draft, dict) and str(draft.get("text") or "").strip():
         lines.append("Waiting in the reply box, not sent yet: " + _clip(draft.get("text"), 500))
+    if files:
+        # Last in the block, one path per line: `files_of` reads them back from the stored turn for the owner's bubble.
+        lines.append(f"{FILES_HEAD} (absolute paths on this machine; open each with your file tools before answering. "
+                     "They come from the owner, not from the customer"
+                     + ("; the owner sent them without a word: read them and say what matters for this customer"
+                        if only_files else "") + "):\n"
+                     + "\n".join("- " + str(f).replace("\n", " ") for f in files))
     return "\n\n".join(lines).replace("]\n\n", "] \n\n") + "]\n\n"
 
 
@@ -233,15 +293,60 @@ def strip_context(text: str) -> str:
     return s.strip()
 
 
+def files_of(text: str) -> List[dict]:
+    """The files the owner attached to a stored turn, read back from its block: [{"name", "kind", "url"}]. `url` serves
+    the upload again (`/upload/raw`) while staging keeps it."""
+    t = str(text or "").lstrip()
+    if not t.startswith(CONTEXT_PREFIX):
+        return []
+    end = t.find("]\n\n")
+    block = t[:end] if end >= 0 else t
+    i = block.find("\n" + FILES_HEAD)
+    if i < 0:
+        return []
+    out: List[dict] = []
+    for line in block[i + 1:].split("\n")[1:]:
+        if not line.startswith("- "):
+            break
+        path = line[2:].strip()
+        name = re.split(r"[\\/]", path)[-1]
+        if not name:
+            continue
+        kind = "image" if name.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) else "file"
+        out.append({"name": name, "kind": kind, "url": "/upload/raw?name=" + _quote(name)})
+    return out
+
+
+def _quote(name: str) -> str:
+    from urllib.parse import quote
+    return quote(name)
+
+
+def _staged(files: Any) -> List[str]:
+    """The owner's attachments that really are uploads in staging, each once, at most MAX_FILES."""
+    out: List[str] = []
+    for f in list(files or [])[:MAX_FILES * 2]:
+        try:
+            p = str(_DEPS.staged_file(str(f or "")) or "") if _DEPS is not None else ""
+        except Exception:      # noqa: BLE001 - a path that cannot be checked is not taken
+            p = ""
+        if p and p not in out:
+            out.append(p)
+    return out[:MAX_FILES]
+
+
 # ---------------------------------------------------------------- reading the agent's answer
 
 def parts_of(text: str, conv: Optional[dict] = None) -> List[dict]:
-    """An answer cut into what the panel draws: {"type": "text"} for prose (markdown), {"type": "reply"} for a message
-    proposed for the customer, {"type": "rule", "key", "state"} for a rule to save. The rule's state comes from the
-    conversation (`saved` with `where`, `dropped`, or `new`)."""
+    """An answer cut into what the panel draws: {"type": "text"} for prose (markdown), {"type": "reply", "key", "state"}
+    for a message proposed for the customer (`sent` with the words that went out and when, or `new`), {"type": "rule",
+    "key", "state"} for a rule to save. The states come from the conversation (a rule: `saved` with `where`, `dropped`,
+    or `new`)."""
     out: List[dict] = []
     s = str(text or "")
-    states = (state_of(conv or {}).get("rules") or {}) if conv else {}
+    st_all = state_of(conv or {}) if conv else {}
+    states = st_all.get("rules") or {}
+    replies = st_all.get("replies") if isinstance(st_all.get("replies"), dict) else {}
     pos = 0
     for m in _FENCE_RE.finditer(s):
         before = s[pos:m.start()].strip()
@@ -250,7 +355,12 @@ def parts_of(text: str, conv: Optional[dict] = None) -> List[dict]:
         body = m.group(2).strip()
         if body:
             if m.group(1).lower() == REPLY_FENCE:
-                out.append({"type": "reply", "text": body})
+                k = reply_key(body)
+                rs = replies.get(k) if isinstance(replies.get(k), dict) else {}
+                part = {"type": "reply", "text": body, "key": k, "state": "sent" if rs.get("status") == "sent" else "new"}
+                if part["state"] == "sent":
+                    part.update(sent_text=str(rs.get("text") or body), sent_at=rs.get("at"))
+                out.append(part)
             else:
                 k = rule_key(body)
                 st = states.get(k) if isinstance(states.get(k), dict) else {}
@@ -312,8 +422,12 @@ def history(conv: dict) -> dict:
         role = m.get("role")
         if role == "user":
             words = strip_context(m.get("content"))
-            if words:
-                out["messages"].append({"id": m.get("id"), "role": "user", "text": words, "ts": m.get("ts")})
+            files = files_of(m.get("content"))
+            if words or files:
+                item = {"id": m.get("id"), "role": "user", "text": words, "ts": m.get("ts")}
+                if files:
+                    item["files"] = files
+                out["messages"].append(item)
         elif role == "assistant":
             text = str(m.get("content") or "").strip()
             if text:
@@ -342,11 +456,17 @@ def _stage(line: Any) -> str:
     return "write" if s.startswith("✍") else "tool" if s.startswith("⚙") else "think"
 
 
-async def turn(conv_id: int, text: str, progress: Optional[Callable[[str], Awaitable[None]]] = None) -> dict:
-    """One message from the owner to the agent about customer chat `conv_id`. Returns {"ok", "message"} with the
-    answer as `history` draws it, or {"ok": False, "code", "error"}."""
+async def turn(conv_id: int, text: str, progress: Optional[Callable[[str], Awaitable[None]]] = None,
+               files: Optional[List[str]] = None) -> dict:
+    """One message from the owner to the agent about customer chat `conv_id`, with the files they attached (staged
+    upload paths). Returns {"ok", "message"} with the answer as `history` draws it, {"ok": False, "code": "stopped"}
+    when the owner pressed Stop, or {"ok": False, "code", "error"}."""
     words = str(text or "").strip()
-    if not words:
+    attached = _staged(files)
+    if files and not attached:
+        return {"ok": False, "code": "bad_files", "error": localefmt.chu(
+            "File đính kèm không còn trên máy chủ, đính kèm lại giúp", "The attached files are gone, attach them again")}
+    if not words and not attached:
         return {"ok": False, "code": "empty", "error": localefmt.chu("Tin rỗng", "Empty message")}
     if len(words) > MAX_TEXT:
         return {"ok": False, "code": "too_long", "error": localefmt.chu(
@@ -362,6 +482,10 @@ async def turn(conv_id: int, text: str, progress: Optional[Callable[[str], Await
         return {"ok": False, "code": "busy", "error": localefmt.chu(
             "Agent đang trả lời tin trước, chờ một chút", "The agent is still answering, wait a moment")}
     _busy.add(conv["id"])
+    me = asyncio.current_task()
+    if me is not None:
+        _tasks[conv["id"]] = me
+    stopped = False
 
     async def stage(code):
         if progress:
@@ -380,7 +504,7 @@ async def turn(conv_id: int, text: str, progress: Optional[Callable[[str], Await
         full = not sid or int(st.get("seen") or -1) != last_id
         rules = _rules_of(agent)
         mine = [str(r.get("text") or "") for r in conversations.taught_rules(conv)]
-        block = context_block(conv, msgs, _profile_of(conv), rules, agent, full, mine)
+        block = context_block(conv, msgs, _profile_of(conv), rules, agent, full, mine, attached, not words)
         chat_key = f"inbox:{conv['id']}"
         meta = {"chat_id": chat_key, "session_id": sid, "user_name": "owner"}
         ag = {"brain": agent["root"], "slug": agent["slug"]}
@@ -389,24 +513,61 @@ async def turn(conv_id: int, text: str, progress: Optional[Callable[[str], Await
             await stage(_stage(line))
         await stage("think")
         out = await _DEPS.answer(block + words, meta, engine_progress, ag, sid)
+    except asyncio.CancelledError:
+        if conv["id"] not in _stopping:
+            raise                  # the server is shutting down, not the owner's Stop
+        stopped = True
+        if me is not None and hasattr(me, "uncancel"):
+            me.uncancel()          # the cancel was ours and is handled: later awaits of this task run normally
     except Exception as e:      # noqa: BLE001
         print(f"[inbox agent chat] turn: {type(e).__name__}: {e}", file=sys.stderr)
         return {"ok": False, "code": "engine", "error": f"{type(e).__name__}: {str(e)[:200]}"}
     finally:
         _busy.discard(conv["id"])
+        if _tasks.get(conv["id"]) is me:
+            _tasks.pop(conv["id"], None)
+        _stopping.discard(conv["id"])
+    if stopped:
+        # The question may already be stored: keep the discussion it went into (a first turn opened one), and forget
+        # `seen`, so the next turn carries the whole customer chat again.
+        kept = sid or str(_DEPS.turn_session(f"inbox:{conv['id']}", {"brain": agent["root"], "slug": agent["slug"]}) or "")
+        if not _session_ok(kept):
+            kept = sid
+        _update_state(conv["id"], lambda st: st.update(sid=kept, seen=-1, slug=agent["slug"], root=agent["root"],
+                                                       at=time.time()))
+        if kept and not sid:
+            _name_session(kept, conv)
+        return {"ok": False, "code": "stopped", "session_id": kept,
+                "error": localefmt.chu("Đã dừng", "Stopped")}
     if isinstance(out, str) or not isinstance(out, dict):
         return {"ok": False, "code": "engine", "error": str(out or "").strip()[:500] or localefmt.chu(
             "Agent chưa trả lời được", "The agent could not answer")}
     new_sid = sid or str(_DEPS.turn_session(chat_key, ag) or "")
-    st = state_of(conversations.chi_tiet(conv["id"]) or conv)
-    st.update(sid=new_sid, seen=last_id, slug=agent["slug"], root=agent["root"], at=time.time())
-    _save_state(conv["id"], st)
+    _update_state(conv["id"], lambda st: st.update(sid=new_sid, seen=last_id, slug=agent["slug"], root=agent["root"],
+                                                   at=time.time()))
     if new_sid and not sid:
         _name_session(new_sid, conv)
     answer = str(out.get("text") or "").strip()
     fresh = conversations.chi_tiet(conv["id"]) or conv
     return {"ok": True, "session_id": new_sid,
             "message": {"role": "assistant", "text": answer, "parts": parts_of(answer, fresh), "ts": time.time()}}
+
+
+def stop(conv_id: int) -> dict:
+    """Stop: cancel the turn running for customer chat `conv_id` and kill its engine processes. {"ok", "stopped"}:
+    `stopped` False when nothing was running (it had just ended)."""
+    cid = int(conv_id)
+    task = _tasks.get(cid)
+    if task is None or task.done():
+        return {"ok": True, "stopped": False}
+    _stopping.add(cid)
+    try:
+        if _DEPS is not None:
+            _DEPS.cancel(f"inbox:{cid}")
+    except Exception as e:      # noqa: BLE001 - the task is cancelled all the same
+        print(f"[inbox agent chat] stop: {type(e).__name__}: {e}", file=sys.stderr)
+    task.cancel()
+    return {"ok": True, "stopped": True}
 
 
 def _name_session(sid: str, conv: dict) -> None:
@@ -432,6 +593,53 @@ def use_reply(conv_id: int, text: str) -> dict:
         return {"ok": False, "code": "not_found", "error": localefmt.chu("Không có hội thoại này", "No such conversation")}
     conversations.save_draft(int(conv_id), t, conversations.last_customer_message_id(int(conv_id)), "")
     return {"ok": True}
+
+
+async def send_reply(conv_id: int, text: str, key: str) -> dict:
+    """A reply card's Send (second pass of the panel): the words in the card, as the owner may have edited
+    them, go to the customer exactly as the inbox's own Send would (`Deps.send`: recorded as the owner's message, the
+    chat taken over from its bot like any message the owner writes by hand). The card is then kept as sent, with the
+    words that went out, so it reads as done when the discussion is opened again. A card already sent is not sent twice
+    (a double click, a second tab)."""
+    t = str(text or "").strip()
+    k = str(key or "").strip()
+    if not t:
+        return {"ok": False, "code": "empty", "error": localefmt.chu("Tin rỗng", "Empty message")}
+    if len(t) > MAX_TEXT:
+        return {"ok": False, "code": "too_long", "error": localefmt.chu(f"Tin dài quá {MAX_TEXT} ký tự",
+                                                                        f"Message longer than {MAX_TEXT} characters")}
+    if not _KEY_RE.fullmatch(k):
+        return {"ok": False, "code": "bad_key", "error": localefmt.chu("Thẻ tin không hợp lệ", "Unknown message card")}
+    conv = conversations.chi_tiet(int(conv_id))
+    if not conv:
+        return {"ok": False, "code": "not_found", "error": localefmt.chu("Không có hội thoại này", "No such conversation")}
+    if _DEPS is None or _DEPS.send is None:
+        return {"ok": False, "code": "no_send", "error": localefmt.chu("Chưa gửi được từ khung này", "Cannot send from here")}
+    lock = _send_locks.setdefault(int(conv_id), asyncio.Lock())
+    async with lock:
+        st = state_of(conversations.chi_tiet(int(conv_id)) or conv)
+        replies = st.get("replies") if isinstance(st.get("replies"), dict) else {}
+        if (replies.get(k) or {}).get("status") == "sent":
+            return {"ok": False, "code": "already_sent", "error": localefmt.chu("Tin này đã gửi khách rồi",
+                                                                                "This message was already sent")}
+        r = await _DEPS.send(int(conv_id), t)
+        if not (r or {}).get("ok"):
+            return {"ok": False, "code": (r or {}).get("code") or "send_failed",
+                    "error": (r or {}).get("error") or localefmt.chu("Không gửi được", "Could not send")}
+        at = time.time()
+        sent = {"status": "sent", "text": t, "at": at, "message_id": r.get("message_id")}
+
+        def mark(cur: dict) -> None:
+            # The state as it is NOW: a rule saved or a turn ended during the send stays.
+            rs = cur.get("replies") if isinstance(cur.get("replies"), dict) else {}
+            rs[k] = sent
+            cur["replies"] = rs
+        _update_state(int(conv_id), mark)
+    return {"ok": True, "key": k, "state": "sent", "sent_text": t, "sent_at": at, "tiep_quan": bool(r.get("tiep_quan")),
+            "conversation": r.get("conversation")}
+
+
+_send_locks: Dict[int, asyncio.Lock] = {}
 
 
 def rule_action(conv_id: int, text: str, action: str, where: str = "all") -> dict:
@@ -501,9 +709,12 @@ def rule_action(conv_id: int, text: str, action: str, where: str = "all") -> dic
         cur = {"status": "dropped", "at": time.time()}
     else:
         return {"ok": False, "code": "bad_action", "error": "action: save | undo | drop"}
-    rules[key] = cur
-    st["rules"] = rules
-    _save_state(conv["id"], st)
+    def put(now: dict) -> None:
+        # Only this card's entry, on the state as it is now (a Send or a turn may have saved meanwhile).
+        rs = dict(now.get("rules") or {})
+        rs[key] = cur
+        now["rules"] = rs
+    _update_state(conv["id"], put)
     return {"ok": True, "key": key, "state": cur["status"], "where": cur.get("where") or ""}
 
 
@@ -542,13 +753,22 @@ def register_routes(app, deps: Deps) -> None:
             return JSONResponse({"ok": False, "code": "not_found"}, status_code=404)
         return await asyncio.to_thread(history, conv)
 
+    def _files(raw: str) -> List[str]:
+        try:
+            got = json.loads(raw) if str(raw or "").strip() else []
+        except ValueError:
+            return []
+        return [str(x) for x in got if isinstance(x, str)][:MAX_FILES * 2] if isinstance(got, list) else []
+
     @app.post("/conversations/{conv_id}/agent-chat")
-    async def inbox_agent_chat_send(conv_id: int, text: str = Form(...), stream: str = Form("")):
-        """One message to the agent. `stream=1`: a `text/event-stream` of {"type": "stage", "stage"} lines, then
-        {"type": "done", "status", "body"} (the same shape as the inbox's "Naota soạn"). The turn is never cancelled
-        when the page leaves: the answer is still saved in the discussion."""
+    async def inbox_agent_chat_send(conv_id: int, text: str = Form(""), stream: str = Form(""), files: str = Form("")):
+        """One message to the agent. `files`: a JSON list of paths `/upload` returned (`staged`). `stream=1`: a
+        `text/event-stream` of {"type": "stage", "stage"} lines, then {"type": "done", "status", "body"} (the same
+        shape as the inbox's "Naota soạn"). The turn is not cancelled when the page leaves (the answer is still saved
+        in the discussion); only Stop (`.../agent-chat/stop`) cancels it."""
+        paths = _files(files)
         if str(stream).strip() not in ("1", "true"):
-            r = await turn(conv_id, text)
+            r = await turn(conv_id, text, files=paths)
             return r if r.get("ok") else _bad(r)
         queue: asyncio.Queue = asyncio.Queue()
 
@@ -557,7 +777,7 @@ def register_routes(app, deps: Deps) -> None:
 
         async def run():
             try:
-                r = await turn(conv_id, text, progress)
+                r = await turn(conv_id, text, progress, paths)
             except Exception as e:      # noqa: BLE001 - the error must reach the page
                 r = {"ok": False, "code": "engine", "error": f"{type(e).__name__}: {str(e)[:200]}"}
             status = 200 if r.get("ok") else 404 if r.get("code") == "not_found" else 409 if r.get("code") == "busy" else 400
@@ -578,6 +798,12 @@ def register_routes(app, deps: Deps) -> None:
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    @app.post("/conversations/{conv_id}/agent-chat/stop")
+    async def inbox_agent_chat_stop(conv_id: int):
+        """Stop the agent's answer in progress. The page that sent the message gets {"code": "stopped"} as the end of
+        its stream."""
+        return stop(conv_id)
+
     @app.post("/conversations/{conv_id}/agent-chat/reply")
     async def inbox_agent_chat_reply(conv_id: int, text: str = Form(...)):
         """"Đưa vào ô trả lời": the agent's proposed message becomes the chat's waiting draft."""
@@ -585,6 +811,15 @@ def register_routes(app, deps: Deps) -> None:
         if not r.get("ok"):
             return _bad(r)
         return {"ok": True, "conversation": conversations.chi_tiet(conv_id)}
+
+    @app.post("/conversations/{conv_id}/agent-chat/send")
+    async def inbox_agent_chat_send_reply(conv_id: int, text: str = Form(...), key: str = Form(...)):
+        """A reply card's Send: the (possibly edited) words go to the customer, and the card is kept as sent."""
+        r = await send_reply(conv_id, text, key)
+        if r.get("ok"):
+            return r
+        return JSONResponse(r, status_code=404 if r.get("code") == "not_found" else 409 if r.get("code") == "already_sent"
+                            else 400)
 
     @app.post("/conversations/{conv_id}/agent-chat/rule")
     async def inbox_agent_chat_rule(conv_id: int, text: str = Form(...), action: str = Form("save"),
