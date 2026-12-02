@@ -96,6 +96,10 @@ def read_reference_image(path: str, vault_root: Optional[str] = None) -> dict:
         return {"ok": False, "error": localefmt.chu(f"'{p.name}' không phải ảnh (chỉ nhận png/jpg/webp/gif).",
                                                 f"'{p.name}' is not an image (only png/jpg/webp/gif).")}
     data = p.read_bytes()
+    if not data:
+        # A 0-byte download went out as "data:image/jpeg;base64," and the vision model was asked about nothing.
+        return {"ok": False, "error": localefmt.chu(f"Ảnh '{p.name}' rỗng (0 byte): bước tải ảnh đã hỏng, chưa có gì để xem.",
+                                                f"Image '{p.name}' is empty (0 bytes): the download failed, nothing to look at.")}
     if len(data) > MAX_REF_BYTES:
         return {"ok": False,
                 "error": localefmt.chu(f"Ảnh '{p.name}' nặng {len(data) // (1024 * 1024)}MB, quá trần "
@@ -457,7 +461,7 @@ async def generate_chatgpt(prompt: str, aspect_ratio: str = "square", quality: s
             if not hang_doi and not da_hoi_live and err and model_rejected(0, err) and not _HOST_ENV:
                 # All known host models were denied. Refresh the supported list once.
                 da_hoi_live = True
-                live = await _live_models(creds)
+                live = await _live_models(account_key)
                 hang_doi = [m for m in host_model_candidates(live) if m not in da_thu]
             if not hang_doi or len(da_thu) >= MAX_HOST_TRIES + 2:
                 break
@@ -512,11 +516,13 @@ async def generate_chatgpt(prompt: str, aspect_ratio: str = "square", quality: s
             "provider": "openai-codex", "prompt": prompt, "refs": len(data_urls), "model": da_thu[-1]}
 
 
-async def _live_models(creds: dict) -> list:
-    """Danh sách model live của tài khoản (Codex app-server / backend). Hỏng thì []."""
+async def _live_models(account_key: str) -> list:
+    """Danh sách model live của tài khoản (Codex app-server / backend). Hỏng thì [].
+
+    `account_key` is the plan account this image is being made on, so the list is that account's own."""
     import asyncio
     try:
-        ids = await asyncio.to_thread(openai_oauth.list_models, creds)
+        ids = await asyncio.to_thread(openai_oauth.list_models, account_key)
     except Exception:
         return []
     return _clean_models(ids)

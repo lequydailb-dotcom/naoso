@@ -37,6 +37,11 @@ Ba LOẠI kênh (`kind`), khác nhau ở cách có tài khoản chứ không ở
 Thêm một kênh = thêm một file ở đây + một dòng trong `_MODULES` + một logo trong icons.js.
 Không sửa gì khác.
 
+Channels from a Store pack: a pack lists `provides.channels: [channels/<name>.py]` in its manifest. The module
+follows the same contract as a core channel, so `_MODULES` does not change. A pack channel loads
+after the core ones, only from an ENABLED pack whose code passed the install gate (`packs.code_allowed`), and
+never replaces a channel id that already exists: on any problem it is MISSING, never half-loaded.
+
 Optional module attributes (internal API channel):
     GENERATED_KEY = True          the account secret is a key NAOSO generates on Save and shows once (no pasted token);
                                   the module provides `new_key()`, `key_meta(raw)`, `default_settings()`
@@ -45,10 +50,34 @@ Optional module attributes (internal API channel):
     clean_settings(data), account_settings_spec()   numeric account settings edited on the account form
     MAX_ACCOUNTS_PER_BOT = <n>    how many accounts of this channel one bot may serve (default 20, see
                                   `max_accounts_per_bot`)
+    TOKEN_FORM = {...}            the account form as declared fields instead of one token box (see `_token_form`)
+    NETWORKS = ("<network>", ...) social networks a CORE channel answers (default: its `logo`). A pack channel that
+                                  can reach one of them again is warned about it, see `covered_networks`.
+
+Pack channels may also set `SPEC.logo_svg`: their own logo, the inner SVG of a 24x24 viewBox, filtered to plain
+drawing elements (`_clean_svg`), so icons.js does not need to know them.
+
+    NETWORK_LOGOS = {"<network>": {"nhan": "Shopee", "mau": "#EE4D2D", "logo_svg": "<inner SVG, 24x24>"}}
+                                  how the inbox draws the networks a channel reaches (a chat's logo and chip, the Network
+                                  filter), for networks icons.js does not know: Shopee, Lazada, TikTok Shop... through a
+                                  pack bridging them. The logo is filtered like `SPEC.logo_svg`; a network whose logo is
+                                  missing or refused still gets its display name. A network icons.js already draws keeps
+                                  its own logo and name, so a pack can never repaint a core network.
+
+Renaming a chat from the inbox:
+    RENAMES = {"group": "title", "private": "alias"}   which chats the platform lets NAOSO rename, and how: "title" is
+                                  the chat's own name, the same for everyone (a Zalo or Telegram group); "alias" is the
+                                  account's private nickname for a person (a Zalo friend alias)
+    async rename(tk, chat_id, name, chat_type) -> (ok, error)
+    A chat type missing from RENAMES (or no `rename`) is renamed in NAOSO only. Either way the platform's name comes
+    back on its own: a message carrying a name the platform never gave before renames the chat (`conversations`).
 """
 from __future__ import annotations
 
+import functools
 import importlib
+import importlib.util
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -83,6 +112,10 @@ class KenhSpec:
     # Bản tiếng Anh của chữ hiện ra (`nhan`, `lay_token`, `tom_tat`). Thiếu thì lấy ở
     # `_EN_MAC_DINH` theo id, rồi mới tới bản tiếng Việt.
     en: Dict[str, str] = field(default_factory=dict)
+    # Id of the Store pack that added this channel ("" for core channels).
+    pack: str = ""
+    # Logo of a channel that icons.js does not know (pack channels): inner SVG of a 24x24 viewBox.
+    logo_svg: str = ""
 
     def nl(self, khoa: str) -> bool:
         return bool(self.nang_luc.get(khoa, NANG_LUC_MAC_DINH.get(khoa, False)))
@@ -113,17 +146,22 @@ _EN_MAC_DINH: Dict[str, Dict[str, str]] = {
 }
 
 _DS: Optional[Dict[str, KenhSpec]] = None
+_DS_SIG: Optional[str] = None
 _MOD: Dict[str, object] = {}
 
 
 def _nap() -> Dict[str, KenhSpec]:
-    global _DS
-    if _DS is not None:
+    global _DS, _DS_SIG
+    sig = _packs_signature()
+    if _DS is not None and _DS_SIG == sig:
         return _DS
+    _DS_SIG = sig
     ds: Dict[str, KenhSpec] = {}
-    for ten in _MODULES:
+    mods: dict = {}
+    sources = [(ten, "") for ten in _MODULES] + _pack_channel_files()
+    for ten, pid in sources:
         try:
-            m = importlib.import_module(ten)
+            m = _load_pack_module(ten, pid) if pid else importlib.import_module(ten)
         except Exception as e:      # một kênh hỏng KHÔNG được kéo cả sổ chết
             print(f"[channels] không nạp được {ten}: {type(e).__name__}: {e}", file=sys.stderr)
             continue
@@ -131,6 +169,12 @@ def _nap() -> Dict[str, KenhSpec]:
         if not isinstance(spec, KenhSpec) or spec.kind not in KIND or not spec.id:
             print(f"[channels] {ten} không có SPEC hợp lệ, bỏ qua", file=sys.stderr)
             continue
+        if pid:
+            if spec.id in ds:
+                print(f"[channels] pack {pid}: channel '{spec.id}' already exists, skipped", file=sys.stderr)
+                continue
+            spec.pack = pid
+            spec.logo_svg = _clean_svg(spec.logo_svg)
         nl = dict(NANG_LUC_MAC_DINH)
         nl.update(spec.nang_luc or {})
         # Hai năng lực suy ra từ chính module, không tin lời khai: có hàm mới có năng lực.
@@ -146,9 +190,134 @@ def _nap() -> Dict[str, KenhSpec]:
         if not spec.logo:
             spec.logo = spec.id
         ds[spec.id] = spec
-        _MOD[spec.id] = m
+        mods[spec.id] = m
+    # Swap both at once: a channel of a pack that was just removed must not linger in _MOD.
+    _MOD.clear()
+    _MOD.update(mods)
     _DS = ds
     return ds
+
+
+def _packs_signature() -> str:
+    try:
+        import packs
+        return str(packs.signature())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _pack_channel_files() -> list:
+    """[(file path, pack id)] of pack channels allowed to run. Never raises."""
+    try:
+        import packs
+        ra = []
+        for pid, path in packs.channel_files():
+            ok, reason = packs.code_allowed(pid)
+            if not ok:
+                print(f"[channels] pack {pid}: channel {path.name} not loaded: {reason}", file=sys.stderr)
+                continue
+            ra.append((str(path), pid))
+        return ra
+    except Exception as e:  # noqa: BLE001
+        print(f"[channels] could not read pack channels: {type(e).__name__}: {e}", file=sys.stderr)
+        return []
+
+
+def _load_pack_module(path: str, pid: str):
+    """Import one pack channel file as `channels._pack_<pack>_<name>` (stable name, so a reload replaces it)."""
+    from pathlib import Path
+    ten = "channels._pack_" + re.sub(r"[^a-z0-9_]", "_", pid) + "_" + Path(path).stem
+    spec = importlib.util.spec_from_file_location(ten, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(path)
+    m = importlib.util.module_from_spec(spec)
+    sys.modules[ten] = m
+    try:
+        spec.loader.exec_module(m)
+    except BaseException:
+        sys.modules.pop(ten, None)
+        raise
+    return m
+
+
+def reload_registry() -> None:
+    """Forget the registry so the next read rebuilds it (a pack was installed, removed, switched)."""
+    global _DS, _DS_SIG
+    _DS, _DS_SIG = None, None
+    _MOD.clear()
+
+
+# Whitelist for `SPEC.logo_svg`. The logo is put into the page as markup, so anything outside plain drawing
+# (script, foreignObject, event handlers, links, external references, style) is refused, and the WHOLE logo is
+# dropped rather than repaired: a pack channel without a logo still reads fine next to its name.
+_SVG_TAGS = {"g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "defs",
+             "lineargradient", "radialgradient", "stop", "title"}
+_SVG_ATTRS = {"d", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "width", "height",
+              "points", "fill", "fill-rule", "clip-rule", "fill-opacity", "stroke", "stroke-width",
+              "stroke-linecap", "stroke-linejoin", "stroke-opacity", "opacity", "transform", "id",
+              "offset", "stop-color", "stop-opacity", "gradientunits", "gradienttransform"}
+_SVG_BAD_VALUE = re.compile(r"url\(\s*(?!#)|javascript:|data:|expression|[<>]", re.I)
+
+
+@functools.lru_cache(maxsize=256)
+def _clean_svg_cached(svg: str) -> str:
+    """`_clean_svg` once per distinct logo: the channel list is served on every inbox refresh."""
+    return _clean_svg(svg)
+
+
+def _clean_svg(svg: str) -> str:
+    svg = str(svg or "").strip()
+    if not svg or len(svg) > 8000:
+        return ""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring('<svg xmlns="http://www.w3.org/2000/svg">' + svg + "</svg>")
+    except ET.ParseError:
+        return ""
+    for el in root.iter():
+        if el is root:
+            continue
+        if el.tag.split("}")[-1].lower() not in _SVG_TAGS:
+            return ""
+        for k, v in el.attrib.items():
+            if k.split("}")[-1].lower() not in _SVG_ATTRS or _SVG_BAD_VALUE.search(str(v)):
+                return ""
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    return "".join(ET.tostring(c, encoding="unicode") for c in root).replace(' xmlns="http://www.w3.org/2000/svg"', "")
+
+
+_NETWORK = re.compile(r"^[a-z][a-z0-9_]{0,29}$")
+
+
+def channel_networks(channel_id: str) -> List[str]:
+    """Networks one channel answers: its module's `NETWORKS`, else its logo id (Telegram -> telegram)."""
+    s = spec(channel_id)
+    if not s:
+        return []
+    nets = getattr(_MOD.get(s.id), "NETWORKS", None)
+    if nets is None:
+        nets = (s.logo or s.id,)
+    return [n for n in (str(x or "").strip().lower() for x in nets) if _NETWORK.match(n)]
+
+
+def covered_networks() -> Dict[str, str]:
+    """{network: core channel id} for every network a CORE channel already answers (Messenger: facebook, instagram).
+
+    A pack channel that bridges many networks can reach one of these again; the same customer would then
+    arrive twice and could be answered twice under the shop's name, so the account form warns and the account routes
+    refuse that pick without an explicit acknowledgement."""
+    out: Dict[str, str] = {}
+    for s in danh_sach():
+        if s.pack:
+            continue
+        for n in channel_networks(s.id):
+            out.setdefault(n, s.id)
+    return out
+
+
+def clean_network(v) -> str:
+    v = str(v or "").strip().lower()
+    return v if _NETWORK.match(v) else ""
 
 
 def danh_sach() -> List[KenhSpec]:
@@ -232,6 +401,11 @@ def cho_giao_dien() -> List[dict]:
     for s in danh_sach():
         out.append({
             "id": s.id, "nhan": _chu_spec(s, "nhan"), "kind": s.kind, "logo": s.logo, "mau": s.mau,
+            "pack": s.pack,
+            # Pack channels draw their own logo (icons.js does not know them), see `Icons.learnChannels`.
+            "logo_svg": s.logo_svg,
+            # Networks a core channel answers; the account form warns before a pack channel answers one again.
+            "networks": [] if s.pack else channel_networks(s.id),
             "lay_token": _chu_spec(s, "lay_token"), "tom_tat": _chu_spec(s, "tom_tat"),
             "tien_to_ten": s.tien_to_ten,
             "nang_luc": dict(s.nang_luc),
@@ -251,8 +425,136 @@ def cho_giao_dien() -> List[dict]:
             "khoa_tu_sinh": bool(getattr(_MOD.get(s.id), "GENERATED_KEY", False)),
             "tran_muc_quyen": str(getattr(_MOD.get(s.id), "PERMISSION_CEILING", "") or ""),
             "cai_dat_tk": _account_settings(_MOD.get(s.id)),
+            # Declarative credential form (pack channels): fields the dashboard draws instead of one token box.
+            "token_form": _token_form(_MOD.get(s.id)),
+            # Logos and names of the networks this channel reaches (`NETWORK_LOGOS`), see `Icons.learnChannels`.
+            "network_logos": _network_logos(_MOD.get(s.id)),
         })
     return out
+
+
+_HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{3,8}$")
+MAX_NETWORK_LOGOS = 40
+
+
+def _network_logos(m) -> List[dict]:
+    """`NETWORK_LOGOS` of a channel module as [{"id", "nhan", "mau", "logo_svg"}], cleaned entry by entry: a bad
+    network id or an entry with neither a name nor a usable logo is dropped, a refused logo leaves the name."""
+    raw = getattr(m, "NETWORK_LOGOS", None)
+    if not isinstance(raw, dict):
+        return []
+    out = []
+    try:
+        for net, v in list(raw.items())[:MAX_NETWORK_LOGOS]:
+            net = clean_network(net)
+            if not net or not isinstance(v, dict):
+                continue
+            name = _form_text(v.get("nhan"), 40).strip()
+            svg = _clean_svg_cached(str(v.get("logo_svg") or ""))
+            if not name and not svg:
+                continue
+            color = str(v.get("mau") or "")
+            out.append({"id": net, "nhan": name or net, "mau": color if _HEX_COLOR.match(color) else "",
+                        "logo_svg": svg})
+    except Exception as e:  # noqa: BLE001 - a broken table must not take the channel list down
+        print(f"[channels] network logos of {getattr(m, '__name__', m)}: {type(e).__name__}: {e}", file=sys.stderr)
+        return []
+    return out
+
+
+# `TOKEN_FORM` (optional module attribute): the account form as DATA, so a channel with a structured credential
+# (several ids, a connection to pick, accounts to list) needs no code in conversations.js and a pack ships no
+# dashboard JS. The dashboard joins the sent fields into one JSON object and posts it as the token; the module's
+# `prepare_token` / `verify_token` read it as usual. Anything outside this shape is dropped here, field by field:
+#
+#   {"fields": [{"key": "account_id", "type": "text" | "password" | "select", "label": str | {"vi","en"},
+#                "hint": ..., "required": bool, "required_unless": "<other key>", "hidden_when": "<other key>",
+#                "send": bool (default True), "initial": "external_id" | "meta.<key>",
+#                "generate": bool (text/password only: Generate + Copy buttons, a random 64-hex-char secret),
+#                "options": {"url": "/ext/<slug>/<path>", "list": "<array key>", "value": "<item key>",
+#                            "label": "@{username} ({platform})", "empty": label, "from": ["<keys>"],
+#                            "fill": {"<field key>": "<item key>"}, "button": label, "auto_single": bool,
+#                            "network": "<item key>", "open_connections": bool}}],
+#    "webhook_params": {"<query param>": "<field key>"}}
+#
+# `webhook_params` goes into a GET query string (logs, browser history), so it may only name a NON-secret field: a
+# password field, a generated secret, or a key that reads like a credential (`_SECRET_KEY`) is dropped.
+#
+# A select with `options.from` POSTs those fields as a form body (a typed key never lands in a URL); without it,
+# a GET. Option URLs must stay under /ext/ (plugin routes), so a declared form can never call a core route.
+# `options.network` names the item key holding the item's social network: an item on a network a core channel already
+# answers (`covered_networks`) is never picked by itself and asks for an acknowledgement when the owner picks it.
+# `options.open_connections`: the select lists accounts already connected on the Connections page (a QR
+# sign-in, a saved API key), so the dashboard puts an Open Connections button beside it, the way the personal Zalo card
+# does: the owner adds or fixes the connection there instead of pasting its secret a second time.
+_FORM_KEY = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+_FORM_URL = re.compile(r"^/ext/[a-z0-9][a-z0-9._-]{0,63}(/[A-Za-z0-9._-]+){1,4}$")
+_FORM_TYPES = ("text", "password", "select")
+_SECRET_KEY = re.compile(r"(secret|password|passwd|token|api_?key|private|credential)")
+
+
+def _form_text(v, limit: int = 300) -> str:
+    import localefmt
+    if isinstance(v, dict):
+        vi, en = str(v.get("vi") or ""), str(v.get("en") or "")
+        v = localefmt.chu(vi or en, en or vi) if (vi or en) else ""
+    return str(v or "")[:limit] if isinstance(v, str) else ""
+
+
+def _form_key(v) -> str:
+    v = str(v or "")
+    return v if _FORM_KEY.match(v) else ""
+
+
+def _token_form(m) -> dict:
+    tf = getattr(m, "TOKEN_FORM", None)
+    if not isinstance(tf, dict) or not isinstance(tf.get("fields"), list):
+        return {}
+    try:
+        fields = []
+        for f in tf["fields"][:12]:
+            if not isinstance(f, dict) or not _form_key(f.get("key")) or f.get("type") not in _FORM_TYPES:
+                continue
+            o = {"key": f["key"], "type": f["type"], "label": _form_text(f.get("label"), 120) or f["key"],
+                 "hint": _form_text(f.get("hint")), "required": bool(f.get("required")),
+                 "send": f.get("send", True) is not False}
+            if f["type"] in ("text", "password") and f.get("generate") is True:
+                o["generate"] = True     # dashboard adds Generate + Copy (a random 256-bit hex value)
+            for k in ("required_unless", "hidden_when"):
+                if _form_key(f.get(k)):
+                    o[k] = f[k]
+            ini = str(f.get("initial") or "")
+            if ini == "external_id" or (ini.startswith("meta.") and _form_key(ini[5:])):
+                o["initial"] = ini
+            if f["type"] == "select":
+                op = f.get("options") if isinstance(f.get("options"), dict) else {}
+                url = str(op.get("url") or "")
+                if not _FORM_URL.match(url) or any(p in (".", "..") for p in url.split("/")):
+                    continue
+                o["options"] = {
+                    "url": url, "list": _form_key(op.get("list")) or "items",
+                    "value": _form_key(op.get("value")) or "id",
+                    "label": str(op.get("label") or "{" + (_form_key(op.get("value")) or "id") + "}")[:80],
+                    "empty": _form_text(op.get("empty"), 120),
+                    "from": [k for k in (op.get("from") or []) if _form_key(k)][:4],
+                    "fill": {k: v for k, v in (op.get("fill") or {}).items() if _form_key(k) and _form_key(v)},
+                    "button": _form_text(op.get("button"), 60),
+                    "auto_single": bool(op.get("auto_single")),
+                    "network": _form_key(op.get("network")),
+                    "open_connections": op.get("open_connections") is True,
+                }
+            fields.append(o)
+        if not fields:
+            return {}
+        # Only fields safe to put in a URL: never a password, a generated secret or a credential-looking key.
+        public = {f["key"] for f in fields
+                  if f["type"] != "password" and not f.get("generate") and not _SECRET_KEY.search(f["key"])}
+        wp = tf.get("webhook_params") if isinstance(tf.get("webhook_params"), dict) else {}
+        return {"fields": fields,
+                "webhook_params": {k: v for k, v in wp.items() if _form_key(k) and v in public}}
+    except Exception as e:  # noqa: BLE001 - a broken form must not take the channel list down
+        print(f"[channels] token form of {getattr(m, '__name__', m)}: {type(e).__name__}: {e}", file=sys.stderr)
+        return {}
 
 
 def _account_settings(m) -> List[dict]:
@@ -275,9 +577,72 @@ async def gui(kenh: str, tk: dict, chat_id: str, text: str, chat_type: str = "pr
     if not s.nl("tra_loi_tu_naota"):
         return False, f"{s.nhan} chưa gửi được tin từ NAOSO"
     try:
-        return await m.gui(tk, str(chat_id), str(text or ""), chat_type or "private", **extra)
+        kq = await m.gui(tk, str(chat_id), str(text or ""), chat_type or "private", **extra)
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
+    if kq and kq[0]:
+        _delivered(chat_id, texts=[str(text or "")])
+    return kq
+
+
+def can_send_file(channel: str) -> bool:
+    """True when `send_file` can carry an image or file on this channel: the `gui_file` capability AND a module
+    `send_file`. Asked before anything is stored or sent (the inbox route, the `inbox_reply` tool)."""
+    s = spec(channel)
+    return bool(s and s.nl("gui_file") and hasattr(module(channel), "send_file"))
+
+
+async def send_file(kenh: str, tk: dict, chat_id: str, path: str, caption: str = "", chat_type: str = "private"):
+    """Send one image or file through a channel (the inbox's + button). `(ok, error)`.
+
+    Only a channel with the `gui_file` capability AND a module `send_file(tk, chat_id, path, caption, chat_type)`."""
+    import localefmt
+    s = spec(kenh)
+    m = module(kenh)
+    if not s or not m:
+        return False, localefmt.chu(f"kênh '{kenh}' không có trong sổ đăng ký", f"channel '{kenh}' is not in the registry")
+    if not can_send_file(kenh):
+        return False, localefmt.chu(f"{s.nhan} chưa gửi được ảnh hay file từ NAOSO",
+                                    f"{s.nhan} cannot send images or files from NAOSO yet")
+    try:
+        kq = await m.send_file(tk, str(chat_id), str(path), str(caption or ""), chat_type or "private")
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    if kq and kq[0]:
+        _delivered(chat_id, files=[str(path)])
+    return kq
+
+
+def rename_kind(channel: str, chat_type: str) -> str:
+    """How a chat of this type is renamed on its platform: "title", "alias", or "" when only in NAOSO."""
+    m = module(channel)
+    if not m or not callable(getattr(m, "rename", None)):
+        return ""
+    kinds = getattr(m, "RENAMES", None) or {}
+    ct = "group" if str(chat_type or "") == "group" else "private"
+    return str(kinds.get(ct) or "") if isinstance(kinds, dict) else ""
+
+
+async def rename(kenh: str, tk: dict, chat_id: str, name: str, chat_type: str = "private"):
+    """Rename a chat on its platform. `(ok, error)`; `(False, reason)` when the channel cannot."""
+    import localefmt
+    if not rename_kind(kenh, chat_type):
+        return False, localefmt.chu("kênh này không cho đổi tên qua NAOSO", "this channel does not allow renaming from NAOSO")
+    try:
+        kq = await module(kenh).rename(tk, str(chat_id), str(name), chat_type or "private")
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    return kq if isinstance(kq, tuple) and len(kq) == 2 else (False, "bad reply")
+
+
+def _delivered(chat_id, files=(), texts=()) -> None:
+    """What the inbox (or the `inbox_reply` tool through it) just sent into a chat is not sent
+    there again by the end of a turn answering that chat (`delivery_ledger.trim_reply`)."""
+    try:
+        import delivery_ledger
+        delivery_ledger.note(chat_id, files=files, texts=texts)
+    except Exception:      # noqa: BLE001 - the message went out; the record is extra
+        pass
 
 
 def reset_cho_test() -> None:

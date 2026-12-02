@@ -51,7 +51,7 @@
     var r = function (j) { return j.state in rank ? rank[j.state] : 9; };   // 0 is a real rank, not "missing"
     jobs.sort(function (a, b) { return r(a) - r(b); });
     var desks = (dep.staff || []).map(function (s) { return { kind: "staff", id: s.slug, name: s.name, role: s.role }; })
-      .concat(jobs.map(function (j) { return { kind: "job", id: j.id, name: j.name, state: j.state, lamp: LAMP[j.state] || "off" }; }));
+      .concat(jobs.map(function (j) { return { kind: "job", id: j.id, name: j.name, state: j.state, lamp: LAMP[j.state] || "off", last_at: j.last_at || "" }; }));
     if (!desks.length) desks.push({ kind: "empty", id: "empty:" + dep.id, name: "" });
     return desks;
   }
@@ -306,7 +306,9 @@
         who.position.set(0, 0, 0.72); g.add(who);
         st.workers[dk.id] = who;
         // labels hang in the world, not in the scaled desk group, so they keep their screen size
-        var tag = label(short(dk.name, 40), null, dk.kind === "job" ? dk.lamp : null, 1.0, TAG_FIT);
+        // second line under the name: a staff member's role, or a job's last run time (both from GET /office)
+        var sub = dk.kind === "staff" && dk.role ? short(dk.role, 60) : (dk.kind === "job" && dk.last_at ? tw("office.last_run", { at: dk.last_at }) : null);
+        var tag = label(short(dk.name, 40), sub, dk.kind === "job" ? dk.lamp : null, 1.0, TAG_FIT);
         // floors of a desk, low to high: the name, "running", a talk bubble, a mark that rises and fades
         tag.position.set(dk.x, 2.6, dk.z + 0.6); st.world.add(tag);
         st.tags.push({ s: tag, pri: dk.lamp === "bad" ? 3 : (dk.kind === "staff" ? 2 : 1) });

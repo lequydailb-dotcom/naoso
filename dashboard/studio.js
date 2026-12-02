@@ -129,12 +129,8 @@
   // vẫn truyền tên trang cũ (dải .bstat trong index.html, nút Studio trên thanh đầu), nên đổi
   // tên ở ĐÂY thay vì đi sửa từng nút: gọi go("agents") bây giờ là đi tới một trang không tồn
   // tại, rail không sáng mục nào và khung giữa trắng trơn.
-  const TRANG_CU = { agents: "workspace", workflows: "workspace" };
-  window.openStudio = (tab) => {
-    const id = TRANG_CU[tab] || tab || "workspace";
-    if (window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go(id);
-    else if (window.Alpine) Alpine.store("nav").go(id);
-  };
+  // This file loads with the lazy group "congviec", so window.openStudio and the Studio button, which
+  // must work from the first second, moved to app.js together with this renaming of the old page names.
   window.NaotaStudio = {
     workflows: loadWorkflows, agents: loadAgents, skills: loadSkills,
     // Trang Cộng sự mượn chính hai trình sửa này (xem editAgent/editWorkflow) + nút Xuất.
@@ -144,9 +140,6 @@
     // Lọc/đếm tag của trang agent, để test chạy đúng mã thật (gọi lúc dùng: các hàm khai sau dòng này).
     tags: () => ({ demTag, tagCap, locTheoNhom, khungNhomHtml, TAG_NONE }),
   };
-  const _studioBtn = document.getElementById("studioOpenBtn");
-  if (_studioBtn) _studioBtn.addEventListener("click", () => window.openStudio("workspace"));
-
   const refreshStats = () => { if (window.loadBrainStats) window.loadBrainStats(); };
 
   // ===== Khung NHÓM: cột nhóm bên trái + ô tìm - DÙNG CHUNG cho Workflows / Agents / Skills =====
@@ -769,11 +762,11 @@
     // câu giải thích dài của Tài liệu và Model nằm sau nút i cạnh nhãn (info-tip.js); câu báo việc cần làm (chưa
     // lưu nên chưa gắn tài liệu được, chưa kết nối nhà cung cấp nào) vẫn hiện thẳng.
     const JI = window.NaotaInfo;
-    // the assistant's own reasoning level (default medium) and, from a team, a button to message it privately.
+    // the assistant's own reasoning level (default high) and, from a team, a button to message it privately.
     // Same English level names as the main chat's effort chip (eff.*).
     const REASONING = [["off", "eff.off"], ["low", "eff.low"], ["medium", "eff.medium"], ["high", "eff.high"],
                        ["xhigh", "eff.xhigh"], ["ultra", "eff.ultra"]];
-    const curReason = (a && a.reasoning) || "medium";
+    const curReason = (a && a.reasoning) || "high";
     const CALL_VOICES = ["juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove"];
     const selectedCallVoice = (a && a.chatgpt_voice) || "";
     const chatBtn = opts.chatButton && a && a.slug
@@ -960,7 +953,7 @@
         // người dùng vừa đổi ở cột trái. Server thấy thiếu field là giữ nguyên nhóm đang có.
         const saved = await api("/agents", { method: "POST", body: fd({ name, role: box.querySelector("#agRole").value,
           prompt: box.querySelector("#agPrompt").value, skills: sk, model: mName, model_provider: mProv,
-          reasoning: (box.querySelector("#agReasoning") || {}).value || "medium",
+          reasoning: (box.querySelector("#agReasoning") || {}).value || "high",
           ...(a && a.system ? {} : { chatgpt_voice: (box.querySelector("#agCallVoice") || {}).value || "" }),
           slug: a ? a.slug : "", brain: brain(), ...(avatar ? window.NaotaAvatar.formFields(avatar) : {}) }) });
         if (!saved.ok) { datTrangThai(dirty ? "dirty" : ""); alert(loiLuu(saved.error)); return; }
@@ -1048,10 +1041,10 @@
   const _skState = { cat: "ALL", q: "", skills: [], status: "all", sort: "used", page: 0,
                      open: "", merged: [], bodies: Object.create(null) };
 
-  // Trần mô tả của bộ định tuyến skill: server/skill_router.SKILL_DESC_MAX. Vượt trần thì router
-  // cắt im lặng phần đuôi và POST /skills từ chối lưu, nên form phải đếm trước cho người viết.
-  // tests/python/test_trang_ky_nang.py ghim hai con số này bằng nhau.
-  const SKILL_DESC_MAX = 150;
+  // Longest skill description: server/skill_router.SKILL_DESC_MAX (1,024, the Agent Skills
+  // standard). NAOSO finds skills by their whole description; past the cap the tail is ignored and POST /skills
+  // refuses to save, so the form counts for the writer. tests/python/test_trang_ky_nang.py pins both numbers equal.
+  const SKILL_DESC_MAX = 1024;
   const _doDai = (s) => [...String(s || "").trim()].length;   // đếm như len() của Python
 
   // CSS tiêm một lần cho CẢ BA trang Studio: phần `.gr*` là khung nhóm dùng chung (cột nhóm +
@@ -1269,6 +1262,7 @@
 
   function renderSkillUI() {
     const panel = document.getElementById("panel-skills");
+    if (!panel) return;
     const all = _skState.skills;
     const enabledN = all.filter(s => s.enabled !== false).length;
     panel.innerHTML = `

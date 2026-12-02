@@ -33,7 +33,7 @@ ag_dir = main._agents_dir("brain"); ag_dir.mkdir(parents=True, exist_ok=True)
 
 p = main._agent_chat_prompt("brain", "nguoi-viet")
 check("prompt la cua tro ly", "Bạn là agent **Người viết**" in p and "Viết súc tích." in p and "NAOTA_LESSON" in p)
-check("prompt noi ro dang chat truc tiep", "trò chuyện trực tiếp" in p)
+check("prompt noi ro dang chat truc tiep", "talking directly with your owner" in p)
 check("prompt KHONG keo CLAUDE.md cua Naota", "SWAPPABLE BRAIN" not in p and "# === LỚP AGENTIC" not in p)
 # agent "Biên tập viên" từ chối đẩy file lên Drive vì "ngoài phạm vi", rồi BỊA đã
 # "bàn giao cho agent dang_tai" và hẹn "có kết quả em báo lại". Prompt agent phải nói rõ: vai
@@ -67,14 +67,15 @@ check("_legacy_system_prompt dung prompt tro ly", "_agent_chat_prompt(brain, _pe
 check("_subscription_system_prompt bo qua nen ngu canh khi co persona",
       re.search(r"def _subscription_system_prompt\(.*?\):\s*\"\"\".*?\"\"\"\s*if _persona:\s*return _legacy_system_prompt\(\), None", than, re.S) is not None)
 check("nhanh phase8 API khong dung plan khi co persona", 'action == "use" and not _persona' in than)
-check("cuoi luot goi _ket_luot_agent", "_ket_luot_agent(brain, _persona[1], user_message, final_text, conv_sid=conv_sid)" in than)
+# The call also passes `react_out` (the emoji the assistant puts on the owner's message).
+check("cuoi luot goi _ket_luot_agent", "_ket_luot_agent(brain, _persona[1], user_message, final_text, conv_sid=conv_sid," in than)
 
 # Fix round 1 - mục 1: bong bóng chat KHÔNG được để lộ dòng NAOTA_LESSON. Mọi nhánh engine
 # đã gửi khung "response" RAW trước khi tới _ket_luot_agent, nên sau khi bóc sạch phải gửi
 # lại một khung "response" nữa để ép trình duyệt vẽ lại đúng chữ (xem app.js: data.type ===
 # "response" thay hẳn nội dung bong bóng bằng data.content).
 _m_resend = re.search(
-    r"_ket_luot_agent\(brain, _persona\[1\], user_message, final_text, conv_sid=conv_sid\)(.{0,1600}?)\"type\": \"response\"(.{0,200}?)\}\)\)",
+    r"_ket_luot_agent\(brain, _persona\[1\], user_message, final_text, conv_sid=conv_sid,[^)]*\)(.{0,1600}?)\"type\": \"response\"(.{0,200}?)\}\)\)",
     than, re.S)
 check("sau _ket_luot_agent co gui lai khung response de xoa NAOTA_LESSON tren bong bong",
       _m_resend is not None)

@@ -4,6 +4,397 @@
 
 NAOTA release history. Newest first.
 
+## [1.90.1] - 2026-12-02
+### Added
+- **NAOSO merges the whole NAOTA 1.61 to 1.90 line and keeps the NAOSO branding.** NAOTA's new features (Agent workbench with file attachments, private replies to commenters, inbox that reloads only on change, multi-project assistants...) are all in this build.
+### Improved
+- **3D office: each assistant's desk shows their role**, and each automated job's desk shows its last run time (from 1.60.5).
+
+## [1.90.0] - 2026-12-02
+### Added
+- **The Ask the agent panel has a + to attach pictures and files.** The agent opens them before it answers. Pasting a picture into the box works too, and a sent message keeps its files after a reload.
+- **The customer's phone and email sit on two lines of the Info panel.** The email is marked with @, and each line has a pencil to edit it in place. An email the customer leaves later no longer replaces their phone number.
+- **Stop the agent mid-answer.** While the agent answers, Send turns into a red Stop button. One press stops it, and the next question has the agent read the whole customer chat again.
+- **A Page's bot can message a commenter privately**: once turned on in the Page card (only while comments are answered publicly by the bot), the bot may send the commenter one private Messenger or Instagram message, for example when they ask for a link or details. The private part never shows in public, Meta allows one per comment, and the message shows in the inbox as if the owner pressed "Message privately". Off by default.
+### Fixed
+- **The Naota Core card on the Partners page no longer runs over its time when the column is narrow.** The System badge shrinks, and steps aside when there is no room, so the time stays readable like on the other assistants.
+- **The A.I. reply button reads the whole chat.** When you or the bot wrote after the customer's last message, the draft continues from the newest message instead of answering an old customer message as if it had just arrived.
+- **Dropping a draft keeps its order.** The order you typed for the A.I. goes back into the composer (when it is empty), ready to adjust and ask again.
+- **The tool trail under answers is off by default.** Telegram, Zalo, Discord, Slack and your other chat channels no longer show the line naming the tools used under each message unless you turn it back on in the Channels page.
+- **Comment bots no longer say they messaged privately.** While the Page has not allowed its bot private replies, the bot is told never to claim it sent anything on Messenger, only to invite the customer to message the Page.
+### Improved
+- **The agent's message cards send straight to the customer.** Edit the words in the card, then Send to customer, with no detour through the reply box. Once sent the card fades and shows Sent to the customer with the time.
+- **Message privately under a comment opens a private chat.** With no private chat yet, the pane still turns into the private chat with that person, says no private message was sent (by you or the A.I.) and has a box for the first one, apart from the comment's reply box. The arrow at the top returns to the comment.
+
+## [1.89.0] - 2026-12-02
+### Added
+- **Bots address a Vietnamese customer the right way from their profile picture.** The first time a bot answers a customer in a private chat on Zalo OA, Messenger, Instagram or personal Zalo, a brain that can see images looks at the profile picture once and keeps only gender, age group and form of address. The bot uses that guess when nothing surer is known and never mentions the picture to the customer. A logo, a landscape or a group keeps the neutral form of address. Switch it off with `NAOTA_AVATAR_HINT=0`.
+- **Store packs can now add connections that sign in by QR code**, like personal Zalo. Before, only Zalo had this path, and a pack wanting the same had to patch Naota itself and lost it on every update.
+- **A pack's QR screen shows its warnings before the code.** One short risk line, the full list behind the (i) button, and a tick that you read them before the QR button works. Closing the box midway stops the sign-in.
+- **Packs carry their own English text** for a connection's name, description, guide and warnings, so English users can read them.
+- **The add-account form of a Store pack channel has an Open Connections button** beside the list of accounts already connected on the Connections page, like the personal Zalo card. A missing account is connected there once instead of pasting its key again.
+### Fixed
+- **Store pack channel forms and the internal API form no longer show a stray Telegram-style token box** ("123456789:AbC-xyz" with a Check button).
+### Improved
+- **The inbox reloads only when something changes.** The Conversations page used to reload its list and the open chat every 5 seconds, changed or not. Now the server says the moment a chat changes (a customer message, a bot answer, a tag, a pin, a hide, a rename...) and the page reloads only then, on every channel: Zalo, Zalo OA, Messenger, Threads, Telegram, Slack, WhatsApp, WeChat, Lark and API. A safety refresh still runs once a minute, and while the connection is down the page polls every 5 seconds as before.
+- **The page check in channel forms is cleaner:** the page list looks like the other fields and lines up with them, and Check page picks the page by itself when it finds exactly one. On a phone the page name shows whole, with Check page above the list.
+- **The long how-to of a pack channel form** folds into an (i) beside the heading instead of sitting under the fields.
+
+## [1.88.0] - 2026-12-02
+### Fixed
+- **Auto work runs when the background engine is ChatGPT (Codex).** A goal used to stop at once with "native tools remain" and never called the model. Naota now runs Codex text-only: shell, web and file tools off, no MCP, read-only sandbox. The job card's advice lists ChatGPT as a working choice too.
+- **The chat fold button beside an open file works again.** The outline strip on the right edge used to cover it, so hovering opened the outline and the click missed the button. The button now sits above the strip and hovering it no longer opens the outline.
+- **The browser no longer fills in the chat search box.** Chrome could put a saved login name into the search box in the left column, which filtered the list and showed an excerpt on each row instead of the chat name. The box now starts empty and the list shows every chat name as usual.
+### Improved
+- **An Auto job stuck on the background engine now says how to fix it.** Instead of "The background engine cannot run yet", the card says to switch to Claude Code or an API engine, with a **Change engine** button that opens the Models page and a **Retry** button that really runs the job again.
+- **A job stuck on something Naota cannot clear closes by itself after 3 days**, with a notice in chat. The card says so in advance.
+- **"Assign a check" is now "Ask for a re-check".** The button stays on every job as before.
+### Security
+- **Text-only turns on Codex no longer keep a shell.** The group judge, reply policy and other turns that read a stranger's text only had MCP removed on Codex. They now share the tested text-only recipe of the group turn.
+
+## [1.87.0] - 2026-12-01
+### Added
+- **Talk to the agent right inside the chat.** The Conversations page's right panel gets an "Ask the agent" tab (and a quick button in the chat head): ask the agent behind the bot how to handle the customer, have it write a message, or teach the bot. The agent has already read the chat and the customer profile; the customer never sees this.
+- **One click puts the agent's message in the reply box**, and you still press Send. A lesson you teach is saved for every customer (the bot follows it from the next message, and it shows under the agent's Learned) or for this customer only (the bot uses it in that chat alone; see or remove it in the Info panel), with Undo.
+- Each customer has their own discussion, back when you reopen the customer, and the agent learns from these chats like from any private chat.
+- **The inbox shows each marketplace's own logo and name.** Chats coming through a Store pack channel now carry the Shopee, Lazada, LINE, Bluesky, Reddit... logo and a proper name such as "TikTok Shop", in the chat list. The pack declares the logos, filtered for safety; a network Naota already draws keeps its own logo.
+### Fixed
+- **The A.I. reply button is back in the "Message privately" composer of a comment thread.** The A.I. writes the private message to that commenter (from what you typed, or on its own with an empty box) and puts it in the box for you to check before sending; it is no longer written like a public answer under the post.
+- **Jobs Claude or ChatGPT send through Naota Gate now open a new chat.** The send tool used to require an existing chat, so the outside AI picked the newest one and the message landed in the chat you had open, unrelated or not. A new job now opens its own named chat; it goes into an existing chat only when that chat is the one meant.
+- **Comment threads are named after the customer**, and every comment shows who wrote it. Each comment has Reply (answer right under that comment) and Message privately (opens the private chat with that person instead of writing into the comment thread).
+- **Inbox channels installed from the Store work at once, no Naota restart needed.** Before, the inbox dropped the customer messages of a channel just installed and a bot created on it was saved as a Telegram bot, until the next restart.
+### Improved
+- **The "Ask the agent" panel shows the agent's own avatar.** Its head and each answer now carry the avatar of the agent behind the bot (the face picked or the picture uploaded on the Partners page), no longer the bot's icon.
+- **The inbox uses less data while it stays open.** The 5-second refresh no longer downloads the channel list and the networks' logos again, since they only change when a pack is installed or removed. Opening the page or changing a filter still fetches them.
+
+## [1.86.0] - 2026-12-01
+### Added
+- **An assistant on the Partners page puts an emoji on your message on its own**, the way a person presses on a message, when the message calls for one (thanks, praise, good or bad news, a joke). It shows right under your message and stays after a reload.
+- **An assistant works on several projects.** Each assistant's History tab has the project bar of the Chat page: filter, create, pin, rename, reorder, move a chat into a project.
+- **A new chat lands in the picked project.** The assistant keeps its own role and voice and gets the project's instructions, documents, GitHub repos and learnt notes from the first message. The project chip shows above the chat; tapping it opens the Instructions and Documents panel.
+- **Team assistants put an emoji on your messages and their teammates' on their own**, the way a person presses on a message. The judge decides who reacts and with what, inside the speak/wait/silent check that already runs, so it costs no extra model call.
+- **At most 2 assistants react to one message**, set in the team's limits (0 turns it off). Each assistant's decision history shows which emoji it put.
+- **Only your reactions teach.** An emoji from an assistant never trains the judge, wakes nobody, and never shows as feedback in a teammate's next turn.
+### Fixed
+- **Dark-theme popups are fully opaque.** The Chatbot channel picker, menus, drawers and bottom sheets no longer let the page behind them show through.
+- **The custom colour dot (the rainbow) lines up with the other swatches.** In an assistant's avatar editor it sat about 10px below the black and white swatches, and the "Color code" row under it lost its layout and shrank. Both now keep their place whatever frame the editor sits in.
+### Improved
+- **The count next to each project matches the list on screen.** The Chat page counts Naota's own chats, an assistant's history counts that assistant's chats. Each place remembers its own pick.
+- **Easier to read.** The Chatbot channel picker shows the real Zalo logo, and each channel has its own title band set apart from its accounts. On a phone, an assistant's ≡ outline button sits on the row with its name instead of over the first message.
+- **Assistant reactions look like Zalo's.** Instead of a long "emoji + name" chip under the bubble, a small pill sits on the bubble's edge with the emoji and how many reacted. Hover it (tap on a phone) for a plain card listing each assistant's emoji and name. Applies to both the Chat page and Teams.
+
+## [1.85.0] - 2026-12-01
+### Added
+- **A status line at the top.** The "running in the background" pill moved from above the message box into the empty middle of the top bar, across its whole width, on every page. Press it and the jobs drop down, one per line. A stuck job shows a yellow warning sign and a button to turn on self-driving right there.
+- **A new notice slides over that line for a few seconds,** text only, press to open. Only notices that need you slide down. A result of the chat you have open does not, it is already in the chat. Three or more at once become one line.
+- **Appointment countdown.** From its reminder until it starts, the line shows "K9 team call · 19:30 · in 12 min". A reminder from your own tasks opens that task.
+### Fixed
+- **Windows machines can sign in to Claude Code again.** Connect Claude no longer answers "This machine cannot get the token automatically": on Windows it does the full claude.ai sign-in, extra accounts too. A backup token can still be added with **Paste a token**.
+- **An old Claude Code is updated at sign-in.** On a Claude Code older than 2.1.126 the card shows an amber line, and Connect Claude updates it before giving the link, even with the daily update off.
+- **The card no longer sticks at "Not signed in" because Claude Code is too old.** When the status cannot be read, the card says it could not check instead of calling the machine signed out.
+- **A way on when step 1 fails.** When the claude.ai sign-in does not go through, a **Use a token instead** button sits next to the reason, so Claude Code still runs.
+- **ChatGPT background jobs can read and write files on a native VPS install (no Docker).** Ubuntu 24.04 blocks Codex's own sandbox just as Docker does, so every file command it ran failed. `install.sh` now tries that sandbox, and only when it fails writes `NAOTA_CODEX_SANDBOX=off` into `.env`, saying what that trades away. A value you already set is kept.
+- **Installing Naota on Windows no longer stops at step 4 with "Failed building wheel for cryptography".** The cryptography library now ships ready-made builds only for 64-bit Python, so a PC with a 32-bit or ARM Python always failed the library step, and running Setup again did the same. Setup now accepts only a 64-bit Python: a PC with another build gets its own Python 3.12 64-bit for Naota (the old one stays), and a broken `.venv` from an earlier run is rebuilt. Installing libraries, updates included, also prefers ready-made builds.
+- The inbox fills missing names in personal Zalo chats from the contact’s profile, even before they reply.
+### Improved
+- **The bell shows one list with a filter button.** The Mine, News and Filter tabs are gone. Notices are grouped by Today, Yesterday and Earlier; press "All" to see only Needs you, Job results, Reminders or News from Naota, each with its unread count.
+- **One column per notice, text across the whole width,** easy to read on a phone. A notice's kind is a small coloured dot: red needs you, green results, blue reminders, purple news from Naota. A notice that needs you has its main button on it, such as "Reply to the customer".
+- **The ⋯ button on each notice** holds the rest: mark as read, "Useful, keep telling me", "No need to tell me this kind" (Naota Core still learns from them), remove. Notices Naota Core kept quiet and the filter settings sit at the end of the filter menu. "Mark all read" reads the kind you are looking at.
+- **The "Codex sandbox cannot start" note says how to fix it.** The old note only said "set the environment variable" and called every machine a container. The new one names the line to add to `.env`, says to restart Naota, and what turning the sandbox off trades away. The docs also drop the wrong advice "outside Docker, keep auto".
+- **The bell is just an icon** at every screen size, leaving room for the status line.
+
+## [1.84.0] - 2026-11-30
+### Added
+- **Know before a Facebook connection expires.** The Facebook Pages and Meta Ads connection cards now show the date their sign-in lasts until. Within 7 days the bell rings once and the card shows a Reconnect button, instead of the tools failing out of the blue.
+- **The Muse card takes extra model names.** Muse Gateway can run models it does not list, such as `muse-wonder-1.0`. Open the Muse card's menu, pick Muse Gateway, type the model names (comma separated) and save: they show up in the model picker right away.
+### Fixed
+- **Large brains sync to GitHub again instead of stopping after 30 seconds.** Git steps that walk the whole folder now get up to 15 minutes, so the first sync of a brain with many files finishes. If a step still runs out of time, the error says which one and what to do.
+- **Lighter backups.** Temporary folders (tmp, temp, node_modules, caches) and the `.claude/skills` copy that Naota rebuilds from `skills/` are no longer pushed. An older skill that only lives in `.claude/skills` is still backed up.
+- **Gated teams no longer ask you to approve files Naota wrote itself.** Naota's own brain commits (learning, GitHub sync) and the connection config it writes for Antigravity and Grok no longer count as a member changing a file that runs code. A change by anyone else is still stopped as before.
+- **"Needs you" no longer counts twice.** A team job waiting on you shows only under the member it is really waiting on, not once per member.
+### Improved
+- **A backup that fails twice in a row rings the bell**, once a day, with the last error. The notice marks itself read once a sync succeeds.
+- **ChatGPT picks up Naota results that finished after it stopped waiting.** The next time ChatGPT (or any AI connected through Naota Gate) calls any Naota tool, the unread results come along with it, so the owner no longer has to type "check Naota results".
+- **ChatGPT waits longer for Naota before giving up.** Each result check waits 45 seconds instead of 25, and ChatGPT is told to keep waiting for about 20 minutes instead of 10, so long tasks are dropped midway less often.
+- **Approve a web page read once for the whole job.** In a team that waits for the owner, once the owner approves reading a public web page, later steps of the same job that read that page again do not ask again. The approval card says "read only, approved for the whole job".
+- **Real actions are still approved one at a time.** Sending a message, posting, ordering, editing files or running commands still happens only once, in the step that was approved.
+- **A failed acceptance check says more.** The message lists the output files, up to three points that are still missing and the decision you need to make. After an automatic fix round already failed, it suggests sending it back with one line of instruction.
+
+## [1.83.0] - 2026-11-30
+### Added
+- **A chat opened from a Facebook ad shows the ad in the inbox.** The top of the chat has the picture and words of the ad the customer tapped. Tap the card to open the post on Facebook, or the comment button to list the comments under that same post in the inbox. WhatsApp gets the card too.
+### Fixed
+- **ChatGPT (Codex) sees all of Naota's tools again on Windows.** The Windows install keeps Codex in its own folder, but Naota wrote the connection settings elsewhere, so Codex and team jobs run on Codex had no tools.
+- **Tailscale remote access on macOS no longer says "not signed in" by mistake.** With Naota running in the background, the Tailscale app now reports its real state.
+- **The Facebook Pages connection no longer breaks after a few hours.** When Facebook refuses a long-lived token, Naota says why while you connect instead of quietly keeping a token that lasts 1-2 hours.
+- **The bot no longer asks which product a customer means when they came from an ad.** Naota only knew the ad's name in Ads Manager (such as "New engagement ad"); it now reads the ad's post and gives it to every reply in that chat, the inbox's A.I. reply included.
+- **Notifications are no longer turned into tasks in the Mine tab.** Webhooks (a new POS order), customer bots (a new Messenger customer) and background jobs used to "notify" by adding items such as "Handle new order..." to the Mine tab. That tab now only takes tasks you assign in a chat yourself; news goes to the notification bell as usual.
+- **Assistants on Muse use the model they are set to.** Every turn used to be forced to `muse-1`, so an assistant set to `muse-wonder-1.0` could not call tools and team jobs failed with "skipped the required tool".
+- **Muse calls tools more reliably.** When Muse ends its reply with a bare JSON call instead of the agreed block, Naota still reads it, as long as the tool is one it was offered.
+- **The Muse card's model list comes from the gateway**, so any model the gateway publishes can be picked on the Models page.
+- **A Zalo bot that lost its sign-in now says "sign in again with the QR code".** The bot card used to show a cut-off error ending in "No", because the real reason came after a long config line and was dropped.
+### Improved
+- **The thinking level now defaults to High.** A newly connected model card, the main chat, background work, Naota Core and assistants with no level of their own all think at High, so answers are better from the start.
+- **Old Off levels are raised to High once.** Off was mostly the old default, not your choice. For faster replies pick Off again on the Effort chip, and Naota keeps that choice.
+
+## [1.82.0] - 2026-11-30
+### Added
+- **Chatbots send product photos from the POS or another product tool.** When a customer asks for a picture, the bot looks the product up in a connected tool and sends the photo that tool returns. When no source has one, it says plainly it cannot send a picture right now, without promising one later. A bot sends only image links its own lookup tools or documents gave it, never a link any customer wrote.
+### Fixed
+- **Ticking "Read post insights" on the Meta card no longer ends in an unexplained error.** Facebook shows "Invalid Scopes: read_insights" when the Meta app has not added that permission. Its (i) now gives the exact steps to add it in the Meta app, and Naota points to them under the login button.
+- **The card shown on hovering an avatar no longer has a stray number under its corner.** The unread count stays on the avatar in the strip.
+- **The Muse card on the Models page is tidy again.** The account name and cookie boxes span the card, and Connect Muse sits on the right, level with the top of the cookie box, like the other model cards. On a phone the button drops below.
+- **End-to-end encrypted Zalo chats no longer show scrambled text.** Only the Zalo app on a device that joined the encryption can read them, so the inbox now says "End-to-end encrypted message: open the Zalo app to read it". The bot no longer answers them or reports a false "someone asked for A.I.". Messages stored earlier are relabelled when Naota starts.
+### Improved
+- **History and Jobs tabs show a red dot.** History when another chat of the partner has unread replies, Jobs when a job needs you.
+- **Connect Claude now does two steps in a row.** Step 1 is the full claude.ai sign-in, so the Gmail, Calendar, Drive... added on claude.ai work right away. Step 2 follows on its own to get the long-lived token as the backup; claude.ai is already signed in by then, so it is one click on Authorize.
+- **Skipping step 2 still gets a reminder.** The card shows an amber "No backup token yet" line with a button for the token, and the bell reminds once, so a sign-in running out never stops bots and background work.
+- Mac and Windows keep the old way: the token is the one way in.
+
+## [1.81.0] - 2026-11-29
+### Added
+- **Assistant memory is searched as needed.** An assistant with a large memory no longer loads the whole file on every turn. Always loaded: the opening text, the owner rules section, sections named as rules, and sections ending with "(always)", plus a map of what the memory holds. The rest and the attached documents are searched for each message (private chat on every engine, Telegram, CLI, workflow steps, team turns), and the assistant looks up more with the new `naota_recall` tool. A 3 MB memory still costs about 1,500 characters of prompt and a search takes under 40 ms. A memory under 12,000 characters works exactly as before.
+- **Learning at write time.** Each new memory passage is read once in the background by a cheap model, which adds the questions it answers and other words for its subject, so a question in different words still finds it. Capped per day, switched off with `agent_recall.enrich: false`.
+- **The assistant's Learned tab** shows that its memory is searched as needed, and warns when the always-loaded rules have grown too long and should be merged.
+### Fixed
+- **Antigravity no longer loses the question when the context is long.** An assistant with a large memory (tens of KB) on Antigravity used to reply "your request was cut off, please resend it" to a short question, because `agy` cuts the end of the first message, exactly where the question sits. A long first message now also carries the latest question at the top, so the model sees it and answers whatever gets cut.
+- **The bot form shows every connected channel.** Picking channels when creating or editing a chatbot used to list only the open brain's channels, so a Page or bot connected in another brain could not be picked. Every brain now lists every channel; a channel another bot already answers still shows greyed out with that bot and its brain. Ticking another brain's channel into a bot moves the channel to the bot's brain, so that brain's inbox shows the chats the bot answers.
+- **Every brain sees every connected Page.** The Facebook Messenger and Threads card on the Connections page used to list only the accounts of the open brain, so one brain showed some Pages and another brain showed others. Every brain now lists the same Pages, Threads accounts and saved apps. A newly connected Page is still saved under the open brain.
+- **A tidier draft box in Conversations.** When you told Naota how to answer, the draft box repeated your whole instruction in its title, which took almost half a phone screen. The title now only says Naota followed your instruction; hover it to see the instruction.
+### Improved
+- **Naota's memory index updates incrementally.** Adding or editing one memory reads only that file instead of rebuilding everything (5,000 memories: from 2.8 s to 0.3 s), and a query typed without diacritics now also matches the Vietnamese letter d with a stroke.
+
+## [1.80.0] - 2026-11-29
+### Added
+- **Naota reads Facebook Page and post insights** (views, viewers, engagement, follows, clicks) through the Pages connected on the Facebook Messenger card, no separate connection needed. Tick "Read post insights" when connecting the Page.
+- **Supabase at Read only can run SELECT** when the connection is Supabase's official MCP server with `read_only=true`. Writes, several statements at once and functions with side effects stay blocked.
+- **Naota on Windows restarts itself when the server dies or hangs.** A background task checks Naota every minute and restarts it after three missed answers in a row, so it is back within about 3 minutes.
+- **A deliberate stop is respected.** After `stop-naota.bat` the watchdog waits until you start Naota again, and it never interrupts an update.
+- **No command to run:** a machine with "Launch Naota at startup" on gets the watchdog after updating, and turning it off removes the watchdog too. Remove it for good with `naota-watchdog.bat uninstall`.
+### Security
+- **A custom MCP connection at Read only can no longer run data-changing tools with unusual names** such as `apply_migration`, `reset_branch`, `pause_project` (they used to be taken for reads).
+
+## [1.79.0] - 2026-11-29
+### Added
+- **Clicking "the bot needs a human" opens that customer's chat** on the Inbox page, so you no longer look for them while they wait.
+- **Every bot has a "Hard question in a private chat: stay quiet and tell me" tick**, Messenger and Zalo OA bots included. Before, only bots with groups could turn it on, and saving the form switched it off again.
+- **Bots wait for the customer to finish, then answer once** on every channel (Messenger, Zalo OA, Telegram, WhatsApp...), as personal Zalo already did. A customer tapping a few quick replies gets one combined answer. Set the seconds on the bot form, 5 by default.
+- **Turn off the "⚙ ... · 12s" tool line** under answers on Telegram, Zalo and all your chat channels, with one tick on the Channels page.
+- **Rename a chat right in Chatbot.** A "Rename" item in the "..." menu and a pencil next to the name in the Info panel.
+- **Names sync both ways with Zalo.** Renaming a group in Naota renames it on Zalo, renaming a customer sets your Zalo nickname for them. A group name or nickname changed on Zalo comes back to Naota too.
+- **Telegram groups can be renamed from Naota** when the bot is an admin. Other channels (Messenger, Zalo OA, Slack...) allow no rename through their API, so the name changes in Naota only, and still follows when the channel reports a new one.
+### Improved
+- **"Naota draft" and "Send" are icons only,** with their name on hover, for a tidier chat box.
+
+## [1.78.0] - 2026-11-28
+### Added
+- **Pack channels show their own logo.** A pack declaring `logo_svg` gets its logo on the Chatbot and Conversations pages. The SVG is sanitized: shapes only, no scripts or outside links.
+- **Account form declared by the pack.** A pack declaring `TOKEN_FORM` (text, password, and select fields loaded from the pack) replaces the plain token box, with Generate and Copy for secrets. Secret fields never go into the webhook URL. The form appears when adding and when editing an account.
+- **Duplicate reply warning.** Messenger already answers Facebook and Instagram. When a pack channel reaches either network again, those options start unselected, picking one shows a clear warning, and saving needs a ticked acknowledgement. The server refuses it too without the acknowledgement. Existing accounts can still be re-saved, but repointing one to another account on a covered network needs the acknowledgement too.
+### Fixed
+- **Schedules made by background work no longer show up in an unrelated chat.** Before, when a background flow (for example a POSCake order flow) created a reminder while you were chatting about something else, that chat got "Created schedule · Undo" lines and later the "Reminder" cards too. Now the "Created schedule" line lists only what that chat itself made, and a background job's reminder reports to the inbox and Naota Core instead of whichever chat is open.
+- **A schedule that fired or was paused no longer shows as "Removed schedule".** Only a schedule the chat cancelled gets that line.
+- **A partner's unread count matches its chat history.** Opening any one chat of a partner used to clear the count on its card while its other chats kept their red dots, and the Partners dot on the left menu pointed at nothing you could find. The card now counts exactly the chats that still show a dot, the partner on screen included.
+- **Workflows get an unread count too**, and the Partners or Workflows tab shows a red dot when something inside is unread.
+- **Partners with unread replies move to an "Unread" block** right under the pinned ones, never hidden in a folded group or on a later page. When the filter hides an unread row, the filter button shows a red dot.
+- The Partners dot on the left menu no longer lights up for chats of a deleted partner or of the old Coding page.
+### Improved
+- **Add a Page without pasting the App secret again.** The Facebook Messenger card lists the apps your connected Pages already use. Click one, leave the App secret empty and Log in with Facebook to pick more Pages; Naota reuses the saved App secret. The picker marks Pages already connected and only ticks the new ones, with a hint to click Edit previous settings when Facebook returns only the old Pages.
+
+## [1.77.0] - 2026-11-28
+### Added
+- **Each assistant remembers the thinking level you pick in its chat.** Changing the level in a chat with an assistant also applies to new chats with it and to its chats with no level of their own. A window where you picked a level of its own keeps it. The assistant's background work keeps the level in its settings.
+- **Back to the assistant's settings in one tap.** The "Follow the model and thinking level set on the assistant" row in the model list clears both pins at once.
+- **Each assistant remembers the model you pick in its chat.** Changing the model in a chat with an assistant pins it for chatting with that assistant: new chats and old ones with it run that model. Its background work (reminders, loops, Kanban, team turns, workflows, bots) keeps the model in its settings. The model list has a "Follow the model set on the assistant" row to clear the pin.
+- **A new assistant gets a model that fits its work.** An assistant made in chat, installed from the Store, created on the Partners page or in a team chat and left on "Default" gets one from the first card of your usage order: a strong model for code, data and finance, a balanced one for marketing, sales and customer care, a light one for translation, notes and reminders. Claude picks between Opus, Sonnet and Haiku; ChatGPT, Antigravity and Grok Build pick from your account's own model list. The line under the answer names the model, and you can change it any time.
+- **A long chat resumed after more than an hour no longer re-reads its whole thread.** The Claude Code and ChatGPT prompt cache lives about an hour. Once it has gone cold and the old thread is at least twice the size of a fresh one seeded from the saved conversation, Naota starts a fresh thread and says so in one line in the chat, saving most of the tokens that would have been written again. A chat kept warm by cache keep-warm keeps its thread.
+- **The Usage page has a "Where Claude tokens go" table.** Counted from every Claude Code request logged on the machine: how many times and how many tokens were lost to a cold cache and to a model switch mid-chat, and the share of tokens in requests with more than 200k of context. Suggestions warn when the cold cache takes 5% or more of input tokens.
+### Improved
+- **Naota sees every skill.** The skill list in the prompt used to hold about 20 skills (a 44-skill brain hid 23). The prompt now names every skill, short and fixed, so the prompt cache keeps holding.
+- **Skills are picked by their whole description, no longer cut at 150 characters.** Each turn Naota ranks every skill against what you typed and gives the model the few that fit, with their whole description. Measured on two test sets: the right skill 95-96% of the time, against 23-64% before.
+- **A skill description can be up to 1,024 characters** (the Agent Skills standard), so skills from Anthropic or other stores work as written. The "Description too long" warning on the Skills page only shows past 1,024.
+- **Naota learns how you ask for a skill.** A request the suggestions missed, followed by that skill being used, finds it next time. The model can also search skills by the job through `naota_use_skill(find=...)`, the tool search and `naota_code`. Skill description trials (review of skill improvement proposals) now score with the new routing too.
+
+## [1.76.0] - 2026-11-28
+### Added
+- **Meta's Muse has its own card on the Models page.** Open "Connect another provider", pick Muse, name the account, paste its cookie, press Connect Muse. Muse joins the usage order like ChatGPT or Claude, drag it in as a fallback or pick it as the background model.
+- **Several Muse accounts on one card.** One row per account: switch off or on, paste a new cookie when the session ends, remove. Needs Muse Gateway running on your machine or in Docker next to Naota.
+- **Muse can do background work.** Muse cannot call tools by itself, so Naota teaches it to call them in text: read and write brain files and use your connections like every other brain. This is an unofficial route, and accounts used this way may be locked by Muse.
+### Fixed
+- **Naota runs on Windows with Python 3.15 again.** Windows machines on Python 3.15 died at startup, so the Update button rolled back to the old version. The patch that keeps the port open on Windows now takes Python 3.15's new argument, and on a Python it does not know yet it stands aside so the server still starts.
+- **Machines patched by hand update normally.** If the updater reports a conflict in `server/accept_guard.py`, drop the local change to that file and press Update again.
+### Improved
+- **A failed update says why.** When the new version does not start, the updater reads that start's own log before rolling back, keeps its last lines in update.log and shows the error line on the Update screen, instead of only "the new version failed".
+
+## [1.75.0] - 2026-11-27
+### Fixed
+- **Connectors added on claude.ai (Gmail, Calendar, Drive...) work again while Claude Code runs on the long-lived token.** Claude Code gives a `claude setup-token` token model access only, never claude.ai connectors. Now, when the machine still has a full claude.ai sign-in, Naota runs on it so every connector loads, and keeps the token as the backup: once the sign-in ends, that turn runs again on the token and bots and background work keep going. The Claude Code card on the Models page says whether claude.ai connectors are on or off, with a Turn on claude.ai connectors button for a one-time sign-in.
+- **The ChatGPT browser sign-in asks for the same access as Codex.** It used to leave out ChatGPT apps and connectors, so Codex could not see them. Anyone who signed in this way signs in once more to get them.
+- **No more console errors after leaving the Tasks page or when the Skills panel is missing.** The Tasks auto-refresh stops cleanly once its page is closed, and the Skills panel exits early when its container is absent.
+- **NotebookLM no longer signs out after a few hours.** The session you paste is now kept in the connection's own file, readable only by your account, so the cookies Google rotates are saved. Existing connections switch over on their next start, with no need to paste again.
+
+## [1.74.0] - 2026-11-27
+### Added
+- **Pick the mic and speaker for calls.** In Settings, Voice, pick the mic and speaker right beside Test mic and Test speaker. If the picked device is unplugged, Naota falls back to the system default. iPhone and Safari choose the speaker themselves, so only the mic list shows there.
+- **A bot asks the staff contact, then tells the customer.** When a customer asks something only a person knows (a price, stock, a free slot, a delivery date), the bot sends the question with a short code to the staff contact and tells the customer it is checking.
+- **The staff answers, the customer hears back.** A reply to the bot's message, or a message with the code, is passed on by the bot to the right chat in its own voice and written to the inbox. A question unanswered for 24 hours expires.
+- **Pick the staff contact in the bot form.** One new field, picked from the personal Zalo or Telegram chats the bot serves. The bot needs Full power; with nobody picked the bot works exactly as before.
+- **Bots remember they are waiting for an answer.** When the bot or a staff member asks a customer something in a group and the answer comes an hour later (even a short one without a question mark), the bot still knows it is the answer and considers replying.
+- **Bots send several short messages on Messenger, Zalo OA and Telegram,** as they already did on personal Zalo. A reply under a post stays one reply.
+- **The gap between two owner bells is a setting** on the bot form (Auto-judge mode): blank means 10 minutes, 0 rings every time.
+### Fixed
+- **Bots remember the whole chat.** What staff write from the Zalo OA app, the Page inbox or the Naota inbox now reaches the bot, even in a chat the staff opened. Before, the bot answered as if it knew nothing.
+- **Nothing is sent twice.** A photo, file or answer a tool already sent during the turn is not sent again at the end of it, on every channel.
+- **Owner bells are no longer lost.** If the customer sends more hard messages while waiting, Naota rings once when the gap ends, with how many there were and the latest one, unless you already answered the customer.
+- **Background jobs that need you now ask you instead of retrying in silence.** A workflow step that keeps failing its check, or a workflow waiting for your approval, becomes a question on the Tasks page and in the bell. Answer it and the job carries on.
+- **Reminders and loops made in an assistant's chat run on that assistant's own model and thinking level.** A loop's check still runs on the background model.
+- **ChatGPT knows its thinking levels right after Naota restarts**, without waiting for the Models page.
+- **Naota on Windows no longer burns CPU when its port keeps failing to accept connections.** After each failure it waits a moment before trying again.
+### Improved
+- **Messenger tells you when customers' messages do not arrive.** When the Page writes to several people and none of their messages reach Naota, the bot card shows a warning: Meta may only be delivering messages from people with a role on the app, so request Advanced Access for pages_messaging. It clears itself once an ordinary customer's message arrives.
+
+## [1.73.0] - 2026-11-27
+### Fixed
+- **Each chat window keeps its own model and reasoning level.** Changing one no longer moves other windows, the Models page or the assistant's file. A chat with an assistant runs at that window's own level, else the assistant's setting.
+- **Picking a model in the composer no longer reorders the usage order.** The picked card used to jump to the top as the main model. The order now changes only on the Models page, and work only moves down to a fallback card when the one above is out of quota.
+- **Background work follows the usage order.** It starts on the background model as set; when that runs out it goes to the main model, then fallback 1, 2... The main model used to come last.
+- **When a card is out of quota, the card standing in runs at the level set for it** on the Models page, in chats, assistant chats, teams and chatbots.
+- **Assistants working on their own keep their reasoning level.** Team turns on ChatGPT, Grok Build and Antigravity ignored it, workflow steps on API models ran with reasoning off, and chatbots followed the model card's level instead of the assistant's.
+- **A Kanban job given to an assistant runs on that assistant's model and level**, no longer on the background model at "low".
+- **Older chats with an assistant follow the assistant's current model.** Each chat used to keep the model copied when it opened, so changing the assistant's model changed nothing. A model picked by hand in a window still stays.
+- **A ChatGPT turn no longer ends as an empty bubble with no reason.** When Codex stops midway or reports an error and then goes quiet, Naota says so; an empty answer is asked once more, then the owner is told to try another model.
+- **Messenger docs:** describe the sign of a Meta app without Advanced Access (only Staff messages, customer names as numbers) and add an App Review template for `pages_messaging`.
+- **The Assistants page toolbar on a phone is one row.** The "New conversation" button that duplicated the header + is gone, "Documents & Learned" is just the paperclip, and the right panel toggle no longer drops to its own line.
+- **The header + starts a new conversation with the chosen assistant** while the Assistants page is open.
+- **Naota on Windows no longer goes offline until restarted.** A connection dropped at the wrong moment, common right after the PC wakes up, used to make the server stop taking new connections while it kept running.
+- **Fewer freezes with Grok.** Checking the Grok version no longer stalls the whole app for a few seconds.
+- **The last 5 log files are kept** across restarts on Windows, so there is a trail when something goes wrong.
+- **Zalo OA chats in the Inbox show the customer's name, not a bare id.** One refused name lookup used to leave the name empty until a restart. Naota now retries after 10 minutes, reads the name from the OA's message history when Zalo refuses the profile, and names older chats when the bot starts. A name the owner set is kept.
+- **Chats the Page or the OA opened first (auto replies, greetings, ad messages) show the customer's name, not a long number.** On Messenger and Zalo OA. Older chats shown as a number are named when the bot starts.
+
+## [1.72.0] - 2026-11-26
+### Fixed
+- **A post is never published twice.** If a post has the same text as one that went live on the same channel and account in the last 24 hours, Naota refuses to publish it again, whether a loop, a reminder or a chat asked. Changing only the hashtags still counts as the same post. Comments and replies to customers are never blocked. A failed post can be retried right away.
+
+## [1.71.0] - 2026-11-26
+### Added
+- **Open one Inbox conversation from a link.** A report with a `#ht=<conversation id>` link now takes you straight to that customer's chat.
+
+## [1.70.0] - 2026-11-25
+### Added
+- **Pin messages to the top of a chat, like Zalo.** A pin bar sits above the chat on the Chatbot, Partners and Chat pages; tapping a pin jumps to that message. On a phone, press and hold a message to pin it.
+- **Pick the default brain for Naota Gate** on the Connections page, so notes from claude.ai or ChatGPT no longer land in the brain you touched last. With several brains, the outside AI asks you before writing.
+
+### Fixed
+- **Stop really stops:** messages typed while Naota was answering no longer start a new turn by themselves, and they stay in the chat to send again.
+- **Several partners at work fold into one row**, and the empty band under the input on phones is gone.
+
+## [1.69.0] - 2026-11-25
+### Added
+- **Send images and files to customers from the inbox** with the + button in the reply box, through the customer's own channel (up to 25 MB a file). Ask Naota in chat to "send the customer the price list" and it sends the file from the brain.
+- **Facebook and Instagram comment threads show their post** under the chat head. A pack from the Naota Store can add new inbox channels, and its install screen says what the channel may do.
+- **Naota hears voice messages when it reads personal Zalo history.**
+
+### Fixed
+- **Zalo bots misbehave less:** no stray work files, no 10 minutes of silence after a long answer, photos and voice messages no longer arrive as empty files, and Zalo OA sees the photos customers send. Stats no longer count Naota's own messages as manual replies, and Codex reaches Naota's tools again.
+
+## [1.68.0] - 2026-11-25
+### Improved
+- **Antigravity answers much faster.** Each chat keeps a process ready and resumes its own conversation, so from the second turn the first word arrives in 2 to 3 seconds. While you wait you see what the model is thinking, and every step says what it is doing.
+- **Antigravity remembers the whole of a long chat**, files it read and commands it ran included.
+
+### Fixed
+- **The ChatGPT model list comes from the account in use,** and opening the picker loads a fresh list.
+- **Background jobs are more honest:** a blank result no longer counts as done, the job card in the chat and on the Tasks page turns yellow when a result was not checked, and a Team job stops with an error when its plan has a broken assignment block. Claude opens fewer needless new threads.
+
+## [1.67.0] - 2026-11-24
+### Improved
+- **Naota restarts about 13 seconds faster.** The Docker image now ships its code precompiled, so an update no longer leaves you waiting before you can use it.
+- **The chat turn right after Naota trims a long conversation no longer starts from cold.** Naota opens the new session ahead of time as soon as it knows the next turn needs one. Switch it off with `NAOTA_WARM_NEW_THREAD=0`.
+- **The dashboard opens lighter.** The code for the Partners page, the Skill editor and the Messenger card loads only when you open those pages, about 10% less code to run at start. The three counters on the home screen also stop downloading the whole agent list.
+- **Naota now records why a chat turn had to wait** (new chat, just trimmed, idle too long, settings changed), so the next fix lands on the real slow spot.
+
+## [1.66.0] - 2026-11-24
+### Added
+- **Schedule Facebook Page posts into Facebook's own calendar.** Text posts, single photos and multi-photo albums take a scheduled time. The post waits in the Page's Meta Business Suite calendar instead of another tool's queue. A time with no timezone is read in yours, and a time too close (under 10 minutes) is refused with the reason before anything is sent.
+- **New `fb_page_scheduled` tool lists posts waiting to go out.** Scheduled posts in order of their time, to check against a sheet or to find the id of one to cancel or edit.
+- **Notifications learn from how you use them.** Every phone notification records whether you tapped or swiped it away. A kind you ignored 5 times in a row, or opened less than 20% of the time, stops buzzing, and Naota Core says so in one line in its chat. Undo it in the bell's filter. An urgent notice is never silenced this way.
+- **A daily limit on buzzes**, 8 by default, set in the filter (5, 8, 12, 20 or no limit). Past it, what is not urgent waits for the digest; urgent still buzzes.
+- **A digest at 11:30 and 17:30.** Notices worth a look but not urgent come as one buzz, for example "5 notices worth a look in the bell: Job results 3, Assistant suggestions 2". It can be turned off in the filter.
+- **The bell's filter shows the last 7 days:** how many buzzes, the share you opened, the kinds opened least.
+### Fixed
+- **The Zalo OA webhook can be saved.** Zalo's Check button now gets 200 even before Naota has the OA secret key (unsigned events are still dropped and reach no bot), which ends the deadlock: Zalo shows the key only after the webhook is saved, and Naota needs the key to create the channel.
+- **The Zalo OA and Messenger forms warn about a .ts.net address.** A Tailscale address only opens inside the tailnet, so Zalo cannot reach it (HTTP 408). The form says to use your own domain or a Cloudflare Tunnel.
+- **Photos customers send on Zalo OA are no longer saved as 0-byte files.** Naota retries like a browser, tries the thumbnail, and when it still cannot download, keeps Zalo's original address in the message instead of saving an empty file.
+- **Links customers share on Zalo OA are no longer lost.** A link card is read even when Zalo does not put the address under `url`, with its title and description.
+- **A Store update really rings the bell.** The default "urgent only" filter used to file this notice under Filtered. Pressing it now opens the Store on the "has an update" group.
+### Improved
+- **Two notification lines that say something.** The first is the result with its number, the second is what you should do, or nothing. No more report cut off mid-sentence on the second line.
+- **A chat answer is titled with its chat instead of "Naota"**, and its second line is the conclusion, not the opening. Each chat buzzes at most once in 10 minutes, and "Chat answers" has its own group in the filter to lower or turn off.
+- **Urgent needs a reason:** an error to fix, money, a customer, a question waiting for you, or a deadline. Without one it is lowered to important. A job that claims urgent on more than half its runs loses it.
+
+## [1.65.0] - 2026-11-24
+### Added
+- **Say "rerun the CI" and Naota reruns the PR's red jobs.** Naota follows the result as usual. The GitHub token needs Actions set to Read and write.
+### Fixed
+- **Codex chats no longer miss MCP servers you added straight to Codex.** Servers in `~/.codex/config.toml` (Composio or Notion added to Codex directly) could always be called, but Naota's tool search and connection list never named them, so the model said there was no tool. Both now name them and say how to call them directly, like the Claude account connectors.
+- **The Effort slider thumb is no longer off-center.** It stays in the middle of the track at any height and lines up with the stop dots.
+- **Grok Build and Antigravity chats no longer miss MCP servers you added straight to those CLIs.** Servers in `~/.grok/config.toml` or `~/.gemini/config/mcp_config.json` (Composio or Notion added to the CLI directly) could always be called, but Naota's tool search and connection list never named them, so the model said there was no tool. Both now name them and say to call them directly, like Codex and the Claude account connectors.
+- **The phone no longer buzzes while you read on the computer.** Every answer used to reach the phone even while that very chat was open on the computer, so talking and chatting made the phone ring non-stop. Each Naota tab now tells the server which chat you are viewing: while you are viewing it on any device, an answer in that chat pushes to no device. Once you step away (tab hidden, another app, no mouse or keyboard for 2 minutes) notifications work as before. Background results, reminders and urgent notices still arrive as usual.
+- **Pasting an image while a suggestion is showing no longer overlaps the image.** The grey suggestion follows the box when the attachment strip appears and pushes it down.
+- **Teams that need approvals run on ChatGPT (Codex) even when Codex has MCP servers of its own.** One server outside Naota in `~/.codex/config.toml` (such as `node_repl`) used to refuse every Work step and send the owner to Claude Code. Naota now switches those servers off for that run only and leaves your config file as it is, as workflows already did.
+- **Text-only team turns on Codex no longer report "code-mode host is disabled".** Newer Codex still offered the model its run-code tool with only the host off, so the model called it and told the team it could not read the config. Text-only turns now switch code mode off entirely.
+- **Tool search no longer misses apps behind Composio.** Composio shows only a few shared tools (search, run, connect an account) while hundreds of Gmail, Notion, Slack, GitHub... tools sit hidden behind them. Asking for "gmail" used to return Resend and "send a slack message" returned Zalo, so the model said the app was not connected. Naota now reads the apps you connected in Composio, puts the Composio gateway first with a two-step guide when you name one, and suggests a connected app when you only describe the job ("read my latest email").
+- **Claude account connectors are found by the job, not only by name.** "Read my latest email" now points to the Gmail connector, "appointments this week" to Google Calendar, and a Composio connector on the Claude account matches when you mention Notion, Slack, GitHub...
+### Improved
+- **A red CI job with no log on GitHub is rerun once on its own.** This is what a private repo out of Actions minutes or over its spending limit looks like. The fix round says why there is no log, so the model no longer guesses at a bug in the code.
+
+## [1.64.0] - 2026-11-23
+### Fixed
+- **Notices with a link no longer run past the card.** A bell card shows the link's words, not the whole address, and a long word wraps inside the card.
+- **The Effort frame sits even.** "Recommended" moved up beside the chosen level, so no empty line is left under the slider.
+- The model list no longer shows a cut-off strip of text above the search box while scrolling.
+### Improved
+- **The phone chat box has two lines.** The text box takes the top line, with plus, mic and send on the line below. A computer keeps one row. Applies to the main chat, Teams and Conversations.
+- **The pinned folder and GitHub repos sit in a tray on top of the composer**, as in Claude's app. The tray has its own row, so a phone shows both names even when both are pinned.
+- Under the composer only the model, Effort and the plan usage ring remain.
+- **Phone: model, Effort and the plan ring are three buttons again**, as on a computer, in slightly smaller text so the whole model name fits. Each button opens its own sheet.
+
+## [1.63.0] - 2026-11-23
+### Added
+- **Claude Code connects with a long-lived token.** The Claude Code card on the Models page has one **Connect Claude** button. Naota shows a link, you sign in to claude.ai and paste the code. The token lasts a year and is never signed out midway, so bots and background work no longer stop.
+- **Paste a token** takes one made on another machine. It is stored encrypted and never sent to the browser.
+- **Extra Claude accounts use a long-lived token too.** **Add an account** and **Sign in again** get a one-year token for that account alone, and each turn runs on its own account's token.
+- **A reminder before the token ends.** The account row shows the expiry date; a week before, the bell reminds you once a day and **Get a new token** is all it takes.
+
+### Improved
+- **The "Runs on" choice is gone from the Claude Code card.** To pay per use with an API key, use the **Anthropic (API)** card. A machine on the old sign-in keeps working and gets a **Switch to a long-lived token** button.
+- **Days left are rounded up:** a fresh token reads "365 days left".
+
+## [1.62.0] - 2026-11-23
+### Security
+- **A lost password no longer lets a stranger create an account.** The account form opens only on the machine running Naota, or for 24 hours after the reset tool. Saving settings can no longer erase the owner's password.
+- **The security log records the real visitor IP** behind Cloudflare, and every GitHub connect, switch and disconnect.
+
+### Improved
+- **The inbox shows which messages the AI wrote and which a person wrote,** with the agent's icon and name on every channel.
+- **A failed GitHub check reads "Could not check",** not a false "Not connected".
+
+## [1.61.0] - 2026-11-23
+### Fixed
+- **Bots no longer post a model's sign-in error into a customer group.** When a model loses its sign-in the customer gets nothing, the turn runs on another connected model, and your bell says to sign in again on the Models page.
+- **A model signed in later is really used as a fallback.** If Claude Code and ChatGPT both lose their sign-in, bots, background jobs and workflows move to Antigravity, in the order the Models page shows.
+- **ChatGPT no longer signs itself out** after Naota refreshes its token.
+- **Phone dictation records for real from the first press,** with a moving wave like the ChatGPT app.
+
+### Improved
+- **Stop gives the text back almost at once,** without waiting for Claude Code or Codex to rewrite it. A Gemini key now hears the dictation mic too.
+
+## [1.60.5] - 2026-11-29
+### Improved
+- **3D office: each assistant's desk shows their role** so you can see who does what at a glance.
+- **3D office: each automated job's desk shows its last run time** so you know when it last ran without opening its card.
+
 ## [1.60.4] - 2026-11-23
 ### Fixed
 - **The display name NAOTA is now NAOSO everywhere users see it:** the interface, notifications, chat bubbles, exports, docs, the browser notification title and accessibility labels.

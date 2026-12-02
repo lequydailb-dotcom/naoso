@@ -314,9 +314,12 @@ def missed_slots(rem: dict, slot: float, now: float) -> int:
     return min(int((now - slot) // (rep * 60.0)), MISSED_COUNT_CAP)
 
 
-def _fmt_vn(ts) -> str:
+def _fmt_vn(ts, tz=None) -> str:
+    """`tz`: the timezone already looked up by a caller that formats many times in one request. Each `VN_TZ()` reads
+    the settings, which decodes the whole settings file, so a list of reminders passes one in (GET
+    /reminders spent 536 lookups on 500 stored reminders)."""
     try:
-        return datetime.fromtimestamp(float(ts), VN_TZ()).strftime("%H:%M %d/%m/%Y")
+        return datetime.fromtimestamp(float(ts), tz or VN_TZ()).strftime("%H:%M %d/%m/%Y")
     except Exception:
         return "?"
 
@@ -429,6 +432,12 @@ class RemindersDeps:
     # (brain, agent slug, task, output) -> output without the NAOTA_LESSON lines, written to that assistant's
     # memory and run log like a workflow step. None = the output is posted as is.
     finish_agent_run: Optional[Callable[[str, str, str, str], str]] = None
+    # A reminder run as an assistant runs on that assistant's own model and effort, like a Kanban job given to it
+    # agent_job_spec(brain, slug) -> {provider, model, reasoning}, or None to keep the background
+    # model; aux_swap_spec(cli, mode, tag, spec) -> the background chain with that spec as its first link. Both are
+    # needed; None = the background model, as before.
+    agent_job_spec: Optional[Callable[[str, str], Optional[dict]]] = None
+    aux_swap_spec: Optional[Callable] = None
     # async make_voice(brain, text) -> vault-relative mp3 path ("" on failure), and
     # async send_file(chat_id, abs_path, brain) -> (ok, err) for channels that need the file itself.
     make_voice: Optional[Callable] = None
@@ -587,11 +596,13 @@ class RemindersFeature:
         self._register(brain)
         return rem
 
-    def _view(self, r: dict) -> dict:
+    def _view(self, r: dict, tz=None) -> dict:
+        """`tz`: the timezone, looked up once by a caller that renders a whole list (see `_fmt_vn`)."""
         cron = r.get("cron", "") or ""
+        tz = tz or VN_TZ()
         return {"id": r.get("id"), "text": r.get("text"), "label": r.get("label"),
                 "mode": r.get("mode"), "status": r.get("status"),
-                "due_at": r.get("due_at"), "due_human": _fmt_vn(r.get("due_at", 0)),
+                "due_at": r.get("due_at"), "due_human": _fmt_vn(r.get("due_at", 0), tz),
                 "chat_id": r.get("chat_id"), "repeat_min": r.get("repeat_min", 0),
                 # cron_human: "0 7 * * *" đọc thành "7:00 mỗi ngày". Thẻ việc chỉ hiện biểu thức
                 # thô thì người dùng không biết lịch chạy lúc nào - đúng lỗi khách báo.
@@ -607,7 +618,7 @@ class RemindersFeature:
                 "created_by": r.get("created_by", ""), "bot_id": r.get("bot_id", ""),
                 # the Partners-page assistant it runs as ("" = NAOSO).
                 "agent": r.get("agent", ""),
-                "next_runs": next_runs(cron) if cron and r.get("status") == "pending" else [],
+                "next_runs": next_runs(cron, tz=tz) if cron and r.get("status") == "pending" else [],
                 "result": (r.get("result") or "")[:500], "error": r.get("error", ""),
                 # Slots skipped because an earlier run was late or long (0 = none so far).
                 "missed_total": int(r.get("missed_total") or 0), "missed_last": int(r.get("missed_last") or 0),
@@ -711,7 +722,8 @@ class RemindersFeature:
         a paused one shows its switch off instead of vanishing)."""
         rems = [r for r in self._load(brain).get("reminders", []) if r.get("status") in LIVE_STATUSES]
         rems.sort(key=lambda r: float(r.get("due_at") or 0))
-        return [self._view(r) for r in rems]
+        tz = VN_TZ()                # once for the whole list, not once per reminder
+        return [self._view(r, tz) for r in rems]
 
     def _find(self, data: dict, rid: str):
         return next((r for r in data.get("reminders", []) if r.get("id") == rid), None)
@@ -789,7 +801,8 @@ class RemindersFeature:
         brain (/viec/all) - tránh main.py thò vào _load/_view riêng tư."""
         rems = [r for r in self._load(brain).get("reminders", []) if r.get("status") == "pending"]
         rems.sort(key=lambda r: float(r.get("due_at") or 0))
-        return [self._view(r) for r in rems]
+        tz = VN_TZ()                # once for the whole list, not once per reminder
+        return [self._view(r, tz) for r in rems]
 
     def move(self, from_brain: str, to_brain: str, rid: str) -> dict:
         """Dời 1 nhắc hẹn sang brain khác, giữ nguyên id + mọi field (cron/due_at/chat_id...).
@@ -1315,6 +1328,19 @@ class RemindersFeature:
             print(f"[recipes] prefetch skipped: {type(e).__name__}: {e}", file=sys.stderr)
             return ""
 
+    async def _agent_model(self, brain: str, agent: str) -> Optional[dict]:
+        """{provider, model, reasoning} of the assistant a reminder runs as, None to keep the background model."""
+        if not (agent and self.deps.agent_job_spec and self.deps.aux_swap_spec):
+            return None
+        try:
+            # Worker thread: it reads the assistant's file, like build_agent_prompt.
+            spec = await asyncio.to_thread(self.deps.agent_job_spec, brain, agent)
+        except Exception as e:  # noqa: BLE001 - the job still runs, on the background model
+            print(f"[reminders] assistant '{agent}' model unreadable, background model: {type(e).__name__}: {e}",
+                  file=sys.stderr)
+            return None
+        return spec if isinstance(spec, dict) and spec.get("provider") else None
+
     async def _run_task(self, brain: str, text: str, muc_quyen: str = "", previous: str = "",
                         late_s: float = 0.0, intro: str = "", agent: str = ""):
         """mode 'task': tới giờ chạy engine làm việc user đã hẹn. Trả (kết_quả, lỗi).
@@ -1324,6 +1350,14 @@ class RemindersFeature:
           auto    - thêm quyền ghi file trong vault, hub vẫn chặn nhóm tool nguy hiểm
           full    - toàn quyền: mọi tool, mọi MCP đã đấu, gồm cả nhóm hành động ra ngoài
         """
+        if turn_context.current() is None:
+            # A webhook event (and any other caller with no turn of its own) runs as a background job, never as the
+            # owner's chat: owner-only tools such as the Mine tab tell the two apart by the turn.
+            tok = turn_context.bind(turn_context.make("background"))
+            try:
+                return await self._run_task(brain, text, muc_quyen, previous, late_s, intro, agent)
+            finally:
+                turn_context.reset(tok)
         mq = str(muc_quyen or "").strip().lower()
         if mq not in VALID_MUC_QUYEN:
             mq = MUC_QUYEN_MAC_DINH
@@ -1383,7 +1417,12 @@ class RemindersFeature:
                 if mcpf:
                     cli.mcp_config = mcpf
                     cli.mcp_strict = True
-        cli = aux_engine.apply(self.deps, cli, mode=mq, tag="reminder")
+        spec = await self._agent_model(brain, agent) if as_agent else None
+        if spec:
+            # The assistant's own model at its own effort first, then the usage order's fallbacks at their own settings.
+            cli = self.deps.aux_swap_spec(cli, mq, "reminder", spec)
+        else:
+            cli = aux_engine.apply(self.deps, cli, mode=mq, tag="reminder")
         # Trần chung cho fork nền (mặc định không giới hạn, env NAOTA_BG_MAX_WALL_S). Số cứng 300s cũ
         # từng giết việc lịch thật đang chạy dở - xem doc tại aux_engine.bg_max_wall_s.
         cli.max_wall_s = aux_engine.bg_max_wall_s()
@@ -1446,9 +1485,11 @@ class RemindersFeature:
         def reminders_list(brain: str = Query("brain")):
             rems = sorted(self._load(brain).get("reminders", []),
                           key=lambda r: float(r.get("due_at", 0)))
-            pending = [self._view(r) for r in rems if r.get("status") == "pending"]
-            paused = [self._view(r) for r in rems if r.get("status") == "paused"]
-            history = [self._view(r) for r in rems if r.get("status") not in LIVE_STATUSES][-30:]
+            tz = VN_TZ()            # once for the whole request, not once per reminder
+            pending = [self._view(r, tz) for r in rems if r.get("status") == "pending"]
+            paused = [self._view(r, tz) for r in rems if r.get("status") == "paused"]
+            # Cut to the 30 that are returned BEFORE rendering: the store keeps hundreds of finished reminders.
+            history = [self._view(r, tz) for r in [r for r in rems if r.get("status") not in LIVE_STATUSES][-30:]]
             ready, why = self.notify_status()
             return {"pending": pending, "paused": paused, "history": history,
                     "counts": {"pending": len(pending)},
@@ -1600,15 +1641,17 @@ def _truthy(v) -> bool:
     return str(v or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def next_runs(cron: str, count: int = NEXT_RUNS_SHOWN, after: Optional[float] = None) -> list:
+def next_runs(cron: str, count: int = NEXT_RUNS_SHOWN, after: Optional[float] = None, tz=None) -> list:
     """The next `count` firings of a cron schedule as [{"at", "human"}], so a person confirms a
-    schedule by its dates instead of decoding "0 9 1 * *". Empty on a bad expression."""
+    schedule by its dates instead of decoding "0 9 1 * *". Empty on a bad expression.
+    `tz`: a timezone the caller already looked up (see `_fmt_vn`); looked up once here otherwise."""
     out = []
     t = _now() if after is None else float(after)
     try:
+        tz = tz or VN_TZ()
         for _ in range(max(0, int(count))):
-            t = cron_util.cron_next(cron, t, VN_TZ())
-            out.append({"at": t, "human": _fmt_vn(t)})
+            t = cron_util.cron_next(cron, t, tz)
+            out.append({"at": t, "human": _fmt_vn(t, tz)})
     except Exception:
         return []
     return out

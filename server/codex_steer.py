@@ -464,7 +464,10 @@ async def run(cli, prompt: str) -> AsyncIterator[dict]:
     resume_requested = bool(cli.session_id)
     t_start = time.time()
     loop = asyncio.get_running_loop()
-    slot = warm_pool.POOL.take(warm_key, "codex", fp) if (warm_key and cli.session_id) else None
+    why: dict = {}
+    slot = warm_pool.POOL.take(warm_key, "codex", fp, why) if (warm_key and cli.session_id) else None
+    if slot is None and not why.get("cold"):
+        why["cold"] = "new_thread" if warm_key else "no_key"     # no thread to resume, or a lane that keeps none
     proc = rpc = None
     seen: list = []
     started = False
@@ -553,7 +556,8 @@ async def run(cli, prompt: str) -> AsyncIterator[dict]:
                 raise Fallback(f"{type(e).__name__}: {e}")
         started = True
         cli.session_id = thread_id
-        yield {"type": "session", "session_id": thread_id, "warm": slot is not None}
+        yield {"type": "session", "session_id": thread_id, "warm": slot is not None,
+               **({} if slot is not None else {"cold": why.get("cold")})}
 
         IDLE = tran_watchdog("NAOTA_CLAUDE_IDLE_TIMEOUT", "0")
         TOOL_IDLE = tran_watchdog("NAOTA_CLAUDE_TOOL_TIMEOUT", "0")
@@ -610,6 +614,11 @@ async def run(cli, prompt: str) -> AsyncIterator[dict]:
                     rc = proc.poll()
                     if rc is not None and rc >= 0 and rc != 0:
                         yield {"type": "error", "content": cc.codex_error_text(rc, rpc.stderr[-20:])}
+                    elif started:
+                        # Gone before the turn ended, exit 0 or unknown: never an empty bubble.
+                        yield {"type": "error", "content": "Codex: " + (error_msg or localefmt.chu(
+                            "dừng giữa chừng, chưa trả lời và không báo lỗi",
+                            "stopped before answering and reported no error"))}
                 break
             last = time.monotonic()
             if not sandbox_broken and cc._SANDBOX_HONG.search(line):
@@ -703,7 +712,12 @@ async def run(cli, prompt: str) -> AsyncIterator[dict]:
                 status = str(turn.get("status") or "")
                 done = True
                 settle_until = time.monotonic() + STEER_SETTLE_S
-                if status == "completed":
+                if status == "completed" and not messages and error_msg:
+                    # The turn "completed" with no answer after Codex reported an error (a model the plan
+                    # does not carry, a refused request). The error is the outcome, not an empty answer.
+                    yield {"type": "error", "content": "Codex: " + error_msg,
+                           "resume_failed": resume_requested and cc._looks_like_codex_resume_error(error_msg)}
+                elif status == "completed":
                     final_text = cc.codex_answer_text(messages)
                     if sandbox_broken:
                         final_text = ((final_text + "\n\n" if final_text else "")

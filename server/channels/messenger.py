@@ -11,6 +11,9 @@ from __future__ import annotations
 from channels import KenhSpec
 import localefmt
 
+# The Page inbox and Instagram DMs (with comments) of the connected Pages.
+NETWORKS = ("facebook", "instagram")
+
 SPEC = KenhSpec(
     id="messenger", nhan="Messenger", kind="bot", logo="messenger", mau="#0866FF",
     lay_token=("Cần NAOSO có tên miền HTTPS. Ở developers.facebook.com tạo app, thêm sản phẩm Messenger, gắn "
@@ -72,10 +75,23 @@ async def verify_token(token: str) -> dict:
             "vao_duoc_nhom": False, "account_type": ""}
 
 
-async def gui(tk: dict, chat_id: str, text: str, chat_type: str = "private"):
+async def gui(tk: dict, chat_id: str, text: str, chat_type: str = "private", reply_comment: dict = None):
+    """`reply_comment` ({"id", "name"}, 2026-11-30): in a comment thread, answer under that one comment."""
     token = str(tk.get("token") or "").strip()
     if not token:
         return False, localefmt.chu("tài khoản Messenger này chưa có thông tin đăng nhập",
                                     "this Messenger account has no credentials yet")
     bot = _Transport()(token, "", None, giau_trang_thai=True)
+    if reply_comment:
+        return await bot.send_text(chat_id, text, reply_comment=reply_comment)
     return await bot.send_text(chat_id, text)
+
+
+async def send_file(tk: dict, chat_id: str, path: str, caption: str = "", chat_type: str = "private"):
+    """Send one image or file the owner picked in the inbox. `(ok, error)`, as `gui`."""
+    token = str(tk.get("token") or "").strip()
+    if not token:
+        return False, localefmt.chu("tài khoản Messenger này chưa có thông tin đăng nhập",
+                                    "this Messenger account has no credentials yet")
+    bot = _Transport()(token, "", None, giau_trang_thai=True)
+    return await bot.send_file(path, caption, chat=chat_id)

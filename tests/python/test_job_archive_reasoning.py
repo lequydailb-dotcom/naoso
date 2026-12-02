@@ -1,5 +1,5 @@
-"""finished jobs stay until the owner presses Done, Done moves them to an archive, only the archive deletes;
-each assistant has its own reasoning level (default medium); private chat from a team.
+"""Finished jobs stay until the owner presses Done, Done moves them to an archive, only the archive deletes;
+each assistant has its own reasoning level (default high); private chat from a team.
 
     python tests/python/test_job_archive_reasoning.py
 
@@ -85,7 +85,7 @@ check("a bad request is refused", client.post("/jobs/marks", headers=H, json={"b
 
 # ---- reasoning per assistant ----
 a = client.get("/agents/get", params={"slug": "lan", "brain": B}).json()
-check("an assistant that never chose a level thinks at medium", a.get("reasoning") == "medium", a)
+check("an assistant that never chose a level thinks at high (the default level)", a.get("reasoning") == "high", a)
 r = client.post("/agents/lan/reasoning", data={"level": "high", "brain": B})
 meta = main._read_md(BR / "agents" / "lan.md")[0]
 check("setting the level writes only that key", r.status_code == 200 and meta.get("reasoning") == "high"
@@ -112,7 +112,7 @@ check("a main chat is not an assistant's chat", "agent_slug" not in client.get(f
 sg = main.get_store().create_session(brain=main._brain_key(B), engine="cli", channel="agent:khong-co")
 mg = client.get(f"/sessions/{sg}/meta").json()
 check("an agent chat whose file is unreadable is still an assistant's chat (level chip never falls back to the main chat)",
-      mg.get("agent_slug") == "khong-co" and mg.get("agent_reasoning") == "medium", mg)
+      mg.get("agent_slug") == "khong-co" and mg.get("agent_reasoning") == "high", mg)
 
 # ---- a pinned plan out of quota runs on the main chat's model until it resets ----
 main._PIN_LIMITED.clear()
@@ -160,8 +160,12 @@ out = main._team_reasoning(c, "medium", "câu hỏi")
 check("a Claude engine in a team turn gets the effort (or the keyword on an old CLI)",
       (c.effort == "medium" and out == "câu hỏi") or (c.effort is None and out != "câu hỏi"), (c.effort, out))
 src = (ROOT / "server" / "main.py").read_text(encoding="utf-8")
-check("an assistant's chat turn uses its own level", 'reasoning = _agent_reasoning(_read_md(_agents_dir(brain) / f"{_persona[1]}.md")[0])' in src)
-check("a Naota Core chat turn uses Naota Core's level", "reasoning = _core_reasoning(mcfg)" in src)
+# The chat turn reads its level through _session_reasoning (the window's own, then the assistant's or
+# Naota Core's); tests/python/test_model_effort_isolation.py runs it end to end.
+check("an assistant's chat turn uses its own level",
+      'return _agent_reasoning(_read_md(_agents_dir(row.get("brain") or "brain") / f"{persona[1]}.md")[0])' in src
+      and "reasoning = _session_reasoning(mcfg," in src)
+check("a Naota Core chat turn uses Naota Core's level", "return _core_reasoning(mcfg or {})" in src)
 
 print()
 if fails:

@@ -1096,11 +1096,32 @@ def _make_call(tool: dict, ctx: PluginContext, mode: str):
             except Exception as e:
                 return f"ERROR: tool plugin '{name}' lỗi: {type(e).__name__}: {e}"
 
+        run = _run
+        if name.startswith("zalo_send"):
+            # A pack tool that sends into a personal Zalo chat (`zalo_send_image`, `zalo_send_mention`):
+            # its echo is Naota's work, not the owner typing. The account is not known here, so it matches the chat.
+            import zalo_sent_ledger
+
+            async def run(a):
+                return await zalo_sent_ledger.sending("", name, a or {}, _run)
+
         if min_mode == "full":
             # an outside action (send, post, order) runs once per Kanban job, even when the job runs again.
             import once_ledger
-            return await once_ledger.run(name, args or {}, _run)
-        return await _run(args)
+            result = await once_ledger.run(name, args or {}, run)
+        else:
+            result = await run(args)
+        if min_mode != "readonly":
+            # Whatever this call delivered to a chat (a photo, a file, a text) is not sent there
+            # again by the end of the turn. Known by what the arguments name, never by the tool's name.
+            import delivery_ledger
+            delivery_ledger.note_call(args or {}, result, base_dir=getattr(ctx, "vault_root", None))
+        if min_mode == "readonly" and not str(result).startswith("ERROR:"):
+            # A product photo a read-only plugin tool (a POS pack) returns to a bot's turn may be sent to that chat
+            # (bot_images); never a link that was in the arguments.
+            import bot_images
+            bot_images.note_tool_result(result, args)
+        return result
 
     return _call
 

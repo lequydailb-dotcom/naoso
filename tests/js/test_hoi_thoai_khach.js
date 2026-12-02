@@ -78,7 +78,7 @@ check("bat/tat ghi theo tung tai khoan kenh qua API chung /channels/accounts",
 check("khong doan gi theo id kenh: logo va nhan lay tu danh sach server (khong con nhanh zalo_personal)",
       !SRC.includes('"zalo_personal"') && SRC.includes("k.logo"));
 check("tra loi khach tu Hop thu qua /reply, chi khi kenh co nang luc",
-      SRC.includes('"/reply", { method: "POST", body: fd({ text: txt })') &&
+      SRC.includes('"/reply", { method: "POST", body: fd(rep ? { text: txt, reply_to: rep.mid } : { text: txt })') &&
       SRC.includes('nangLuc(c.channel, "tra_loi_tu_naota")'));
 check("bon tab Hoi thoai | Bot | Kenh | Thong ke (Chatbot v5), tab Bot uy quyen cho chatbots.js",
       /TABS = \["inbox", "bot", "kenh", "thongke"\]/.test(SRC) && SRC.includes("window.NaotaChatbots.render"));
@@ -89,7 +89,7 @@ check("dien thoai: mo hoi thoai la them lop thread-on, co nut quay lai",
 check("chu chinh len 16px tren man nhỏ (chuan doc)",
       /@media \(max-width: 900px\) \{[\s\S]*\.ht-bubble[^}]*font-size: 16px/.test(CSS));
 check("cau bot ve qua mdToHtml (co loc), tin khach chi escape",
-      SRC.includes("window.mdToHtml(t.text") && SRC.includes("than = esc(t.text"));
+      SRC.includes("window.mdToHtml(t.text") && SRC.includes("body = esc(t.text"));
 check("the bot o trang Chatbot co nut mo hop thu loc theo bot",
       CB.includes("NaotaConversations.mo({ bot_id: b.id })"));
 // ------------------------------------------------------------------ the tai khoan kenh

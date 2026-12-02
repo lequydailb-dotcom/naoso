@@ -33,7 +33,11 @@ The same connection on the Facebook Messenger card lets NAOSO post to the Page: 
 
 ## Post insights (optional)
 
-For NAOSO to read the reach, saves and clicks of posts and of the Page, tick **Read post insights (reach, saves)** on the form before clicking Log in with Facebook. It asks for the `read_insights` permission; the Meta app must add that permission first, otherwise Facebook refuses the whole login, so the box starts unticked. For a Page already connected, click **New token**, tick it and log in again. The checklist has a **Reads post insights** row saying whether the Page token has the permission.
+For NAOSO to read the reach, saves and clicks of posts and of the Page, tick **Read post insights (reach, saves)** on the form before clicking Log in with Facebook. It asks for the `read_insights` permission; the Meta app must add that permission first, otherwise Facebook shows `Invalid Scopes: read_insights` and refuses the whole login, so the box starts unticked.
+
+To add it: on developers.facebook.com open your app, go to **Use cases**, pick **Manage everything on your Page**, click **Customize**, find `read_insights` and click **Add**. Then tick the box and log in with Facebook.
+
+For a Page already connected, click **New token**, tick it and log in again. The checklist has a **Reads post insights** row saying whether the Page token has the permission.
 
 ## Page comments
 
@@ -57,7 +61,7 @@ The step people get wrong is the token: a user token pasted where a Page token b
 4. NAOSO derives a non-expiring Page token, registers the app webhook with `messages`, `messaging_postbacks` and `message_echoes` (so the bot sees the files staff send from the Page inbox), subscribes the Page to the app, saves the channel and shows a checklist with a fix for every red row.
 5. Open **Chatbot**, **Bots** to create a bot for the new channel (section 3).
 
-Every connected Page has **Check**, **Repair** (registers the webhook and subscribes the Page again) and **New token** buttons. Any brain can call the `messenger_check` and `messenger_repair` tools when the bot goes silent. Business verification and App Review for `pages_messaging` (section 4) still happen on Meta's site. To have NAOSO message a customer from chat, the brain finds the chat with `inbox_find` and sends with `inbox_reply`, through that chat's own Page or Instagram account. Messenger accepts a message within 24 hours of the customer's last one.
+Every brain lists every connected Page on this card. Every connected Page has **Check**, **Repair** (registers the webhook and subscribes the Page again) and **New token** buttons. Any brain can call the `messenger_check` and `messenger_repair` tools when the bot goes silent. Business verification and App Review for `pages_messaging` (section 4) still happen on Meta's site. To have NAOSO message a customer from chat, the brain finds the chat with `inbox_find` and sends with `inbox_reply`, through that chat's own Page or Instagram account. `inbox_reply` also sends images and files already in the brain ("send Lan the price list in attachments"). Messenger accepts a message within 24 hours of the customer's last one.
 
 The manual steps below still work.
 
@@ -88,7 +92,8 @@ Switch the bot on. NAOSO then subscribes the Page to the app's webhook by itself
 
 - While the app is in development mode, **only people with a role on the app** (admin, developer, tester) get replies. Test with your own Facebook account: send the Page a message.
 - To answer **everyone**, switch the app to **Live**. Meta asks for a privacy policy link: use the **Privacy policy link** NAOSO shows on the connect form.
-- Meta's documentation says an app that only messages **your own Page** needs no App Review. Some people still see the bot blocked when replying to strangers after going Live, so test with **a Facebook account that has no role on the app**. If Meta still blocks it, submit **App Review** for **pages_messaging** (usually with business verification). Meanwhile messages from the public still land in the inbox; the bot card shows the error and why.
+- Meta's documentation says an app that only messages **your own Page** needs no App Review. Some people still see the bot blocked when replying to strangers after going Live, so test with **a Facebook account that has no role on the app**. If Meta still blocks it, submit **App Review** for **pages_messaging** (usually with business verification); a template is in the [step-by-step guide, 5.3](31-messenger-step-by-step.md).
+- **Sign that the app lacks Advanced Access:** the inbox only shows "Staff" messages (the Page's auto replies, greetings, replies typed by staff), customer names show as long numbers, and messages from people with a role on the app or Page still arrive. Meta then **does not deliver ordinary customers' messages to NAOSO at all**, even with the app Live (reported). NAOSO cannot fix this on its side: request **Advanced Access** for `pages_messaging`.
 
 ## Common errors
 

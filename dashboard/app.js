@@ -768,7 +768,9 @@ async function batNgheAmLuong() {
   let dung = false;
   _levelWake = { stop: () => { dung = true; } };   // giữ chỗ: vòng 500 ms không mở lần hai
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const micOptions = { echoCancellation: true, noiseSuppression: true };   // the mic picked in Settings > Voice
+    const stream = await (window.NaotaAudioDevices ? window.NaotaAudioDevices.getMic(micOptions)
+      : navigator.mediaDevices.getUserMedia({ audio: micOptions }));
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const an = ctx.createAnalyser();
     an.fftSize = 1024;
@@ -1252,6 +1254,8 @@ function handleMessage(data) {
     if (_daChao) { try { window.dispatchEvent(new CustomEvent("naota:team-event", { detail: { type: "team_resync" } })); } catch (e) {} }
     // T2: gói chat_reaction (trạng thái host đổi) lỡ trong lúc mất kết nối: hỏi lại reaction của phiên đang mở.
     if (_daChao) { try { if (window.NaotaChatReactions && savedSessionId) window.NaotaChatReactions.refresh(savedSessionId); } catch (e) {} }
+    // Live inbox: a customer chat that changed while the socket was down sent its event to nobody. The open inbox reloads.
+    if (_daChao) { try { window.dispatchEvent(new CustomEvent("naota:conversations-changed", { detail: { ids: [], all: true } })); } catch (e) {} }
     _daChao = true;
     adaptiveCapable = (data.capabilities || []).includes("adaptive_voice_v1");
     stopTag = data.stop_tag || null;
@@ -1340,6 +1344,17 @@ function handleMessage(data) {
     try { window.dispatchEvent(new CustomEvent("naota:chat-activity", { detail: data })); } catch (e) {}
     if (data.type === "chat_unread") return;
   }
+  if (data.type === "chat_agent_reaction") {
+    // The chat's assistant put an emoji on the owner's message: chips under that bubble, kept in convo for F5.
+    try {
+      if (window.NaotaChatReactions && window.NaotaChatReactions.onAgentFrame) {
+        window.NaotaChatReactions.onAgentFrame(data, { isOpen: isActive, entryFor: isActive ? userEntryFor : null });
+      }
+      // A chat kept in the cache but not on screen: read it again, so going back draws the chip.
+      if (sid && sid !== savedSessionId && _phienCache.has(sid)) _taiPhien(sid).catch(() => {});
+    } catch (e) {}
+    return;
+  }
   if (data.type === "turn_saved" || data.type === "chat_reaction") {
     // T2: turn_saved mang mã tin của câu trả lời vừa lưu (bong bóng vừa chốt nhận data-mid, hiện nút thả cảm xúc);
     // chat_reaction vẽ lại reaction của tin đó ở mọi bong bóng đang mở, kể cả khi đổi ở tab khác. Không đụng lượt đang chạy
@@ -1414,8 +1429,9 @@ function handleMessage(data) {
     try { if (window.NaotaBackground) window.NaotaBackground.refresh(); } catch (e) {}
     return;
   }
-  if (data.type === "steer_ack" || data.type === "steer_read" || data.type === "steer_turn") {
+  if (data.type === "steer_ack" || data.type === "steer_read" || data.type === "steer_turn" || data.type === "steer_dropped") {
     // a message sent while NAOSO works was received, read by the running turn, or is now its own turn.
+    // steer_dropped: Stop ended the turn it waited for, so it will not run by itself (server _start_steer_turn).
     try { trangThaiBoSung(data); } catch (e) {}
     // The running turn took the message in, so its answer now covers it: move that answer below it.
     if (data.type === "steer_read" && isActive && t) { try { moveTurnBelow(t); } catch (e) {} }
@@ -1429,6 +1445,12 @@ function handleMessage(data) {
   if (data.type === "agent_read") {
     // a partner chat was read or muted (this tab or another): the Partners list reads its counts again.
     try { window.dispatchEvent(new CustomEvent("naota:agent-read", { detail: data })); } catch (e) {}
+    return;
+  }
+  if (data.type === "conversations_changed") {
+    // Live inbox (server/inbox_live.py): these customer chats changed. The Conversations page reloads its list and the
+    // open chat on this instead of every 5 seconds; other pages ignore it.
+    try { window.dispatchEvent(new CustomEvent("naota:conversations-changed", { detail: data })); } catch (e) {}
     return;
   }
   if (data.type === "team_message" || data.type === "team_state" || data.type === "team_replies" || data.type === "team_typing" ||
@@ -1479,6 +1501,15 @@ function handleMessage(data) {
       const _plan = (data.plan && window.NaotaSteps && window.NaotaSteps.planLine) ? window.NaotaSteps.planLine(t && t.buoc) : "";
       showActivity(escapeHtml(_plan || _nhan));
     }
+  } else if (data.type === "thinking") {
+    // A summary of the model's thinking (Antigravity over agy acp, server/agy_acp.py): one more step of the block, and
+    // the chip says what the model is weighing until the answer starts streaming.
+    if (t && window.NaotaSteps) t.buoc = window.NaotaSteps.nhan(t.buoc, data);
+    emitTurnProgress(sid);
+    if (isActive) {
+      veKhoiBuoc(t, true);
+      if (t && !t.bubble && window.NaotaSteps) showActivity(Icons.msg("brain", window.NaotaSteps.nhanDong(data)));
+    }
   } else if (data.type === "tool_result") {
     if (t && window.NaotaSteps) t.buoc = window.NaotaSteps.nhan(t.buoc, data);
     emitTurnProgress(sid);
@@ -1524,6 +1555,19 @@ function handleMessage(data) {
       }
     } catch (e) {}
     huyVeStream(t);   // lượt chốt vẽ bản cuối ngay dưới, nhịp vẽ đang hẹn không được đè lên nó
+    // `replace` = the server's corrected answer of this turn (an assistant's marker lines stripped). Empty
+    // means nothing is left to show (an emoji with no words): the bubble and its kept copy go, never the raw text.
+    if (data.replace && t && !(data.content || "").trim()) {
+      if (t.rec) { const _i = convo.indexOf(t.rec); if (_i >= 0) { convo.splice(_i, 1); persistSession(); } t.rec = null; }
+      t.text = "";
+      if (isActive) {
+        hideActivity(); veKhoiBuoc(t, false);
+        if (t.bubble && t.bubble.parentNode) t.bubble.parentNode.removeChild(t.bubble);
+      }
+      t.bubble = null;
+      refreshUsage();
+      return;
+    }
     const finalText = askClean || (t && t.text) || "";
     const shownText = finalText || window.t("app.no_content");
     if (t) t.text = shownText;
@@ -1550,10 +1594,14 @@ function handleMessage(data) {
         if (window.NaotaViec) window.NaotaViec.ve(msgEl, _v);
         _ghi = finalText + "\n\n<!-- NAOTA_VIEC: " + JSON.stringify(_v) + " -->";
       }
-      if (finalText.trim()) recordTurn("naota", _ghi, null, ask, t && t.buoc);
+      if (finalText.trim()) {
+        // The corrected answer (`replace`) updates this turn's kept copy instead of keeping the answer twice.
+        if (t && t.rec && data.replace) { t.rec.text = _ghi; t.rec.ask = ask || null; persistSession(); }
+        else { recordTurn("naota", _ghi, null, ask, t && t.buoc); if (t) t.rec = convo[convo.length - 1]; }
+      }
       // T2: bong bóng vừa chốt chờ gói turn_saved mang mã tin; có mã mới hiện nút thả cảm xúc.
       try {
-        if (window.NaotaChatReactions) window.NaotaChatReactions.expect(sid, msgEl, finalText.trim() ? convo[convo.length - 1] : null);
+        if (window.NaotaChatReactions) window.NaotaChatReactions.expect(sid, msgEl, finalText.trim() ? ((t && t.rec) || convo[convo.length - 1]) : null);
       } catch (e) {}
       // Có câu trả lời thật thì linh vật vui một nhịp. Đang đọc thành tiếng thì nó tự đợi đọc
       // xong mới nhảy (pet.js giữ cờ choXong), nên gọi ngay ở đây là đủ.
@@ -1920,6 +1968,8 @@ function _drawUnacked(id, ds) {
 const _gocCongSu = {};
 // Đang nạp lại danh sách lệnh "/" trước khi gửi một tin (xem sendMessage).
 let _choNapLenh = null;
+// The partners page's code (workspace.js, a lazy file) is on its way for a "/agent" or "/workflow" command.
+let _partnerCodeLoad = null;
 
 // `opts.wfRun`: tin này đến từ nút CHẠY của trang Cộng sự. Server dùng cờ đó để không
 // đoán lại ý người dùng (xem workflow_chat.quyet_dinh_luot): bấm đúng nút Chạy thì chạy,
@@ -1953,13 +2003,19 @@ function sendMessage(text, opts) {
     return;
   }
   if (_slash.type === "agent" || _slash.type === "workflow") {
-    if (!window.NaotaWorkspace) return;
+    // Workspace.js is a lazy file. Not there yet: load its group first, then open the partner below.
+    // A second Enter while it loads opens nothing twice.
+    if (!window.NaotaWorkspace && (!window.NaotaNapCham || _partnerCodeLoad)) return;
     // Khung chat NGƯỜI DÙNG đang đứng lúc gõ lệnh. Gõ "/quy-trinh" là trang nhảy hẳn sang
     // Cộng sự, việc chạy ở đó, và khung Trò chuyện vừa rời đi không bao giờ biết kết quả ra
     // sao - đúng chỗ người dùng thấy vô lý. Nhớ lại nguồn rồi gửi kèm mỗi tin, để server đẩy
     // kết quả NGƯỢC về đây kèm link mở lại cuộc hội thoại đã làm việc đó.
     const goc = savedSessionId;
-    window.NaotaWorkspace.openCommand(_slash.type, _slash.slug).then(function (opened) {
+    const openPartner = () => (window.NaotaWorkspace ? window.NaotaWorkspace.openCommand(_slash.type, _slash.slug) : false);
+    const loaded = () => { _partnerCodeLoad = null; return openPartner(); };
+    const opening = window.NaotaWorkspace ? openPartner()
+      : (_partnerCodeLoad = window.NaotaNapCham.cho("congviec").then(loaded, loaded));
+    Promise.resolve(opening).then(function (opened) {
       if (!opened) return;
       if (goc && savedSessionId && savedSessionId !== goc) _gocCongSu[savedSessionId] = goc;
       chatInput.value = _slash.message || "";
@@ -2251,6 +2307,8 @@ window.NaotaChatApi = {
   sach: chuNguoiGo,
 };
 // Module ngoài (limit-resume.js) gửi một khung điều khiển thô lên server. true = đã gửi.
+// Whether the dashboard socket is up: pages that wait for pushed events (the inbox) fall back to polling when it is not.
+window.NaotaWsOpen = function () { return !!ws && ws.readyState === WebSocket.OPEN; };
 window.NaotaWsSend = function (obj) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
@@ -2333,6 +2391,21 @@ function ghiDoiDuong(text) {
   chatAppend(el);
   scrollBottom();
 }
+// The kept copy of the owner's message an assistant reacted to: by its id, else the owner message right
+// before the answer `answerId`, else (an emoji with no answer) the owner message that ends the chat.
+function userEntryFor(mid, answerId) {
+  for (let i = convo.length - 1; i >= 0; i--) if (convo[i].role === "user" && String(convo[i].mid) === String(mid)) return convo[i];
+  let from = -1;
+  if (answerId) {
+    for (let i = convo.length - 1; i >= 0; i--) if (convo[i].role !== "user" && String(convo[i].mid) === String(answerId)) { from = i; break; }
+    if (from < 0) return null;
+  } else from = convo.length;
+  for (let i = from - 1; i >= 0; i--) {
+    if (convo[i].role === "user") return convo[i].mid == null ? convo[i] : null;
+    if (answerId) return null;
+  }
+  return null;
+}
 function recordTurn(role, text, atts, ask, buoc) {
   convo.push({ role, text: text || "", atts: atts || [], ask: ask || null, ts: Date.now(),
                // Mach buoc chi ghi khi luot that su co goi cong cu - luot tra loi thang
@@ -2361,7 +2434,11 @@ function restoreSession() {
     // t.ts vắng mặt ở tin lưu từ trước bản này -> truyền 0 để ẩn giờ thay vì hiện giờ F5.
     if (t.role === "user") {
       if (t.goalRound && window.NaotaLenh && window.NaotaLenh.vongHtml) { appendGoalRound(t.goalRound, false); return; }
-      appendUserMessage(t.text, t.atts || [], t.ts || 0); return;
+      const _uel = appendUserMessage(t.text, t.atts || [], t.ts || 0);
+      if (t.agentReactions && t.agentReactions.length && window.NaotaChatReactions && window.NaotaChatReactions.markUser) {
+        window.NaotaChatReactions.markUser(_uel, { sid: savedSessionId, mid: t.mid, list: t.agentReactions });
+      }
+      return;
     }
     // t.brain vắng ở tin lưu từ trước bản này -> rơi về brain của cả phiên, rồi mới tới
     // brain đang chọn. Không có thì hành vi y như cũ, không hỏng thêm gì.
@@ -2458,7 +2535,15 @@ function veTinDaLuu(m, brainCua, sidCua) {
     // the NAOSO Gate sender ("from ChatGPT") is read from the stored text, which still has its block.
     const el = appendUserMessage(_sach, _atts, ts, nguonGate(m.content || ""));
     if(m.voice_metadata && m.voice_metadata.response_policy==='ack_only' && !m.voice_metadata.answer_requested) renderVoiceReceipt(el,{...m.voice_metadata,session_id:savedSessionId});
-    return { role: "user", text: _sach, atts: _atts, ts, voice_metadata:m.voice_metadata };
+    // The emoji the chat's assistant put on this message (read-only chips under the bubble).
+    const _ar = (m.agent_reactions || []).length ? m.agent_reactions : null;
+    try {
+      if (_ar && window.NaotaChatReactions && window.NaotaChatReactions.markUser) {
+        window.NaotaChatReactions.markUser(el, { sid: sidCua, mid: m.id, list: _ar });
+      }
+    } catch (e) {}
+    return { role: "user", text: _sach, atts: _atts, ts, voice_metadata:m.voice_metadata, mid: m.id,
+             agentReactions: _ar || undefined };
   }
   // brainCua: server LƯU SẴN brain của phiên (cột brain trong bảng sessions). Trước đây
   // vứt đi nên ảnh trong hội thoại cũ luôn ghép với brain đang chọn - mở hội thoại của
@@ -2628,7 +2713,8 @@ function _docCachePhien(id) {
 function _vanTayPhien(sess) {
   const ds = (sess && sess.messages) || [];
   return [sess && sess.brain, sess && sess.has_more ? 1 : 0, ds.length].concat(ds.map(m =>
-    `${m.id}:${m.content_sha || (m.content || "").length}:${m.reaction ? JSON.stringify(m.reaction) : ""}:${m.pinned ? 1 : 0}`)).join("|");
+    `${m.id}:${m.content_sha || (m.content || "").length}:${m.reaction ? JSON.stringify(m.reaction) : ""}:${m.pinned ? 1 : 0}` +
+    `:${m.agent_reactions ? JSON.stringify(m.agent_reactions) : ""}`)).join("|");
 }
 function _taiPhien(id) {
   // a load still in flight after STALE_MS is not handed out again. Retry on the Partners page used to join the
@@ -2905,7 +2991,9 @@ function lastUserText() {
 // "[SKILL: " là khối do chat-slash.js dựng khi người dùng gõ lệnh "/". Gỡ nó ra thì bong bóng
 // hiện ĐÚNG câu họ đã gõ, thay vì câu máy dựng quanh câu đó - đã gặp đúng chuyện này.
 // Giữ MỘT DÒNG: test_dinh_kem_khong_roi.js bóc đúng dòng này ra để chạy docDinhKem bằng node.
-const _KHOI_NGU_CANH = ["[FILE ĐANG MỞ trong trình sửa của NAOSO:", "[File đính kèm", "[NGỮ CẢNH GIAO DIỆN:", "[SKILL: ", "[CHẾ ĐỘ KẾ HOẠCH:", "[MỤC TIÊU:", "[GỬI QUA NAOSO GATE:"];
+// "[CUSTOMER CHAT:": the customer chat a "Talk to the agent" turn from the inbox carries (inbox_agent_chat.py).
+// The NAOSO Gate block stays LAST: _KHOI_GATE below reads it from the end of the list.
+const _KHOI_NGU_CANH = ["[FILE ĐANG MỞ trong trình sửa của NAOSO:", "[File đính kèm", "[NGỮ CẢNH GIAO DIỆN:", "[SKILL: ", "[CHẾ ĐỘ KẾ HOẠCH:", "[MỤC TIÊU:", "[CUSTOMER CHAT:", "[GỬI QUA NAOSO GATE:"];
 // a message an outside AI (ChatGPT, Claude...) posted through NAOSO Gate starts with
 // "[GỬI QUA NAOSO GATE: <name>. ...]" (server/chat_bridge.py). The block is stripped like the others;
 // this reads the name back so the bubble can say who sent it.
@@ -3046,6 +3134,7 @@ function appendUserMessage(text, attachments, ts, via) {
   if (nguon) div.classList.add("msg-gate");
   vaAnhHong(div);
   chatAppend(div); scrollBottom(true);
+  return div;   // Callers draw on it (the assistant's emoji chips, the voice receipt)
 }
 // send more while NAOSO is working. The message is stored and shown at once; its small status line follows
 // what the server reports: read by the running turn, or waiting to run right after it.
@@ -3085,7 +3174,10 @@ function trangThaiBoSung(data) {
   } else {
     // The running /goal round read the owner's message: its verdict now covers it (chat-lenh.js boSungDaDoc).
     if (data.type === "steer_read") { try { if (window.NaotaLenh) window.NaotaLenh.boSungDaDoc(data.session_id); } catch (e) {} }
-    (data.ids || []).forEach(id => ghi(_boSungEl["s" + id], data.type === "steer_read" ? "app.steer_read" : "app.steer_turn"));
+    const key = data.type === "steer_read" ? "app.steer_read" : data.type === "steer_dropped" ? "app.steer_dropped" : "app.steer_turn";
+    (data.ids || []).forEach(id => ghi(_boSungEl["s" + id], key));
+    // A message that waited without a steer id (too many queued) is named by the client_id it was sent with.
+    (data.client_ids || []).forEach(c => ghi(_boSungEl[c], key));
   }
 }
 // A message sent while NAOSO works was read by the running turn (steer_read). The step block and answer
@@ -3520,7 +3612,24 @@ async function doiGhim(msgEl, btn) {
   if (!ok) { datGhim(msgEl, !on); alert(loi || window.t("cact.pin_failed")); return; }
   const entry = (msgEl._jr && msgEl._jr.entry) || convo.find(x => x && x.role === "naota" && String(x.mid) === String(mid));
   if (entry) { entry.pinned = on; persistSession(); }
+  // The pin bar above the chat (chat-pins.js) reads the list again once the server has it.
+  try { chatArea.dispatchEvent(new CustomEvent("nt-pins-saved")); } catch (e) {}
 }
+// What the pin bar above the chat (chat-pins.js) needs from here:
+// the open chat, its older messages (a tap on a pin not loaded yet pages back to it) and the pin mark on a bubble when
+// the bar unpins or moves a pin.
+window.NaotaChatPinHost = {
+  sid: () => savedSessionId,
+  hasOlder: () => !!(_tinCu && _tinCu.con && _tinCu.sid === savedSessionId),
+  busy: () => !!(_tinCu && _tinCu.dangTai),
+  loadOlder: () => taiTinCu(),
+  mark(mid, on) {
+    const el = [...chatArea.querySelectorAll(".msg-naota[data-mid]")].find(x => String(x.dataset.mid) === String(mid));
+    if (el) datGhim(el, on);
+    const entry = (el && el._jr && el._jr.entry) || convo.find(x => x && x.role === "naota" && String(x.mid) === String(mid));
+    if (entry) { entry.pinned = on; persistSession(); }
+  },
+};
 // read one answer aloud, whatever the "read answers aloud" setting says (force). Pressing again while it is
 // still reading stops it. The button shows a stop square while that answer is being read.
 let _docTin = null;
@@ -4450,7 +4559,9 @@ async function loadBrainStats() {
   const b = encodeURIComponent(currentBrainPath());
   try {
     const [a, s, w] = await Promise.all([
-      fetch(`/agents?brain=${b}`).then(r => r.json()).catch(() => ({})),
+      // prompt=0: only the length is used here, and the full list carries every assistant's system prompt (measured
+      // 75 KB gzipped against 4 KB). Same address as the "/" menu and the + menu, so fetch-gop.js can share it.
+      fetch(`/agents?prompt=0&brain=${b}`).then(r => r.json()).catch(() => ({})),
       fetch(`/skills?brain=${b}`).then(r => r.json()).catch(() => ({})),
       fetch(`/workflows?brain=${b}`).then(r => r.json()).catch(() => ({})),
     ]);
@@ -4461,6 +4572,17 @@ async function loadBrainStats() {
 }
 window.loadBrainStats = loadBrainStats;   // Studio gọi lại sau khi tạo/xoá
 
+// window.openStudio = go to a page that Studio used to hold. Here since studio.js became a lazy
+// file: the Studio button in the header and the count strip below must work from the first second. The pages
+// "agents" and "workflows" are gone, both merged into the partners page, and old buttons still pass the old names.
+const STUDIO_OLD_PAGES = { agents: "workspace", workflows: "workspace" };
+window.openStudio = (tab) => {
+  const id = STUDIO_OLD_PAGES[tab] || tab || "workspace";
+  if (window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go(id);
+  else if (window.Alpine) Alpine.store("nav").go(id);
+};
+const _studioOpenBtn = document.getElementById("studioOpenBtn");
+if (_studioOpenBtn) _studioOpenBtn.addEventListener("click", () => window.openStudio("workspace"));
 document.querySelectorAll(".bstat").forEach(btn =>
   btn.addEventListener("click", () => {
     if (window.openStudio) window.openStudio(btn.dataset.tab);
@@ -5380,6 +5502,19 @@ async function initAuthGate() {
   // gọi API thật sự (chat, file...) tự lộ ra nếu phiên đã hết hạn thật.
   if (!s) return;
   if (s.authed) { _authedThisPage = true; initSetup(); return; }
+  if (s.needs_setup && s.setup_locked) {
+    // The owner's password went missing (owner incident 2026-11-22): the server refuses a new account from here, so
+    // show the sign-in page with the way back instead of a form anyone could have filled in. One short line stays out;
+    // the steps to get back in fold into the (i) button (docs/quy-uoc-dev.md, "Chữ giải thích gập vào nút (i)").
+    authOverlay.classList.add("open");
+    const err = document.getElementById("authErr");
+    if (err) {
+      const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+      err.innerHTML = esc(window.t("app.setup_locked")) + (window.NaotaInfo
+        ? " " + window.NaotaInfo.pair(esc(window.t("app.setup_locked_how")), window.t("info.more")) : "");
+    }
+    return;
+  }
   if (s.needs_setup) {
     _wizardMandatory = !!s.require_login;
     const wz = document.getElementById("setupWizard");

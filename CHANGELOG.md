@@ -6,6 +6,397 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.90.1] - 2026-12-02
+### Thêm mới
+- **NAOSO gộp toàn bộ bản NAOTA 1.61 đến 1.90 và giữ nguyên thương hiệu NAOSO.** Các tính năng mới của NAOTA (Bàn với Agent có đính kèm file, nhắn riêng cho người bình luận, hộp thư tải lại khi có thay đổi, cộng sự nhiều project...) đều có trong bản này.
+### Cải thiện
+- **Văn phòng 3D: mỗi nhân viên có chức danh ngay trên bàn** và mỗi việc tự động hiện lần chạy cuối trên bàn (từ 1.60.5).
+
+## [1.90.0] - 2026-12-02
+### Thêm mới
+- **Khung Bàn với Agent có nút + để đính kèm ảnh và file.** Agent mở file ra đọc rồi mới trả lời. Dán ảnh thẳng vào ô cũng được, và tin đã gửi vẫn hiện kèm file sau khi tải lại trang.
+- **Số điện thoại và email của khách tách thành hai dòng ở bảng Thông tin.** Email có dấu @, mỗi dòng có cây bút để sửa ngay tại chỗ. Khách để lại email sau thì không còn đè mất số điện thoại.
+- **Dừng Agent giữa chừng.** Khi Agent đang trả lời, nút Gửi đổi thành nút Dừng màu đỏ. Bấm là Agent dừng ngay, lần hỏi sau Agent đọc lại toàn bộ cuộc chat với khách.
+- **Bot Fanpage nhắn riêng cho người bình luận**: khi bật ở thẻ Page (chỉ khi bình luận do bot tự trả lời công khai), bot được gửi một tin nhắn riêng Messenger hoặc Instagram cho người bình luận, ví dụ khi họ xin link hay thông tin. Phần nhắn riêng không bao giờ hiện công khai, mỗi bình luận chỉ một tin theo luật của Meta, và tin đó hiện trong Hộp thư như khi chủ bấm "Nhắn riêng". Mặc định tắt.
+### Sửa lỗi
+- **Thẻ Naota Core ở trang Cộng sự không còn đè chữ lên giờ khi kéo cột hẹp.** Nhãn Hệ thống tự thu gọn, chật quá thì nhường chỗ để giờ luôn đọc rõ như các trợ lý khác.
+- **Nút A.I. trả lời đọc cả cuộc chat.** Khi bạn hoặc bot đã nhắn sau tin cuối của khách, bản nháp viết tiếp từ tin mới nhất trong cuộc chat, không trả lời lại một tin cũ của khách như thể khách vừa gửi.
+- **Bỏ bản nháp không còn mất câu lệnh.** Câu lệnh bạn gõ cho A.I. quay lại khung nhập (nếu khung đang trống) để sửa và bấm lại ngay.
+- **Dòng công cụ dưới câu trả lời tắt sẵn.** Telegram, Zalo, Discord, Slack và các kênh chat của bạn không còn dòng "⚙ Chạy lệnh · 12s" dưới mỗi tin, trừ khi bạn bật lại ở trang Kênh.
+- **Bot trả lời bình luận không còn nói là đã nhắn riêng.** Khi Trang chưa bật nhắn riêng cho bot, bot được dặn không bao giờ nói đã gửi gì qua Messenger, chỉ mời khách nhắn tin cho Trang.
+### Cải thiện
+- **Thẻ Tin gửi khách trong Bàn với Agent gửi được luôn.** Sửa chữ ngay trong thẻ rồi bấm Gửi khách, không phải đưa vào ô trả lời nữa. Gửi xong thẻ mờ đi, kèm dấu Đã gửi khách và giờ gửi.
+- **Nút Nhắn riêng dưới bình luận mở hẳn khung chat riêng.** Chưa có chat riêng thì khung vẫn chuyển sang chat riêng với người đó, ghi rõ chưa nhắn riêng (cả bạn lẫn A.I.) và có ô gõ tin đầu tiên, tách khỏi ô trả lời bình luận. Mũi tên ở đầu khung đưa về bình luận.
+
+## [1.89.0] - 2026-12-02
+### Thêm mới
+- **Bot biết gọi khách là anh hay chị nhờ ảnh đại diện.** Lần đầu bot trả lời một khách ở chat riêng trên Zalo OA, Messenger, Instagram hay Zalo cá nhân, một bộ não xem được ảnh nhìn ảnh đại diện một lần và chỉ ghi lại giới tính, độ tuổi và cách gọi. Bot dùng phỏng đoán đó khi chưa có gì chắc hơn, không nhắc tới ảnh với khách. Ảnh là logo, phong cảnh hay nhiều người thì bot vẫn gọi "anh/chị". Tắt bằng `NAOTA_AVATAR_HINT=0`.
+- **Gói trong Chợ ứng dụng giờ thêm được kết nối đăng nhập bằng quét QR**, như Zalo cá nhân. Trước đây chỉ Zalo có đường này, gói nào muốn làm tương tự phải vá thẳng vào Naota và mất sau mỗi lần cập nhật.
+- **Màn quét QR của gói hiện cảnh báo trước khi hiện mã.** Một câu rủi ro ngắn, danh sách cảnh báo đầy đủ trong nút (i), và phải tích "đã đọc" thì mới bấm hiện mã được. Đóng hộp giữa chừng là Naota dừng luôn lượt đăng nhập.
+- **Gói tự mang bản tiếng Anh** cho tên, mô tả, hướng dẫn và cảnh báo của kết nối, nên người dùng giao diện tiếng Anh đọc được.
+- **Form thêm tài khoản của kênh từ gói Chợ ứng dụng có nút Mở Kết nối**, cạnh ô chọn tài khoản đã nối ở trang Kết nối, giống thẻ Zalo cá nhân. Thiếu tài khoản thì bấm sang nối một lần ở đó, không phải dán lại khoá.
+### Sửa lỗi
+- **Form kênh của các gói Chợ ứng dụng và API nội bộ không còn hiện thừa ô token kiểu Telegram** ("Dạng 123456789:AbC-xyz" kèm nút Kiểm tra).
+### Cải thiện
+- **Hộp thư chỉ tải lại khi có chuyện mới.** Trước đây trang Hội thoại tải lại danh sách và cuộc chat đang mở mỗi 5 giây dù không có gì đổi. Giờ server báo ngay khi một cuộc chat đổi (tin khách, tin bot, gắn nhãn, ghim, ẩn, đổi tên...) và trang chỉ tải đúng lúc đó, ở mọi kênh: Zalo, Zalo OA, Messenger, Threads, Telegram, Slack, WhatsApp, WeChat, Lark và API. Vẫn có một lần làm mới dự phòng mỗi phút, và khi mất kết nối thì quay về nhịp 5 giây như cũ.
+- **Ô Kiểm tra page trong form kênh gọn và đẹp hơn:** ô chọn page cùng kiểu, cùng chiều cao với các ô nhập; bấm Kiểm tra page mà ra đúng một page thì tự chọn luôn. Trên điện thoại tên page hiện đủ, nút Kiểm tra page nằm trên ô chọn.
+- **Đoạn hướng dẫn dài của form kênh từ gói** gập vào nút (i) cạnh tiêu đề, không còn nằm dưới các ô.
+
+## [1.88.0] - 2026-12-02
+### Sửa lỗi
+- **Việc Auto chạy được khi bộ não việc nền là ChatGPT (Codex).** Trước đây mục tiêu dừng ngay với lý do "còn công cụ native" và chưa gọi model lượt nào. Giờ Naota chạy Codex ở chế độ chỉ chữ: tắt công cụ chạy lệnh, web, ghi file, không MCP, sandbox chỉ đọc. Lời khuyên trên thẻ việc cũng nêu ChatGPT là một lựa chọn chạy được.
+- **Nút thu khung chat khi đang mở file bấm được trở lại.** Trước đây dải mục lục ở mép phải phủ lên nút này, nên rê chuột vào là mục lục bung ra và bấm không trúng nút. Giờ nút nằm trên dải mục lục, rê vào không còn mở mục lục.
+- **Ô tìm hội thoại không còn bị trình duyệt tự điền.** Trước đây Chrome có thể tự điền tên đăng nhập đã lưu vào ô tìm ở cột trái, nên danh sách bị lọc và mỗi dòng hiện một đoạn trích thay cho tên hội thoại. Giờ ô tìm luôn để trống khi mở trang, danh sách hiện đủ tên như thường.
+### Cải thiện
+- **Thẻ việc Auto kẹt vì bộ não việc nền giờ nói rõ cách gỡ.** Thẻ ghi cần đổi sang Claude Code hoặc một API, có nút **Đổi bộ não** mở thẳng trang Models và nút **Thử lại** chạy lại việc thật.
+- **Việc kẹt không gỡ được thì Naota tự đóng sau 3 ngày**, kèm một tin báo trong chat. Thẻ ghi trước điều này để bạn biết.
+- **"Giao kiểm chứng" đổi thành "Nhờ kiểm tra lại".** Nút vẫn có trên mọi việc như trước.
+### Bảo mật
+- **Các lượt chỉ chữ chạy trên Codex không còn giữ shell.** Lượt phán xử nhóm, chính sách trả lời và các lượt đọc chữ người lạ chạy trên Codex trước đây chỉ bị gỡ MCP. Giờ chúng dùng chung công thức chỉ chữ đã kiểm của lượt nhóm.
+
+## [1.87.0] - 2026-12-01
+### Thêm mới
+- **Bàn với Agent ngay trong cuộc chat.** Cột phải trang Hội thoại có thêm tab "Bàn với Agent" (và nút mở nhanh ở đầu cuộc chat): hỏi Agent đứng sau bot cách xử lý khách, nhờ soạn tin, hoặc dạy bot. Agent đã đọc sẵn cuộc chat và hồ sơ khách, khách không thấy phần này.
+- **Một chạm đưa tin Agent soạn vào ô trả lời**, bạn vẫn là người bấm Gửi. Bài học bạn dạy lưu cho mọi khách (bot làm theo từ tin sau, hiện ở mục Đã học của Agent) hoặc chỉ khách này (bot chỉ dùng ở cuộc chat đó, xem và bỏ ở bảng Thông tin), có Hoàn tác.
+- Mỗi khách có một cuộc bàn riêng, mở lại khách là thấy lại, và Agent tự học từ các cuộc bàn này như mọi cuộc chat riêng.
+- **Hộp thư hiện đúng logo và tên của từng sàn.** Cuộc chat đi qua một kênh của gói Store giờ mang logo Shopee, Lazada, LINE, Bluesky, Reddit... và tên chuẩn như "TikTok Shop" ở danh sách hội thoại. Logo do gói khai, đã lọc an toàn; mạng có sẵn logo trong Naota thì giữ logo gốc.
+### Sửa lỗi
+- **Nút A.I. trả lời đã quay lại ở khung Nhắn riêng của hội thoại bình luận.** A.I. soạn tin nhắn riêng gửi tới đúng người bình luận (theo lệnh bạn gõ, hoặc tự soạn khi ô trống) và đặt vào ô để bạn xem trước khi gửi; tin không bị viết kiểu trả lời công khai dưới bài.
+- **Việc Claude hay ChatGPT gửi qua Naota Gate giờ mở hội thoại mới.** Trước đây tool gửi bắt buộc phải chọn một hội thoại có sẵn, nên AI bên ngoài lấy luôn hội thoại mới nhất và tin chen vào khung chat đang mở dù không liên quan. Nay việc mới tự mở một hội thoại riêng có tên; chỉ khi bạn chỉ đúng hội thoại nào thì mới gửi vào hội thoại đó.
+- **Hội thoại bình luận mang tên khách**, và mỗi bình luận hiện tên người viết. Mỗi bình luận có nút Trả lời (đáp ngay dưới bình luận đó) và Nhắn riêng (mở chat riêng với khách, không ghi chung vào hội thoại bình luận nữa).
+- **Kênh Hộp thư cài từ Store chạy ngay, không cần khởi động lại Naota.** Trước đây tin khách của kênh vừa cài bị Hộp thư bỏ qua và bot tạo trên kênh đó bị lưu nhầm thành bot Telegram, cho tới lần khởi động lại.
+### Cải thiện
+- **Khung Bàn với Agent hiện đúng avatar của agent.** Đầu khung và cạnh mỗi câu trả lời giờ là avatar của agent nối với bot (hình đã chọn hoặc ảnh tự tải lên ở trang Cộng sự), không còn là icon của bot.
+- **Hộp thư tốn ít dung lượng mạng hơn khi để mở.** Nhịp tự làm mới 5 giây không tải lại danh sách kênh và logo các mạng nữa, vì chúng chỉ đổi khi cài hay gỡ gói. Mở trang hay đổi bộ lọc vẫn tải đủ.
+
+## [1.86.0] - 2026-12-01
+### Thêm mới
+- **Trợ lý ở trang Cộng sự tự thả cảm xúc vào tin của bạn**, như người thật bấm giữ tin, khi tin đáng có (cảm ơn, khen, tin vui buồn, câu đùa). Emoji hiện ngay dưới tin của bạn và vẫn còn khi tải lại trang.
+- **Cộng sự làm được nhiều project.** Tab Lịch sử của mỗi cộng sự có thanh project y như trang Trò chuyện: lọc, tạo, ghim, đổi tên, sắp xếp, chuyển cuộc chat vào project.
+- **Chat mới rơi đúng project đang chọn.** Cộng sự giữ vai và giọng của mình, đồng thời nhận hướng dẫn, tài liệu, repo GitHub và phần đã học của project ngay từ tin đầu. Chip tên project hiện trên khung chat, bấm vào mở khung Hướng dẫn và Tài liệu.
+- **Trợ lý trong team tự thả cảm xúc vào tin của bạn và của đồng đội**, như người thật bấm giữ tin. Bộ phán xử quyết định ai thả, thả gì, ngay trong lần chấm nói/chờ/im vốn đã chạy, nên không tốn thêm lượt model.
+- **Mỗi tin tối đa 2 trợ lý thả**, chỉnh ở bảng giới hạn của team (0 là tắt). Lịch sử quyết định của từng trợ lý ghi rõ đã thả emoji nào.
+- **Chỉ học từ cảm xúc của bạn.** Emoji do trợ lý thả không dạy bộ phán xử, không đánh thức ai, và không hiện như góp ý ở lượt sau của đồng đội.
+### Sửa lỗi
+- **Popup ở giao diện tối đặc hẳn.** Bảng chọn kênh Chatbot, menu, ngăn kéo và bảng kéo lên không còn để lộ mờ chữ của trang phía sau.
+- **Chấm màu tự chọn (vòng cầu vồng) thẳng hàng với các ô màu khác.** Ở bộ chỉnh avatar của trợ lý, chấm này nằm thấp hơn ô đen, ô trắng chừng 10px, và dòng "Mã màu" bên dưới bị vỡ bố cục, chữ nhỏ lại. Nay cả hai giữ đúng chỗ dù bộ chỉnh nằm trong khung nào.
+### Cải thiện
+- **Số đếm cạnh mỗi project là của đúng danh sách đang xem.** Trang Trò chuyện chỉ đếm chat của Naota, lịch sử cộng sự chỉ đếm chat của cộng sự đó. Mỗi nơi nhớ project đã chọn riêng.
+- **Dễ nhìn hơn.** Bảng chọn kênh ở trang Chatbot dùng đúng logo Zalo, mỗi kênh có dải tiêu đề riêng tách khỏi danh sách nick. Trên điện thoại, nút mục lục ≡ của cộng sự nằm cùng hàng với tên, không còn đè lên tin nhắn đầu.
+- **Cảm xúc trợ lý thả lên tin nhắn hiện như Zalo.** Thay cho chip dài "emoji + tên" dưới bong bóng, giờ là một viên nhỏ trên mép bong bóng gồm emoji và số người thả. Rê chuột (điện thoại: chạm) vào viên là hiện thẻ gọn, mỗi dòng một emoji và tên trợ lý. Áp cho cả trang Trò chuyện và trang Nhóm.
+
+## [1.85.0] - 2026-12-01
+### Thêm mới
+- **Dòng trạng thái trên cùng.** Viên "đang chạy ngầm" dời từ trên khung nhập lên khoảng trống giữa thanh trên cùng, dài hết dòng, trang nào cũng thấy. Bấm vào thì danh sách việc thả xuống, mỗi việc một dòng. Việc kẹt hiện tam giác vàng kèm nút bật tự vận hành ngay tại chỗ.
+- **Tin mới trượt xuống phủ dòng đó vài giây,** chỉ có chữ, bấm vào là mở. Chỉ tin cần bạn mới trượt. Kết quả của hội thoại đang mở thì không trượt, vì nó đã hiện trong khung chat. Từ 3 tin trở lên thì gộp thành một dòng.
+- **Đếm ngược lịch hẹn.** Từ lúc nhắc tới lúc bắt đầu, dòng hiện "Họp nhóm K9 · 19:30 · còn 12 phút". Nhắc nhở của Việc của tôi bấm vào là mở đúng việc đó.
+### Sửa lỗi
+- **Máy Windows đăng nhập Claude Code được trở lại.** Bấm **Kết nối Claude** không còn báo "Máy này không chạy được bước lấy token tự động": trên Windows nút này đăng nhập claude.ai đầy đủ, tài khoản phụ cũng vậy. Token dự phòng vẫn dán được bằng nút **Dán token**.
+- **Claude Code cũ tự được cập nhật lúc đăng nhập.** Máy còn Claude Code cũ hơn 2.1.126 thì thẻ báo dòng vàng, và bấm Kết nối Claude là Naota cập nhật trước rồi mới đưa link, kể cả khi tắt tự cập nhật mỗi ngày.
+- **Thẻ không còn kẹt ở "Chưa đăng nhập" vì Claude Code quá cũ.** Không hỏi được trạng thái thì thẻ nói là chưa kiểm được, không báo nhầm là đã đăng xuất.
+- **Bước 1 hỏng thì có lối ra.** Đăng nhập claude.ai không xong thì cạnh lời báo có nút **Dùng token thay**, Claude Code vẫn chạy được.
+- **Việc nền chạy bằng ChatGPT đọc ghi được file trên VPS cài thẳng (không Docker).** Ubuntu 24.04 chặn rào sandbox riêng của Codex y như trong Docker, nên mọi lệnh đọc ghi file của nó đều hỏng. `install.sh` nay chạy thử rào đó, và chỉ khi rào hỏng mới ghi `NAOTA_CODEX_SANDBOX=off` vào `.env`, kèm lời nói rõ đánh đổi. Giá trị bạn đã tự đặt thì giữ nguyên.
+- **Cài Naota trên Windows không còn dừng ở bước 4 với lỗi "Failed building wheel for cryptography".** Thư viện cryptography giờ chỉ có bản dựng sẵn cho Python 64-bit, nên máy có sẵn Python 32-bit hay bản ARM thì bước cài thư viện luôn hỏng, chạy lại Setup cũng vậy. Setup nay chỉ nhận Python 64-bit: máy chỉ có bản khác thì cài thêm Python 3.12 64-bit riêng cho Naota (bản cũ để nguyên), và tự dựng lại thư mục `.venv` hỏng từ lần cài trước. Cài thư viện, cả lúc cập nhật, cũng ưu tiên bản dựng sẵn.
+- Hộp thư tự lấy tên hiển thị từ hồ sơ Zalo cho chat riêng còn trống tên, kể cả khi khách chưa nhắn lại.
+### Cải thiện
+- **Chuông thông báo gộp một danh sách, có nút lọc.** Bỏ ba tab Của tôi, Tin tức, Bộ lọc. Tin xếp theo Hôm nay, Hôm qua, Trước đó; bấm "Tất cả" để xem riêng Cần bạn xử lý, Kết quả việc, Nhắc hẹn hoặc Tin từ Naota, mỗi loại kèm số tin chưa đọc.
+- **Mỗi tin một cột, chữ chạy hết bề ngang,** dễ đọc trên điện thoại. Loại tin chỉ là một chấm màu nhỏ: đỏ cần bạn, xanh lá kết quả, xanh dương nhắc hẹn, tím tin từ Naota. Tin cần bạn có nút chính ngay trên thẻ, như "Trả lời khách".
+- **Nút ⋯ trên mỗi tin** gom các việc phụ: đánh dấu đã đọc, "Tin này có ích", "Không cần báo loại này" (Naota Core vẫn học từ đó), xoá. Tin Naota Core đã lọc bớt và cài đặt bộ lọc nằm cuối menu lọc. "Đọc hết" đọc đúng loại đang xem.
+- **Thông báo "rào sandbox của Codex không khởi động được" chỉ đúng cách sửa.** Câu cũ chỉ bảo "đặt biến môi trường" và gọi mọi máy là container. Câu mới nói thêm dòng nào vào tệp `.env`, khởi động lại Naota, và tắt rào thì đánh đổi gì. Tài liệu cũng bỏ lời dặn sai "chạy ngoài Docker thì để auto".
+- **Chuông chỉ còn biểu tượng** ở mọi màn hình, nhường chỗ cho dòng trạng thái.
+
+## [1.84.0] - 2026-11-30
+### Thêm mới
+- **Biết trước khi kết nối Facebook hết hạn.** Thẻ kết nối Facebook Trang và Meta Ads giờ ghi đăng nhập dùng được tới ngày nào. Còn dưới 7 ngày thì chuông báo một lần và thẻ hiện sẵn nút Kết nối lại, thay vì các công cụ đột nhiên báo lỗi.
+- **Thẻ Muse cho gõ thêm tên model.** Muse Gateway có thể chạy model không có trong danh sách nó công bố, ví dụ `muse-wonder-1.0`. Mở menu của thẻ Muse, chọn Muse Gateway, gõ tên model (cách nhau bằng dấu phẩy) rồi lưu: model hiện ngay trong ô chọn model.
+### Sửa lỗi
+- **Đồng bộ brain lớn với GitHub không còn bị cắt sau 30 giây.** Các bước git chạy cả cây thư mục nay có tới 15 phút, nên lần đồng bộ đầu của brain nhiều file chạy xong được. Nếu vẫn quá giờ, lỗi nói rõ bước nào và cần làm gì.
+- **Sao lưu nhẹ hơn.** Thư mục tạm (tmp, temp, node_modules, cache) và bản chép skill trong `.claude/skills` mà Naota tự dựng lại từ `skills/` không còn được đẩy lên. Skill cũ chỉ nằm ở `.claude/skills` vẫn được sao lưu.
+- **Nhóm cần duyệt không còn bắt bạn duyệt những file Naota tự ghi.** Lượt Naota tự lưu brain (tự học, đồng bộ GitHub) và cấu hình kết nối của Antigravity, Grok không còn bị tính là thành viên đã sửa file chạy mã. Ai khác sửa vào đó thì vẫn bị chặn như cũ.
+- **"Cần bạn" không còn đếm trùng.** Một việc nhóm đang chờ bạn chỉ hiện ở cộng sự mà việc đó thật sự chờ, không nhân lên cho mọi thành viên.
+### Cải thiện
+- **Sao lưu lỗi hai lần liên tiếp thì báo lên chuông**, mỗi ngày một lần, kèm lỗi gần nhất. Đồng bộ lại được thì thông báo tự đánh dấu đã đọc.
+- **ChatGPT tự nhận kết quả Naota làm xong lúc nó đã thôi chờ.** Lần tới ChatGPT (hay AI nào nối qua Naota Gate) gọi bất kỳ công cụ nào của Naota, kết quả còn chưa đọc tự đi kèm, nên chủ không cần nhắn đúng câu "xem kết quả Naota" nữa.
+- **ChatGPT chờ Naota lâu hơn trước khi thôi.** Mỗi lần hỏi kết quả chờ 45 giây thay vì 25 giây, và ChatGPT được dặn chờ tới khoảng 20 phút thay vì 10 phút, nên việc dài ít khi bị bỏ dở giữa chừng.
+- **Duyệt một lần cho cả việc khi chỉ là đọc trang web.** Trong nhóm cần chủ duyệt, chủ đã duyệt cho đọc một trang web công khai thì các bước sau của cùng việc đọc lại trang đó không phải hỏi lại. Thẻ duyệt ghi rõ "chỉ đọc, duyệt cho cả việc".
+- **Hành động thật vẫn duyệt từng lần.** Gửi tin, đăng bài, đặt đơn, sửa file hay chạy lệnh vẫn chỉ được làm đúng một lần ở đúng bước đã duyệt.
+- **Tin báo nghiệm thu trượt nói rõ hơn.** Tin có file kết quả, tối đa ba chỗ chưa đạt và điều bạn cần quyết. Nếu máy đã tự sửa một lần mà vẫn trượt, tin gợi ý gửi lại kèm một câu chỉ dẫn.
+
+## [1.83.0] - 2026-11-30
+### Thêm mới
+- **Khách nhắn từ quảng cáo Facebook thì Hộp thư hiện thẻ bài quảng cáo.** Đầu cuộc chat có ảnh và chữ của bài quảng cáo khách vừa bấm. Bấm thẻ để mở bài trên Facebook, bấm nút bình luận để xem các bình luận dưới đúng bài đó ngay trong Hộp thư. WhatsApp cũng có thẻ này.
+### Sửa lỗi
+- **ChatGPT (Codex) thấy lại đủ tool của Naota trên máy Windows.** Bản cài Windows đặt Codex ở thư mục riêng, mà Naota lại ghi cấu hình kết nối vào chỗ khác nên Codex và việc nhóm chạy bằng Codex không gọi được tool nào.
+- **Truy cập từ xa bằng Tailscale trên macOS không còn báo nhầm "chưa đăng nhập".** Khi Naota chạy nền, ứng dụng Tailscale nay trả lời đúng trạng thái.
+- **Kết nối Facebook Trang không còn hỏng sau vài giờ.** Khi Facebook từ chối cấp mã dài hạn, Naota báo rõ lý do ngay lúc kết nối thay vì lặng lẽ dùng mã chỉ sống 1-2 giờ.
+- **Bot không còn hỏi lại "anh muốn lấy loại nào" khi khách đến từ quảng cáo.** Trước đây Naota chỉ biết tên quảng cáo trong trình quản lý (kiểu "Quảng cáo Lượt tương tác mới"), nay đọc nội dung bài quảng cáo và đưa vào mọi lượt trả lời của cuộc chat đó, kể cả khi bấm A.I. trả lời từ Hộp thư.
+- **Thông báo không còn bị biến thành nhiệm vụ trong tab Của tôi.** Webhook (đơn POS mới), bot khách (khách Messenger mới) và việc chạy nền từng "báo" bằng cách thêm việc kiểu "Xử lý đơn mới..." vào tab Của tôi. Nay tab đó chỉ nhận việc khi chính bạn giao trong lúc chat; tin cần báo đi vào chuông thông báo như bình thường.
+- **Cộng sự chạy Muse dùng đúng model đã chọn.** Trước đây mọi lượt đều bị ép về `muse-1`, nên cộng sự đặt `muse-wonder-1.0` gọi tool không được và việc nhóm báo lỗi "bỏ qua tool bắt buộc".
+- **Muse gọi tool ổn định hơn.** Khi Muse trả lời bằng một khối JSON trần ở cuối câu thay vì khối quy ước, Naota vẫn nhận ra lệnh gọi tool, miễn là tên tool nằm trong danh sách được cấp.
+- **Danh sách model của thẻ Muse lấy từ gateway**, nên model nào gateway công bố thì chọn được trên trang Model.
+- **Bot Zalo mất đăng nhập giờ báo rõ "đăng nhập lại bằng mã QR".** Trước đây thẻ bot chỉ hiện một dòng lỗi bị cắt cụt kết thúc ở chữ "No", vì lý do thật nằm sau một dòng cấu hình dài và bị bỏ mất.
+### Cải thiện
+- **Mức suy nghĩ mặc định giờ là High.** Thẻ model mới đấu vào, chat chính, việc nền, Naota Core và trợ lý chưa chọn mức đều nghĩ ở High, nên câu trả lời tốt hơn ngay từ đầu.
+- **Mức Off cũ được nâng lên High một lần.** Off trước đây phần lớn là mặc định chứ không phải bạn chọn. Muốn nhanh hơn thì chọn lại Off ở chip Effort, Naota sẽ giữ nguyên lựa chọn đó.
+
+## [1.82.0] - 2026-11-30
+### Thêm mới
+- **Bot chatbot gửi được ảnh sản phẩm lấy từ POS hoặc công cụ nguồn hàng.** Khách xin ảnh thì bot tra sản phẩm trong công cụ đã nối, rồi gửi ảnh mà công cụ đó trả về. Không có nguồn nào có ảnh thì bot nói thẳng là chưa gửi được ảnh, không hứa gửi sau. Bot chỉ gửi link ảnh do chính công cụ tra cứu hoặc tài liệu của nó đưa ra, không bao giờ tải link mà khách từng gõ.
+### Sửa lỗi
+- **Tick "Đọc số liệu bài viết" ở Kết nối Meta không còn bị lỗi khó hiểu.** Facebook báo "Invalid Scopes: read_insights" khi app Meta chưa thêm quyền này. Nút (i) nay chỉ đúng từng bước thêm quyền trong app Meta, và Naota nhắc ngay dưới nút Đăng nhập khi gặp lỗi đó.
+- **Thẻ hiện ra khi rê chuột lên avatar không còn số thừa ở góc dưới.** Số tin chưa đọc vẫn nằm trên avatar ở cột.
+- **Thẻ Muse ở trang Model ngăn nắp lại.** Ô tên tài khoản và ô dán cookie kéo hết bề ngang thẻ, nút Kết nối Muse nằm bên phải ngang mép trên ô cookie, giống các thẻ model khác. Trên điện thoại nút xuống dòng dưới.
+- **Cuộc chat Zalo bật mã hoá đầu cuối không còn hiện chuỗi ký tự lạ.** Zalo chỉ cho app trên máy đã bật mã hoá đọc những tin này, nên Hộp thư nay hiện "Tin nhắn mã hoá đầu cuối: chỉ xem được trong app Zalo". Bot không trả lời những tin đó nữa và không báo nhầm "có người gọi A.I.". Tin đã lưu từ trước cũng được đổi lại khi Naota khởi động.
+### Cải thiện
+- **Tab Lịch sử và Công việc có chấm đỏ.** Lịch sử có chấm khi cuộc chat khác của cộng sự còn tin chưa đọc, Công việc có chấm khi có việc cần bạn.
+- **Kết nối Claude giờ làm 2 bước liền nhau.** Bước 1 đăng nhập claude.ai đầy đủ, nên Gmail, Lịch, Drive... đã thêm trên claude.ai chạy được ngay. Bước 2 tự hiện ra để lấy token dài hạn làm dự phòng, lúc này claude.ai đã đăng nhập sẵn nên chỉ cần bấm Authorize.
+- **Bỏ qua bước 2 vẫn được nhắc.** Thẻ hiện dòng vàng "Chưa có token dự phòng" kèm nút lấy token, và chuông nhắc một lần, để phiên đăng nhập hết hạn không làm bot và việc nền dừng.
+- Mac và Windows giữ cách cũ: token là đường vào duy nhất.
+
+## [1.81.0] - 2026-11-29
+### Thêm mới
+- **Trí nhớ cộng sự tìm theo nhu cầu.** Cộng sự có bộ nhớ lớn không còn nạp nguyên file vào mỗi lượt. Luôn nạp: phần mở đầu, mục "Luật chủ dặn", mục tên bắt đầu bằng "Luật" hay "Quy tắc", mục tên kết thúc bằng "(luôn nạp)", kèm một bản đồ những gì có trong trí nhớ. Phần còn lại và tài liệu đính kèm được tìm theo từng tin nhắn (chat riêng mọi engine, Telegram, CLI, bước quy trình, lượt nhóm), và trợ lý tự tra thêm bằng công cụ mới `naota_recall`. Trí nhớ 3 MB vẫn chỉ tốn khoảng 1.500 ký tự trong prompt, mỗi lần tìm dưới 40 mili giây. Bộ nhớ dưới 12.000 ký tự chạy y như cũ.
+- **Học lúc ghi.** Mỗi đoạn trí nhớ mới được model nền rẻ đọc ngầm một lần, ghi thêm câu hỏi nó trả lời và các cách gọi khác, nên hỏi bằng từ khác vẫn tìm ra. Có trần số lượt mỗi ngày, tắt được bằng `agent_recall.enrich: false`.
+- **Tab "Đã học" của cộng sự** hiện trí nhớ đang được tìm theo nhu cầu, và cảnh báo khi luật luôn nạp đã quá dài cần gộp lại.
+### Sửa lỗi
+- **Antigravity không còn mất câu hỏi khi ngữ cảnh quá dài.** Cộng sự có bộ nhớ lớn (vài chục KB) chạy bằng Antigravity từng trả lời "yêu cầu bị cắt mất, gửi lại giúp em" dù câu hỏi rất ngắn, vì `agy` cắt phần cuối tin nhắn đầu, đúng chỗ câu hỏi nằm. Nay tin nhắn dài thì câu hỏi mới nhất được chép thêm lên đầu, nên cắt kiểu gì model vẫn thấy và trả lời luôn.
+- **Sửa bot thấy đủ mọi kênh đã nối.** Phần chọn kênh khi tạo hoặc sửa chatbot trước đây chỉ hiện kênh của brain đang mở, nên Fanpage hay bot nối ở brain khác không chọn được. Giờ brain nào cũng thấy mọi kênh; kênh đang có bot khác trực vẫn hiện mờ kèm tên bot và brain. Tick một kênh của brain khác vào bot thì kênh đó chuyển sang brain của bot, để hộp thư của brain đó thấy các cuộc chat bot đang trả lời.
+- **Brain nào cũng thấy đủ Fanpage đã nối.** Trước đây thẻ Facebook Messenger và Threads ở trang Kết nối chỉ hiện tài khoản của brain đang mở, nên brain này thấy Trang này, brain kia thấy Trang khác. Giờ mọi brain thấy cùng một danh sách Trang, tài khoản Threads và app đã lưu. Trang mới nối vẫn ghi theo brain đang mở.
+- **Khung nháp ở Hội thoại gọn hơn.** Khi bạn ra lệnh cho Naota soạn câu trả lời, khung nháp trước đây chép lại nguyên văn lệnh ở dòng tiêu đề, trên điện thoại chiếm gần nửa màn hình. Giờ tiêu đề chỉ ghi "Naota soạn theo lệnh của bạn", lệnh gốc vẫn xem được khi rê chuột vào dòng này.
+### Cải thiện
+- **Chỉ mục trí nhớ của Naota cập nhật tăng dần.** Thêm hay sửa một ghi nhớ chỉ đọc lại đúng file đó thay vì dựng lại toàn bộ (5.000 ghi nhớ: từ 2,8 giây xuống 0,3 giây), và gõ không dấu cũng tìm ra chữ có "đ".
+
+## [1.80.0] - 2026-11-29
+### Thêm mới
+- **Naota đọc được số liệu Fanpage và từng bài** (lượt xem, người xem, tương tác, lượt theo dõi, click) bằng Trang đã nối ở thẻ Facebook Messenger, không cần kết nối riêng. Cần tick "Đọc số liệu bài viết" khi nối Trang.
+- **Supabase ở mức Chỉ đọc chạy được câu SELECT** khi kết nối là máy chủ MCP chính thức của Supabase có `read_only=true`. Câu ghi, nhiều câu một lúc hay hàm có tác dụng phụ vẫn bị chặn.
+- **Naota trên Windows tự bật lại khi server chết hoặc treo.** Một tác vụ nền kiểm Naota mỗi phút, ba lần không trả lời liên tiếp thì khởi động lại, khoảng 3 phút là chạy lại.
+- **Tắt chủ động thì watchdog đứng yên.** Sau `stop-naota.bat` nó chờ tới khi bạn bật lại, và cũng không chen ngang lúc đang cập nhật.
+- **Không phải gõ lệnh:** máy đang bật "Tự bật Naota khi mở máy" tự có watchdog sau khi cập nhật, tắt mục đó thì watchdog cũng tắt theo. Gỡ hẳn bằng `naota-watchdog.bat uninstall`.
+### Bảo mật
+- **Kết nối MCP tự thêm ở mức Chỉ đọc không còn chạy được tool đổi dữ liệu có tên lạ** như `apply_migration`, `reset_branch`, `pause_project` (trước đây bị nhận nhầm là tool đọc).
+
+## [1.79.0] - 2026-11-29
+### Thêm mới
+- **Bấm thông báo "bot cần người thật" là mở thẳng cuộc chat của khách** ở trang Hội thoại, không phải tự đi tìm trong lúc khách chờ.
+- **Mọi bot đều có ô "Câu khó ở chat riêng: im lặng và báo tôi"**, kể cả bot Messenger và Zalo OA. Trước đây chỉ bot có nhóm mới bật được, và bấm Lưu form còn làm mất thiết lập này.
+- **Bot chờ khách nhắn xong rồi mới trả lời một lần** trên mọi kênh (Messenger, Zalo OA, Telegram, WhatsApp...), như Zalo cá nhân đã làm. Khách bấm vài nút trả lời nhanh liền nhau thì nhận một tin gộp. Số giây chỉnh ở form bot, mặc định 5.
+- **Tắt được dòng công cụ "⚙ ... · 12s"** dưới câu trả lời trên Telegram, Zalo và mọi kênh chat của bạn, bằng một ô ở trang Kênh.
+- **Đổi tên cuộc chat ngay trong Chatbot.** Mục "Đổi tên" ở menu "..." và nút bút chì cạnh tên trong khung Thông tin.
+- **Tên đồng bộ hai chiều với Zalo.** Đổi tên nhóm trong Naota thì nhóm trên Zalo đổi theo, đổi tên khách thì Naota đặt tên gợi nhớ cho người đó trên Zalo. Sửa tên nhóm hay tên gợi nhớ trên Zalo thì Naota cũng tự đổi theo.
+- **Nhóm Telegram cũng đổi được tên từ Naota** khi bot là quản trị viên. Kênh khác (Messenger, Zalo OA, Slack...) không cho đổi tên qua API nên tên chỉ đổi trong Naota, và vẫn tự theo khi kênh báo một tên mới.
+### Cải thiện
+- **Nút "Naota soạn" và "Gửi" chỉ còn biểu tượng,** rê chuột vào là hiện tên, cho khung chat gọn hơn.
+
+## [1.78.0] - 2026-11-28
+### Thêm mới
+- **Kênh của gói có logo riêng.** Gói khai `logo_svg` là kênh hiện đúng logo ở trang Chatbot và Hội thoại. Logo được lọc sạch, chỉ giữ hình vẽ, bỏ script và liên kết ngoài.
+- **Form thêm tài khoản theo khai báo của gói.** Gói khai `TOKEN_FORM` (ô chữ, mật khẩu, danh sách chọn tải từ gói) thay cho một ô token trơn, có nút Tạo và Sao chép cho mã bí mật. Ô bí mật không bao giờ được đưa vào đường dẫn webhook. Form hiện ở cả lúc thêm lẫn lúc sửa tài khoản.
+- **Cảnh báo trả lời trùng.** Messenger đã trả lời Facebook và Instagram. Kênh của gói nối lại hai mạng đó thì các lựa chọn này để trống sẵn, chọn vào sẽ hiện cảnh báo rõ, và phải tích xác nhận mới lưu được. Máy chủ cũng chặn nếu chưa xác nhận. Tài khoản cũ vẫn lưu lại được, nhưng đổi sang tài khoản khác trên mạng đã có kênh lõi thì cũng phải xác nhận.
+### Sửa lỗi
+- **Lịch do việc nền tạo không còn chen vào cuộc trò chuyện chẳng liên quan.** Trước đây, khi một luồng việc nền (ví dụ xử lý đơn POSCake) tạo lịch nhắc trong lúc bạn đang chat chuyện khác, khung chat đó hiện các dòng "Đã tạo lịch · Hoàn tác", rồi tới giờ lại nhận cả thẻ "Nhắc hẹn". Giờ dòng "Đã tạo lịch" chỉ ghi những gì chính cuộc trò chuyện đó tạo, còn kết quả của lịch việc nền về hộp thư và Naota Core thay vì khung chat đang mở.
+- **Lịch tới giờ đã chạy hoặc bị tạm dừng không còn hiện thành "Đã gỡ lịch".** Chỉ lịch mà cuộc trò chuyện huỷ mới có dòng đó.
+- **Chấm đỏ chưa đọc của cộng sự khớp với lịch sử hội thoại.** Trước đây mở một hội thoại bất kỳ của cộng sự là số chưa đọc trên thẻ biến mất, trong khi các hội thoại khác của cộng sự đó vẫn còn chấm đỏ, và chấm đỏ ở mục Cộng sự trên menu trái không chỉ ra được cộng sự nào. Nay số trên thẻ đếm đúng các hội thoại còn chấm đỏ, kể cả cộng sự đang mở.
+- **Quy trình cũng có số chưa đọc**, và tab Cộng sự hoặc Quy trình có chấm đỏ khi bên trong có hội thoại chưa đọc.
+- **Cộng sự có tin chưa đọc được kéo lên nhóm "Chưa đọc"** ngay dưới nhóm đã ghim, không còn bị giấu trong nhóm đang thu gọn hay ở trang sau. Bộ lọc đang ẩn một mục chưa đọc thì nút lọc hiện chấm đỏ.
+- Chấm đỏ của mục Cộng sự trên menu trái không còn sáng vì hội thoại của cộng sự đã xoá hay của trang Coding cũ.
+### Cải thiện
+- **Thêm Fanpage không cần dán lại App secret.** Thẻ Facebook Messenger hiện các app đã dùng cho Trang đang nối. Bấm một app, để trống App secret rồi Đăng nhập Facebook là chọn thêm được Trang khác; Naota tự dùng App secret đã lưu. Danh sách chọn đánh dấu Trang đã nối và chỉ tick sẵn Trang mới, kèm hướng dẫn bấm Chỉnh sửa quyền truy cập khi Facebook chỉ trả lại Trang cũ.
+
+## [1.77.0] - 2026-11-28
+### Thêm mới
+- **Mỗi trợ lý nhớ mức suy nghĩ bạn chọn khi chat.** Đổi mức suy nghĩ ở khung chat với một trợ lý là chat mới, và các chat chưa chọn mức riêng với trợ lý đó, cũng dùng mức này. Cửa sổ nào bạn đã chọn mức riêng thì giữ nguyên. Việc nền của trợ lý vẫn theo mức trong cài đặt.
+- **Một chạm về lại cài đặt của trợ lý.** Dòng "Theo model và mức suy nghĩ trong cài đặt của trợ lý" trong bảng chọn model gỡ cả hai ghim cùng lúc.
+- **Mỗi trợ lý nhớ model bạn chọn khi chat.** Đổi model ở khung chat với một trợ lý là trợ lý đó ghim luôn model ấy cho chat: mở chat mới hay quay lại chat cũ với trợ lý đều chạy model vừa chọn. Việc nền của trợ lý (nhắc hẹn, loop, Kanban, team, quy trình, bot) vẫn chạy model trong cài đặt. Bảng chọn model có dòng "Theo model trong cài đặt của trợ lý" để gỡ ghim.
+- **Trợ lý mới tự được chọn model hợp việc.** Trợ lý tạo trong chat, cài từ Chợ ứng dụng, tạo ở trang Cộng sự hay trong nhóm chat mà để "Mặc định" thì Naota chọn trên thẻ đầu tiên trong Thứ tự dùng: việc nặng như code, dữ liệu, tài chính dùng model mạnh; marketing, bán hàng, chăm sóc khách dùng model vừa; dịch, ghi chú, nhắc lịch dùng model nhẹ. Claude chọn giữa Opus, Sonnet, Haiku; ChatGPT, Antigravity và Grok Build chọn trong đúng danh sách model của tài khoản. Dòng báo dưới câu trả lời ghi rõ model đã chọn, đổi lại lúc nào cũng được.
+- **Chat dài quay lại sau hơn 1 giờ nghỉ không còn đọc lại cả mạch.** Bộ nhớ đệm của Claude Code và ChatGPT chỉ sống khoảng 1 giờ. Khi nó đã nguội và mạch cũ to gấp đôi trở lên so với một mạch mới mồi từ bản ghi hội thoại, Naota mở mạch mới và báo một dòng trong chat, đỡ được phần lớn số token phải ghi lại. Chat đang bật Giữ ấm bộ nhớ đệm thì giữ nguyên mạch.
+- **Trang Mức dùng có bảng "Vì sao tốn token (Claude)".** Đếm từ từng lượt gọi Claude Code đã ghi trên máy: số lần và số token mất vì cache nguội, vì đổi model giữa chat, và phần token nằm ở các lượt có ngữ cảnh trên 200k. Cache nguội ngốn từ 5% token vào trở lên thì phần Đề xuất cảnh báo.
+### Cải thiện
+- **Naota thấy đủ mọi skill.** Trước đây danh sách skill trong prompt chỉ chứa khoảng 20 skill (bộ não 44 skill thì 23 skill bị ẩn). Giờ prompt nêu tên mọi skill, gọn và cố định nên không làm mất cache.
+- **Chọn skill theo trọn mô tả, không còn cắt 150 ký tự.** Mỗi lượt Naota chấm mọi skill theo câu bạn vừa gõ, rồi đưa vài skill khớp nhất kèm mô tả đầy đủ cho model. Đo trên hai bộ thử: chọn đúng 95-96%, cách cũ 23-64%.
+- **Mô tả skill được dài tới 1.024 ký tự** (chuẩn Agent Skills), nên skill nhập từ Anthropic hay kho khác dùng nguyên văn. Cảnh báo "Mô tả dài quá" trên trang Kỹ năng chỉ còn hiện khi quá 1.024.
+- **Naota tự học cách bạn gọi skill.** Câu nào gợi ý bỏ sót mà sau đó skill vẫn được dùng thì lần sau nói tương tự là tìm ra ngay. Model cũng tìm được skill theo việc cần làm qua `naota_use_skill(find=...)`, tìm tool và `naota_code`. Phần thử mô tả skill (Duyệt đề xuất cải tiến skill) cũng chấm theo cách chọn mới.
+
+## [1.76.0] - 2026-11-28
+### Thêm mới
+- **Muse của Meta có thẻ riêng trên trang Models.** Mở "Kết nối thêm nhà cung cấp", chọn Muse, đặt tên, dán cookie tài khoản, bấm Kết nối Muse. Muse vào Thứ tự dùng như ChatGPT hay Claude, kéo làm dự phòng hoặc chọn làm Model việc nền.
+- **Nhiều tài khoản Muse trên một thẻ.** Mỗi tài khoản một dòng: tắt, bật, dán cookie mới khi hết phiên, gỡ. Cần Muse Gateway chạy trên máy bạn hoặc trong Docker cạnh Naota.
+- **Muse làm được việc nền.** Muse không tự gọi công cụ, nên Naota dạy nó gọi bằng chữ: đọc, ghi file trong bộ não và dùng các kết nối như mọi bộ não khác. Đây là đường không chính thức, tài khoản dùng kiểu này có thể bị Muse khoá.
+### Sửa lỗi
+- **Naota lại chạy được trên Windows dùng Python 3.15.** Máy Windows chạy Python 3.15 chết ngay lúc khởi động, nên nút Cập nhật tự lùi về bản cũ. Bản vá giữ cổng mở trên Windows giờ nhận đúng tham số mới của Python 3.15, và gặp một bản Python lạ hơn nữa thì tự đứng ngoài, server vẫn chạy bình thường.
+- **Máy nào đã vá tay theo hướng dẫn cũng cập nhật bình thường.** Nếu trình cập nhật báo xung đột ở `server/accept_guard.py`, bỏ sửa đổi riêng ở file đó rồi bấm Cập nhật lại.
+### Cải thiện
+- **Cập nhật hỏng thì nói rõ vì sao.** Bản mới không khởi động được thì trình cập nhật đọc log của chính lần khởi động đó trước khi lùi về, ghi các dòng cuối vào update.log và hiện dòng lỗi ngay trên màn hình Cập nhật, thay vì chỉ báo "Bản mới lỗi".
+
+## [1.75.0] - 2026-11-27
+### Sửa lỗi
+- **Kết nối thêm trên claude.ai (Gmail, Lịch, Drive...) dùng lại được khi Claude Code chạy bằng token dài hạn.** Token từ `claude setup-token` chỉ được Claude Code cho quyền gọi model, không kéo được kết nối claude.ai. Nay nếu máy còn phiên đăng nhập claude.ai đầy đủ, Naota chạy bằng phiên đó để có đủ kết nối, còn token giữ làm dự phòng: phiên hết thì lượt đó tự chạy lại bằng token, bot và việc nền không dừng. Thẻ Claude Code ở trang Models nói rõ kết nối claude.ai đang bật hay tắt, kèm nút Bật kết nối claude.ai để đăng nhập lại một lần.
+- **Đăng nhập ChatGPT bằng trình duyệt xin đủ quyền như Codex.** Trước đây thiếu quyền dùng app và kết nối của ChatGPT nên Codex không thấy chúng. Ai đã đăng nhập theo đường này thì đăng nhập lại một lần để có đủ.
+- **Hết lỗi console khi rời trang Việc và trang Kỹ năng.** Bộ tự làm mới của trang Việc không còn chạy tiếp sau khi trang đã đóng, và trang Kỹ năng không còn lỗi khi khung hiển thị chưa có trên màn hình.
+- **NotebookLM không còn mất đăng nhập sau vài giờ.** Phiên bạn dán giờ được lưu vào file riêng của kết nối, chỉ máy bạn đọc được, nên cookie Google đổi định kỳ được giữ lại. Kết nối đang có tự chuyển sang cách này ở lần chạy tới, không cần dán lại.
+
+## [1.74.0] - 2026-11-27
+### Thêm mới
+- **Chọn mic và loa cho cuộc gọi.** Trong Cài đặt, mục Giọng nói, chọn mic và loa ngay cạnh nút Thử mic, Thử loa. Rút thiết bị đã chọn ra thì Naota tự dùng cái mặc định của máy. iPhone và Safari tự chọn loa nên chỉ có ô chọn mic.
+- **Bot hỏi người phụ trách rồi báo lại khách.** Khách hỏi điều chỉ người thật biết (giá, còn hàng không, lịch trống, ngày giao), bot nhắn câu hỏi kèm một mã ngắn cho người phụ trách và báo khách là đang kiểm tra.
+- **Người phụ trách trả lời là khách nhận được ngay.** Trả lời vào tin của bot, hoặc nhắn kèm mã, bot tự báo lại khách đúng cuộc chat bằng giọng của bot và ghi vào Hộp thư. Câu hỏi 24 giờ chưa ai trả lời thì hết hạn.
+- **Chọn người phụ trách ở form bot.** Một ô mới, chọn từ các cuộc chat Zalo cá nhân hoặc Telegram mà bot đang trực. Bot cần ở mức Toàn quyền; chưa chọn ai thì bot chạy y như cũ.
+- **Bot nhớ mình đang chờ khách trả lời.** Bot hay nhân viên hỏi một khách trong nhóm, khách trả lời sau cả tiếng đồng hồ (kể cả không có dấu hỏi, như "7kg e ơi") thì bot vẫn biết đó là câu trả lời và xét để đáp lại.
+- **Bot nhắn nhiều tin ngắn trên Messenger, Zalo OA và Telegram,** như đã làm trên Zalo cá nhân. Bình luận dưới bài đăng vẫn là một câu trả lời.
+- **Chỉnh được khoảng cách giữa hai lần báo chuông** ở form bot (chế độ Tự đánh giá): để trống là 10 phút, đặt 0 thì lần nào cũng báo.
+### Sửa lỗi
+- **Bot nhớ đủ cả cuộc chat.** Tin nhân viên nhắn từ app Zalo OA, hộp thư Fanpage hay Hộp thư của Naota giờ bot đều đọc được, kể cả cuộc chat do nhân viên mở lời trước. Trước đây bot trả lời như chưa biết gì.
+- **Không còn gửi trùng.** Ảnh, file hay câu trả lời đã gửi qua công cụ trong lượt thì cuối lượt không gửi lại lần nữa, ở mọi kênh.
+- **Không còn mất chuông báo chủ.** Khách nhắn thêm câu khó trong lúc chờ thì Naota gom lại báo một lần khi hết quãng chờ, kèm số tin và tin mới nhất, trừ khi bạn đã trả lời khách rồi.
+- **Việc nền cần bạn thì hỏi bạn, không lặng lẽ chạy lại.** Bước quy trình kiểm mãi không đạt, hay quy trình đang chờ bạn duyệt, giờ thành một câu hỏi ở trang Nhiệm vụ và trên chuông. Bạn trả lời là việc chạy tiếp.
+- **Nhắc hẹn và loop tạo trong chat với trợ lý chạy bằng đúng model và mức suy nghĩ của trợ lý đó.** Lượt kiểm chứng của loop vẫn dùng model việc nền.
+- **ChatGPT biết các mức suy nghĩ ngay sau khi Naota khởi động lại**, không phải đợi mở trang Models.
+- **Naota trên Windows không ngốn CPU khi cổng nhận kết nối lỗi liên tục.** Mỗi lần lỗi Naota đợi một chút rồi mới thử lại.
+### Cải thiện
+- **Messenger báo khi tin của khách không về.** Page nhắn cho nhiều người mà Naota không nhận được tin nào của họ thì thẻ bot hiện cảnh báo: có thể Meta chỉ chuyển tin của người có vai trò trong app, cần xin quyền nâng cao cho pages_messaging. Cảnh báo tự tắt khi tin của một khách thường về tới.
+
+## [1.73.0] - 2026-11-27
+### Sửa lỗi
+- **Mỗi cửa sổ chat giữ model và mức suy nghĩ riêng.** Đổi ở cửa sổ này không còn kéo cửa sổ khác, trang Models hay file của trợ lý đổi theo. Chat riêng với trợ lý chạy theo mức của chính cửa sổ đó, chưa chọn thì theo cài đặt của trợ lý.
+- **Chọn model trong khung chat không còn đảo Thứ tự dùng.** Trước đây thẻ vừa chọn tự nhảy lên đầu thành model chính. Giờ thứ tự chỉ đổi ở trang Models, và việc chỉ chuyển xuống thẻ dự phòng bên dưới khi thẻ trên hết lượt.
+- **Việc nền đi đúng Thứ tự dùng.** Bắt đầu từ model việc nền đã cài; hết lượt thì xuống model chính, rồi dự phòng 1, 2... Trước đây model chính bị đẩy xuống cuối.
+- **Khi một thẻ hết lượt, thẻ chạy thay dùng đúng mức suy nghĩ đã đặt cho nó** ở trang Models, trong chat, chat trợ lý, team và chatbot.
+- **Trợ lý làm việc tự động giữ đúng mức suy nghĩ của mình.** Lượt team trên ChatGPT, Grok Build, Antigravity trước đây bỏ qua mức này; bước workflow chạy model API trước đây tắt hẳn suy nghĩ; chatbot trước đây theo mức của thẻ model thay vì của trợ lý.
+- **Việc Kanban giao cho trợ lý chạy bằng model và mức suy nghĩ của trợ lý đó**, không còn chạy model việc nền ở mức "thấp".
+- **Chat cũ với trợ lý theo model hiện tại của trợ lý.** Trước đây mỗi cuộc chat giữ model chụp lúc mở, đổi model ở cài đặt trợ lý không ảnh hưởng. Model bạn tự chọn trong một cửa sổ vẫn được giữ.
+- **Lượt ChatGPT không còn trả về bong bóng rỗng không lý do.** Codex dừng giữa chừng hay báo lỗi rồi im thì Naota nói rõ; model trả lời rỗng thì Naota hỏi lại một lần, vẫn rỗng thì gợi ý đổi model.
+- **Tài liệu Messenger:** nói đúng dấu hiệu app Meta chưa có quyền nâng cao (chỉ thấy tin Nhân viên, tên khách là dãy số), kèm mẫu hồ sơ xét duyệt `pages_messaging`.
+- **Thanh nút trang Cộng sự trên điện thoại gọn còn một dòng.** Bỏ nút "Hội thoại mới" trùng với nút + ở đầu trang, nút "Tài liệu & Đã học" chỉ còn cái ghim, nút thu gọn bên phải không rớt xuống dòng riêng nữa.
+- **Nút + ở đầu trang mở cuộc mới của đúng trợ lý đang chọn** khi đang ở trang Cộng sự.
+- **Naota trên Windows không còn tự "mất kết nối" phải khởi động lại.** Trước đây một kết nối bị rớt giữa chừng, hay gặp lúc máy vừa thức dậy, làm máy chủ ngừng nhận kết nối mới dù vẫn đang chạy.
+- **Bớt khựng khi dùng Grok.** Bước hỏi phiên bản Grok không còn làm cả ứng dụng đứng hình vài giây.
+- **Giữ lại 5 file log gần nhất** khi khởi động lại trên Windows, để còn dấu vết khi cần tìm lỗi.
+- **Hội thoại Zalo OA trong Hộp thư hiện tên khách, không còn chỉ là mã số.** Trước đây chỉ cần một lần hỏi tên Zalo bị từ chối là Naota nhớ tên rỗng tới khi khởi động lại. Giờ Naota thử lại sau 10 phút, lấy tên từ lịch sử tin nhắn của OA khi Zalo không cho đọc hồ sơ khách, và tự điền tên cho các hội thoại cũ lúc bot khởi động. Tên chủ đã tự đặt thì giữ nguyên.
+- **Cuộc chat do Page hoặc OA mở trước (tin trả lời tự động, tin chào, tin từ quảng cáo) hiện tên khách, không còn là dãy số.** Áp dụng cho Messenger và Zalo OA. Các cuộc cũ đang hiện dãy số được tự điền tên khi bot khởi động.
+
+## [1.72.0] - 2026-11-26
+### Sửa lỗi
+- **Không bao giờ đăng một bài hai lần.** Bài có chữ giống hệt bài vừa lên cùng kênh, cùng trang trong 24 giờ thì Naota từ chối đăng lại, dù lệnh đến từ việc lặp, lịch hẹn hay khung chat. Đổi mỗi hashtag cũng vẫn tính là trùng. Bình luận và tin nhắn trả lời khách không bị chặn. Đăng hỏng thì đăng lại được ngay.
+
+## [1.71.0] - 2026-11-26
+### Thêm mới
+- **Mở thẳng một cuộc trò chuyện trong Hộp thư.** Báo cáo có link `#ht=<mã hội thoại>` thì bấm vào là tới đúng cuộc trò chuyện của khách, không phải tự tìm.
+
+## [1.70.0] - 2026-11-25
+### Thêm mới
+- **Ghim tin nhắn lên đầu cuộc chat, như Zalo.** Thanh ghim nằm trên khung chat ở trang Chatbot, Cộng sự và Trò chuyện; bấm một tin ghim là nhảy tới đúng tin đó. Trên điện thoại nhấn giữ tin để ghim.
+- **Chọn bộ não mặc định cho Naota Gate** ở trang Kết nối, để ghi chép từ claude.ai hay ChatGPT không lạc sang bộ não bạn vừa đụng tới. Có nhiều bộ não thì AI bên ngoài hỏi bạn trước khi ghi.
+
+### Sửa lỗi
+- **Bấm Dừng là dừng hẳn:** tin gõ thêm trong lúc Naota đang trả lời không tự chạy thành lượt mới, tin vẫn nằm đó để gửi lại.
+- **Nhiều cộng sự cùng làm chỉ còn một hàng**, và hết dải trống dưới ô nhập trên điện thoại.
+
+## [1.69.0] - 2026-11-25
+### Thêm mới
+- **Gửi ảnh và file cho khách ngay trong hộp thư** bằng nút + ở ô trả lời, qua đúng kênh của khách (tối đa 25 MB mỗi file). Nhờ Naota trong chat "gửi khách bảng giá" là Naota lấy file trong bộ não gửi đi.
+- **Cuộc bình luận Facebook và Instagram hiện bài viết gốc** ngay dưới đầu khung chat. Gói trong Chợ ứng dụng thêm được kênh hộp thư mới, màn cài nói rõ kênh được làm gì.
+- **Naota nghe được tin thoại khi đọc lịch sử Zalo cá nhân.**
+
+### Sửa lỗi
+- **Bot Zalo bớt lỗi:** không gửi nhầm file làm việc, không im 10 phút sau câu trả lời dài, ảnh và tin thoại không còn thành file rỗng, Zalo OA xem được ảnh khách gửi. Thống kê không tính tin Naota tự gửi là trả lời tay, và Codex gọi được công cụ của Naota trở lại.
+
+## [1.68.0] - 2026-11-25
+### Cải thiện
+- **Antigravity trả lời nhanh hơn hẳn.** Mỗi cuộc chat giữ sẵn một tiến trình và nối tiếp đúng mạch, nên từ lượt thứ hai chữ đầu về sau 2 đến 3 giây. Trong lúc chờ, bạn thấy model đang nghĩ gì, và từng bước ghi rõ việc đang làm.
+- **Antigravity nhớ trọn cuộc chat dài**, kể cả file đã đọc và lệnh đã chạy ở các lượt trước.
+
+### Sửa lỗi
+- **Danh sách model ChatGPT lấy đúng tài khoản đang chạy,** và mở bộ chọn là tải lại danh sách mới.
+- **Việc nền trung thực hơn:** kết quả trống không còn tính là xong, thẻ việc trong chat và trang Nhiệm vụ báo vàng khi kết quả chưa được kiểm, việc Team dừng báo lỗi khi kế hoạch ghi sai thẻ giao việc. Claude ít mở luồng mới không cần thiết.
+
+## [1.67.0] - 2026-11-24
+### Cải thiện
+- **Naota khởi động lại nhanh hơn khoảng 13 giây.** Bản cài bằng Docker đã biên dịch sẵn mã, nên sau mỗi lần cập nhật không còn phải chờ lâu mới dùng được.
+- **Lượt chat ngay sau khi Naota gom gọn một cuộc dài không còn phải chờ khởi động lại từ đầu.** Naota mở sẵn phiên mới ngay khi biết lượt kế sẽ cần. Tắt bằng `NAOTA_WARM_NEW_THREAD=0`.
+- **Mở dashboard nhẹ hơn.** Mã của trang Cộng sự, trình sửa Skill và thẻ Messenger chỉ tải khi mở tới các trang đó, bớt khoảng 10% mã phải chạy lúc mở. Ba con số đếm ở màn chính cũng thôi tải trọn danh sách agent.
+- **Naota ghi lại vì sao một lượt chat phải chờ lâu** (cuộc mới, vừa gom gọn, để yên quá lâu, đổi cấu hình), để lần sau sửa đúng chỗ chậm.
+
+## [1.66.0] - 2026-11-24
+### Thêm mới
+- **Hẹn giờ đăng bài Fanpage ngay trong lịch của Facebook.** Bài chữ, bài một ảnh và album nhiều ảnh nhận thêm giờ hẹn. Bài nằm chờ trong lịch Meta Business Suite của Trang, không còn phải qua hàng đợi của công cụ khác. Giờ không ghi múi giờ được hiểu theo múi giờ của bạn, giờ quá gần (dưới 10 phút) bị chặn kèm lý do trước khi gửi.
+- **Công cụ `fb_page_scheduled` xem các bài đang chờ đăng.** Liệt kê bài đã hẹn theo thứ tự giờ đăng, để đối chiếu với Sheet hoặc lấy id bài cần huỷ, cần sửa chữ.
+- **Thông báo tự học từ cách bạn dùng.** Mỗi thông báo trên điện thoại được ghi lại là bạn bấm mở hay gạt bỏ. Loại nào bạn bỏ qua 5 lần liền, hoặc mở dưới 20%, Naota Core tự thôi cho rung và báo một dòng trong chat của nó. Hoàn tác được ở Bộ lọc của chuông. Tin khẩn không bao giờ bị tắt kiểu này.
+- **Giới hạn số lần rung mỗi ngày**, mặc định 8, chỉnh trong Bộ lọc (5, 8, 12, 20 hoặc không giới hạn). Quá mức thì tin không khẩn chờ bản tin, tin khẩn vẫn rung.
+- **Bản tin gộp lúc 11:30 và 17:30.** Các tin đáng xem nhưng không gấp được gom thành một lần rung, ví dụ "5 tin đáng xem trong chuông: Kết quả việc 3, Gợi ý của trợ lý 2". Tắt được trong Bộ lọc.
+- **Bộ lọc của chuông có số liệu 7 ngày:** rung bao nhiêu lần, bạn mở bao nhiêu phần trăm, loại tin ít được mở nhất.
+### Sửa lỗi
+- **Lưu được webhook Zalo OA.** Bấm Kiểm tra trên Zalo giờ nhận 200 dù Naota chưa có OA secret key (tin chưa ký vẫn bị bỏ, không tới bot), nên hết cảnh kẹt hai đầu: Zalo chỉ hiện khoá sau khi lưu webhook, còn Naota cần khoá mới tạo kênh.
+- **Form Zalo OA và Messenger cảnh báo địa chỉ .ts.net.** Địa chỉ Tailscale chỉ mở trong tailnet nên Zalo không gọi tới được (lỗi 408). Form nói rõ cần tên miền riêng hoặc Cloudflare Tunnel.
+- **Ảnh khách gửi qua Zalo OA không còn thành tệp 0 byte.** Naota thử lại kiểu trình duyệt, thử ảnh thu nhỏ, và nếu vẫn không tải được thì giữ nguyên đường dẫn gốc của Zalo trong tin thay vì lưu một tệp rỗng.
+- **Link khách chia sẻ qua Zalo OA không còn bị mất.** Thẻ link được đọc cả khi Zalo không để địa chỉ ở trường `url`, kèm tiêu đề và mô tả.
+- **Chợ ứng dụng có bản mới thì chuông kêu thật.** Thông báo này trước bị bộ lọc mặc định "chỉ tin khẩn" xếp vào mục Đã lọc. Bấm vào thông báo giờ mở Chợ ứng dụng đúng nhóm "Có bản mới".
+### Cải thiện
+- **Thông báo hai dòng có ích hơn.** Dòng một là kết quả kèm con số, dòng hai là việc bạn cần làm, không có việc thì để trống. Không còn đoạn báo cáo bị cắt ngang ở dòng hai.
+- **Câu trả lời chat mang tên cuộc chat thay cho chữ "Naota"**, dòng hai là câu kết luận chứ không phải câu mở đầu. Mỗi cuộc chat chỉ rung một lần trong 10 phút, và có nhóm "Câu trả lời chat" riêng trong Bộ lọc để hạ mức hoặc tắt.
+- **Tin khẩn phải có lý do:** lỗi cần sửa, tiền, khách, câu hỏi chờ bạn, hoặc hạn chót. Không có lý do thì hạ xuống mức đáng chú ý. Việc nào khai khẩn quá nửa số lần chạy thì mất quyền khẩn.
+
+## [1.65.0] - 2026-11-24
+### Thêm mới
+- **Nhắn "chạy lại CI" là Naota chạy lại các job đỏ của PR.** Naota theo dõi kết quả như mọi lần. Token GitHub cần quyền Actions là Read and write.
+### Sửa lỗi
+- **Chat bằng Codex không còn bỏ sót MCP bạn tự thêm vào Codex.** Các MCP khai trong `~/.codex/config.toml` (ví dụ Composio, Notion gắn thẳng vào Codex) vốn gọi được, nhưng ô tìm tool và danh sách kết nối của Naota không nhắc tới, nên model trả lời là chưa có tool. Giờ cả hai đều nêu tên chúng và chỉ cách gọi thẳng, giống connector của tài khoản Claude.
+- **Nút tròn trên thanh Độ sâu suy nghĩ không còn lệch lên trên.** Nút nằm giữa thanh ở mọi cỡ, và thẳng hàng với các chấm mốc.
+- **Chat bằng Grok Build hay Antigravity không còn bỏ sót MCP bạn tự thêm vào hai CLI đó.** Các MCP khai trong `~/.grok/config.toml` hoặc `~/.gemini/config/mcp_config.json` (ví dụ Composio, Notion gắn thẳng vào CLI) vốn gọi được, nhưng ô tìm tool và danh sách kết nối của Naota không nhắc tới, nên model trả lời là chưa có tool. Giờ cả hai đều nêu tên chúng và nói rõ là gọi thẳng, giống Codex và connector của tài khoản Claude.
+- **Đang đọc trên máy tính thì điện thoại không rung nữa.** Trước đây mỗi câu trả lời đều báo sang điện thoại, kể cả khi bạn đang xem đúng đoạn chat đó trên máy tính, nên vừa nói vừa chat là điện thoại báo liên tục. Giờ mỗi tab Naota báo cho máy chủ biết bạn đang xem chat nào: còn đang xem ở bất kỳ máy nào thì câu trả lời trong chat đó không đẩy thông báo tới máy nào cả. Bạn rời màn hình (ẩn tab, sang ứng dụng khác, không chạm chuột hay bàn phím 2 phút) thì thông báo hoạt động lại như cũ. Kết quả việc nền, nhắc lịch và tin khẩn vẫn báo bình thường.
+- **Dán ảnh vào khung chat lúc đang có lời nhắc không còn bị chữ đè lên ảnh.** Chữ gợi ý màu xám đi theo ô nhập khi dải file đính kèm hiện ra và đẩy ô xuống.
+- **Nhóm ở quyền "cần duyệt" chạy được trên ChatGPT (Codex) dù máy có MCP riêng của Codex.** Trước đây chỉ cần `~/.codex/config.toml` có một MCP ngoài Naota (ví dụ `node_repl`) là mọi bước Làm bị từ chối và bảo đổi sang Claude Code. Giờ Naota tắt riêng các MCP đó cho đúng lượt chạy, file cấu hình của bạn giữ nguyên, giống cách workflow vẫn làm.
+- **Lượt chỉ chữ của nhóm trên Codex hết báo "code-mode host is disabled".** Codex bản mới vẫn đưa model công cụ chạy mã dù đã tắt phần host, model gọi rồi báo lên nhóm là chưa đọc được cấu hình. Giờ lượt chỉ chữ tắt hẳn code mode.
+- **Tìm tool không còn bỏ sót app nằm sau Composio.** Composio chỉ hiện vài tool chung (tìm, chạy, nối tài khoản), còn hàng trăm tool của Gmail, Notion, Slack, GitHub... nằm ẩn phía sau. Trước đây hỏi "gmail" thì Naota trả về Resend, hỏi "gửi tin slack" thì ra Zalo, rồi kết luận là chưa nối app. Giờ Naota đọc danh sách app bạn đã nối trong Composio, nhắc tên app nào thì đưa cổng Composio lên đầu kèm hướng dẫn gọi hai bước, và hỏi theo việc ("đọc email mới nhất") cũng được gợi ý app đã nối.
+- **Connector gắn tài khoản Claude được tìm thấy theo việc, không chỉ theo tên.** "Đọc email mới nhất" giờ chỉ tới connector Gmail, "lịch hẹn tuần này" tới Google Calendar, và một connector Composio trên tài khoản Claude khớp khi bạn nhắc Notion, Slack, GitHub...
+### Cải thiện
+- **Job CI đỏ mà GitHub không có log thì Naota tự chạy lại một lần.** Repo private hết phút Actions hay chạm hạn mức chi tiêu hay gặp cảnh này. Lượt sửa ghi rõ vì sao không có log, model không còn đoán bừa lỗi trong code.
+
+## [1.64.0] - 2026-11-23
+### Sửa lỗi
+- **Thông báo có link không còn tràn viền.** Thẻ ở chuông chỉ hiện chữ của link, không in nguyên địa chỉ dài, và chữ dài vẫn xuống dòng trong thẻ.
+- **Khung mức suy nghĩ hết lệch.** Chữ "Recommended" lên cùng hàng với mức đang chọn, không còn chừa một dòng trống dưới thanh trượt.
+- Danh sách model không còn lộ một dải chữ bị cắt phía trên ô tìm khi cuộn.
+### Cải thiện
+- **Khung chat trên điện thoại thành hai dòng.** Ô chữ nằm trọn dòng trên, nút cộng, ghi âm và gửi ở dòng dưới. Máy tính giữ một hàng. Áp cho chat chính, Nhóm và Hội thoại.
+- **Thư mục đang ghim và repo GitHub lên khay phía trên khung chat**, giống app Claude. Khay có hàng riêng nên trên điện thoại ghim cả hai vẫn thấy đủ tên, không còn chỉ là icon.
+- Dưới khung chat giờ chỉ còn model, mức suy nghĩ và vòng hạn mức.
+- **Điện thoại: model, mức suy nghĩ và vòng hạn mức tách lại thành 3 nút** như trên máy tính, chữ nhỏ hơn một chút để hiện trọn tên model. Bấm nút nào mở bảng của riêng nút đó.
+
+## [1.63.0] - 2026-11-23
+### Thêm mới
+- **Claude Code kết nối bằng token dài hạn.** Thẻ Claude Code ở trang Models chỉ còn nút **Kết nối Claude**. Naota hiện link, bạn đăng nhập claude.ai rồi dán mã là xong. Token dùng được 1 năm, không bị đăng xuất giữa chừng nên bot và việc nền không còn dừng ngang.
+- **Có nút Dán token** cho token tạo ở máy khác. Token được mã hoá khi lưu, không bao giờ gửi ra trình duyệt.
+- **Tài khoản Claude phụ cũng dùng token dài hạn.** Nút **Thêm tài khoản** và **Đăng nhập lại** lấy token 1 năm cho riêng tài khoản đó. Mỗi lượt chạy dùng đúng token của tài khoản mình.
+- **Nhắc trước khi token hết hạn.** Dòng tài khoản hiện ngày hết hạn. Trước một tuần, chuông nhắc mỗi ngày một lần, bấm **Lấy token mới** là xong.
+
+### Cải thiện
+- **Bỏ lựa chọn "Chạy bằng" trên thẻ Claude Code.** Muốn trả theo lượt bằng API key thì dùng thẻ **Anthropic (API)**. Máy đang đăng nhập kiểu cũ vẫn chạy bình thường và có nút **Chuyển sang token dài hạn**.
+- **Số ngày còn lại làm tròn lên:** token vừa lấy hiện "còn 365 ngày".
+
+## [1.62.0] - 2026-11-23
+### Bảo mật
+- **Mất mật khẩu không còn mở cửa cho người lạ tạo tài khoản.** Trang tạo tài khoản chỉ mở trên chính máy chạy Naota, hoặc trong 24 giờ sau khi chạy công cụ đặt lại. Lưu cài đặt cũng không còn xoá được mật khẩu của chủ.
+- **Nhật ký bảo mật ghi IP thật** của người truy cập qua Cloudflare, và ghi cả mỗi lần kết nối, đổi hay ngắt GitHub.
+
+### Cải thiện
+- **Hộp thư hiện rõ tin nào do AI, tin nào do người,** kèm icon và tên agent trên mọi kênh.
+- **Kiểm tra GitHub bị lỗi thì hiện "Không kiểm tra được",** không còn báo nhầm "Chưa kết nối".
+
+## [1.61.0] - 2026-11-23
+### Sửa lỗi
+- **Bot không còn gửi câu lỗi đăng nhập của model vào nhóm khách.** Khi model mất đăng nhập, khách không nhận gì, lượt đó chạy bằng model khác đã kết nối, còn chuông của bạn nhắc vào trang Models đăng nhập lại.
+- **Model đăng nhập sau thật sự được dùng làm dự phòng.** Ví dụ Claude Code và ChatGPT cùng mất đăng nhập thì bot, việc nền và workflow chuyển sang Antigravity theo đúng thứ tự trên trang Models.
+- **ChatGPT không còn tự đăng xuất** sau khi Naota tự làm mới mã đăng nhập.
+- **Mic chép lời trên điện thoại ghi âm thật từ lần bấm đầu,** có sóng âm chạy như app ChatGPT.
+
+### Cải thiện
+- **Bấm dừng là có chữ gần như ngay,** không còn chờ Claude Code hay Codex viết lại. Khoá Gemini cũng nghe được mic chép lời.
+
+## [1.60.5] - 2026-11-29
+### Cải thiện
+- **Văn phòng 3D: mỗi nhân viên có chức danh ngay trên bàn** để nhìn là biết ai làm việc gì.
+- **Văn phòng 3D: bàn của mỗi việc tự động hiện lần chạy cuối** để biết việc đã chạy khi nào mà không cần mở thẻ.
+
 ## [1.60.4] - 2026-11-23
 ### Sửa lỗi
 - **Đổi tên hiển thị NAOTA thành NAOSO ở mọi nơi người dùng thấy:** giao diện, thông báo, bong bóng chat, lệnh xuất, tài liệu, tên trên thông báo trình duyệt và nhãn trợ năng.

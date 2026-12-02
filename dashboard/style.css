@@ -75,7 +75,10 @@
          thành chữ đen trên nền đen. --- */
   --field-bg: rgba(22, 26, 33, 0.85);      /* ô nhập, select, nút chìm */
   --panel-bg: rgba(16, 19, 25, 0.8);     /* khay/thẻ mờ trôi trên nền */
-  --panel-solid: rgba(14, 17, 22, 0.97);  /* panel đặc (ngăn kéo, popup) */
+  /* Panel đặc (ngăn kéo, popup). Đặc THẬT: ở độ đục 0,97 chữ của trang bên dưới vẫn lộ mờ qua bảng chọn kênh Chatbot
+     và mọi popup tối, trái luật "thẻ đặc, không trong suốt" (docs/dev/design-style.md, mục 4). Cùng một màu, chỉ bỏ
+     phần trong. */
+  --panel-solid: #0e1116;
   --scrim: rgba(5, 6, 9, 0.8);            /* màn che sau modal */
 
   /* --- Hộp thoại thông tin (xanh) --- */
@@ -366,134 +369,142 @@ h2, h3, .fm-head { font-family: var(--font-head); font-weight: 600; letter-spaci
   animation: notiIn .18s ease-out;
 }
 @keyframes notiIn { from { opacity: 0; transform: translateY(-8px) scale(.98); } }
+/* One list with a filter button instead of three tabs. On a phone more text: one column per notice, its kind is a small coloured dot, the title and the line
+   under it run the whole width. Kinds: --cat is red (needs you), green (results), blue (reminders), purple (news). */
+.c-need { --cat: var(--red); }
+.c-done { --cat: var(--green); }
+.c-remind { --cat: var(--link-ink); }
+.c-news { --cat: var(--accent2-ink); }
+.c-all { --cat: var(--accent); }
+.c-quiet { --cat: var(--text3); }
 .noti-head {
-  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 16px 16px 13px; border-bottom: 1px solid var(--hairline);
+  flex: 0 0 auto; display: flex; align-items: center; gap: 10px; padding: 16px 14px 10px 18px;
+  background: radial-gradient(120% 140% at 100% 0%, var(--accent-wash-2), transparent 60%);
 }
-.noti-title { font-family: var(--font); font-size: 18px; font-weight: 700; }
-.noti-sub { margin-top: 3px; color: var(--text3); font-size: 11.5px; }
-.noti-head-actions { display: flex; align-items: center; gap: 5px; }
+.noti-title { font-family: var(--font); font-size: 20px; font-weight: 700; }
+.noti-count {
+  min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px; display: inline-grid; place-items: center;
+  background: var(--accent-solid); color: var(--on-accent); font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.noti-count[hidden] { display: none; }
+.noti-sp { flex: 1 1 auto; }
 .noti-text-btn, .noti-close {
   border: 0; color: var(--text2); background: transparent; cursor: pointer;
   font: inherit; transition: color .15s, background .15s;
 }
-.noti-text-btn { padding: 6px 8px; border-radius: 7px; font-size: 11.5px; }
+.noti-text-btn { padding: 6px 8px; border-radius: 7px; font-size: 13px; }
 .noti-text-btn:hover { color: var(--text-hi); background: var(--surface-2); }
 .noti-text-btn.primary { color: var(--accent-ink); font-weight: 600; }
-/* "Read all" was 11.5px text, too small to hit. A full-size button: lit (accent) while something is
-   unread, dimmed and not clickable once everything is read. */
-#notificationReadAll { padding: 8px 14px; min-height: 36px; font-size: 14px; font-weight: 600; border-radius: 9px;
-  border: 1px solid var(--hairline); color: var(--text3); opacity: .55; }
-#notificationReadAll.has-unread { opacity: 1; color: var(--on-accent); background: var(--accent-solid); border-color: transparent; }
-#notificationReadAll.has-unread:hover { filter: brightness(1.08); color: var(--on-accent); background: var(--accent-solid); }
-#notificationReadAll:disabled { cursor: default; background: transparent; }
-.noti-close {
-  width: 30px; height: 30px; border-radius: 8px; font-size: 23px; line-height: 1;
-}
+.noti-close { width: 36px; height: 36px; border-radius: 11px; font-size: 24px; line-height: 1; color: var(--text3); }
 .noti-close:hover { color: var(--text-hi); background: var(--surface-3); }
-.noti-list { flex: 1 1 auto; min-height: 90px; overflow-y: auto; padding: 8px; }
+.noti-bar { position: relative; flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 0 14px 10px 18px;
+  border-bottom: 1px solid var(--hairline); }
+.noti-filter-btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 10px 0 11px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg2); color: var(--text); font: 500 14.5px var(--font); cursor: pointer;
+}
+.noti-filter-btn:hover, .noti-filter-btn[aria-expanded="true"] { border-color: var(--accent-line); background: var(--accent-wash); }
+.noti-filter-btn .ic, .noti-filter-btn svg { width: 16px; height: 16px; color: var(--text3); transition: transform .2s; }
+.noti-filter-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+.noti-fdot { width: 9px; height: 9px; border-radius: 50%; background: var(--cat); }
+/* "Read all" reads what the filter shows; quiet text, dimmed once there is nothing left. */
+#notificationReadAll { margin-left: auto; padding: 7px 10px; min-height: 36px; font-size: 14px; font-weight: 600; border-radius: 10px; }
+#notificationReadAll:disabled { cursor: default; color: var(--text3); background: transparent; opacity: .55; }
+#notificationReadAll[hidden] { display: none; }
+.noti-menu {
+  position: absolute; z-index: 5; top: 44px; left: 14px; width: min(310px, calc(100% - 28px)); padding: 6px;
+  background: var(--panel-solid); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-3);
+  animation: notiDrop .18s cubic-bezier(.2, .8, .2, 1);
+}
+.noti-menu[hidden] { display: none; }
+@keyframes notiDrop { from { opacity: 0; transform: translateY(-6px) scale(.98); } }
+.noti-opt {
+  width: 100%; display: flex; align-items: center; gap: 12px; padding: 9px 10px; border: 0; border-radius: 11px;
+  background: none; color: var(--text); font: 500 14.5px var(--font); text-align: left; cursor: pointer;
+}
+.noti-opt:hover { background: var(--surface-2); }
+.noti-opt.on { background: var(--accent-wash); }
+.noti-opt-ic { width: 30px; height: 30px; flex: none; display: grid; place-items: center; border-radius: 10px; color: var(--cat);
+  background: color-mix(in srgb, var(--cat) 14%, transparent); }
+.noti-opt-ic svg { width: 16px; height: 16px; }
+.noti-opt-t { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.noti-opt-t small { color: var(--text3); font-size: 12.5px; font-weight: 400; }
+.noti-opt-n { flex: none; color: var(--text3); font-size: 13px; font-variant-numeric: tabular-nums; }
+.c-need .noti-opt-n { color: var(--red); font-weight: 700; }
+.noti-opt-sep { height: 1px; margin: 6px 8px; background: var(--hairline); }
+.noti-list { flex: 1 1 auto; min-height: 90px; overflow-y: auto; padding: 0 8px 8px; }
 .noti-list::-webkit-scrollbar { width: 5px; }
 .noti-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
-.noti-card {
-  position: relative; display: block; width: 100%; margin: 0 0 6px; padding: 12px 12px 11px 15px;
-  color: inherit; text-align: left; background: var(--surface-1);
-  border: 1px solid transparent; border-radius: 11px;
-  cursor: pointer; transition: border-color .16s, background .16s, transform .16s;
-}
-.noti-card:hover { background: var(--surface-2); border-color: var(--hairline); transform: translateY(-1px); }
-.noti-card.unread { background: var(--accent-wash); border-color: var(--accent-line); }
-.noti-card.unread::before {
-  content: ""; position: absolute; left: 6px; top: 17px; width: 5px; height: 5px;
-  border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px rgba(252, 203, 29, .75);
-}
-.noti-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.noti-kind {
-  padding: 3px 7px; border-radius: 6px; color: var(--accent-ink); background: var(--accent-wash);
-  font-size: 9px; font-weight: 700; letter-spacing: .7px; text-transform: uppercase;
-}
-.noti-kind.marketing { color: var(--accent2-ink); background: var(--accent2-wash); }
-.noti-kind.community { color: var(--info-ink); background: var(--info-wash); }
-.noti-kind.security { color: var(--warn-ink); background: var(--warn-wash); }
-.noti-time { color: var(--text3); font-size: 10.5px; }
-/* X on every card, beside the time. Muted until hovered: it is the second thing on the card, not the first. */
-.noti-top-r { display: inline-flex; align-items: center; gap: 4px; }
-.noti-x { display: inline-grid; place-items: center; width: 26px; height: 26px; margin: -4px -6px -4px 0; padding: 0;
-  border: 0; border-radius: 7px; background: transparent; color: var(--text3); cursor: pointer; }
-.noti-x svg { width: 15px; height: 15px; }
-.noti-x:hover, .noti-x:focus-visible { color: var(--text-hi); background: var(--surface-3); }
-@media (pointer: coarse) { .noti-x { width: 34px; height: 34px; } .noti-x svg { width: 17px; height: 17px; } }
+.noti-day { padding: 12px 12px 4px; color: var(--text3); font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+/* One notice: a small line (dot, kind, time, unread dot, ...), then title and line under it across the full width.
+   overflow-wrap: a bare URL or code wraps inside instead of running past the edge. */
+.noti-row { position: relative; padding: 11px 12px 12px; border-radius: 14px; cursor: pointer; overflow-wrap: anywhere;
+  transition: background .15s; }
+.noti-row + .noti-row::before { content: ""; position: absolute; left: 12px; right: 12px; top: 0; height: 1px; background: var(--hairline); }
+.noti-row:hover, .noti-row:focus-visible { background: var(--surface-2); outline: none; }
+.noti-row:hover::before, .noti-row:hover + .noti-row::before { opacity: 0; }
+.noti-row-top { display: flex; align-items: center; gap: 6px; min-height: 26px; color: var(--text3); font-size: 13px; }
+.noti-row-top > svg { width: 15px; height: 15px; color: var(--cat); flex: none; }
+.noti-kd { width: 8px; height: 8px; border-radius: 50%; background: var(--cat); flex: none; }
+.noti-kn { color: var(--cat); font-weight: 600; }
+.noti-time { white-space: nowrap; }
+.noti-udot { width: 8px; height: 8px; margin-right: 4px; border-radius: 50%; flex: none; background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-wash); }
+.noti-more { width: 32px; height: 28px; margin: -2px -8px -2px 0; flex: none; display: grid; place-items: center; padding: 0;
+  border: 0; border-radius: 9px; background: none; color: var(--text3); cursor: pointer; }
+.noti-more:hover, .noti-more[aria-expanded="true"] { color: var(--text); background: var(--bg2); }
+.noti-more svg { width: 17px; height: 17px; }
+.noti-row-t { margin-top: 2px; color: var(--text2); font-size: 16px; font-weight: 500; line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.noti-row.unread .noti-row-t { color: var(--text); font-weight: 600; }
+.noti-row-s { margin-top: 2px; color: var(--text3); font-size: 14.5px; line-height: 1.5;
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.noti-row.news { margin: 6px 0; border: 1px solid var(--hairline);
+  background: linear-gradient(135deg, var(--accent2-wash), transparent 75%), var(--surface-1); }
+.noti-row.news::before, .noti-row.news + .noti-row::before { display: none; }
+.noti-row.news .noti-udot { background: var(--accent2-ink); box-shadow: 0 0 0 4px var(--accent2-wash); }
+.noti-row-act { margin-top: 9px; }
+.noti-go { padding: 7px 14px; border: 0; border-radius: 10px; background: var(--accent-solid); color: var(--on-accent);
+  font: 600 14px var(--font); cursor: pointer; }
+.noti-go:hover { filter: brightness(1.08); }
+.noti-pop { position: absolute; z-index: 4; top: 38px; right: 8px; width: min(270px, calc(100% - 16px)); padding: 6px;
+  background: var(--panel-solid); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-3);
+  animation: notiDrop .16s ease-out; cursor: default; }
+.noti-pop button { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 10px; border: 0; border-radius: 10px;
+  background: none; color: var(--text); font: 500 14.5px var(--font); text-align: left; cursor: pointer; }
+.noti-pop button:hover { background: var(--surface-2); }
+.noti-pop button.on { color: var(--accent-ink); background: var(--accent-wash); }
+.noti-pop button.red { color: var(--red); }
+.noti-pop svg { width: 16px; height: 16px; flex: none; }
+.noti-load-more { display: block; width: calc(100% - 8px); margin: 8px 4px 4px; padding: 10px 12px; border: 1px dashed var(--accent-line);
+  border-radius: 12px; color: var(--accent-ink); background: var(--accent-wash); font: 600 14px var(--font); cursor: pointer; }
+.noti-load-more:hover { border-color: var(--accent); background: var(--accent-wash-2); }
 /* "Show N read notices" / "Hide read notices" under the list. */
-.noti-read-toggle { display: block; margin: 8px auto 4px; font-size: 13px; }
-/* What NAOSO Core learned from "Not needed", shown once above the list after that card left it. */
-.noti-flash { margin: 2px 4px 8px; padding: 9px 11px; border-radius: 9px; font-size: 13px; line-height: 1.5;
+.noti-read-toggle { display: block; margin: 8px auto 4px; font-size: 13.5px; }
+/* What NAOSO Core learned from feedback, or what "Read all" did, shown once above the list. */
+.noti-flash { margin: 8px 4px; padding: 9px 11px; border-radius: 10px; font-size: 13.5px; line-height: 1.5;
   color: var(--text2); background: var(--surface-2); }
-.noti-card h4 { margin: 8px 0 4px; color: var(--text); font-size: 14px; line-height: 1.35; }
-.noti-card p { margin: 0; color: var(--text2); font-size: 12px; line-height: 1.5; }
-.noti-card-summary,
-.noti-card-body {
-  display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden;
-}
-.noti-card-summary { -webkit-line-clamp: 2; line-clamp: 2; }
-.noti-card-body {
-  margin-top: 7px !important; white-space: pre-line; color: var(--text3) !important;
-  -webkit-line-clamp: 3; line-clamp: 3;
-}
-.noti-cta { display: inline-block; margin-top: 9px; color: var(--accent-ink); font-size: 11.5px; font-weight: 600; }
 .noti-push-hide { display: flex; align-items: center; gap: 8px; flex-basis: 100%; margin-top: 8px; font-size: 13px;
   color: var(--text2); cursor: pointer; }
 .noti-push-hide[hidden] { display: none; }
 @media (pointer: coarse) { .noti-push-hide { font-size: 15px; } }
-.noti-loading, .noti-empty { padding: 30px 18px; color: var(--text3); text-align: center; font-size: 13px; line-height: 1.6; }
-.noti-load-more {
-  display: block; width: calc(100% - 8px); margin: 10px 4px 4px; padding: 10px 12px;
-  border: 1px dashed var(--accent-line); border-radius: 10px;
-  color: var(--accent-ink); background: var(--accent-wash);
-  font: 600 12px var(--font); cursor: pointer;
-  transition: color .15s, border-color .15s, background .15s;
-}
-.noti-load-more:hover {
-  color: var(--accent-ink); border-color: var(--accent); background: var(--accent-wash-2);
-}
+.noti-loading { padding: 30px 18px; color: var(--text3); text-align: center; font-size: 14px; line-height: 1.6; }
+.noti-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 18px 40px; color: var(--text2);
+  text-align: center; font-size: 14.5px; line-height: 1.5; }
+.noti-empty b { color: var(--text); font-size: 16px; }
+.noti-empty-ic { width: 64px; height: 64px; display: grid; place-items: center; border-radius: 22px; color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent); }
+.noti-empty-ic svg { width: 30px; height: 30px; }
 .noti-foot {
   flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
   padding: 10px 12px; border-top: 1px solid var(--hairline);
 }
-/* Hai tab của hòm thư: "Của tôi" (thư riêng) và "Tin tức" (phát chung). */
-.noti-kind.answer { color: var(--accent-ink); background: var(--accent-wash); }
-.noti-kind.report { color: var(--info-ink); background: var(--info-wash); }
-.noti-kind.system { color: var(--text3); background: var(--surface-2); }
-.noti-tabs {
-  flex: 0 0 auto; display: flex; gap: 4px; padding: 8px 10px 0;
-  border-bottom: 1px solid var(--hairline);
-}
-.noti-tab {
-  display: flex; align-items: center; gap: 6px; padding: 8px 12px;
-  border: none; border-bottom: 2px solid transparent; background: none;
-  color: var(--text3); font: 600 12.5px var(--font); cursor: pointer;
-}
-.noti-tab:hover { color: var(--text2); }
-.noti-tab.active { color: var(--text); border-bottom-color: var(--accent); }
-.noti-tab-count {
-  min-width: 17px; height: 17px; padding: 0 5px; border-radius: 9px;
-  display: inline-flex; align-items: center; justify-content: center;
-  background: var(--accent); color: var(--on-accent); font-size: 10px; font-weight: 700;
-}
-/* display above beat the hidden attribute, so an empty tab showed a "0" pill. */
-.noti-tab-count[hidden] { display: none; }
-/* NAOSO Core as the notification commander. Filter tab, filtered notices, feedback row, filter view. */
-.noti-tab-filter { margin-left: auto; }
-.noti-why { display: inline-block; margin: 8px 8px 0 0; padding: 2px 7px; border-radius: 6px; font-size: 11px;
+/* NAOSO Core as the notification commander: its quiet notices and its settings (now in the filter menu). */
+.noti-why { display: inline-block; margin: 8px 8px 0 0; padding: 2px 7px; border-radius: 6px; font-size: 12px;
   color: var(--text3); background: var(--surface-2); }
-.noti-react { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
-.noti-axis { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--hairline);
-  border-radius: 999px; background: var(--surface-1); color: var(--text2); font: 600 12px var(--font); cursor: pointer; }
-.noti-axis svg { width: 14px; height: 14px; }
-.noti-axis:hover { border-color: var(--accent-line); color: var(--text); }
-.noti-axis.on { border-color: var(--accent); background: var(--accent-wash); color: var(--accent-ink); }
-.noti-axis.no.on { border-color: var(--warn-ink); background: var(--warn-wash); color: var(--warn-ink); }
-.noti-react-note { flex-basis: 100%; margin-top: 2px !important; font-size: 12px !important; color: var(--text2) !important; }
-.noti-sub-head { display: flex; align-items: center; gap: 8px; padding: 6px 4px 10px; }
-.noti-sub-head b { font-size: 14px; color: var(--text); }
+.noti-react-note { margin: 6px 0 0; font-size: 13px; color: var(--text2); }
+.noti-sub-head { display: flex; align-items: center; gap: 8px; padding: 8px 4px 10px; }
+.noti-sub-head b { font-size: 15px; color: var(--text); }
 .noti-sub-head .noti-text-btn { display: inline-flex; align-items: center; gap: 2px; }
 .noti-sub-head svg { width: 15px; height: 15px; }
 .noti-filter { padding: 0 4px 8px; font-size: 13px; color: var(--text2); }
@@ -510,11 +521,14 @@ h2, h3, .fm-head { font-family: var(--font-head); font-weight: 600; letter-spaci
   border-bottom: 1px solid var(--hairline); line-height: 1.45; }
 .noti-fl li small { color: var(--text3); }
 .noti-fl-empty { margin: 0; color: var(--text3); }
+.noti-push-stat { margin: 4px 0 6px; color: var(--text); line-height: 1.5; }
+.noti-fg input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); }
 @media (pointer: coarse) {
-  .noti-axis { height: 36px; font-size: 14px; }
+  .noti-more { width: 40px; height: 36px; }
   .noti-filter { font-size: 15px; }
   .noti-fg select { height: 40px; font-size: 15px; }
 }
+@media (prefers-reduced-motion: reduce) { .noti-menu, .noti-pop { animation: none; } }
 /* Công tắc thông báo đẩy - nằm ngay trên chân panel, thấy được lúc đang đọc thư. */
 .noti-push {
   flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
@@ -525,10 +539,13 @@ h2, h3, .fm-head { font-family: var(--font-head); font-weight: 600; letter-spaci
 .noti-push-note { color: var(--text3); font-size: 11px; line-height: 1.4; }
 .noti-push-note.loi { color: var(--warn-ink); }
 @media (min-width: 861px) and (max-width: 1180px) {
-  .ws-date, .notification-trigger-label { display: none; }
-  .notification-trigger { width: 34px; min-width: 34px; padding: 0; }
-  /* Giống hệt bản mobile: số chưa đọc nổi ở góc trên nút, không chen vào trong viên 34px
-     cùng cái chuông (trước đây chen chung nhìn rất lôi thôi trên tablet). */
+  .ws-date { display: none; }
+}
+/* The bell is an icon at every width, the
+   count floats on its top corner (as on a phone and a tablet before), leaving the status line more room. */
+@media (min-width: 861px) {
+  .notification-trigger-label { display: none; }
+  .notification-trigger { width: 36px; min-width: 36px; height: 36px; padding: 0; }
   .notification-badge {
     position: absolute; top: -4px; right: -5px; min-width: 16px; height: 16px; padding: 0 4px;
   }
@@ -1273,7 +1290,40 @@ li.task-done > .dv-ttext { text-decoration: line-through; text-decoration-color:
 @media (prefers-reduced-motion: reduce) { .jr-rx-pick, .jr-rx-btn { transition: none; } }
 /* The row of small buttons under the bubble starts below the corner, so the two never overlap. */
 .msg-naota > .jr-chat + .msg-acts { margin-top: 8px; }
-.jr-react-emoji { font-size: 18px; margin-right: 4px; }
+/* The chat's assistant reacted to the owner's message, shown like Zalo: one pill
+   on the bubble's bottom edge, near its right corner, the emoji and how many reacted. A zero-height anchor right after the
+   bubble holds it there, as the answer's like corner does; the row of small buttons under the bubble moves down. */
+.msg-user > .jr-user-agents { position: relative; height: 0; align-self: stretch; z-index: 2; }
+.jr-user-agents .jr-react-agents { position: absolute; right: 12px; top: -13px; }
+.msg-user > .jr-user-agents + .msg-acts { margin-top: 12px; }
+.msg-user:has(> .jr-user-agents) { margin-bottom: 10px; }
+/* The pill and its card, shared by the owner bubble (here) and nothing else on this page. */
+.jr-react-agents { display: flex; justify-content: flex-end; }
+.jr-react-agent { position: relative; display: inline-flex; border-radius: 999px; outline: none; cursor: default;
+  -webkit-tap-highlight-color: transparent; }
+.jr-react-pill { display: inline-flex; align-items: center; gap: 1px; height: 24px; padding: 0 8px 0 5px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg); box-shadow: 0 1px 3px rgba(0, 0, 0, .12); font-size: 13px;
+  line-height: 1; color: var(--text2); white-space: nowrap; }
+.jr-react-pill .jr-react-emoji { font-size: 15px; line-height: 1;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.jr-react-n { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.jr-react-agent:focus-visible .jr-react-pill { box-shadow: 0 0 0 2px var(--accent); }
+/* Who reacted: a plain card above the pill, one row per assistant (emoji, name). Hover shows it; a tap (focus) on a phone. */
+.jr-react-who { position: absolute; right: 0; bottom: calc(100% + 6px); display: flex; flex-direction: column; gap: 6px;
+  width: max-content; max-width: min(280px, 80vw); padding: 8px 12px; border-radius: 12px; background: var(--bg);
+  border: 1px solid var(--border); box-shadow: 0 6px 20px rgba(0, 0, 0, .18); font-size: 14px; line-height: 1.35;
+  color: var(--text); visibility: hidden; opacity: 0; transform: translateY(3px); z-index: 5;
+  transition: opacity .12s ease .15s, transform .12s ease .15s, visibility 0s linear .27s; }
+@media (hover: hover) {
+  .jr-react-agent:hover .jr-react-who { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+}
+.jr-react-agent:focus .jr-react-who { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+.jr-react-row { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
+.jr-react-row .jr-react-emoji { flex: none; width: 18px; font-size: 16px; line-height: 1.2; text-align: center;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.jr-react-row .jr-react-name { min-width: 0; }
+.jr-react-note { display: block; color: var(--text3); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .jr-react-who { transition: none; } }
 .jr-react-err { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 18px; font-size: 16px;
   color: var(--danger, var(--text2)); }
 .jr-react-err[hidden] { display: none; }
@@ -1492,9 +1542,9 @@ li.task-done > .dv-ttext { text-decoration: line-through; text-decoration-color:
 /* Điện thoại: nút đứng TRÊN HÀNG NHÃN (JS cắm vào .panel-acts hoặc .chatpage-bar), không
    còn là lớp dính trong khung cuộn - xem ngoại lệ ở đầu chat-marks.js. Ở đó khối bọc phải là
    một ô bình thường trên hàng, và nút không được định vị tuyệt đối nữa. */
-.panel-acts > #chatMarks, .chatpage-bar > #chatMarks {
+.panel-acts > #chatMarks, .chatpage-bar > #chatMarks, .ws-marks-host > #chatMarks {
   position: static; height: auto; width: auto; align-self: auto; display: inline-flex; }
-.panel-acts > #chatMarks .cm-nut, .chatpage-bar > #chatMarks .cm-nut {
+.panel-acts > #chatMarks .cm-nut, .chatpage-bar > #chatMarks .cm-nut, .ws-marks-host > #chatMarks .cm-nut {
   position: static; box-shadow: none; opacity: 1; padding: 3px 8px 3px 7px; font-size: 11px; }
 
 @media (max-width: 860px) {
@@ -1557,6 +1607,11 @@ li.task-done > .dv-ttext { text-decoration: line-through; text-decoration-color:
 .steps-sum-now:not(:empty)::before { content: "· "; }
 /* Bước cuối đang chạy: đậm hơn một chút để mắt biết đang đứng ở đâu trong danh sách. */
 .steps-list .step-live { color: var(--text2); }
+/* The model's thinking (Antigravity, agy_acp.py): a paragraph worth reading once the block is opened, so it wraps
+   instead of being cut to one line, in italics to set it apart from the tool steps. */
+.steps-list .step-think {
+  white-space: normal; overflow: visible; font-style: italic; line-height: 1.45; max-width: 640px;
+}
 /* The turn's plan (chat-steps.js planHtml): the engine's own checklist, open even while the step list is folded.
    Larger than the steps around it because this is the part people read, on a phone too. */
 .steps-plan {
@@ -1660,7 +1715,7 @@ li.task-done > .dv-ttext { text-decoration: line-through; text-decoration-color:
      (#cpUnder) hangs below the border, so the bottom margin keeps its room (--cp-under-h).
      That room is now exactly the row (2px gap + 34px chips) and only 4px more below it. */
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: end; column-gap: 6px; row-gap: 0;
-  --cp-under-h: 36px;
+  --cp-under-h: 36px; --cp-ctx-h: 40px;
   margin: 4px 16px calc(4px + var(--cp-under-h)); padding: 6px 8px;
   border: 1px solid var(--border); border-radius: 24px; background: var(--bg2);
   transition: border-color .15s;
@@ -1674,15 +1729,24 @@ li.task-done > .dv-ttext { text-decoration: line-through; text-decoration-color:
 /* Under the card, outside its border: what the chat works on on the left, model, Effort and usage on the right. */
 .cp-under { position: absolute; top: calc(100% + 2px); left: -1px; right: -1px; display: flex; align-items: center;
   justify-content: space-between; gap: 8px; min-width: 0; padding: 0 4px; }
+/* The tray ON TOP of the card: the pinned folder and the GitHub repos on a grey tab that sits on the card's top
+   border, a little narrower than the card. It hangs above the border (absolute, outside the grid), so the card keeps
+   its room with a top margin while the tray shows (--cp-ctx-h). A full row of its own: both names fit on a phone. */
 .cp-ctx { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 0 1 auto; }
 .cp-ctx[hidden] { display: none; }
+.hud-voice > .cp-ctx { position: absolute; grid-column: auto; grid-row: auto; bottom: calc(100% + 1px); left: 12px; right: 12px;
+  height: var(--cp-ctx-h); padding: 0 6px; border: 1px solid var(--border); border-bottom: 0;
+  border-radius: 16px 16px 0 0; background: var(--bg3); overflow: hidden; }
+.hud-voice:has(> .cp-ctx:not([hidden])) { margin-top: calc(4px + var(--cp-ctx-h)); }
+.hud-voice:has(> .cp-ctx:not([hidden])) > .voice-focus-resume { bottom: calc(100% + 6px + var(--cp-ctx-h)); }
 .cp-under .cp-chips { flex: none; margin-left: auto; gap: 2px; }
-.cp-under .cp-ctx .cp-pin { height: 34px; font-size: 14px; border-color: transparent;
+.hud-voice > .cp-ctx .cp-pin { flex: 0 1 auto; height: 34px; font-size: 14px; border-color: transparent;
   background: transparent; color: var(--text2); max-width: 100%; min-width: 0; }
-.cp-under .cp-ctx .cp-pin-open { gap: 6px; }
-.cp-under .cp-ctx .cp-pin-open:hover, .cp-under .cp-ctx .cp-pin-open:focus-visible { background: var(--bg3); }
-.cp-under .cp-ctx .cp-pin.gh-chip { max-width: 100%; }
-.cp-under .cp-ctx .gh-chip-br { font-size: 13px; max-width: 140px; }
+.hud-voice > .cp-ctx .cp-pin-open { gap: 6px; }
+.hud-voice > .cp-ctx .cp-pin-open:hover, .hud-voice > .cp-ctx .cp-pin-open:focus-visible { background: var(--bg2); }
+.hud-voice > .cp-ctx .cp-pin .cp-pin-x .cp-ic { background: var(--bg2); }
+.hud-voice > .cp-ctx .cp-pin.gh-chip { max-width: 100%; }
+.hud-voice > .cp-ctx .gh-chip-br { font-size: 13px; max-width: 140px; }
 .cp-under .mb-chip, .cp-under .cp-eff { height: 34px; padding: 0 10px; font-size: 14px; background: transparent;
   border-color: transparent; font-weight: 500; }
 .cp-under .mb-chip { color: var(--text); }
@@ -1888,40 +1952,25 @@ textarea.sug-ghosted::placeholder { color: transparent; }
     border: 1px solid var(--border); border-radius: 24px; background: var(--bg2);
   }
   .hud-voice .voice-input { min-height: 40px; max-height: 40vh; padding: 8px 4px; font-size: 16px; }
+  /* TWO rows on a phone: the text box
+     takes the whole top line, so its placeholder fits on one line, and "+", mic and send sit on the line below it,
+     "+" on the left, the rest on the right, as in Claude's app. A computer keeps the one-row card. */
+  .hud-voice > .voice-input { grid-column: 1 / -1; grid-row: 2; padding: 8px 6px 4px; }
+  .hud-voice .cp-plus { grid-column: 1; grid-row: 3; align-self: center; margin-bottom: 0; }
+  .hud-voice .cp-right { grid-column: 3; grid-row: 3; }
   .cp-under { padding: 0 2px; }
-  /* Folder AND repos pinned: two names do not fit beside the model pill, so both chips show their
-     icon only. The names stay in their tooltip and their panel, a tap away. One pin alone keeps its name.
-     Each icon keeps its X, so a pin never needs its panel to come off. */
-  .cp-ctx.is-two .cp-pin { flex: none; }
-  .cp-ctx.is-two .cp-pin-open { width: 36px; padding: 0; justify-content: center; }
-  .cp-ctx.is-two .cp-pin-open > span, .cp-ctx.is-two .cp-pin > .gh-st { display: none; }
-  .cp-ctx.is-two .cp-pin-open > svg { width: 18px; height: 18px; }
-  /* Under the card the pill sits on the page, not in the card: no fill, the outline alone (as in the approved mock). */
-  .cp-under #cpChips > .cp-limit, .cp-under #cpChips > .mb-chip, .cp-under #cpChips > .cp-eff { background: transparent; }
+  /* The tray on top has a row of its own, so folder AND repos keep their names on a phone. Two long names split the row and each
+     ends in "…"; the full name stays in its tooltip and panel. Each chip keeps its X. */
+  .hud-voice > .cp-ctx { left: 10px; right: 10px; padding: 0 4px; }
   .hud-voice .mb-pop { width: min(340px, calc(100vw - 32px)); }
 
-  /* ONE PILL (model, Effort and plan usage, compact on a phone). The ring, the model chip and the
-     Effort chip keep their place in #cpChips but are drawn joined, in the style of Claude's "Fable 5.2 High" chip:
-     ring first (order), model name in the main ink, level in the quiet ink, one caret at the end. Any of the three
-     opens the same sheet (model-picker.js). The -6px margins take back the row's gap between the joined parts. */
-  #cpChips > .cp-limit, #cpChips > .mb-chip, #cpChips > .cp-eff {
-    height: 34px; font-size: 14px; background: var(--bg3); border-color: var(--border);
-  }
-  #cpChips > .cp-limit { order: -1; width: 32px; margin-right: -6px; padding: 0 0 0 6px;
-    border-right: 0; border-radius: 999px 0 0 999px; }
-  #cpChips > .cp-limit svg { width: 18px; height: 18px; }
-  #cpChips > .mb-chip { margin-right: -6px; padding: 0 3px 0 12px; border-right: 0; border-radius: 999px 0 0 999px;
-    color: var(--text); font-weight: 600; }
-  #cpChips.has-ring > .mb-chip { padding-left: 6px; border-left: 0; border-radius: 0; }
-  #cpChips > .mb-chip .mb-caret { display: none; }
-  /* With the ring leading the pill the plain green dot says nothing more; the amber one (fallback, broken pin) stays. */
-  #cpChips.has-ring > .mb-chip:not(.is-fallback):not(.is-pin-broken) .mb-dot { display: none; }
-  #cpChips > .cp-eff { padding: 0 11px 0 4px; border-left: 0; border-radius: 0 999px 999px 0;
-    color: var(--text2); font-weight: 500; }
-  #cpChips > .cp-limit:focus-visible, #cpChips > .mb-chip:focus-visible, #cpChips > .cp-eff:focus-visible { outline-offset: -2px; }
+  /* THREE CHIPS. Model, Effort and the plan ring stand apart as on a computer, in 13px so the
+     whole model name fits; each opens the sheet with its own panel (model-picker.js). */
+  #cpChips > .mb-chip, #cpChips > .cp-eff { height: 34px; padding: 0 8px; font-size: 13px; }
+  #cpChips > .cp-limit { width: 34px; }
 
-  /* ONE SHEET from the bottom. While open #cpSheet sits in <body> (model-picker.js moves it) and dims the screen;
-     its card stacks plan usage, Effort and the model list, and only the model list scrolls. */
+  /* THE SHEET from the bottom. While open #cpSheet sits in <body> (model-picker.js moves it) and dims the screen;
+     its card holds the panel of the chip tapped: plan usage, Effort or the model list (only the list scrolls). */
   .cp-sheet.is-open { display: flex; flex-direction: column; justify-content: flex-end; position: fixed; inset: 0;
     z-index: 3400; background: var(--scrim, rgba(0, 0, 0, .45)); animation: cps-fade .16s ease-out; }
   .cp-sheet.is-open .cp-sheet-card { display: flex; flex-direction: column; gap: 10px; min-height: 0; max-height: 88%;
@@ -1937,38 +1986,41 @@ textarea.sug-ghosted::placeholder { color: transparent; }
     background: var(--bg3); color: var(--text); display: inline-flex; align-items: center; justify-content: center;
     cursor: pointer; }
   .cp-sheet-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .cp-sheet-title { flex: 1 1 auto; min-width: 0; margin-right: 40px; text-align: center; font-size: 17px;
+  .cp-sheet-title { flex: 1 1 auto; min-width: 0; margin-right: 40px; text-align: center; font-size: 16px;
     font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* One panel per sheet (the chip tapped), so a panel needs no order: it is the only one shown. */
   .cp-sheet.is-open .mb-pop, .cp-sheet.is-open .eff-pop { position: static; width: auto; max-height: none;
     box-shadow: none; border-radius: 16px; }
-  .cp-sheet.is-open .lim-pop { order: 1; flex: none; padding: 12px 14px; }
-  .cp-sheet.is-open #effPop { order: 2; flex: none; padding: 10px 14px 12px; }
-  .cp-sheet.is-open .mb-pop { order: 3; flex: 1 1 auto; min-height: 96px; overflow: auto; overscroll-behavior: contain;
-    padding: 8px; }
-  /* Rows for a thumb, text no smaller than 14px; 16px in the search box so iOS does not zoom in on focus. */
-  .cp-sheet.is-open .mb-search { position: sticky; top: 0; z-index: 1; font-size: 16px; padding: 11px 13px;
-    margin-bottom: 4px; border-radius: 12px; }
-  .cp-sheet.is-open .mb-item { font-size: 16px; min-height: 46px; padding: 10px 12px; border-radius: 10px; }
-  .cp-sheet.is-open .mb-prov { font-size: 14px; min-height: 40px; padding: 10px 8px 4px; }
-  .cp-sheet.is-open .mb-empty, .cp-sheet.is-open .mb-link, .cp-sheet.is-open .mb-follow { font-size: 15px; }
+  .cp-sheet.is-open .lim-pop { flex: none; padding: 12px 14px; }
+  .cp-sheet.is-open #effPop { flex: none; padding: 12px 14px 14px; }
+  /* No top padding: the sticky search must meet the panel's top edge, or the rows scrolled under it show through
+     the gap above it (iOS sticks it inside the padding). */
+  .cp-sheet.is-open .mb-pop { flex: 1 1 auto; min-height: 96px; overflow: auto; overscroll-behavior: contain;
+    padding: 0 8px 8px; }
+  /* Rows for a thumb in 15px; 16px in the search box so iOS
+     does not zoom in on focus. */
+  .cp-sheet.is-open .mb-search { position: sticky; top: 0; z-index: 1; font-size: 16px; padding: 10px 12px;
+    margin: 8px 0 4px; border-radius: 12px; }
+  .cp-sheet.is-open .mb-item { font-size: 15px; min-height: 44px; padding: 9px 12px; border-radius: 10px; }
+  .cp-sheet.is-open .mb-prov { font-size: 13px; min-height: 38px; padding: 10px 8px 4px; }
+  .cp-sheet.is-open .mb-empty, .cp-sheet.is-open .mb-link, .cp-sheet.is-open .mb-follow { font-size: 14px; }
   .cp-sheet.is-open .mb-follow { min-height: 44px; }
-  .cp-sheet.is-open .eff-head { font-size: 16px; min-height: 34px; }
-  .cp-sheet.is-open .eff-ends { margin: 6px 0; font-size: 14px; }
+  .cp-sheet.is-open .eff-head { font-size: 15px; min-height: 34px; }
+  .cp-sheet.is-open .eff-ends { margin: 8px 0 6px; font-size: 13px; }
   .cp-sheet.is-open .eff-track { height: 32px; }
-  .cp-sheet.is-open .eff-thumb { top: 5px; }
-  .cp-sheet.is-open .eff-rec { font-size: 13px; margin-top: 4px; }
   .cp-sheet.is-open .eff-locked { font-size: 14px; }
   /* Plan usage, compact: one line per meter (name, when it resets, percent) over a thin bar. The reset time takes
-     the room left on that line and goes onto a second one when a narrow phone or a long wording needs it. */
+     the room left on that line and goes onto a second one when a narrow phone or a long wording needs it. The sheet
+     head already says "Plan usage limits", so the panel keeps only who the plan is. */
   .cp-sheet.is-open .lim-head { margin: 0; }
-  .cp-sheet.is-open .lim-h { font-size: 16px; }
-  .cp-sheet.is-open .lim-who { font-size: 14px; }
+  .cp-sheet.is-open .lim-h { display: none; }
+  .cp-sheet.is-open .lim-who { font-size: 13px; }
   .cp-sheet.is-open .lim-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 8px;
     align-items: baseline; margin-top: 8px; }
   .cp-sheet.is-open .lim-row-h { display: contents; }
-  .cp-sheet.is-open .lim-name { font-size: 15px; white-space: nowrap; }
+  .cp-sheet.is-open .lim-name { font-size: 14px; white-space: nowrap; }
   .cp-sheet.is-open .lim-reset { grid-row: 1; grid-column: 2; text-align: right; line-height: 1.3; }
-  .cp-sheet.is-open .lim-pct { grid-row: 1; grid-column: 3; min-width: 38px; text-align: right; font-size: 15px; }
+  .cp-sheet.is-open .lim-pct { grid-row: 1; grid-column: 3; min-width: 38px; text-align: right; font-size: 14px; }
   .cp-sheet.is-open .lim-bar { grid-row: 2; grid-column: 1 / -1; height: 6px; margin: 5px 0 0; }
   .cp-sheet.is-open .lim-at { margin-top: 8px; }
   .cp-sheet.is-open .lim-none { margin-top: 6px; font-size: 14px; }
@@ -2077,7 +2129,161 @@ textarea.sug-ghosted::placeholder { color: transparent; }
   .bg-pill { max-width: 100%; }
 }
 
-/* chữ dải việc nền nâng từ 11-13px lên 14-16px cho dễ đọc trên điện thoại. */
+/* ===== Header status line (owner: "the empty strip at the top, like a phone's status bar") =====
+   One line across the middle of the header. Lower layer: the background-work pill (#bgStrip, background-strip.js),
+   full width, quiet grey with only a green dot while work runs, amber with a warning triangle when it is stuck. A notice
+   that needs the owner slides over the whole line for a few seconds (#statusNotice, status-line.js); in the reminder
+   window before an appointment the line counts down (#statusAppt) and the pill shrinks to a chip on the right.
+   Scoped to .status-line: the team page's job pill (.tm-jobs.bg-strip) keeps the composer-pill look above. */
+.hud-center-title > .status-line { flex: 1 1 auto; }
+.status-line {
+  position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; height: 38px; margin: 0 16px;
+  font-size: 14.5px; white-space: normal;   /* the header's middle is nowrap; the pop-up's lines must wrap */
+}
+.status-line #bgStrip { flex: 1 1 auto; margin: 0; min-width: 0; display: flex; font-size: 14.5px; }
+.status-line #bgStrip[hidden] { display: none; }
+.status-line .bg-pill {
+  width: 100%; max-width: none; height: 36px; min-height: 36px; padding: 0 12px 0 14px; gap: 10px;
+  background: var(--bg3); border: 1px solid transparent; color: var(--text2); font-size: 14.5px;
+}
+.status-line .bg-run .bg-pill { background: var(--bg3); border-color: transparent; }
+.status-line .bg-pill:hover, .status-line .bg-pill[aria-expanded="true"] { border-color: var(--border); }
+.status-line .bg-stall .bg-pill { background: var(--warn-wash); border-color: var(--warn-line); color: var(--text); }
+.status-line .bg-stall .bg-pill:hover, .status-line .bg-stall .bg-pill[aria-expanded="true"] { border-color: var(--warn-ink); }
+.status-line .bg-pill-txt { flex: 1 1 auto; text-align: left; font-weight: 500; }
+.status-line .bg-pill-meta { flex: none; font-size: 13px; color: var(--text3); font-variant-numeric: tabular-nums; }
+.status-line .bg-stall .bg-pill-meta { color: var(--warn-ink); font-weight: 600; }
+.status-line .bg-pill-short, .status-line .bg-pill-n { display: none; flex: none; font-weight: 500; }
+.status-line .bg-pill-txt, .status-line .bg-pill-short { white-space: nowrap; }
+.status-line .bg-pill-more { background: var(--bg2); }
+.status-line .bg-caret { transform: rotate(45deg) translate(-2px, -2px); }
+.status-line .bg-pill[aria-expanded="true"] .bg-caret { transform: rotate(-135deg) translate(-1px, -1px); }
+.bg-warn-ic {
+  flex: none; width: 16px; height: 16px; fill: none; stroke: var(--warn-ink); stroke-width: 2.2;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+/* The pop-up drops DOWN under the pill, as wide as it up to 760px (owner chose the same width; on a big screen the cap
+   keeps the time on the right within reach of the title). */
+.status-line .bg-pop {
+  top: calc(100% + 4px); bottom: auto; left: 0; right: auto; width: 100%; max-width: 760px; min-width: 300px;
+  padding: 6px; border-radius: 14px; transform-origin: top center; animation: slDrop .2s cubic-bezier(.2, .8, .2, 1);
+}
+@keyframes slDrop { from { opacity: 0; transform: translateY(-8px) scaleY(.94); } }
+.status-line .bg-pop-head {
+  justify-content: space-between; padding: 6px 8px 6px 10px; font-size: 14px; font-weight: 400; color: var(--text2);
+}
+.status-line .bg-pop-head b { font-weight: 600; color: var(--text); }
+.bg-link {
+  flex: none; font: inherit; font-size: 14px; color: var(--accent-ink); background: none; border: 0; cursor: pointer;
+  padding: 4px 8px; border-radius: 8px; min-height: 32px;
+}
+.bg-link:hover { background: var(--accent-wash); }
+.status-line .bg-list { gap: 0; }
+.status-line .bg-row {
+  display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 9px; background: none;
+  border: 0; font-size: 15px;
+}
+.status-line .bg-row:hover { background: var(--bg3); }
+.status-line .bg-row .bg-dot { width: 7px; height: 7px; }
+.status-line .bg-row .bg-warn-ic { width: 14px; height: 14px; }
+.status-line .bg-row-title {
+  flex: 1 1 auto; min-width: 0; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: block; font-size: 15px;
+}
+.bg-row-mine {
+  flex: none; font-size: 12.5px; font-weight: 600; color: var(--accent-ink); background: var(--accent-wash);
+  border-radius: 6px; padding: 1px 7px;
+}
+.status-line .bg-age, .bg-row-st { flex: none; font-size: 13px; color: var(--text3); font-variant-numeric: tabular-nums; }
+.status-line .bg-row-more { padding: 6px 10px; font-size: 14px; color: var(--text2); }
+.status-line .bg-warn {
+  display: flex; align-items: center; gap: 10px; margin: 4px 4px 2px; padding: 6px 6px 6px 10px; border-radius: 9px;
+  background: var(--warn-wash); color: var(--warn-ink); font-size: 14px; line-height: 1.4;
+}
+.status-line .bg-warn span { flex: 1 1 auto; min-width: 0; }
+.bg-warn-btn {
+  flex: none; font: inherit; font-size: 13.5px; font-weight: 600; color: var(--warn-ink); background: var(--bg2);
+  border: 1px solid var(--warn-line); border-radius: 8px; padding: 6px 12px; min-height: 34px; cursor: pointer;
+}
+.bg-warn-btn:hover { border-color: var(--warn-ink); }
+.bg-warn-btn:disabled { opacity: .6; cursor: default; }
+
+/* Appointment countdown: the line belongs to it, the work pill becomes a chip on the right. */
+.status-appt {
+  flex: 1 1 auto; min-width: 0; height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+  border-radius: 999px; border: 1px solid transparent; background: var(--accent-wash); color: var(--text);
+  font: inherit; font-size: 14.5px; cursor: pointer; text-align: left;
+}
+.status-appt[hidden] { display: none; }
+.status-appt:hover { border-color: var(--accent-line); }
+.status-appt:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.status-appt svg { flex: none; width: 16px; height: 16px; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; }
+.sa-title { flex: 1 1 auto; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sa-at { flex: none; color: var(--text2); font-variant-numeric: tabular-nums; }
+.sa-left { flex: none; color: var(--accent-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.status-line.has-appt #bgStrip { flex: 0 0 auto; }
+.status-line.has-appt .bg-pill { width: auto; }
+.status-line.has-appt .bg-pill-txt, .status-line.has-appt .bg-pill-meta,
+.status-line.has-appt .bg-pill-more { display: none; }
+.status-line.has-appt .bg-pill-short { display: inline; }
+.status-line.has-appt .bg-pop { left: auto; right: 0; width: min(420px, calc(100vw - 24px)); }
+
+/* A new notice: covers the whole line, text only (owner: no Open button, no tag, as much text as fits). */
+.status-notice {
+  position: absolute; inset: 1px 0; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 0 4px 0 16px;
+  overflow: hidden; border-radius: 12px; border: 1px solid var(--accent-line); box-shadow: var(--shadow-2);
+  background: linear-gradient(var(--accent-wash-2), var(--accent-wash-2)), var(--bg2); cursor: pointer;
+  clip-path: inset(0 0 100% 0 round 12px); opacity: 0; pointer-events: none;
+  transition: clip-path .4s cubic-bezier(.2, .8, .2, 1), opacity .25s;
+}
+.status-notice[hidden] { display: none; }
+.status-notice.show { clip-path: inset(0 0 0 0 round 12px); opacity: 1; pointer-events: auto; }
+.status-notice:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.stl-txt { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text2); font-size: 15px; }
+.stl-txt b { color: var(--text); font-weight: 600; }
+.stl-count { flex: none; font-weight: 700; color: var(--accent-ink); }
+.stl-x {
+  flex: none; width: 32px; height: 32px; border: 0; border-radius: 50%; background: none; color: var(--text3);
+  font-size: 20px; line-height: 1; cursor: pointer;
+}
+.stl-x:hover { color: var(--text); background: var(--accent-wash); }
+.stl-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--accent); transform-origin: left;
+}
+.status-notice.show .stl-bar { animation: stlDrain var(--stl-hold, 8s) linear forwards; }
+.status-notice.paused .stl-bar { animation-play-state: paused; }
+@keyframes stlDrain { to { transform: scaleX(0); } }
+/* The bell's count nods once when a notice slides back into it. */
+.notification-badge.bump { animation: stlBump .5s ease-out; }
+@keyframes stlBump { 40% { transform: scale(1.35); } }
+@media (prefers-reduced-motion: reduce) {
+  .status-notice { transition: opacity .2s; }
+  .status-notice.show .stl-bar, .notification-badge.bump, .status-line .bg-pop { animation: none; }
+}
+@media (max-width: 860px) {
+  .status-line { margin: 0; height: 36px; font-size: 14px; }
+  .status-line .bg-pill { height: 34px; min-height: 34px; padding: 0 10px 0 12px; gap: 8px; font-size: 14px; }
+  .status-line .bg-pill-meta, .sa-at { display: none; }
+  .status-line .bg-pop { min-width: 0; max-height: min(60dvh, 420px); overflow: auto; }
+  .status-line .bg-warn { flex-wrap: wrap; }
+  .status-line .bg-warn span { flex-basis: 100%; }
+  .status-appt { height: 34px; padding: 0 12px; gap: 8px; font-size: 14px; }
+  /* Countdown on a phone: the appointment keeps the room, the work chip is a dot and a number. */
+  .status-line.has-appt .bg-pill-short { display: none; }
+  .status-line.has-appt .bg-pill-n { display: inline; }
+  .status-line.has-appt .bg-pill { padding: 0 10px; gap: 6px; }
+  .status-line.has-appt .bg-caret { display: none; }
+  .status-line.has-appt .bg-pop {
+    position: fixed; top: calc(env(safe-area-inset-top, 0px) + 50px); left: 8px; right: 8px; width: auto;
+  }
+  /* On a phone the notice covers the whole header row, menu and bell included: the middle alone is too narrow to read. */
+  .status-notice {
+    position: fixed; top: calc(env(safe-area-inset-top, 0px) + 4px); left: 6px; right: 6px; height: 38px; z-index: 60;
+    padding-left: 12px;
+  }
+}
+
+/* 0.64.48: chữ dải việc nền nâng từ 11-13px lên 14-16px cho dễ đọc trên điện thoại. */
 /* Attachment chips */
 .attach-bar {
   display: flex; flex-wrap: wrap; gap: 8px; padding: 0 20px;
@@ -2839,10 +3045,11 @@ textarea.sug-ghosted::placeholder { color: transparent; }
 .eff-track { position: relative; height: 28px; border-radius: 999px; background: var(--bg3); overflow: hidden; cursor: pointer; touch-action: none; }
 .eff-track:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .eff-cv { position: absolute; inset: 0; width: 100%; height: 100%; }
-.eff-ticks { position: absolute; inset: 0; display: flex; justify-content: space-between; align-items: center; padding: 0 13px; pointer-events: none; }
+.eff-ticks { position: absolute; inset: 0; display: flex; justify-content: space-between; align-items: center; padding: 0 11px; pointer-events: none; }
 .eff-ticks i { width: 4px; height: 4px; border-radius: 50%; background: var(--text3); opacity: .6; }
-.eff-thumb { position: absolute; top: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: var(--shadow-1); transition: left .18s; }
-.eff-rec { font-size: 12px; color: var(--text3); margin-top: 6px; padding-left: calc(40% - 18px); }
+.eff-thumb { position: absolute; top: 50%; margin-top: -11px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: var(--shadow-1); transition: left .18s; }
+.eff-rec { align-self: center; font-size: 12px; color: var(--text3); white-space: nowrap; }
+.eff-rec[hidden] { display: none; }
 .eff-locked { margin: 10px 0 2px; font-size: 13px; color: var(--text2); line-height: 1.45; }
 @media (prefers-reduced-motion: reduce) { .eff-thumb { transition: none; } }
 .mb-search { width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--border);
@@ -3840,6 +4047,9 @@ div.cb-quyen > svg { flex: none; margin-top: 2px; }
 /* Active hours: start and end side by side, they read as one range. */
 .cb-gio-truc { display: flex; gap: 12px; }
 .cb-gio-truc label { flex: 1; min-width: 0; }
+/* Staff contact: one field, read and tapped on a phone, so 16px text and a 48px target. */
+.cb-form select.cb-staff { min-height: 48px; font-size: 16px; }
+.cb-form #cbStaffNote { font-size: 16px; }
 .cb-tag-list { margin: 6px 0 8px; }
 #cbTagMore { width: 100%; }
 /* ---- Form bot: bốn phần, thẻ chọn, nút chọn một, ô chọn người và nhóm ----
@@ -4148,6 +4358,14 @@ div.cb-quyen > svg { flex: none; margin-top: 2px; }
 /* Tab "Đã học" (2026-11-13): the notes NAOSO keeps about the project. A note is a sentence to read, so it wraps in
    full and uses the reading size of the drawer (14px, 15px on a phone), not the small size of a file path. */
 .pd-learn-head { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 1.5; }
+/* How the assistant's memory reaches its prompt (agent_recall). One quiet line, a warning only when due. */
+.pd-mem { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.pd-mem-row { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 1.5; color: var(--text2); }
+.pd-mem-row .ic { flex: none; }
+.pd-mem-txt { flex: 1 1 auto; min-width: 0; }
+.pd-mem-warn { color: var(--warn-ink, #b7791f); background: var(--warn-wash, rgba(210, 160, 60, 0.14));
+  border-radius: 8px; padding: 6px 8px; align-items: flex-start; }
+.pd-mem-warn .ic { margin-top: 2px; }
 .pd-nrow { display: flex; align-items: flex-start; gap: 6px; padding: 9px 9px 9px 11px; border-radius: 9px;
   border: 1px solid var(--border); background: var(--bg); }
 .pd-nbody { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -4225,6 +4443,9 @@ div.cb-quyen > svg { flex: none; margin-top: 2px; }
   padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--field-bg); color: var(--text);
   font-family: inherit; font-size: 16px; line-height: 1.65; outline: none; }
 .ted-in:focus { border-color: var(--info-line); box-shadow: 0 0 0 3px var(--info-wash); }
+/* One-line value (a chat's name): no tall writing area. */
+.ted-one .ted-in, body.kb-open .ted-one .ted-in { min-height: 0; }
+.ted-one .ted-count { margin-right: auto; }
 .ted-kinds { display: flex; flex-wrap: wrap; gap: 8px; }
 .ted-kind { min-height: 36px; padding: 6px 14px; border-radius: 999px; cursor: pointer; font-family: inherit; font-size: 15px;
   border: 1px solid var(--border); background: var(--bg); color: var(--text2); }
@@ -4369,7 +4590,7 @@ div.cb-quyen > svg { flex: none; margin-top: 2px; }
    việc của giọng nói là chữ nghiêng mờ 12.5px. Nay: một dòng đầu có icon trạng thái, tên việc
    và nút mở trang Việc; viền trái mang màu trạng thái; chữ tối thiểu 16px cho điện thoại. */
 .msg-viec .bubble { border-left: 3px solid var(--ok-line); }
-.msg-viec.viec-blocked .bubble, .msg-viec.viec-timeout .bubble { border-left-color: var(--warn-line); }
+.msg-viec.viec-blocked .bubble, .msg-viec.viec-timeout .bubble, .msg-viec.viec-unverified .bubble { border-left-color: var(--warn-line); }
 .msg-viec.viec-failed .bubble { border-left-color: var(--red); }
 .msg-viec.viec-cancelled .bubble { border-left-color: var(--hairline); }
 .msg-viec.viec-hoi .bubble { border-left-color: var(--link-ink); }
@@ -4489,7 +4710,7 @@ div.cb-quyen > svg { flex: none; margin-top: 2px; }
   font-family: var(--font); font-size: 16px; line-height: 1.4;
 }
 .viec-head .viec-ico { display: inline-flex; color: var(--green); }
-.viec-blocked .viec-head .viec-ico, .viec-timeout .viec-head .viec-ico { color: var(--warn-ink); }
+.viec-blocked .viec-head .viec-ico, .viec-timeout .viec-head .viec-ico, .viec-unverified .viec-head .viec-ico { color: var(--warn-ink); }
 .viec-failed .viec-head .viec-ico { color: var(--red); }
 .viec-cancelled .viec-head .viec-ico { color: var(--text3); }
 .viec-head .viec-ico svg { width: 18px; height: 18px; }
@@ -4729,6 +4950,12 @@ div.cb-quyen > svg { flex: none; margin-top: 2px; }
 .aa-upload-msg.pet-upload-msg { text-align: left; margin: 6px 0 0; font-size: 15px; }
 .pet-favicon { display: flex; align-items: center; gap: 10px; margin: 10px 0 0; font-size: 16px; color: var(--text2); cursor: pointer; }
 .pet-favicon input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+/* The look editor is also drawn inside forms that style every <label> (.editor-box on the agent page: block, 12px
+   margin, 13px text; .ws-form: 8px margin). The custom swatch, the colour-code row and the tab-icon switch are labels,
+   so there the rainbow dot sat 8-12px under the other swatches and the code row lost its flex. Scoped to .pet-editor so these win over any such form rule. */
+.pet-picker { align-items: center; }
+.pet-editor .pet-swatch-custom { display: inline-block; margin: 0; font-size: inherit; font-weight: 400; color: inherit; }
+.pet-editor .pet-hex, .pet-editor .pet-favicon { display: flex; margin: 10px 0 0; font-size: 16px; font-weight: 400; color: var(--text2); }
 @media (pointer: coarse) { .pet-upload .gcard-btn { min-height: 44px; } }
 /* Thanh trượt Kích cỡ / Cỡ mắt, hai đầu có nhãn để biết kéo bên nào là to ra. */
 .pet-range-row { display: flex; align-items: center; gap: 12px; margin-top: 8px; font-size: 16px; color: var(--text3); }
@@ -5039,6 +5266,8 @@ div.info-body > * { margin: 0; font-size: inherit; }
    (msg-press.js holdOnly), and holding the text gives the phone's own selection and Copy. */
 @media (hover: none), (pointer: coarse) {
   .mp-host .tm-msg, .mp-host .jr-rx-btn, .mp-host .tm-rx-btn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  /* Hội thoại page: holding a customer message opens Pin / Unpin and Copy. */
+  .mp-host .ht-msg { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
   .mp-host .tm-msg :is(input, textarea, [contenteditable]) { -webkit-user-select: text; user-select: text; }
 }
 .mp-layer, .mp-layer *, html.mp-holding, html.mp-holding * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }

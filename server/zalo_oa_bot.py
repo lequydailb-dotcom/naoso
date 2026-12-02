@@ -53,19 +53,100 @@ from pathlib import Path
 
 import httpx
 
+import bot_split
 import chat_files
+import image_vision
 import localefmt
 import stt
-from bot_gateway import HangLuot, dong_vet, parse_chat_ids, ten_tool
+from bot_gateway import HangLuot, parse_chat_ids, ten_tool, with_trace
 from messenger_bot import _chunks, md_to_plain
 
 OAUTH_URL = os.getenv("NAOTA_ZALO_OA_OAUTH", "https://oauth.zaloapp.com/v4/oa/access_token")
 OPENAPI = os.getenv("NAOTA_ZALO_OA_OPENAPI", "https://openapi.zalo.me")
 
 CHANNEL = "zalo_oa"
-MAX_MSG = 1900               # Zalo allows 2000 per text; keep a margin
+MAX_MSG = bot_split.CHANNELS[CHANNEL].max_len   # Zalo allows 2000 per text; keep a margin
 MAX_DEDUPE = 4000
+NAME_RETRY_S = 600            # a customer whose name lookup failed is looked up again after 10 minutes, not per message
+MAX_NAMES = 2000
+BACKFILL_MAX = 300            # nameless customers named at start, oldest store first; the rest get named when they write
 MAX_DOWNLOAD_MB = 20
+# Zalo's file servers have answered an empty 200 to a bare script request (field report: four
+# customer photos saved as 0-byte files). The second try looks like the Zalo web app.
+BROWSER_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                                 "Chrome/126.0 Safari/537.36",
+                   "Accept": "image/avif,image/webp,image/*,*/*;q=0.8", "Referer": "https://chat.zalo.me/"}
+# A photo the customer has just sent is sometimes not on Zalo's file server yet, and the server answers 200 with an empty
+# body. After a whole pass over every address came back empty, `_download` waits this long
+# (seconds) and tries again, once per entry. Kept short: the customer is waiting for the bot's answer meanwhile.
+EMPTY_RETRY_WAITS = (1.0, 2.0)
+_sleep = asyncio.sleep       # tests swap this for a no-op so the waits cost nothing
+_LINK_KEYS = ("url", "href", "link", "share_url", "link_url", "src")
+_THUMB_KEYS = ("thumbnail", "thumb", "thumb_url", "thumbnail_url")
+_EXT_BY_MIME = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/pjpeg": ".jpg", "image/png": ".png",
+                "image/gif": ".gif", "image/webp": ".webp", "application/pdf": ".pdf"}
+_NAME_EXT = re.compile(r"\.([A-Za-z0-9]{2,5})(?:\?|$)")
+
+
+class EmptyDownload(RuntimeError):
+    """Zalo answered with an empty body on every try: there is no file to save or show."""
+
+
+def file_extension(data: bytes, mime: str = "", name_or_url: str = "", image: bool = False) -> str:
+    """The extension a downloaded Zalo file is saved under. The vision path only treats a file with an image extension
+    as a photo (`vision_input.is_image_path`), so a photo saved without one is a photo no brain looks at (
+    Zalo's CDN labelled a real JPEG `application/octet-stream` on an address with no extension).
+
+    Order: the first bytes (JPEG, PNG, GIF, WebP, PDF), the Content-Type, the extension in the file name or address,
+    then `.jpg` for something Zalo sent as an image. Anything else gets no extension rather than a wrong one."""
+    head = bytes(data[:16] if data else b"")
+    sniffed = image_vision.sniff_image_type(head)
+    if sniffed:
+        return _EXT_BY_MIME[sniffed]
+    if head.startswith(b"%PDF"):
+        return ".pdf"
+    ext = _EXT_BY_MIME.get(str(mime or "").split(";")[0].strip().lower(), "")
+    if ext:
+        return ext
+    m = _NAME_EXT.search(str(name_or_url or ""))
+    if m:
+        return "." + m.group(1).lower()
+    return ".jpg" if image else ""
+
+
+def payload_links(pl) -> list:
+    """Every http(s) address in an attachment payload: the named link keys first, then any other string that
+    is an address (nested too), thumbnails last. Zalo does not always put a shared link under `url`, and a
+    card whose address was not read left only the customer's caption in the inbox."""
+    first, rest, thumbs = [], [], []
+
+    def walk(v, key=""):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                walk(x, str(k).lower())
+        elif isinstance(v, list):
+            for x in v:
+                walk(x, key)
+        elif isinstance(v, str) and v.strip().lower().startswith(("http://", "https://")):
+            (thumbs if key in _THUMB_KEYS else first if key in _LINK_KEYS else rest).append(v.strip())
+
+    walk(pl)
+    out = []
+    for u in first + rest + thumbs:
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def link_text(pl) -> str:
+    """What a shared link card says, for the bot and the inbox: the address, then its title and description."""
+    pl = pl if isinstance(pl, dict) else {}
+    links = [u for u in payload_links({k: v for k, v in pl.items() if str(k).lower() not in _THUMB_KEYS})]
+    words = [str(pl.get(k) or "").strip() for k in ("title", "description", "desc")]
+    words = [w for i, w in enumerate(words) if w and w not in words[:i] and w not in links]
+    if not links and not words:
+        return ""
+    return "[link: " + " | ".join(links[:3] + words) + "]"
 MAX_IMAGE_MB = 1             # upload/image refuses larger files
 MAX_FILE_MB = 5              # upload/file: pdf, doc, docx only
 REFRESH_MARGIN = 30 * 60     # refresh this long before the access token runs out
@@ -77,6 +158,32 @@ _REGISTRY: dict = {}
 
 # ---- Credentials ------------------------------------------------------------------------
 _FIELDS = ("app_id", "app_secret", "oa_secret", "refresh_token", "access_token", "expires_at", "oa_id")
+
+
+def conversation_name(rows, uid) -> str:
+    """The person's display name in a `/v2.0/oa/conversation` page: `from_display_name` of a message they sent, or
+    `to_display_name` of one the OA sent them."""
+    uid = str(uid or "")
+    for m in rows if isinstance(rows, list) else []:
+        if not isinstance(m, dict):
+            continue
+        for side in ("from", "to"):
+            if str(m.get(f"{side}_id") or "") == uid:
+                name = str(m.get(f"{side}_display_name") or "").strip()
+                if name:
+                    return name
+    return ""
+
+
+def avatar_of(detail) -> str:
+    """The profile picture link in a `/v3.0/oa/user/detail` answer: `avatars` by size (240 first) or `avatar`, "" when
+    there is none."""
+    d = detail if isinstance(detail, dict) else {}
+    sizes = d.get("avatars") if isinstance(d.get("avatars"), dict) else {}
+    for v in (sizes.get("240"), sizes.get("120"), d.get("avatar")):
+        if isinstance(v, str) and v.startswith("https://"):
+            return v
+    return ""
 
 
 def split_credentials(raw) -> dict:
@@ -389,6 +496,8 @@ class ZaloOABot(HangLuot):
         self._seen = set()
         self._seen_order = deque()
         self._names: dict = {}
+        self._name_retry: dict = {}     # user id -> time before which a failed name lookup is not tried again
+        self._avatars: dict = {}        # user id -> profile picture link from `user/detail` (customer_avatar.py)
         self._client = None
 
     # ---- HTTP -------------------------------------------------------------------------
@@ -440,13 +549,19 @@ class ZaloOABot(HangLuot):
     async def _send(self, client, chat, text, reply_markup=None):
         if not str(text or "").strip() and self.giau_trang_thai:
             return
-        text = md_to_plain(text or localefmt.chu("(không có nội dung)", "(no content)"))
-        for chunk in _chunks(text, MAX_MSG):
-            d = await self._send_one(client, chat, chunk)
-            if not d.get("ok"):
-                self.last_error = d.get("error", "")
-                print(f"[zalo_oa send] {d.get('error')}", file=sys.stderr)
-                break
+        text = text or localefmt.chu("(không có nội dung)", "(no content)")
+        # A bot answer the Agent split into short messages (bot_split): one OA message per part, a short
+        # pause between them. `_send_one` remembers each part as the bot's own echo.
+        sends = bot_split.outgoing(text, bot_split.splits(CHANNEL, chat)) if self.giau_trang_thai else [text]
+        for i, part in enumerate(sends):
+            if i:
+                await asyncio.sleep(bot_split.PART_PAUSE_S)
+            for chunk in _chunks(md_to_plain(part), MAX_MSG):
+                d = await self._send_one(client, chat, chunk)
+                if not d.get("ok"):
+                    self.last_error = d.get("error", "")
+                    print(f"[zalo_oa send] {d.get('error')}", file=sys.stderr)
+                    return
 
     async def send_text(self, chat, text):
         text = md_to_plain(str(text or "").strip())
@@ -510,16 +625,73 @@ class ZaloOABot(HangLuot):
         return True, ""
 
     async def _name_of(self, client, uid) -> str:
-        """Display name of a customer (user/detail). Empty when the OA may not read it."""
-        if uid in self._names:
+        """Display name of a customer.
+
+        `user/detail` first; when Zalo refuses it (OA package, app permission) or gives no name, the OA's recent
+        messages with that person (`conversation`), which carry `from_display_name`. A name found is kept; a miss is
+        tried again after NAME_RETRY_S and logged with Zalo's code. Before one failed call was kept as an
+        empty name until a restart, so every Zalo OA chat in the inbox showed a bare user id."""
+        uid = str(uid or "")
+        if not uid:
+            return ""
+        if self._names.get(uid):
             return self._names[uid]
-        d = await self._call(client, "GET", "/v3.0/oa/user/detail",
-                             params={"data": json.dumps({"user_id": str(uid)})})
-        name = str(((d.get("data") or {}).get("display_name")) or "").strip() if d.get("ok") else ""
-        if len(self._names) > 2000:
-            self._names.clear()
-        self._names[uid] = name
-        return name
+        now = time.time()
+        if self._name_retry.get(uid, 0) > now:
+            return ""
+        d = await self._call(client, "GET", "/v3.0/oa/user/detail", params={"data": json.dumps({"user_id": uid})})
+        data = d.get("data") if d.get("ok") and isinstance(d.get("data"), dict) else {}
+        name = str(data.get("display_name") or data.get("user_alias") or "").strip()
+        pic = avatar_of(data)
+        if pic:
+            self._avatars[uid] = pic
+        conv_err = ""
+        if not name:
+            c = await self._call(client, "GET", "/v2.0/oa/conversation",
+                                 params={"data": json.dumps({"user_id": uid, "offset": 0, "count": 10})})
+            name = conversation_name(c.get("data") if c.get("ok") else None, uid)
+            conv_err = "" if c.get("ok") else str(c.get("error") or "")
+        for cache in (self._names, self._name_retry, self._avatars):
+            if len(cache) > MAX_NAMES:
+                cache.clear()
+        if name:
+            self._names[uid] = name
+            self._name_retry.pop(uid, None)
+            return name
+        self._name_retry[uid] = now + NAME_RETRY_S
+        print(f"[zalo_oa] no display name for {uid} on OA {self.oa_id}: user/detail "
+              f"{'no name' if d.get('ok') else d.get('error') or 'failed'}; conversation {conv_err or 'no name'}"
+              f"; next try in {NAME_RETRY_S // 60} min", file=sys.stderr)
+        return ""
+
+    async def backfill_names(self, client=None) -> int:
+        """Name the customers of this OA the inbox holds as bare ids (every one saved while `_name_of` kept failures
+        forever). Runs once when the bot starts; returns how many got a name."""
+        if not self.account_id:
+            return 0
+        try:
+            import conversations
+            ids = await asyncio.to_thread(conversations.nameless_customers, CHANNEL, self.account_id, BACKFILL_MAX)
+        except Exception as e:
+            print(f"[zalo_oa backfill] {type(e).__name__}: {e}", file=sys.stderr)
+            return 0
+        n = 0
+        own = client is None
+        client = client or httpx.AsyncClient(timeout=httpx.Timeout(20.0))
+        try:
+            for uid in ids:
+                if self._stop:
+                    break
+                name = await self._name_of(client, uid)
+                if name and await asyncio.to_thread(conversations.set_customer_name, CHANNEL, self.account_id,
+                                                    uid, name):
+                    n += 1
+        finally:
+            if own:
+                await client.aclose()
+        if ids:
+            print(f"[zalo_oa] named {n} of {len(ids)} nameless customers on OA {self.oa_id}", file=sys.stderr)
+        return n
 
     # ---- Inbound ----------------------------------------------------------------------
     def _seen_before(self, mid) -> bool:
@@ -534,12 +706,40 @@ class ZaloOABot(HangLuot):
             self._seen.discard(self._seen_order.popleft())
         return False
 
-    async def _download(self, client, url) -> tuple:
-        r = await client.get(url, timeout=httpx.Timeout(180.0), follow_redirects=True)
-        r.raise_for_status()
-        if len(r.content) > MAX_DOWNLOAD_MB * 1024 * 1024:
-            raise RuntimeError(f"larger than {MAX_DOWNLOAD_MB}MB")
-        return r.content, str(r.headers.get("content-type") or "").split(";")[0].strip()
+    async def _download(self, client, url, fallbacks=()) -> tuple:
+        """(bytes, mime) of the first address that gives a non-empty file: each address plainly, then with browser
+        headers. An empty answer is never a file (it used to be saved as a 0-byte photo the bot could not see).
+
+        When a pass came back empty somewhere, the file may simply not be ready yet: wait `EMPTY_RETRY_WAITS` and pass
+        again. Errors (404, timeout...) are not retried this way. Raises `EmptyDownload` when an address stayed empty."""
+        urls = [url, *[f for f in fallbacks if f and f != url]]
+        last, empty = None, False
+        for wait in (0.0, *EMPTY_RETRY_WAITS):
+            if wait:
+                await _sleep(wait)
+            empty = False
+            for u in urls:
+                for headers in (None, BROWSER_HEADERS):
+                    try:
+                        r = await client.get(u, headers=headers, timeout=httpx.Timeout(180.0), follow_redirects=True)
+                        r.raise_for_status()
+                    except Exception as e:  # noqa: BLE001 - try the next way, report the last failure
+                        last = e
+                        continue
+                    if len(r.content) > MAX_DOWNLOAD_MB * 1024 * 1024:
+                        raise RuntimeError(f"larger than {MAX_DOWNLOAD_MB}MB")
+                    if r.content:
+                        return r.content, str(r.headers.get("content-type") or "").split(";")[0].strip()
+                    empty = True
+            if not empty:
+                break
+        # Empty is the more useful failure to report: the customer can send the photo again.
+        raise EmptyDownload("Zalo returned an empty file") if empty or last is None else last
+
+    @staticmethod
+    def _thumbs(pl) -> list:
+        pl = pl if isinstance(pl, dict) else {}
+        return [str(pl.get(k)) for k in _THUMB_KEYS if str(pl.get(k) or "").startswith(("http://", "https://"))]
 
     async def _attachment_text(self, client, att, chat) -> str:
         atype = str(att.get("type") or "")
@@ -551,16 +751,34 @@ class ZaloOABot(HangLuot):
         if atype == "sticker":
             return localefmt.chu("[Người dùng gửi một nhãn dán]", "[The user sent a sticker]")
         if atype == "link":
-            return str(pl.get("url") or pl.get("description") or "").strip()
+            return link_text(pl)
+        if atype not in ("image", "gif", "video", "file", "audio", "voice"):
+            # A card type this code does not know (business card, shared post...): keep whatever it says rather than
+            # dropping it, and log its shape so the next case can be read properly.
+            print(f"[zalo_oa] attachment type {atype!r} keys {sorted(pl) if isinstance(pl, dict) else type(pl)}",
+                  file=sys.stderr)
+            return link_text(pl) if isinstance(pl, dict) else ""
+        if not url:
+            url = (payload_links(pl) or [""])[0]
         if not url:
             return ""
         if atype in ("video", "gif"):
             return localefmt.chu(f"[Người dùng gửi một video qua Zalo OA: {url}]",
                                  f"[The user sent a video on Zalo OA: {url}]")
         try:
-            data, mime = await self._download(client, url)
+            data, mime = await self._download(client, url, self._thumbs(pl) if atype == "image" else ())
         except Exception as e:
-            return f"[{atype}: {type(e).__name__}: {e}]"
+            # Keep Zalo's own address: a person or a plugin can still open it while Zalo serves it.
+            if atype == "image" and isinstance(e, EmptyDownload):
+                return localefmt.chu(
+                    f"[Người dùng gửi ảnh qua Zalo OA nhưng Zalo trả về tệp rỗng nên chưa ai xem được ảnh. "
+                    f"Hãy nhờ khách gửi lại ảnh: {url}]",
+                    f"[The user sent an image on Zalo OA but Zalo returned an empty file, so nobody can see it yet. "
+                    f"Ask them to send it again: {url}]")
+            if atype == "image":
+                return localefmt.chu(f"[Người dùng gửi ảnh qua Zalo OA nhưng NAOSO chưa tải được ({e}): {url}]",
+                                     f"[The user sent an image on Zalo OA but NAOSO could not download it ({e}): {url}]")
+            return f"[{atype}: {type(e).__name__}: {e}: {url}]"
         if atype in ("audio", "voice"):
             if not self.stt_fn:
                 return stt.loi_thanh_dong("thieu_key")
@@ -571,16 +789,8 @@ class ZaloOABot(HangLuot):
             if not (kq or {}).get("ok"):
                 return (kq or {}).get("noi_voi_naota") or stt.loi_thanh_dong("loi")
             return stt.khoi_thoai(kq.get("text"), "Zalo OA")
-        ddir = self.download_dir(chat) if callable(self.download_dir) else self.download_dir
-        d = Path(ddir) if ddir else Path("zalo-oa-inbox")
-        d.mkdir(parents=True, exist_ok=True)
-        ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
-               "application/pdf": ".pdf"}.get(mime, "")
-        if not ext:
-            m = re.search(r"\.([A-Za-z0-9]{2,5})(?:\?|$)", str(pl.get("name") or url))
-            ext = "." + m.group(1).lower() if m else ""
-        dest = d / f"zalo_oa_{int(time.time() * 1000)}{ext}"
-        dest.write_bytes(data)
+        dest = await asyncio.to_thread(self._save, chat, data, mime, str(pl.get("name") or url), "zalo_oa",
+                                       atype == "image")
         if atype == "image":
             return localefmt.chu(f"[Người dùng gửi ảnh qua Zalo OA, đã tải về: {dest}]",
                                  f"[The user sent an image on Zalo OA, downloaded to: {dest}]")
@@ -625,6 +835,8 @@ class ZaloOABot(HangLuot):
         meta = {
             "platform": CHANNEL, "chat_id": chat, "chat_type": "private", "chat_title": "",
             "user_name": name, "username": name, "user_id": chat,
+            # The profile picture link `user/detail` gave with the name (customer_avatar.py), "" when it gave none.
+            "user_avatar": self._avatars.get(chat, ""),
             "message_id": str(msg.get("msg_id") or ""), "bot_username": self.bot_username,
             "mentioned": False, "reply_to_bot": False,
             # When the message reached NAOSO, before any download: `chatbot_runtime.staff_yielding` tells the OA's
@@ -677,36 +889,39 @@ class ZaloOABot(HangLuot):
             name = str(pl.get("name") or "").strip()
             if atype in ("image", "gif", "file") and url:
                 try:
-                    data, mime = await self._download(client, url)
+                    data, mime = await self._download(client, url, self._thumbs(pl) if atype == "image" else ())
                 except Exception as e:
-                    notes.append(f"[{atype} {name}: {type(e).__name__}: {e}]")
+                    notes.append(f"[{atype} {name}: {type(e).__name__}: {e}: {url}]")
                     continue
-                dest = await asyncio.to_thread(self._save, chat, data, mime, name or url, "zalo_oa_staff")
+                dest = await asyncio.to_thread(self._save, chat, data, mime, name or url, "zalo_oa_staff",
+                                               kind == "image")
                 files.append({"path": str(dest), "kind": kind,
                               "name": name or ("photo" if kind == "image" else "file")})
             elif atype == "sticker":
                 notes.append("[sticker]")
             elif atype == "link":
-                notes.append(str(pl.get("url") or pl.get("description") or "").strip())
+                notes.append(link_text(pl))
             elif url:
                 notes.append(f"[{atype}: {url}]")
         words = "\n".join([t for t in notes if t] + ([text] if text else [])).strip()
         if not words and not files:
             return
+        try:   # A chat the OA opened shows the customer's name, not the bare user id
+            name = await self._name_of(client, chat)
+        except Exception:  # noqa: BLE001
+            name = ""
         await self.event_fn("staff_sent", {
             "chat_id": chat, "account_id": self.account_id, "message_id": mid, "text": words, "files": files,
-            "platform": CHANNEL, "ts": time.time()})
+            "platform": CHANNEL, "ts": time.time(), "customer_name": name})
 
-    def _save(self, chat, data, mime, name_or_url, prefix):
+    def _save(self, chat, data, mime, name_or_url, prefix, image=False):
+        """Write one downloaded file into the chat's download folder, named by `file_extension`. Never an empty file."""
+        if not data:
+            raise EmptyDownload("Zalo returned an empty file")
         ddir = self.download_dir(chat) if callable(self.download_dir) else self.download_dir
         d = Path(ddir) if ddir else Path("zalo-oa-inbox")
         d.mkdir(parents=True, exist_ok=True)
-        ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
-               "application/pdf": ".pdf"}.get(mime, "")
-        if not ext:
-            m = re.search(r"\.([A-Za-z0-9]{2,5})(?:\?|$)", str(name_or_url or ""))
-            ext = "." + m.group(1).lower() if m else ""
-        dest = d / f"{prefix}_{int(time.time() * 1000)}{ext}"
+        dest = d / f"{prefix}_{int(time.time() * 1000)}{file_extension(data, mime, name_or_url, image)}"
         dest.write_bytes(data)
         return dest
 
@@ -737,8 +952,7 @@ class ZaloOABot(HangLuot):
         if silent and not str(reply or "").strip() and not files:
             return
         if not self.giau_trang_thai:
-            trail = dong_vet(tools, time.monotonic() - t0)
-            reply = ((str(reply or "").rstrip() + "\n\n") if str(reply or "").strip() else "") + trail
+            reply = with_trace(reply, tools, time.monotonic() - t0)
         if str(reply or "").strip() or not files:
             await self._send(client, chat, reply)
         for f in files:
@@ -776,6 +990,7 @@ class ZaloOABot(HangLuot):
         _REGISTRY[self.oa_id] = self
         self.status = "polling"
         self.last_error = ""
+        asyncio.create_task(self._safe_backfill())
         try:
             while not self._stop:
                 cr = KEEPER.load(self.account_id, self._raw)
@@ -795,6 +1010,12 @@ class ZaloOABot(HangLuot):
         finally:
             if _REGISTRY.get(self.oa_id) is self:
                 _REGISTRY.pop(self.oa_id, None)
+
+    async def _safe_backfill(self):
+        try:
+            await self.backfill_names()
+        except Exception as e:
+            print(f"[zalo_oa backfill] {type(e).__name__}: {e}", file=sys.stderr)
 
     def start(self):
         self._stop = False
@@ -879,6 +1100,8 @@ _ERRORS = {
     -14029: ("app trên developers.zalo.me chưa được duyệt hoặc chưa được cấp quyền cho OA này",
              "the app on developers.zalo.me is not approved or not granted access to this OA"),
     -201: ("tham số sai, thường là user id không thuộc OA này", "invalid parameter, usually a user id that does not belong to this OA"),
+    -235: ("loại OA này chưa được Zalo cho dùng tính năng này qua API (thường gặp khi đọc thông tin khách)",
+           "this OA type may not use this through the API (seen when reading customer details)"),
     -32: ("vượt hạn mức gọi API của Zalo, thử lại sau", "Zalo API rate limit reached, try again later"),
 }
 

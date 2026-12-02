@@ -67,28 +67,33 @@ check("rows: tags on a third line only when there are some; the nick in the tool
 const vt = CV.slice(CV.indexOf("  function veThread() {"), CV.indexOf("  // The phone's \"who replies\" sheet"));
 check("head: the name with its tags (three, then +N) and a Tag button that opens Info with the tag picker",
   /F\.tagChips\(c\.tags, 3\)/.test(vt) && /class="ib-htag-add"/.test(vt) &&
-  /\.ib-htag-add"\)\.onclick = function \(\) \{ _tagPop = true; _tagEdit = 0; _tagErr = ""; setInfo\(true\); \};/.test(vt));
+  /var tagAdd = box\.querySelector\("\.ib-htag-add"\);\s*if \(tagAdd\) tagAdd\.onclick = function \(\) \{ _tagPop = true; _tagEdit = 0; _tagErr = ""; _infoTab = "info"; setInfo\(true\); \};/.test(vt));
 check("head: channel, nick, group and the chat's message count under the name", /window\.t\("sess\.msgs", \{ count: soTin \}\)/.test(vt) &&
   /c\.message_count \|\| item\.message_count/.test(vt));
 check("head: the modes and the chip only when the A.I. may answer here; Info is an icon button with a spoken label",
-  /\(threeModes \? '<span class="ib-hmode"/.test(vt) && /class="s-btn-ghost ib-info-btn" aria-expanded="' \+ infoOpen\(\) \+ '" aria-label="'/.test(vt));
+  /\(threeModes \? '<span class="ib-hmode"/.test(vt) &&
+  /class="s-btn-ghost ib-info-btn" aria-expanded="' \+ \(infoOpen\(\) && _infoTab !== "agent"\) \+ '" aria-label="'/.test(vt));
 check("the head's tags follow every tag change made in Info", /function veTagRow\(\) \{\s*paintHeadTags\(\);/.test(CV) &&
   /F\.tagChips\(_conv\.tags, 3\)/.test(fn("function paintHeadTags() {")));
 check("sheet: the chip opens it; a mode goes through setWho, Customer info opens Info; Escape closes it",
   /chip\.onclick = function \(\) \{ setSheet\(true\); \};/.test(vt) && /if \(b\.classList\.contains\("ib-mso"\)\) setWho\(c, b\.dataset\.m\);/.test(vt) &&
-  /else if \(b\.classList\.contains\("ib-mso-info"\)\) setInfo\(true\);/.test(vt) && /if \(_msheet\) \{ setSheet\(false\); return; \}/.test(CV));
+  /else if \(b\.classList\.contains\("ib-mso-info"\)\) \{ _infoTab = "info"; setInfo\(true\); \}/.test(vt) && /if \(_msheet\) \{ setSheet\(false\); return; \}/.test(CV));
 check("sheet: survives the 5-second redraw, drawn again from _msheet", /'<div class="ib-msheet"' \+ \(_msheet && threeModes \? "" : " hidden"\)/.test(vt));
 check("closing the chat on a phone also closes Info and the sheet", /_infoN = false; _msheet = false;/.test(fn("function dongThread() {")));
 
 // ---- 5. messages and composer ----
-const tin = fn("function veTin(t) {");
+const tin = fn("function renderMessage(t) {");
 check("who and when go under the bubble; a private chat's customer is not named again", tin.indexOf('class="ht-bubble"') < tin.indexOf('class="ht-msg-h"') &&
-  /if \(lop === "khach" && _conv && _conv\.chat_type !== "group"\) ai = "";/.test(tin));
+  /if \(side === "khach" && _conv && _conv\.chat_type !== "group" && !cmtThread\) who = "";/.test(tin));
 const comp = fn("function veCompose(c) {");
 check("composer: one card; the draft (or the 'A.I. is writing' box in its place) sits on top of the box inside it",
   /'<div class="ib-cbox">' \+\s*\(writing && V \? V\.workingHtml\(aiWorkView\(\), ic\) : draft && V \? V\.draftHtml/.test(comp) && /has-draft/.test(comp));
-check("composer buttons keep a spoken label when a phone shows only their icons", /class="s-btn ht-send" aria-label="'/.test(comp) &&
-  /'" aria-label="' \+ esc\(t\("ib\.ai_reply"\)\)/.test(comp));
+check("composer buttons keep a spoken label when a phone shows only their icons", /class="s-btn ht-send ib-icon-btn" title="' \+ esc\(t\("ht\.gui"\)\) \+ '" aria-label="'/.test(comp) &&
+  /'" aria-label="' \+ esc\(t\(_aiBusy === "ask" \? "ib\.ai_busy" : "ib\.ai_reply"\)\)/.test(comp));
+// Naota draft and Send show their icon only, on every screen size, the name on hover.
+check("composer: Naota draft and Send are icons only, named by their tooltip", !/<span>' \+ esc\(t\("ht\.gui"\)\)/.test(comp) &&
+  !/"ib\.ai_busy" : "ib\.ai_reply"\)\) \+ '<\/span>/.test(comp) && /class="s-btn-ghost ib-ask ib-icon-btn"/.test(comp) &&
+  /\.ib-v5 \.ib-cin \.ib-icon-btn \{ width: 38px; padding: 0;/.test(fs.readFileSync(path.join(ROOT, "dashboard/inbox-compact.css"), "utf8")));
 check("the box grows with what is typed", /ta\.style\.height = "auto"; ta\.style\.height = ta\.scrollHeight \+ "px";/.test(CV));
 
 // ---- 6. tabs ----
@@ -106,7 +111,10 @@ check("phones: no page title, icon-only tabs with the name kept for screen reade
   /\.ht-page \.ht-tab-t \{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect\(0 0 0 0\);/.test(CSS));
 check("phones: an open chat takes the whole page", /\.ht-page:has\(\.ht-wrap\.thread-on\) \.ht-top \{ display: none; \}/.test(CSS) &&
   /\.cview\.cview-hoi-thoai:has\(\.ht-wrap\.thread-on\) \.cview-body \{ padding: 0; \}/.test(CSS));
-check("phones: one-row composer with round icon buttons, 16px text in the box and the bubbles", /\.ib-v5 \.ib-cin \{ flex-wrap: nowrap; \}/.test(CSS) &&
+// two rows on a phone, as in the main chat: the box alone on top, the round icons on the right below.
+check("phones: two-row composer (box on top, round icon buttons on the right below), 16px text in the box and the bubbles",
+  /\.ib-v5 \.ib-cin \{ flex-wrap: wrap; align-items: center; \}/.test(CSS) &&
+  /\.ib-v5 \.ib-cin textarea \{ flex-basis: 100%; font-size: 16px; \}/.test(CSS) && /\.ib-v5 \.ib-cin \.ib-mic \{ margin-left: auto; \}/.test(CSS) &&
   /\.ib-v5 \.ib-cin \.s-btn span, \.ib-v5 \.ib-cin \.s-btn-ghost span \{ display: none; \}/.test(CSS) && /\.ib-v5 \.ht-bubble \{ font-size: 16px; \}/.test(CSS));
 const sizes = [...CSS.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].map((m) => +m[1]);
 check("no text under 11px", sizes.length > 20 && sizes.every((n) => n >= 11), sizes.filter((n) => n < 11).join(","));

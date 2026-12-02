@@ -182,10 +182,10 @@ async def _comment_turn(mode="reply", ig_on=True):
         calls.append((path, payload))
         return {"ok": True, "id": "r1"}
 
-    async def fake_post_text(client, post_id, instagram=False):
-        return "Áo len mới về" if instagram else "?"
+    async def fake_post_card(client, chat, post_id="", permalink=""):
+        return {"text": "Áo len mới về" if chat.startswith("igc:") else "?"}
     bot._post_json = fake_post
-    bot._post_text = fake_post_text
+    bot._post_card = fake_post_card
     o_mode, o_ig = messenger_bot.comment_mode, messenger_bot.instagram_of
     messenger_bot.comment_mode = lambda a: mode
     messenger_bot.instagram_of = lambda a: {"id": IG, "username": "shop.vn", "on": ig_on}
@@ -203,7 +203,7 @@ async def _comment_turn(mode="reply", ig_on=True):
 calls, seen = run(_comment_turn())
 m = seen.get("meta") or {}
 check("an Instagram comment runs in thread igc:<top-level>, told it is a public Instagram comment",
-      m.get("chat_id") == "igc:c1" and "Instagram" in m.get("ghi_chu_dau", "") and "CÔNG KHAI" in m.get("ghi_chu_dau", "")
+      m.get("chat_id") == "igc:c1" and "Instagram" in m.get("ghi_chu_dau", "") and "PUBLIC COMMENT" in m.get("ghi_chu_dau", "")
       and "Áo len" in m.get("chat_title", "") and m.get("instagram"), m)
 check("the public answer goes to /<comment>/replies, never /comments",
       calls == [("c1/replies", {"message": "Dạ 150k ạ"})], calls)

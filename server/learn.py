@@ -413,6 +413,9 @@ class LearnDeps:
     # overlay (its additions then wait for the owner instead of going live), None otherwise. Raises ValueError
     # when the host checks refuse the text.
     stage_agent_procedure: Optional[Callable] = None
+    # pick_agent_model(meta, body) -> {model, model_provider[, reasoning]} for a NEW learned assistant.
+    # A new assistant gets a model that fits, from the cards the machine runs). None or {} = "Default".
+    pick_agent_model: Optional[Callable] = None
     # side_work_paused() -> a short reason when work NAOSO starts on its own must wait (the plan's 5-hour
     # allowance is nearly used up), "" otherwise. None = never paused (tests with minimal deps).
     side_work_paused: Optional[Callable] = None
@@ -1084,7 +1087,8 @@ class LearnFeature:
             schema_bits.append(
                 '"facts":[{"slug":"kebab","title":"..","hook":"1 dòng","body":"markdown ngắn",'
                 '"kind":"user|business|preference|decision|reference","provenance":"user|source|assistant",'
-                '"supersedes":"slug-cũ-hoặc-rỗng","confidence":0..3}]')
+                '"supersedes":"old-slug-or-empty; never this fact\'s own slug, an update takes a new slug",'
+                '"confidence":0..3}]')
         if caps.get("wiki"):
             schema_bits.append(
                 '"wiki":[{"title":"Tên Khái Niệm","body":"markdown; MỖI câu cụ thể kết bằng [[nguồn]]; '
@@ -1146,9 +1150,9 @@ class LearnFeature:
             "thành claim chắc nịch (vd 'đặt mục tiêu 13.500' ≠ 'có 13.500').\n"
             "  3. MÂU THUẪN: nếu chọi trang cũ → set conflict_with, KHÔNG ghi đè (Python sẽ ghi ## Mâu thuẫn).\n\n"
             + (f"CHUẨN VIẾT SKILL (bắt buộc, Python sẽ CHẶN nếu vi phạm):\n"
-               f"  1. description TỐI ĐA {skill_router.SKILL_DESC_MAX} ký tự. Router cắt "
-               f"đúng ở đó nên phần dư MẤT IM LẶNG và skill không route được. VIẾT XONG HÃY "
-               "ĐẾM, đừng ước lượng.\n"
+               f"  1. description TỐI ĐA {skill_router.SKILL_DESC_MAX} ký tự: nói skill làm gì và khi nào "
+               "dùng, bằng chữ người dùng hay nói (NAOSO tìm skill theo toàn bộ mô tả). Phần vượt trần bị "
+               "bỏ qua khi tìm.\n"
                "  2. description nêu THẲNG năng lực. KHÔNG mở đầu bằng 'Kích hoạt khi...', "
                "'Sử dụng skill này khi...' - mọi skill đều mở như vậy nên nó đốt ngân sách mà "
                "không phân biệt gì. Tốt: 'Tóm tắt biên bản họp thành danh sách việc cần làm.'\n"
@@ -1404,8 +1408,16 @@ class LearnFeature:
                         pass
                     fp = facts_dir / f"{slug}.md"
                     sup = _slugify(f.get("supersedes") or "")
-                    if fp.exists() and not sup:
-                        continue   # append-only: đã có, không đè
+                    if fp.exists():
+                        # Append-only, with no exception: an existing fact file is never rewritten.
+                        # A fork that "supersedes" its own slug used to skip this guard and replace the whole
+                        # file (history, lessons, created date) with a one-paragraph summary. A real update
+                        # needs a NEW slug whose `supersedes` names the old one.
+                        if sup == slug:
+                            rep["blocked"].append(f"fact '{slug}': supersedes itself, not overwritten")
+                        continue
+                    # NAOSO bans the long dashes in anything it writes; a fork still produces them.
+                    body = re.sub(r"\s*[–—]\s*", " - ", body)
                     if sup:
                         old = facts_dir / f"{sup}.md"
                         if old.exists():
@@ -1665,6 +1677,11 @@ class LearnFeature:
                                    "role": role, "group": _nhom(a), "skills": sk_ok, "model": "",
                                    "origin": "naota-learned", "updated": today}
                         new_body = body
+                        if self.deps.pick_agent_model is not None:
+                            try:
+                                fm_data.update(self.deps.pick_agent_model(dict(fm_data), new_body) or {})
+                            except Exception as e:  # noqa: BLE001 - the assistant is written either way
+                                print(f"[learn agent model] {slug}: {type(e).__name__}: {e}", file=sys.stderr)
                     fp = old_fp if (upd and old_fp) else (ag_dir / f"{slug}.md")
                     self.deps.atomic_write_text(fp, f"---\n{dump_fm(fm_data)}\n---\n{new_body}\n")
                     written_paths.append(str(fp.relative_to(root)).replace("\\", "/"))

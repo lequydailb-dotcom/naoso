@@ -111,7 +111,7 @@ These ship with the app (the **Bundled** label). All are on by default except `t
 | Create and view images (ChatGPT) | `image-chatgpt` | `naota_generate_image`, `naota_describe_image` | write (safe); viewing: read only | On |
 | Read YouTube videos | `youtube-read` | `naota_youtube_read` | read only | On |
 | Meta Ads (Graph API) | `meta-ads-graph` | `meta_ads_accounts`, `meta_ads_insights`, `meta_ads_campaigns`, `meta_ads_get` | read only | On |
-| Facebook Pages (Graph API) | `meta-pages-graph` | `fb_pages_list`, `fb_page_posts`, `fb_page_comments`, `fb_page_post`, `fb_page_photo`, `fb_page_album`, `fb_page_video`, `fb_page_edit`, `fb_page_delete`, `fb_page_reply` | full power | On |
+| Facebook Pages (Graph API) | `meta-pages-graph` | `fb_pages_list`, `fb_page_posts`, `fb_page_comments`, `fb_page_scheduled`, `fb_page_post`, `fb_page_photo`, `fb_page_album`, `fb_page_video`, `fb_page_edit`, `fb_page_delete`, `fb_page_reply` | full power | On |
 | Facebook monitoring (Apify) | `fb-monitor-apify` | `fb_monitor` | read only | On |
 | Tool usage log | `tool-audit` | `naota_tool_stats` + the `post_tool_call` hook | read only | **Off** |
 
@@ -334,10 +334,19 @@ tools NAOSO already has, that door carries five tools only the outside AI sees (
 |---|---|---|
 | `naota_chat_find` | Find chats by title (accents ignored) or content | Any |
 | `naota_chat_read` | Read the last messages of a chat | Any |
-| `naota_chat_send` | Post into a chat as if the owner typed it, wait for the answer | Full only |
+| `naota_chat_send` | Post into a chat as if the owner typed it (no `id` opens a new chat), wait for the answer | Full only |
 | `naota_chat_result` | Read the answer when NAOSO takes long | Any |
 | `naota_chat_note` | Save a note of the outside chat: what the owner said and decided | Draft, Full |
 | `naota_sync_setup` | Turn on NAOSO Sync on a coding agent's machine: returns one install command the AI runs | Draft, Full |
+| `naota_brains` | List the brains: name, path, the default brain, the brain used last | Any |
+
+- **Picking the brain:** claude.ai cannot send a header, so it cannot pick a brain that way. Every Gate
+  tool that reads or writes a brain (files, notes, tasks, reminders...) takes an optional `brain`: a brain's name
+  (case and accents ignored) or its path, matched only against the brains on this machine; an unknown name is refused
+  with the list of valid names. Without `brain` the Gate uses the **Default brain for NAOSO Gate** the owner picks on
+  the NAOSO Gate card of the Connections page; "Brain used last" keeps the old behaviour (the brain of the chat touched
+  last). Every write result says which brain it used, and the Gate's instructions tell the AI to ask the owner which
+  brain before writing when there are several. The rules live in `server/gate_brain.py`.
 
 - **A posted message runs exactly like a typed one:** it goes through the dashboard's own chat loop, so the answer
   streams on every open tab, has a Stop button, is saved to History, written to `memory/conversations` and fed to

@@ -64,8 +64,11 @@ KHOI_GATE = "[GỬI QUA NAOSO GATE:"
 MAX_TIN = 7000            # steer_inbox.MAX_CHARS là 8000, chừa chỗ cho khối nguồn
 MAX_CHU_MOT_TIN = 4000    # mỗi tin khi đọc hội thoại
 MAX_TRA_VE = 14000        # tổng chữ một lần trả về cho AI bên ngoài
-CHO_MAC_DINH = 25         # giây; client MCP không chờ một lần gọi quá lâu
-CHO_TOI_DA = 50
+# Seconds one Gate call waits for Naota's reply. Most MCP HTTP clients give up on a single call around 60 s, so the
+# ceiling stays at 50; the default was 25, raised to 45 so ChatGPT needs half as many calls
+# to sit through a long task.
+DEFAULT_WAIT_S = 45
+MAX_WAIT_S = 50
 _NGUON_RE = re.compile(r"^\s*\[GỬI QUA NAOSO GATE: ([^.\]\n]{1,40})")
 MAX_GHI_CHEP = 4000       # mỗi trường của một ghi chép
 SO_GHI_CHEP = STATE_DIR / "gate-notes.json"   # {"<nguồn>|<tên cuộc chat đã gập>": mã hội thoại}
@@ -75,7 +78,10 @@ MAX_MODEL_MOT_THE = 40    # OpenRouter có hàng trăm model: naota_chat_models 
 CHO_DOC_S = 60            # giây sau khi lượt xong mà AI vẫn chưa đọc thì rung chuông: nó đã thôi chờ
 GIU_VIEC_S = 7 * 24 * 3600
 MAX_VIEC = 100
-CHO_KHUYEN_S = 600        # lời khuyên cho AI: chờ trong cùng lượt tới chừng này rồi mới bảo chủ "NAOSO sẽ báo"
+# Advice to the outside AI: keep waiting in the same reply for about this long before telling the owner "NAOSO will
+# report back". It is only advice (a client may stop sooner, and unread results now ride on its next call anyway), so
+# it costs nothing to make it long: 10 minutes, raised to 20.
+ADVISED_WAIT_S = 1200
 # Tên effort hay gặp ngoài thang của NAOSO: "max" của Claude Code/Codex là nấc "ultra" của NAOSO.
 _EFFORT_KHAC = {"max": "ultra", "maximum": "ultra", "none": "off", "minimal": "low", "med": "medium"}
 _THEO_CHINH = {"default", "main", "auto", "mac dinh", "theo mac dinh"}
@@ -188,10 +194,16 @@ def _dang_chay(sid: str) -> bool:
         return False
 
 
-def _the(row: dict) -> dict:
+def _the(row: dict, names: Optional[Dict[str, str]] = None) -> dict:
+    """One conversation as the Gate lists it. `names` caches brain names for one listing (each row says its
+    brain, so the outside AI sends into a chat of the brain the owner means)."""
+    raw = str(row.get("brain") or "brain")
+    names = {} if names is None else names
+    if raw not in names:
+        names[raw] = _brain_name(raw)
     return {"id": row.get("id") or row.get("session_id"), "title": row.get("title") or "",
             "updated": _gio(row.get("updated_at")), "channel": row.get("channel") or "web",
-            "messages": int(row.get("msg_count") or 0),
+            "messages": int(row.get("msg_count") or 0), "brain": names[raw],
             "running": _dang_chay(str(row.get("id") or row.get("session_id") or ""))}
 
 
@@ -409,61 +421,146 @@ async def _bao_khi_xong(sid: str) -> None:
         _DANG_DOI.discard(sid)
 
 
+def _answered(st, sid: str, jobs: List[dict]) -> bool:
+    """Every job of this chat has a NAOSO reply after its own message. False in the short gap between a turn and the
+    queued message's own turn (`ket_qua` takes a second look for the same reason), or after a turn that failed."""
+    ids = [int(m.get("id") or 0) for m in st.get_messages(sid)
+           if m.get("role") == "assistant" and _sach(m).strip()]
+    return bool(ids) and all(max(ids) > int(x.get("after_id") or 0) for x in jobs)
+
+
+def _unread_items(source: str, *, include_running: bool, answer_chars: int, max_items: int = 0,
+                  only_answered: bool = False) -> List[dict]:
+    """Every task `source` sent whose result it has not read, grouped by conversation. A finished one carries the answer
+    (cut to `answer_chars`) and is marked read; a running one only says how long it has been going and stays unread.
+    `max_items` > 0 stops after that many items: the rest stay unread for a later call, never marked read unseen.
+    `only_answered` leaves out (and unread) a chat until every job in it has its reply."""
+    n = ten_nguon(source)
+    ds = _doc_viec()
+    by_sid: Dict[str, List[dict]] = {}
+    for x in ds:
+        if not x.get("doc") and x.get("nguon") == n:
+            by_sid.setdefault(x["sid"], []).append(x)
+    if not by_sid:
+        return []
+    st = _store()
+    out, total, now, changed = [], 0, time.time(), False
+    for sid, jobs in by_sid.items():
+        if max_items and len(out) >= max_items:
+            break
+        row = st.get_session(sid)
+        if not row:
+            for x in jobs:
+                x["doc"] = True     # the owner deleted the conversation
+            changed = True
+            continue
+        after = min(int(x.get("after_id") or 0) for x in jobs)
+        item = {"id": sid, "title": row.get("title") or "", "after_id": after, "tasks": len(jobs),
+                "sent": _gio(min(float(x.get("gui") or 0) for x in jobs))}
+        if _dang_chay(sid):
+            if not include_running:
+                continue
+            item.update(status="running", working_for_s=int(now - min(float(x.get("gui") or now) for x in jobs)))
+        else:
+            if total >= MAX_TRA_VE or (only_answered and not _answered(st, sid, jobs)):
+                continue            # left for a later call: never mark read what was not handed over
+            text = _cat(_tra_loi_sau(st, sid, after), max(500, min(answer_chars, MAX_TRA_VE - total)))
+            total += len(text)
+            item.update(status="done" if text.strip() else "no_answer", answer=text)
+            for x in jobs:
+                x["doc"] = True
+            changed = True
+        out.append(item)
+    if changed:
+        _ghi_viec(ds)
+    return out
+
+
 def cap_nhat(nguon: str) -> dict:
     """Mọi việc `nguon` đã giao mà chưa đọc kết quả, gộp theo hội thoại: xong thì kèm câu trả lời (và coi như đã
     đọc), chưa xong thì báo đang làm bao lâu rồi."""
-    n = ten_nguon(nguon)
-    st = _store()
-    ds = _doc_viec()
-    theo_sid: Dict[str, List[dict]] = {}
-    for x in ds:
-        if not x.get("doc") and x.get("nguon") == n:
-            theo_sid.setdefault(x["sid"], []).append(x)
-    ra, tong, now = [], 0, time.time()
-    for sid, viec in theo_sid.items():
-        row = st.get_session(sid)
-        if not row:
-            for x in viec:
-                x["doc"] = True     # chủ đã xoá hội thoại
-            continue
-        after = min(int(x.get("after_id") or 0) for x in viec)
-        muc = {"id": sid, "title": row.get("title") or "", "after_id": after, "tasks": len(viec),
-               "sent": _gio(min(float(x.get("gui") or 0) for x in viec))}
-        if _dang_chay(sid):
-            muc.update(status="running", working_for_s=int(now - min(float(x.get("gui") or now) for x in viec)))
-        else:
-            if tong >= MAX_TRA_VE:
-                continue            # để lần gọi sau: không đánh dấu đã đọc thứ chưa trả về
-            chu = _cat(_tra_loi_sau(st, sid, after), max(500, min(MAX_CHU_MOT_TIN, MAX_TRA_VE - tong)))
-            tong += len(chu)
-            muc.update(status="done" if chu.strip() else "no_answer", answer=chu)
-            for x in viec:
-                x["doc"] = True
-        ra.append(muc)
-    _ghi_viec(ds)
+    ra = _unread_items(nguon, include_running=True, answer_chars=MAX_CHU_MOT_TIN)
     if not ra:
         return {"ok": True, "items": [], "hint": "Nothing new: you have read the result of every task you sent."}
     return {"ok": True, "items": ra}
 
 
+# ChatGPT stops polling naota_chat_result after about 10 minutes, so a long task finished while nobody
+# waited and the owner had to type "check NAOSO results". Any later Gate call, whatever the tool, now carries the
+# finished results that AI has not read, so the next time it touches NAOSO the result reaches it on its own.
+UNREAD_MAX_ITEMS = 3
+UNREAD_PREVIEW_CHARS = 600
+UNREAD_HINT = ("NAOSO finished work you sent earlier and you have not read it yet. Tell the owner about it first. "
+               "For the full answer call naota_chat_result with that id and after_id.")
+UNREAD_SKIP_TOOLS = {"naota_chat_updates"}   # it already returns these, in full
+
+
+def unread_results(source: str) -> Optional[dict]:
+    """Finished, unread Gate work of `source`, compact enough to ride on any Gate tool result, or None. Handed over
+    once: the items are marked read (the full answer stays one naota_chat_result call away). Never raises."""
+    try:
+        if not source:
+            return None
+        items = _unread_items(source, include_running=False, answer_chars=UNREAD_PREVIEW_CHARS,
+                              max_items=UNREAD_MAX_ITEMS, only_answered=True)
+    except Exception as e:  # noqa: BLE001 - an extra must never break the tool call it rides on
+        import sys
+        print(f"[gate unread] {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+    if not items:
+        return None
+    for it in items:
+        it["preview"] = it.pop("answer", "")
+    return {"items": items, "hint": UNREAD_HINT}
+
+
+def attach_unread(tool: str, result: str, source: str) -> str:
+    """`result` of a Gate tool call with `unread_results` added: inside the JSON object when it is one, else as one
+    tagged line at the end (an `ERROR:` result keeps its prefix)."""
+    if tool in UNREAD_SKIP_TOOLS:
+        return result
+    extra = unread_results(source)
+    if not extra:
+        return result
+    if result.startswith("{"):
+        try:
+            data = json.loads(result)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            data["unread_results"] = extra
+            return json.dumps(data, ensure_ascii=False)
+    return f"{result}\n\n[unread_results] {json.dumps(extra, ensure_ascii=False)}"
+
+
 # ─────────────────────────── bốn việc ───────────────────────────
 
-def tim(q: str = "", limit: int = 10) -> dict:
+def tim(q: str = "", limit: int = 10, brain: Optional[dict] = None) -> dict:
     """Tìm hội thoại theo TÊN trước (khớp mọi từ, không phân biệt dấu), rồi theo nội dung tin.
-    Không có từ khoá thì trả các hội thoại mới nhất của khung Trò chuyện."""
+    Không có từ khoá thì trả các hội thoại mới nhất của khung Trò chuyện.
+
+    `brain` (gate_brain.resolve): only conversations of that brain."""
     st = _store()
     limit = max(1, min(int(limit or 10), 30))
     q = str(q or "").strip()
+    names: Dict[str, str] = {}
+
+    def of_brain(row: dict) -> bool:
+        if not brain:
+            return True
+        import gate_brain
+        return gate_brain.same_brain(row.get("brain") or "brain", brain["path"])
     if not q:
-        return {"ok": True, "results": [_the(r) for r in st.list_sessions(limit=limit)]}
+        rows = [r for r in st.list_sessions(limit=400 if brain else limit) if of_brain(r)]
+        return {"ok": True, "results": [_the(r, names) for r in rows[:limit]]}
     tu = _gap(q).split()
     ra, da = [], set()
     for r in st.list_sessions(limit=400, channel="*"):
-        if not doc_duoc(r.get("channel")):
+        if not doc_duoc(r.get("channel")) or not of_brain(r):
             continue
         ten = _gap(r.get("title") or "")
         if tu and all(t in ten for t in tu):
-            ra.append(_the(r))
+            ra.append(_the(r, names))
             da.add(r["id"])
     try:
         tim_noi_dung = st.search(q, limit=40)
@@ -474,9 +571,9 @@ def tim(q: str = "", limit: int = 10) -> dict:
         if not sid or sid in da or len(ra) >= limit:
             continue
         row = st.get_session(sid) or {}
-        if not row or not doc_duoc(row.get("channel")):
+        if not row or not doc_duoc(row.get("channel")) or not of_brain(row):
             continue
-        the = _the(row)
+        the = _the(row, names)
         the["match"] = _cat(re.sub(r"\s+", " ", str(r.get("snippet") or "")), 160)
         ra.append(the)
         da.add(sid)
@@ -509,7 +606,7 @@ def doc(sid: str, n: int = 20) -> dict:
         if len(ra) >= n:
             break
     ra.reverse()
-    return {"ok": True, "id": row["id"], "title": row.get("title") or "",
+    return {"ok": True, "id": row["id"], "title": row.get("title") or "", "brain": _brain_name(row.get("brain")),
             "running": _dang_chay(row["id"]), "messages": ra,
             "older_messages": max(0, len(tin) - len(ra))}
 
@@ -549,21 +646,62 @@ def _ma_cuoi(st, sid: str) -> int:
     return max((int(m.get("id") or 0) for m in st.get_messages(sid)), default=0)
 
 
-async def gui(sid: str, text: str, nguon: str, model: Any = None, effort: Any = "") -> dict:
+def _new_chat(st, nguon: str, title: str, brain: Optional[dict]) -> dict:
+    """A fresh owner chat for a Gate message that names no conversation: in the brain the AI named, else the Gate's
+    default brain. No title: the first message names it, like a chat the owner starts by typing."""
+    title = re.sub(r"\s+", " ", str(title or "")).strip()
+    sid = st.create_session(brain=(brain or {}).get("path") or _gate_brain(st), engine="gate",
+                            model=ten_nguon(nguon), title=_cat(title, 80) if title else None, channel="web")
+    return st.get_session(sid) or {}
+
+
+async def gui(sid: str, text: str, nguon: str, model: Any = None, effort: Any = "",
+              brain: Optional[dict] = None, title: str = "") -> dict:
     """Đưa một tin vào hội thoại như chủ gõ. Phiên đang trả lời thì tin thành tin GÕ THÊM (lượt đang
     chạy đọc nó, hoặc nó chạy ngay sau lượt đó), y như chủ gõ thêm trong lúc NAOSO đang làm.
 
     `model`: ghim cho hội thoại (như thanh model của khung chat). `effort`: chỉ cho tin này. Cả hai chỉ đổi được
-    giữa hai lượt: lượt đang chạy đã chọn model và effort từ lúc bắt đầu."""
+    giữa hai lượt: lượt đang chạy đã chọn model và effort từ lúc bắt đầu.
+
+    `brain`: the brain the AI means. The conversation fixes the brain, so a conversation of another brain is
+    refused instead of written into. The result names the conversation's brain.
+
+    No `sid`: the message opens a NEW chat (`title`, or named from the message). Before, `id` was
+    required, so an outside AI with a job that belonged to no chat picked the newest one from naota_chat_find and the
+    job landed in whatever chat the owner had open. A new chat that does not start is deleted again."""
     if "chay" not in _HOST:
         return {"ok": False, "error": "chat bridge is not ready"}
     st = _store()
+    text = str(text or "").strip()
+    fresh = not str(sid or "").strip()
+    if fresh:
+        if not text:
+            return {"ok": False, "error": "message is empty"}
+        if len(text) > MAX_TIN:
+            return {"ok": False, "error": f"message is too long ({len(text)} > {MAX_TIN} characters)"}
+        row = _new_chat(st, nguon, title, brain)
+        out = await _send(st, row, text, nguon, model, effort, brain)
+        if not out.get("ok") and _ma_cuoi(st, row["id"]) == 0:
+            try:
+                st.delete(row["id"])
+            except Exception:  # noqa: BLE001 - an empty chat left behind is untidy, not harmful
+                pass
+        if out.get("ok"):
+            out["new"] = True
+        return out
     row = st.get_session(str(sid or ""))
     if not row or not doc_duoc(row.get("channel")):
         return {"ok": False, "error": "conversation not found"}
+    return await _send(st, row, text, nguon, model, effort, brain)
+
+
+async def _send(st, row: dict, text: str, nguon: str, model: Any, effort: Any, brain: Optional[dict]) -> dict:
     if not gui_duoc(row.get("channel")):
         return {"ok": False, "error": "this conversation does not take messages from outside "
                                       "(only the main chat and partner chats do)"}
+    mismatch = _wrong_brain(row, brain)
+    if mismatch:
+        return {"ok": False, "error": mismatch}
     text = str(text or "").strip()
     if not text:
         return {"ok": False, "error": "message is empty"}
@@ -613,7 +751,7 @@ async def gui(sid: str, text: str, nguon: str, model: Any = None, effort: Any = 
     if not dang_chay and not _dang_chay(row["id"]) and _ma_cuoi(st, row["id"]) <= truoc:
         _bo_viec(ma_viec)
         return {"ok": False, "error": "NAOSO did not take the message"}
-    out = {"ok": True, "id": row["id"], "title": row.get("title") or "",
+    out = {"ok": True, "id": row["id"], "title": row.get("title") or "", "brain": _brain_name(row.get("brain")),
            "mode": "queued" if dang_chay else "started", "after_id": truoc}
     if (doi_model or eff) and "model_cua" in _HOST:
         m = dict(_HOST["model_cua"](row["id"]))
@@ -623,13 +761,13 @@ async def gui(sid: str, text: str, nguon: str, model: Any = None, effort: Any = 
     return out
 
 
-async def ket_qua(sid: str, after_id: int = 0, cho: float = CHO_MAC_DINH) -> dict:
+async def ket_qua(sid: str, after_id: int = 0, cho: float = DEFAULT_WAIT_S) -> dict:
     """Chờ tối đa `cho` giây cho lượt xong, rồi trả các câu NAOSO viết sau tin `after_id`."""
     st = _store()
     row = st.get_session(str(sid or ""))
     if not row or not doc_duoc(row.get("channel")):
         return {"ok": False, "error": "conversation not found"}
-    cho = max(0.0, min(float(cho if cho is not None else CHO_MAC_DINH), CHO_TOI_DA))
+    cho = max(0.0, min(float(cho if cho is not None else DEFAULT_WAIT_S), MAX_WAIT_S))
     het = time.monotonic() + cho
     while True:
         chay = _dang_chay(row["id"])
@@ -651,7 +789,7 @@ async def ket_qua(sid: str, after_id: int = 0, cho: float = CHO_MAC_DINH) -> dic
         dang_viet = _cat(str(getattr(job, "text", "") or "")[-3000:], 3000)
         out = {"ok": True, "status": "running", "answer_so_far": chu, "writing_now": dang_viet,
                "hint": (f"Naota is still working. Call naota_chat_result again now with the same after_id, and keep "
-                        f"waiting in this reply for up to about {CHO_KHUYEN_S // 60} minutes in total. Past that, tell "
+                        f"waiting in this reply for up to about {ADVISED_WAIT_S // 60} minutes in total. Past that, tell "
                         "the owner NAOSO carries on by itself and will notify their phone when it is done; when they "
                         "ask, call naota_chat_updates.")}
         gui_luc = [float(x.get("gui") or 0) for x in _doc_viec()
@@ -683,23 +821,94 @@ def _ghi_so(d: Dict[str, str]) -> None:
     tam.replace(SO_GHI_CHEP)
 
 
-def _phien_ghi_chep(st, nguon: str, ten: str) -> str:
+def _latest_brain(st) -> str:
+    """The brain of the most recently updated conversation, where a Gate note or transcript opens a new conversation.
+
+    Not `list_sessions(limit=1)`: that list puts PINNED conversations first, so a chat pinned weeks ago in another brain
+    won and claude.ai notes landed in the wrong brain. `brain_gan_nhat` is the same "open brain" the MCP hub
+    uses for Gate file tools, so a note and a file written in one claude.ai chat go to the same brain."""
+    try:
+        return st.brain_gan_nhat() or "brain"
+    except Exception:  # noqa: BLE001 - an older store without the helper: fall back to the list
+        return (st.list_sessions(limit=1) or [{}])[0].get("brain") or "brain"
+
+
+def _fixed_brain() -> str:
+    """Path of the default brain the owner picked for NAOSO Gate (gate_brain.py), "" for "Brain used last"."""
+    try:
+        import gate_brain
+        b = gate_brain.default_brain()
+    except Exception:  # noqa: BLE001 - an unreadable choice keeps the behaviour before the selector
+        return ""
+    return (b or {}).get("path") or ""
+
+
+def _gate_brain(st) -> str:
+    """Where a Gate note or transcript opens a NEW conversation when the call names no brain: the default brain the
+    owner picked for NAOSO Gate, else the brain used last (the behaviour before the selector)."""
+    return _fixed_brain() or _latest_brain(st)
+
+
+def _last_used_path() -> str:
+    try:
+        import mcp_hub
+        return mcp_hub.last_used_brain()
+    except Exception:  # noqa: BLE001 - naota_brains then just marks no brain as last used
+        return ""
+
+
+def _brain_name(raw) -> str:
+    try:
+        import gate_brain
+        return gate_brain.label_of(raw or "brain")
+    except Exception:  # noqa: BLE001
+        return str(raw or "brain")
+
+
+def _phien_ghi_chep(st, nguon: str, ten: str, brain: str = "") -> str:
     """Hội thoại "Từ <nguồn>: <tên>" của một cuộc chat bên ngoài: dùng lại nếu đã có (sổ `SO_GHI_CHEP`), mở mới
-    nếu chưa có hoặc chủ đã xoá. Mở trong brain của hội thoại gần nhất, như mọi công cụ Gate khác."""
+    nếu chưa có hoặc chủ đã xoá. Mở trong brain của hội thoại gần nhất, như mọi công cụ Gate khác.
+
+    `brain` (a resolved brain path) is the brain the note must land in: named by the AI, or the Gate's default
+    brain. Then a conversation of this title in ANOTHER brain is not reused: the note opens one in that brain, booked
+    under "<source>|<title>|<brain>". Without one (no default picked), any conversation of that title is reused as
+    before, wherever it is."""
     nguon = ten_nguon(nguon)
     khoa = f"{nguon}|{_gap(ten)}"
+    brain = brain or _fixed_brain()
     so = _doc_so()
-    sid = so.get(khoa, "")
-    if sid and st.get_session(sid):
+    keys = [f"{khoa}|{brain}", khoa] if brain else [khoa]
+    for k in keys:
+        sid = so.get(k, "")
+        row = st.get_session(sid) if sid else None
+        if not row:
+            continue
+        if brain:
+            import gate_brain
+            if not gate_brain.same_brain(row.get("brain"), brain):
+                continue
+            if k != keys[0]:
+                so[keys[0]] = sid
+                _ghi_so(so)
         return sid
-    gan_nhat = (st.list_sessions(limit=1) or [{}])[0]
     import localefmt
     tieu_de = localefmt.chu(f"Từ {nguon}: {ten}", f"From {nguon}: {ten}")
-    sid = st.create_session(brain=gan_nhat.get("brain") or "brain", engine="gate", model=nguon,
+    sid = st.create_session(brain=brain or _latest_brain(st), engine="gate", model=nguon,
                             title=_cat(tieu_de, 80), channel="web")
-    so[khoa] = sid
+    so[keys[0]] = sid
     _ghi_so(so)
     return sid
+
+
+def _wrong_brain(row: dict, brain: Optional[dict], or_else: str = "") -> str:
+    """An error when the AI named a brain and this conversation lives in another one, else ""."""
+    if not brain:
+        return ""
+    import gate_brain
+    if gate_brain.same_brain(row.get("brain") or "brain", brain["path"]):
+        return ""
+    return (f'conversation {row.get("id")} is in the brain "{_brain_name(row.get("brain"))}", not "{brain["name"]}". '
+            f"Find a conversation of that brain with naota_chat_find (pass brain){or_else}.")
 
 
 def noi_dung_ghi_chep(nguon: str, hoi: str, tra_loi: str, chot: str) -> str:
@@ -715,8 +924,11 @@ def noi_dung_ghi_chep(nguon: str, hoi: str, tra_loi: str, chot: str) -> str:
 
 
 async def ghi_chep(nguon: str, ten: str = "", hoi: str = "", tra_loi: str = "", chot: str = "",
-                   sid: str = "") -> dict:
-    """Lưu một ghi chép của AI bên ngoài vào NAOSO. KHÔNG chạy lượt nào của NAOSO."""
+                   sid: str = "", brain: Optional[dict] = None) -> dict:
+    """Lưu một ghi chép của AI bên ngoài vào NAOSO. KHÔNG chạy lượt nào của NAOSO.
+
+    `brain`: the brain the AI named (gate_brain.resolve). With `sid` it must be that conversation's brain;
+    without, the note's own conversation opens in it. The result names the brain the note went to."""
     if "luu" not in _HOST:
         return {"ok": False, "error": "chat notes are not ready"}
     hoi, tra_loi, chot = (str(x or "").strip() for x in (hoi, tra_loi, chot))
@@ -730,6 +942,9 @@ async def ghi_chep(nguon: str, ten: str = "", hoi: str = "", tra_loi: str = "", 
         row = st.get_session(str(sid)) or {}
         if not row or not gui_duoc(row.get("channel")):
             return {"ok": False, "error": "conversation not found, or it does not take notes from outside"}
+        mismatch = _wrong_brain(row, brain, " or leave id out to note into that brain")
+        if mismatch:
+            return {"ok": False, "error": mismatch}
         if _dang_chay(row["id"]):
             return {"ok": False, "error": "that conversation is answering right now; note again in a moment, "
                                           "or leave id out to keep the note in your own log"}
@@ -737,7 +952,7 @@ async def ghi_chep(nguon: str, ten: str = "", hoi: str = "", tra_loi: str = "", 
         ten = re.sub(r"\s+", " ", str(ten or "")).strip()
         if not ten:
             return {"ok": False, "error": "title is required (the name of this chat on your side) when id is not given"}
-        row = st.get_session(_phien_ghi_chep(st, nguon, ten)) or {}
+        row = st.get_session(_phien_ghi_chep(st, nguon, ten, (brain or {}).get("path") or "")) or {}
     import localefmt
     tin = noi_dung_ghi_chep(nguon, hoi, tra_loi, chot)
     da_ghi = localefmt.chu(f"Đã ghi lại ghi chép từ {ten_nguon(nguon)}.", f"Saved the note from {ten_nguon(nguon)}.")
@@ -755,7 +970,7 @@ async def ghi_chep(nguon: str, ten: str = "", hoi: str = "", tra_loi: str = "", 
                              "content_sha": sessions.content_sha(da_ghi)})
     except Exception:
         pass
-    return {"ok": True, "id": row["id"], "title": row.get("title") or ""}
+    return {"ok": True, "id": row["id"], "title": row.get("title") or "", "brain": _brain_name(row.get("brain"))}
 
 
 # ─────────────────────────── coding-agent transcripts ───────────────────────────
@@ -855,8 +1070,7 @@ async def log_transcript(source: str, session: str, turns: Any, project: str = "
             return {"ok": True, "id": (row or {}).get("id") or "", "title": (row or {}).get("title") or "",
                     "saved": 0, "skipped": skipped}
         if not row:
-            latest = (st.list_sessions(limit=1) or [{}])[0]
-            sid = st.create_session(brain=latest.get("brain") or "brain", engine="gate", model=name,
+            sid = st.create_session(brain=_gate_brain(st), engine="gate", model=name,
                                     title=_transcript_title(name, project, todo[0][1]), channel="web")
             row = st.get_session(sid) or {}
             entry = {"sid": sid, "seen": seen}
@@ -909,7 +1123,14 @@ GATE_INSTRUCTIONS = (
     "on this machine, ask the owner once, in their language, whether to turn on NAOSO Sync (every turn of this coding "
     "agent saved into NAOSO automatically). If they agree, call naota_sync_setup and run the command it returns. Do not "
     "ask again in this session if they decline. Without NAOSO Sync, call naota_chat_note when the owner settles "
-    "something worth remembering.")
+    "something worth remembering. When a tool result carries unread_results, NAOSO finished work you sent earlier: "
+    "tell the owner about it before anything else. "
+    # Claude.ai cannot pick a brain with a header, so the choice is made in the tools, and asked for first.
+    "NAOSO can hold several brains (separate knowledge bases, for example work and personal). Every tool that reads or "
+    "writes a brain takes an optional brain argument (a name from naota_brains); without it NAOSO uses the default "
+    "brain that naota_brains shows. Before you write anything (a file, a note, a task, a reminder, a message into a "
+    "chat), call naota_brains once: if it lists more than one brain and the owner has not said which one, ask the "
+    "owner which brain to use, in their language, then pass it as brain. Every write result names the brain it used.")
 
 
 def sync_setup(source: str, naota_url: str = "", system: str = "", gate_url: str = "") -> dict:
@@ -956,15 +1177,24 @@ def sync_setup(source: str, naota_url: str = "", system: str = "", gate_url: str
 _ID = {"type": "string", "description": "Conversation id from naota_chat_find."}
 
 TOOLS: Dict[str, dict] = {
+    "naota_brains": {
+        "muc": "doc",
+        "description": (
+            "List the owner's NAOSO brains (separate knowledge bases): name, path, which one is the default for "
+            "your calls, and which one the owner used last. Call it before writing anything, and when the owner "
+            "names a brain, to get its exact name for the brain argument of the other tools."),
+        "schema": {"type": "object", "properties": {}},
+    },
     "naota_chat_find": {
         "muc": "doc",
         "description": (
             "Find the owner's NAOSO conversations by title (accents ignored) or by words in their messages. "
             "Empty query lists the most recent chats. Use this first when the owner names a chat "
-            "(for example 'the Viet Web chat')."),
+            "(for example 'the Viet Web chat'). Each result names its brain."),
         "schema": {"type": "object", "properties": {
             "query": {"type": "string", "description": "Words from the chat title or content. Empty = latest chats."},
-            "limit": {"type": "integer", "description": "Max results, 1-30 (default 10)."}}},
+            "limit": {"type": "integer", "description": "Max results, 1-30 (default 10)."},
+            "brain": {"type": "string", "description": "Optional: only chats of this brain (a name from naota_brains)."}}},
     },
     "naota_chat_read": {
         "muc": "doc",
@@ -980,13 +1210,21 @@ TOOLS: Dict[str, dict] = {
             "Post a message into a NAOSO conversation as if the owner typed it there, so NAOSO does the work "
             "in that chat: the owner watches it live, can press Stop, and NAOSO learns from it. Only send "
             "after the owner agreed. Start the message with one line on what the owner approved and why, "
-            "then the instruction. model and effort: set them when the owner asks for a model or an effort, or "
+            "then the instruction. Which chat: a new job leaves id out (give title) and NAOSO opens a NEW chat for "
+            "it; pass id only to continue a chat the owner named or that this job already belongs to. Never pick "
+            "the newest chat from naota_chat_find just to have an id: that one is unrelated and the owner may be "
+            "using it. model and effort: set them when the owner asks for a model or an effort, or "
             "agreed to the one you proposed (naota_chat_models lists them); the model stays pinned on that "
             "conversation as if the owner picked it in the chat's model bar, the effort counts for this message "
             "only. Waits up to wait_seconds for the reply; if NAOSO is still working, call naota_chat_result with "
             "the returned after_id. Prefer this over naota_task for work in a chat."),
-        "schema": {"type": "object", "required": ["id", "message"], "properties": {
-            "id": _ID,
+        "schema": {"type": "object", "required": ["message"], "properties": {
+            "id": {"type": "string", "description": (
+                "Optional: a conversation id from naota_chat_find, to continue that chat. Leave out for a new job: "
+                "NAOSO opens a new chat.")},
+            "title": {"type": "string", "description": (
+                "Only without id: a short name for the new chat, in the owner's language. Leave out to name it "
+                "from the message.")},
             "message": {"type": "string", "description": "The instruction for NAOSO, in the owner's language."},
             "model": {"type": "string", "description": (
                 "Optional. The model this conversation runs on from now: '<provider>/<model id>' from "
@@ -995,8 +1233,11 @@ TOOLS: Dict[str, dict] = {
             "effort": {"type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "ultra"],
                        "description": ("Optional. How hard NAOSO thinks, for this message only. 'ultra' is the "
                                        "engine's maximum. Leave out to keep the conversation's own level.")},
+            "brain": {"type": "string", "description": (
+                "Optional: the brain the owner means. The conversation decides the brain; NAOSO refuses to send when "
+                "the conversation is in another brain.")},
             "wait_seconds": {"type": "integer",
-                             "description": f"Seconds to wait for the reply, 0-{CHO_TOI_DA} (default {CHO_MAC_DINH})."}}},
+                             "description": f"Seconds to wait for the reply, 0-{MAX_WAIT_S} (default {DEFAULT_WAIT_S})."}}},
     },
     "naota_chat_models": {
         "muc": "doc",
@@ -1027,13 +1268,16 @@ TOOLS: Dict[str, dict] = {
             "every message. asked: what the owner said, in their own words where it matters. answered: your "
             "answer in 1-5 sentences. decided: what the owner agreed or chose, and why. title: a short name for "
             "this chat, the SAME every time in this chat so notes land together. To note into one existing "
-            "NAOSO chat instead (for example the chat this work belongs to), pass its id."),
+            "NAOSO chat instead (for example the chat this work belongs to), pass its id. The result names the "
+            "brain the note went to."),
         "schema": {"type": "object", "required": ["asked"], "properties": {
             "title": {"type": "string", "description": "Short name of this chat on your side, stable across calls."},
             "asked": {"type": "string", "description": "What the owner said or asked."},
             "answered": {"type": "string", "description": "Your answer, short."},
             "decided": {"type": "string", "description": "What the owner decided, and why. Empty if nothing yet."},
-            "id": {"type": "string", "description": "Optional: a NAOSO conversation id to note into instead."}}},
+            "id": {"type": "string", "description": "Optional: a NAOSO conversation id to note into instead."},
+            "brain": {"type": "string", "description": (
+                "Optional: the brain to note into (a name from naota_brains). Leave out to use the default brain.")}}},
     },
     "naota_sync_setup": {
         "muc": "ghi",
@@ -1051,14 +1295,14 @@ TOOLS: Dict[str, dict] = {
         "description": (
             "Wait for and return Naota's reply after naota_chat_send. status: done (answer), running (call again), "
             "no_answer (stopped or failed). While it is running, call it again straight away with the same after_id "
-            f"and keep waiting in this same reply for up to about {CHO_KHUYEN_S // 60} minutes (working_for_s says "
+            f"and keep waiting in this same reply for up to about {ADVISED_WAIT_S // 60} minutes (working_for_s says "
             "how long NAOSO has been at it). Past that, tell the owner NAOSO carries on by itself and will notify "
             "their phone when it is done; when they ask, call naota_chat_updates."),
         "schema": {"type": "object", "required": ["id", "after_id"], "properties": {
             "id": _ID,
             "after_id": {"type": "integer", "description": "after_id returned by naota_chat_send."},
             "wait_seconds": {"type": "integer",
-                             "description": f"Seconds to wait, 0-{CHO_TOI_DA} (default {CHO_MAC_DINH})."}}},
+                             "description": f"Seconds to wait, 0-{MAX_WAIT_S} (default {DEFAULT_WAIT_S})."}}},
     },
 }
 
@@ -1098,13 +1342,24 @@ async def goi_tool(ten: str, args: Optional[dict], mode: str, nguon: str, base_u
         return (f"ERROR: {ten} needs {can}. The owner can raise it on the NAOSO Gate page in NAOSO "
                 "(Plugins, NAOSO Gate, Open page).")
     try:
-        if ten == "naota_chat_find":
-            kq = tim(a.get("query") or "", _so(a.get("limit"), 10))
+        # The brain the AI named, resolved among the registered brains only; an unknown name stops the call.
+        brain = None
+        if ten in ("naota_chat_find", "naota_chat_note", "naota_chat_send") and str(a.get("brain") or "").strip():
+            import gate_brain
+            brain, problem = await asyncio.to_thread(gate_brain.resolve, a.get("brain"))
+            if problem:
+                return "ERROR: " + problem
+        if ten == "naota_brains":
+            import gate_brain
+            kq = await asyncio.to_thread(gate_brain.listing, _last_used_path())
+        elif ten == "naota_chat_find":
+            kq = tim(a.get("query") or "", _so(a.get("limit"), 10), brain)
         elif ten == "naota_chat_read":
             kq = doc(str(a.get("id") or ""), _so(a.get("last"), 20))
         elif ten == "naota_chat_note":
             kq = await ghi_chep(nguon, str(a.get("title") or ""), str(a.get("asked") or ""),
-                                str(a.get("answered") or ""), str(a.get("decided") or ""), str(a.get("id") or ""))
+                                str(a.get("answered") or ""), str(a.get("decided") or ""), str(a.get("id") or ""),
+                                brain)
         elif ten == "naota_sync_setup":
             kq = sync_setup(nguon, str(a.get("naota_url") or ""), str(a.get("system") or ""), base_url)
         elif ten == "naota_chat_models":
@@ -1113,14 +1368,14 @@ async def goi_tool(ten: str, args: Optional[dict], mode: str, nguon: str, base_u
             kq = cap_nhat(nguon)
         elif ten == "naota_chat_send":
             kq = await gui(str(a.get("id") or ""), str(a.get("message") or ""), nguon,
-                           a.get("model"), a.get("effort") or "")
+                           a.get("model"), a.get("effort") or "", brain, str(a.get("title") or ""))
             if kq.get("ok"):
-                cho = _so(a.get("wait_seconds"), CHO_MAC_DINH)
+                cho = _so(a.get("wait_seconds"), DEFAULT_WAIT_S)
                 if cho > 0:
                     kq["result"] = await ket_qua(kq["id"], kq["after_id"], cho)
         else:
             kq = await ket_qua(str(a.get("id") or ""), _so(a.get("after_id"), 0),
-                               _so(a.get("wait_seconds"), CHO_MAC_DINH))
+                               _so(a.get("wait_seconds"), DEFAULT_WAIT_S))
     except Exception as e:  # noqa: BLE001 - lỗi phải về tới AI bên ngoài, không làm sập hub
         return f"ERROR: {type(e).__name__}: {e}"
     if not kq.get("ok"):

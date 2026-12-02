@@ -235,6 +235,9 @@
   let _loaiCho = "";
   // Từ khoá điền sẵn vào ô tìm, cùng vòng đời với `_loaiCho`: đặt một lần rồi xoá ngay.
   let _timCho = "";
+  // "Open on the has-an-update group", same life as `_loaiCho`. The bell's "Store has updates" notice sets "Có bản mới" so the
+  // owner lands on just the packs to update, not on the whole Store.
+  let _openUpdatesNext = false;
   // Trang đã dẫn người dùng sang kho, để vẽ nút quay lại. `null` = vào thẳng từ thanh bên.
   //
   // HAI biến chứ không một, và đây là lý do: `_veTrang` là ý định của MỘT lần bấm tab, còn
@@ -276,6 +279,8 @@
     const batSan = !coMa || !!tuy.batSan;
     const py = (d.py_files || []);
     const kn = (d.connectors || []);
+    // Inbox channels the pack adds: file stem only ("channels/zernio.py" -> "zernio").
+    const packChannels = (d.channels || []).map(x => String(x).replace(/^.*\//, "").replace(/\.py$/, ""));
     const vt = vaultTom(d.vault);
     // Mỗi ô trong bảng là MỘT câu hỏi người cài thật sự hỏi, nên ô nào không có câu trả lời
     // thì biến mất chứ không hiện một dòng trống.
@@ -332,6 +337,16 @@
           ? '<div class="pkm-canh vang"><div class="pkm-canh-tieu">' + ic("info")
             + tw("store.inspect.community.title") + '</div><div>'
             + tw("store.inspect.community.body") + '</div></div>' : "")
+      // A pack channel talks to customers under the shop's name: say what it may do before the code warning,
+      // one plain line per power, so "runs code" is never the only thing the owner reads.
+      + (packChannels.length
+          ? '<div class="pkm-canh vang"><div class="pkm-canh-tieu">' + ic("inbox")
+            + tw("store.inspect.channel.title", { name: packChannels.map(x => '<code>' + esc(x) + '</code>').join(", ") })
+            + '</div><ul class="pkm-ds">'
+            + [tw("store.inspect.channel.inbox"), tw("store.inspect.channel.customers"),
+               tw("store.inspect.channel.webhook"), tw("store.inspect.channel.code")]
+                .map(x => '<li>' + x + '</li>').join("")
+            + '</ul></div>' : "")
       // Khối cảnh báo cho gói có mã: KHÔNG gập được, không icon ổ khoá, không làm mềm chữ.
       // `permissions` trong manifest là lời khai của tác giả, không có tầng nào chặn, và
       // `min_mode` chỉ giới hạn cái MODEL được gọi chứ không giới hạn cái mã làm được.
@@ -696,7 +711,7 @@
   // Danh mục cũ hơn ngần này (giây) thì trang Kho tự lấy lại một lần ở nền. Xem `veKho`.
   const CU_QUA = 30 * 60;
 
-  async function veKho(el, host, lamMoi, loaiDau, timDau) {
+  async function veKho(el, host, lamMoi, loaiDau, timDau, onlyUpdates) {
     host.innerHTML = '<div class="mp-empty">' + tw("store.catalog_loading") + '</div>';
     let d;
     try { d = await (await fetch("/packs/store" + (lamMoi ? "?refresh=1" + brainQuery("&") : brainQuery("?")))).json(); }
@@ -717,7 +732,7 @@
     _kho.trang = 1;
     _kho.tim = timDau || "";
     if (loaiDau && LOAI[loaiDau]) _kho.loai = loaiDau;
-    _kho.nhom = "Tất cả";
+    _kho.nhom = onlyUpdates ? "Có bản mới" : "Tất cả";
     veLuoi(el, host);
 
     // Danh mục cache 6 giờ ở phía server (`packs_store.TTL`). Với việc TÌM một gói mới thì 6
@@ -1413,9 +1428,11 @@
     // lần vẽ lại mà không dính sang lượt sau.
     const loaiDau = _loaiCho;
     const timDau = _timCho;
+    const onlyUpdates = _openUpdatesNext;
     const veTrang = _veLuot;
     _loaiCho = "";
     _timCho = "";
+    _openUpdatesNext = false;
 
     el.innerHTML =
       // Nút quay lại: chỉ hiện khi VÀO TỪ một trang năng lực. Vào thẳng từ thanh bên thì không
@@ -1443,7 +1460,7 @@
       if (s && s.go) s.go(veTrang.id);
     };
     const hostKho = document.getElementById("pkKho");
-    if (hostKho) veKho(el, hostKho, false, loaiDau, timDau);
+    if (hostKho) veKho(el, hostKho, false, loaiDau, timDau, onlyUpdates);
   }
 
   // Mở kho với một loại đã lọc sẵn. Tab "Kho cài đặt" trên trang Trợ lý / Kỹ năng / Quy
@@ -1453,10 +1470,12 @@
   // `tim` là từ khoá điền sẵn vào ô tìm. Dùng cho đường "kết nối này đang dừng vì dịch vụ của
   // nó đã ra kho" trên trang Kết nối: bấm một nút là tới thẳng đúng gói cần cài, thay vì thả
   // người dùng vào một kho vài chục mục rồi bảo họ tự tìm cái vừa biến mất.
-  function moKho(loai, tuTrang, nhanTrang, tim) {
+  // `onlyUpdates` opens on the "Có bản mới" group: only the installed packs with a newer version.
+  function moKho(loai, tuTrang, nhanTrang, tim, onlyUpdates) {
     _loaiCho = LOAI[loai] ? loai : "";
     _veTrang = tuTrang ? { id: tuTrang, nhan: nhanTrang || tuTrang } : null;
     _timCho = tim || "";
+    _openUpdatesNext = !!onlyUpdates;
     if (window.Alpine && Alpine.store("nav")) Alpine.store("nav").go("packs");
   }
 

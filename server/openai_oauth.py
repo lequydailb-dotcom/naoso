@@ -50,6 +50,7 @@ import config as cfgmod
 import localefmt
 import codex_models
 
+PROVIDER = "openai-oauth"   # this card's id in the Models list and in plan_accounts
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 AUTH_BASE = "https://auth.openai.com"
 DEVICE_USERCODE_URL = AUTH_BASE + "/api/accounts/deviceauth/usercode"
@@ -60,7 +61,10 @@ REDIRECT_URI = AUTH_BASE + "/deviceauth/callback"
 # Redirect của luồng browser: PHẢI khớp đúng cái codex CLI đăng ký (loopback cổng 1455) thì
 # OpenAI mới chấp nhận. Ta không thật sự bind cổng này - chỉ để user dán lại URL redirect.
 BROWSER_REDIRECT_URI = "http://localhost:1455/auth/callback"
-BROWSER_SCOPE = "openid profile email offline_access"
+# The same scopes Codex CLI asks for itself (0.172.0 binary: "openid profile email offline_access
+# api.connectors.read api.connectors.invoke"). Without the two `api.connectors.*` the ChatGPT apps and connectors added
+# on chatgpt.com are missing from Codex turns for whoever signed in through this browser flow.
+BROWSER_SCOPE = "openid profile email offline_access api.connectors.read api.connectors.invoke"
 VERIFY_URL = AUTH_BASE + "/codex/device"
 UA = "naota/0.3 (+device-auth)"
 
@@ -140,6 +144,46 @@ def _la_token_cua_naota(dtok, o):
         if a and b and a == b:
             return True
     return False
+
+
+def _disk_is_newer(dtok, o):
+    """Whether the pair in ~/.codex/auth.json was issued AFTER the pair NAOSO holds.
+
+    Different refresh tokens used to mean "Codex CLI rotated it, take the disk pair". They also mean the opposite:
+    NAOSO refreshed (bots, image, voice, the model list all call `valid_creds`) and saved the new pair to settings
+    only, so the disk still held the refresh token NAOSO had just spent. The next Codex turn then copied that dead
+    token over the live one, the live one was lost, and both NAOSO and Codex were told "refresh token was already
+    used" (ChatGPT signed out for no reason). The access tokens decide: the one that expires later
+    was issued later. When either cannot be read, the disk wins, as before."""
+    d_exp = _decode_jwt_claims((dtok or {}).get("access_token") or "").get("exp")
+    if not d_exp:
+        return True
+    j_exp = _decode_jwt_claims((o or {}).get("access_token") or "").get("exp")
+    try:
+        if j_exp:
+            return float(d_exp) >= float(j_exp)
+        return float(d_exp) - 60 >= float((o or {}).get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return True
+
+
+def _write_codex_file(o, access_token, account_id):
+    """Write Naota's pair to ~/.codex/auth.json in one step (a temporary file, then a rename), so a Codex process
+    reading it never sees half a file."""
+    path = _codex_auth_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".naota-tmp")
+    tmp.write_text(json.dumps({
+        "OPENAI_API_KEY": None,
+        "tokens": {
+            "id_token": o.get("id_token", ""),
+            "access_token": access_token,
+            "refresh_token": o.get("refresh_token", ""),
+            "account_id": account_id,
+        },
+        "last_refresh": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+    }), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _nhan_token_tu_codex(dtok):
@@ -424,30 +468,55 @@ def valid_creds():
         return None
     if o.get("access_token") and time.time() < (o.get("expires_at") or 0):
         return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
-    # Hết hạn. TRƯỚC khi tự refresh, xem Codex CLI đã xoay giúp chưa: mã trên đĩa khác mã
-    # trong tay ta nghĩa là nó xoay rồi, và OpenAI đã huỷ mã của ta ngay lúc đó. Refresh bằng
-    # mã chết vừa chắc chắn hỏng, vừa đẩy ta vào nhánh `stale` một cách vô cớ.
-    dtok = doc_codex_auth()
-    drt = (dtok.get("refresh_token") or "").strip()
-    if drt and drt != (o.get("refresh_token") or "").strip() and _cung_tai_khoan(dtok, o):
-        o = _nhan_token_tu_codex(dtok)
+    # One refresh at a time: two threads refreshing the same refresh token is the second one told "already
+    # used". The one that waited reads what the first one saved.
+    with _MAIN_REFRESH_LOCK:
+        o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
         if o.get("access_token") and time.time() < (o.get("expires_at") or 0):
             return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
-    rt = o.get("refresh_token")
-    if rt:
-        try:
-            r = httpx.post(OAUTH_TOKEN_URL, data={
-                "grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": rt,
-            }, headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA}, timeout=30)
-            r.raise_for_status()
-            _save_tokens(r.json())
-            o = cfgmod.read_settings()["model"]["openai_oauth"]
-            return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
-        except Exception:
-            pass
-    if o.get("access_token"):
-        return {"access_token": o["access_token"], "account_id": o.get("account_id", ""), "stale": True}
-    return None
+        # Hết hạn. TRƯỚC khi tự refresh, xem Codex CLI đã xoay giúp chưa: mã trên đĩa MỚI HƠN mã
+        # trong tay ta nghĩa là nó xoay rồi, và OpenAI đã huỷ mã của ta ngay lúc đó. Refresh bằng
+        # mã chết vừa chắc chắn hỏng, vừa đẩy ta vào nhánh `stale` một cách vô cớ. Mã trên đĩa
+        # CŨ HƠN là mã NAOSO vừa tiêu (`_disk_is_newer`): kéo nó về là tự giết phiên.
+        dtok = doc_codex_auth()
+        drt = (dtok.get("refresh_token") or "").strip()
+        if (drt and drt != (o.get("refresh_token") or "").strip() and _cung_tai_khoan(dtok, o)
+                and _disk_is_newer(dtok, o)):
+            o = _nhan_token_tu_codex(dtok)
+            if o.get("access_token") and time.time() < (o.get("expires_at") or 0):
+                return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
+        rt = o.get("refresh_token")
+        if rt:
+            try:
+                r = httpx.post(OAUTH_TOKEN_URL, data={
+                    "grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": rt,
+                }, headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA}, timeout=30)
+                r.raise_for_status()
+                _save_tokens(r.json())
+                o = cfgmod.read_settings()["model"]["openai_oauth"]
+                _mirror_to_codex(o, dtok)
+                return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
+            except Exception:
+                pass
+        if o.get("access_token"):
+            return {"access_token": o["access_token"], "account_id": o.get("account_id", ""), "stale": True}
+        return None
+
+
+# valid_creds refreshes the main ChatGPT account under this lock (extra accounts have _EXTRA_CREDS_LOCK).
+_MAIN_REFRESH_LOCK = threading.Lock()
+
+
+def _mirror_to_codex(o, dtok):
+    """NAOSO just refreshed: the pair on disk holds the refresh token it spent. Write the new pair there at once
+, so a Codex turn never refreshes with the spent one. Only over Naota's own bridged pair (the same
+    account); an empty disk is left to `write_codex_auth`, another account's `codex login` is never touched."""
+    if not (dtok or {}).get("refresh_token") or not _cung_tai_khoan(dtok, o):
+        return
+    try:
+        _write_codex_file(o, o.get("access_token", ""), o.get("account_id", ""))
+    except Exception:  # noqa: BLE001 - the next Codex turn writes it through write_codex_auth
+        pass
 
 
 
@@ -577,26 +646,16 @@ def write_codex_auth():
     if drt:
         if not _cung_tai_khoan(dtok, o):
             return False
-        if drt != (o.get("refresh_token") or "").strip():
+        if drt != (o.get("refresh_token") or "").strip() and _disk_is_newer(dtok, o):
             _nhan_token_tu_codex(dtok)
             return True
+        # An OLDER pair on disk is the one NAOSO already spent: it is overwritten below, never taken.
     creds = valid_creds()
     if not creds or not creds.get("access_token") or creds.get("stale"):
         return False
     o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
     try:
-        path = _codex_auth_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "OPENAI_API_KEY": None,
-            "tokens": {
-                "id_token": o.get("id_token", ""),
-                "access_token": creds["access_token"],
-                "refresh_token": o.get("refresh_token", ""),
-                "account_id": creds.get("account_id", ""),
-            },
-            "last_refresh": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-        }), encoding="utf-8")
+        _write_codex_file(o, creds["access_token"], creds.get("account_id", ""))
         return True
     except Exception:
         return False
@@ -648,22 +707,45 @@ def _list_models_backend(creds):
     return None
 
 
-def list_models(creds):
+def list_models(account_key=None):
     """Lấy model LIVE từ chính Codex, không ghim version model trong NAOSO.
 
     Nguồn chính là ``codex app-server`` / ``model/list``: cùng catalog và cùng
     quyền account mà model picker chính thức của Codex dùng. Endpoint backend
     trực tiếp chỉ còn là đường tương thích cho Codex CLI cũ.
+
+    ``account_key``: the plan account to ask (``plan_accounts``). None asks the account a Codex run uses now
+    (``plan_accounts.current``), so the picker shows the models of the account that will answer.
+
+    Bug fixed: this always asked account 1. It wrote
+    account 1's tokens into the shared ~/.codex and asked the app-server there, even with account 1 (Free) switched
+    off and a Plus account on. Every refresh of the picker then wrote the Free list (3 models) back over the Plus list
+    (10). An extra account is now asked in its own login folder, and the shared folder is left alone.
     """
-    if not creds or not creds.get("access_token"):
-        return None
-    # NAOSO có luồng OAuth riêng; bắc cầu token sang kho Codex trước để
-    # app-server nhìn đúng account ngay cả khi user chưa từng chạy `codex login`.
-    write_codex_auth()
-    live = codex_models.list_models()
+    import plan_accounts
+
+    aid = account_key or plan_accounts.current(cfgmod.read_settings().get("model") or {}, PROVIDER)
+    if aid == plan_accounts.MAIN:
+        creds = valid_creds()
+        if not creds or not creds.get("access_token"):
+            return None
+        # NAOSO có luồng OAuth riêng; bắc cầu token sang kho Codex trước để
+        # app-server nhìn đúng account ngay cả khi user chưa từng chạy `codex login`.
+        write_codex_auth()
+        live = codex_models.list_models()
+    else:
+        if not plan_accounts.signed_in(PROVIDER, aid):
+            return None
+        folder = plan_accounts.home(PROVIDER, aid)
+        if not folder:
+            return None
+        plan_accounts.prepare(PROVIDER, folder)   # the same config.toml a chat turn on this account gets
+        live = codex_models.list_models(codex_home=str(folder))
+        creds = None
     if live and live.get("models"):
         return live["models"]
-    return _list_models_backend(creds)
+    # Old Codex CLI without model/list: ask the backend with the SAME account's token, never account 1's.
+    return _list_models_backend(creds if creds is not None else valid_creds_for(aid))
 
 
 def disconnect():

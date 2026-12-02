@@ -33,16 +33,27 @@ Cùng một lần nối ở thẻ Facebook Messenger, NAOSO đăng được bài
 
 ## Số liệu bài viết (không bắt buộc)
 
-Muốn NAOSO đọc lượt tiếp cận, lượt lưu, lượt bấm của bài viết và của Trang thì tick **Đọc số liệu bài viết (lượt tiếp cận, lượt lưu)** trên form trước khi bấm Đăng nhập Facebook. Ô này xin thêm quyền `read_insights`; app Meta phải thêm quyền đó trước, nếu chưa thì Facebook từ chối cả lần đăng nhập, nên ô để trống sẵn. Trang đã nối thì bấm **Đổi token**, tick ô này và đăng nhập lại. Bảng kiểm tra có dòng **Đọc số liệu bài viết** báo token Trang đã có quyền chưa.
+Muốn NAOSO đọc lượt tiếp cận, lượt lưu, lượt bấm của bài viết và của Trang thì tick **Đọc số liệu bài viết (lượt tiếp cận, lượt lưu)** trên form trước khi bấm Đăng nhập Facebook. Ô này xin thêm quyền `read_insights`; app Meta phải thêm quyền đó trước, nếu chưa thì Facebook báo `Invalid Scopes: read_insights` và từ chối cả lần đăng nhập, nên ô để trống sẵn.
+
+Cách thêm quyền: vào developers.facebook.com, mở app của bạn, mục **Use cases**, chọn **Manage everything on your Page**, bấm **Customize**, tìm `read_insights` và bấm **Add**. Xong quay lại tick ô và đăng nhập Facebook.
+
+Trang đã nối thì bấm **Đổi token**, tick ô này và đăng nhập lại. Bảng kiểm tra có dòng **Đọc số liệu bài viết** báo token Trang đã có quyền chưa.
 
 ## Bình luận Fanpage
 
-Giống cách Pancake hiển thị: **mỗi bình luận gốc dưới bài viết là một hội thoại riêng** trong Hộp thư, các trả lời bên dưới bình luận đó gom chung vào hội thoại ấy. Tiêu đề hội thoại ghi vài chữ đầu của bài viết. Bạn gõ trả lời trong Hộp thư thì câu đó hiện **công khai ngay dưới bình luận gốc** trên Facebook. Ảnh gửi kèm được, file khác thì không (bình luận chỉ nhận ảnh).
+Giống cách Pancake hiển thị: **mỗi bình luận gốc dưới bài viết là một hội thoại riêng** trong Hộp thư, các trả lời bên dưới bình luận đó (của khách khác, hay của Page) gom chung vào hội thoại ấy. Bạn gõ trả lời trong Hộp thư thì câu đó hiện **công khai ngay dưới bình luận gốc** trên Facebook. Ảnh gửi kèm được, file khác thì không (bình luận chỉ nhận ảnh).
+
+, cũng giống Pancake:
+
+- **Hội thoại mang tên khách** đã viết bình luận gốc (bài viết vẫn hiện ở thẻ trên đầu cuộc chat). Bạn tự đổi tên thì giữ tên bạn đặt. Facebook không gửi kèm tên thì NAOSO tự đọc tên người bình luận bằng quyền của Trang.
+- **Mỗi bình luận hiện tên người viết**, và dưới mỗi bình luận có hai nút:
+  - **Trả lời**: ô nhập ghi rõ đang trả lời ai, câu gửi đi nằm ngay dưới đúng bình luận đó. Instagram chỉ cho trả lời dưới bình luận gốc nên NAOSO gắn `@tên` của người đó vào đầu câu.
+  - **Nhắn riêng**: mở chat Messenger (hoặc tin nhắn Instagram) riêng với người đó, tách hẳn khỏi hội thoại bình luận. Chưa có chat riêng thì khung chat vẫn chuyển sang chat riêng với người đó, ghi rõ **chưa nhắn riêng** (cả bạn lẫn A.I.), kèm ô gõ tin đầu tiên; mũi tên ở đầu khung đưa bạn về bình luận. Gửi xong là mở luôn chat riêng vừa tạo. Một khách vừa bình luận vừa nhắn riêng thì có hai hội thoại: một cho bình luận, một cho tin nhắn riêng.
 
 Mỗi Fanpage chọn một trong ba cách, ở form kết nối hoặc trong danh sách Fanpage đã nối:
 
 - **Hiện ở Hộp thư, bạn trả lời** (mặc định): bình luận vào Hộp thư, bot không tự trả lời. Bấm nhờ bot soạn câu trả lời vẫn được như mọi hội thoại khác.
-- **Bot tự trả lời công khai**: bot trả lời như tin nhắn, nhưng được dặn rằng câu trả lời ai cũng đọc được nên ngắn gọn, không nêu thông tin riêng, cần thì mời khách nhắn tin cho Page.
+- **Bot tự trả lời công khai**: bot trả lời như tin nhắn, nhưng được dặn rằng câu trả lời ai cũng đọc được nên ngắn gọn, không nêu thông tin riêng, cần thì mời khách nhắn tin cho Page. Bot không tự nhắn riêng được, nên cũng được dặn không bao giờ nói là đã nhắn riêng hay đã gửi gì qua Messenger.
 - **Tắt**: bỏ qua bình luận.
 
 Bình luận cần thêm quyền `pages_read_user_content` và `pages_manage_engagement` (nút Đăng nhập Facebook tự xin). Bảng kiểm tra có dòng **Nhận bình luận Trang**: vàng là còn thiếu quyền hoặc Trang chưa gửi bình luận sang NAOSO, bấm Đăng nhập Facebook lại rồi **Sửa tự động**. Thiếu quyền bình luận thì tin nhắn Messenger vẫn chạy bình thường.
@@ -57,7 +68,7 @@ Phần dễ sai nhất khi tự làm là token: dán token người dùng thay v
 4. NAOSO đổi sang token Trang không hết hạn, khai webhook của app với `messages`, `messaging_postbacks` và `message_echoes` (để bot thấy file nhân viên gửi từ hộp thư Trang), gắn Trang vào app, lưu kênh rồi hiện bảng kiểm tra từng dòng xanh hoặc đỏ kèm cách sửa.
 5. Vào **Chatbot**, **Bot** để tạo bot cho kênh vừa nối (mục 3).
 
-Mỗi Trang đã nối có nút **Kiểm tra**, **Sửa tự động** (khai lại webhook và gắn lại Trang) và **Đổi token**. Bộ não nào cũng gọi được tool `messenger_check` và `messenger_repair` khi bot im lặng. Muốn NAOSO nhắn khách từ khung chat ("trả lời chị Lan là còn size M"), bộ não dùng `inbox_find` để tìm cuộc chat và `inbox_reply` để gửi, đi đúng Page hoặc Instagram của cuộc đó. Messenger chỉ nhận tin trong 24 giờ kể từ tin cuối của khách. Xác minh doanh nghiệp và nộp duyệt `pages_messaging` (mục 4) vẫn làm trên trang Meta.
+Brain nào cũng thấy đủ các Trang đã nối trên thẻ này. Mỗi Trang đã nối có nút **Kiểm tra**, **Sửa tự động** (khai lại webhook và gắn lại Trang) và **Đổi token**. Bộ não nào cũng gọi được tool `messenger_check` và `messenger_repair` khi bot im lặng. Muốn NAOSO nhắn khách từ khung chat ("trả lời chị Lan là còn size M"), bộ não dùng `inbox_find` để tìm cuộc chat và `inbox_reply` để gửi, đi đúng Page hoặc Instagram của cuộc đó. `inbox_reply` gửi được cả ảnh, file có sẵn trong brain ("gửi chị Lan bảng giá trong attachments"). Messenger chỉ nhận tin trong 24 giờ kể từ tin cuối của khách. Xác minh doanh nghiệp và nộp duyệt `pages_messaging` (mục 4) vẫn làm trên trang Meta.
 
 Cách làm tay bên dưới vẫn dùng được.
 
@@ -88,7 +99,8 @@ Bật bot. Lúc bật, NAOSO tự đăng ký Page với webhook của app (bạn
 
 - Khi app còn ở chế độ phát triển, **chỉ người có vai trò trong app** (admin, developer, tester) nhận được trả lời. Thử bằng chính tài khoản Facebook của bạn: nhắn cho Page một câu.
 - Để bot trả lời **mọi người**, chuyển app sang chế độ **Live**. Meta đòi một link chính sách quyền riêng tư: dùng **Link chính sách quyền riêng tư** NAOSO hiện ở form kết nối.
-- Theo tài liệu của Meta, app chỉ nhắn tin cho **Fanpage của chính bạn** thì không cần App Review. Một số người vẫn gặp lỗi khi bot trả lời người lạ dù app đã Live, nên hãy thử bằng **một nick Facebook không có vai trò gì trong app**. Nếu Meta vẫn chặn, nộp **App Review** cho quyền **pages_messaging** (thường kèm xác minh doanh nghiệp). Trong lúc chờ, tin của người ngoài vẫn vào Hộp thư; thẻ bot hiện lỗi kèm lý do.
+- Theo tài liệu của Meta, app chỉ nhắn tin cho **Fanpage của chính bạn** thì không cần App Review. Một số người vẫn gặp lỗi khi bot trả lời người lạ dù app đã Live, nên hãy thử bằng **một nick Facebook không có vai trò gì trong app**. Nếu Meta vẫn chặn, nộp **App Review** cho quyền **pages_messaging** (thường kèm xác minh doanh nghiệp), mẫu hồ sơ ở [hướng dẫn từng bước, mục 5.3](31-messenger-tung-buoc.md).
+- **Dấu hiệu app chưa có quyền nâng cao:** Hộp thư chỉ có tin "Nhân viên" (tin Page tự trả lời, tin chào, tin nhân viên gõ tay), tên khách hiện thành dãy số, còn tin của người có vai trò trong app hoặc Page thì vẫn về. Khi đó Meta **không gửi tin của khách thường về NAOSO**, kể cả khi app đã Live (báo cáo ngày). NAOSO không sửa được việc này từ phía mình: cần xin **Advanced Access** cho `pages_messaging`.
 
 ## Lỗi hay gặp
 

@@ -6,7 +6,7 @@
 
 ### Your self-hosted AI agent with a swappable brain, and a Second Brain that gets smarter every day.
 
-Run it on your laptop or a small VPS. Talk to it by voice. Plug in Claude, ChatGPT, Grok, Gemini or any of 14 providers, keep every tool when you switch, and let it work in the background while you sleep.
+Run it on your laptop or a small VPS. Talk to it by voice. Plug in Claude, ChatGPT, Grok, Gemini or any of 15 providers, keep every tool when you switch, and let it work in the background while you sleep.
 
 [![GitHub stars](https://img.shields.io/github/stars/vuongtex/naota?style=flat&logo=github&label=stars)](https://github.com/vuongtex/naota/stargazers)
 [![Last commit](https://img.shields.io/github/last-commit/vuongtex/naota?color=f97316)](https://github.com/vuongtex/naota/commits/main)
@@ -34,7 +34,7 @@ Run it on your laptop or a small VPS. Talk to it by voice. Plug in Claude, ChatG
 
 🇬🇧 **English** · [🇻🇳 Tiếng Việt](docs/i18n/vi/README.md) · [🇨🇳 简体中文](docs/i18n/zh/README.md) · [🇪🇸 Español](docs/i18n/es/README.md) · [🇯🇵 日本語](docs/i18n/ja/README.md) · [🇮🇳 हिन्दी](docs/i18n/hi/README.md) · [🇧🇷 Português](docs/i18n/pt-BR/README.md) · [🇰🇷 한국어](docs/i18n/ko/README.md) · [🇷🇺 Русский](docs/i18n/ru/README.md) · [🇩🇪 Deutsch](docs/i18n/de/README.md) · [🇫🇷 Français](docs/i18n/fr/README.md) · [🇮🇩 Bahasa Indonesia](docs/i18n/id/README.md) · [🌍 Help translate](CONTRIBUTING.md#translations)
 
-[Quick start](#-quick-start) · [Why NAOSO](#-why-naoso) · [Brains](#-14-brains-one-toolkit) · [Features](#-features) · [Install](#-installation) · [Docs](docs/en/README.md)
+[Quick start](#-quick-start) · [Why NAOSO](#-why-naota) · [Brains](#-15-brains-one-toolkit) · [Features](#-features) · [Install](#-installation) · [Docs](docs/en/README.md)
 
 
 </div>
@@ -104,7 +104,7 @@ What that buys you:
 
 | | An ordinary chatbot | **NAOSO** |
 |---|---|---|
-| **Brain** | Locked to one model, one stateless API call per message | **Swappable**: 14 providers, each with the full set of tools, MCP, skills and sessions, including models running on your own machine through Ollama |
+| **Brain** | Locked to one model, one stateless API call per message | **Swappable**: 15 providers, each with the full set of tools, MCP, skills and sessions, including models running on your own machine through Ollama |
 | **Memory** | Forgets after every session | **A living Second Brain** that remembers you and thickens with every conversation |
 | **Data** | Made up, or absent | **Real numbers** from the connections you wire in (sales, ads, calendar, email, messaging) |
 | **Work** | Answers, then waits | **Background loops, reminders and an AI-run task queue** that report back to you |
@@ -120,9 +120,9 @@ What that buys you:
 
 ---
 
-## 🧠 14 brains, one toolkit
+## 🧠 15 brains, one toolkit
 
-Pick the brain on the **Models** page and change it whenever you like. NAOSO supports **14 providers** today.
+Pick the brain on the **Models** page and change it whenever you like. NAOSO supports **15 providers** today.
 
 <p align="center">
 <img src="docs/assets/diagrams/swappable-brain.svg" width="100%" alt="Animated diagram: the NAOSO core in the middle with its toolkit (MCP Hub, Skills, Second Brain, Tasks, Schedules, Plugins) around it, while the brains take turns plugging in and every tool stays lit">
@@ -138,6 +138,7 @@ Pick the brain on the **Models** page and change it whenever you like. NAOSO sup
 | **OpenAI API** · **Anthropic API** · **Google Gemini** · **Groq** · **DeepSeek** | API key | via NAOSO tools |
 | **Ollama Cloud** · **Ollama on this machine** | API key, or free on your own hardware | via NAOSO tools |
 | **Any OpenAI-compatible or Anthropic-compatible endpoint** | Whatever that endpoint or reseller needs | via NAOSO tools |
+| **Muse** (Meta, through Muse Gateway) | Your Muse accounts, connected with a pasted cookie (unofficial) | via NAOSO tools |
 
 Every brain can call your connected MCP servers, read and write the brain, run skills, queue Kanban work, and create agents, workflows, loops and reminders. The CLI engines additionally run **shell commands**, **fetch and search the web**, and **spawn parallel sub-agents**.
 
@@ -434,7 +435,7 @@ naota/
 
 | What | Languages today |
 |---|---|
-| **NAOSO's replies** | Any language: it answers in the language you write in, or one you pin in Settings |
+| **Naota's replies** | Any language: it answers in the language you write in, or one you pin in Settings |
 | **Dashboard and server messages** | 🇬🇧 English · 🇻🇳 Tiếng Việt, per device: each browser gets its own language until you pick one |
 | **Connection store, plugins, a new brain's starter files** | 🇬🇧 English · 🇻🇳 Tiếng Việt |
 | **README and quick start** | 🇬🇧 English · 🇻🇳 Tiếng Việt · 🇨🇳 简体中文 · 🇪🇸 Español · 🇯🇵 日本語 · 🇮🇳 हिन्दी · 🇧🇷 Português · 🇰🇷 한국어 · 🇷🇺 Русский · 🇩🇪 Deutsch · 🇫🇷 Français · 🇮🇩 Bahasa Indonesia |

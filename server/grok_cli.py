@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 
 import localefmt
+import own_writes
 from claude_cli import _home_dir, _no_window, tim_binary
 
 try:                       # Python 3.11+ có sẵn; đọc TOML, KHÔNG ghi được.
@@ -447,11 +448,13 @@ def ghi_mcp_settings(vault_root, hub: Optional[dict]) -> Optional[str]:
         else:
             cu.pop("mcp_servers", None)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(_toml_dump(cu), encoding="utf-8")
-        try:
-            os.chmod(p, 0o600)   # chứa hub token
-        except Exception:
-            pass
+        # The server's own write, so a gated team step running meanwhile is not blamed for it.
+        with own_writes.server_write(p):
+            p.write_text(_toml_dump(cu), encoding="utf-8")
+            try:
+                os.chmod(p, 0o600)   # chứa hub token
+            except Exception:
+                pass
         return str(p)
     except Exception as e:
         print(f"[grok mcp settings] {e}", file=sys.stderr)
@@ -1144,6 +1147,9 @@ class GrokCLI:
                 f.write(full)
         except Exception:
             tep = None
+        # Warm the `--help` cache in a worker thread: `_build_args` asks it for every flag, and a cold cache
+        # runs `grok --help` right here, which froze the event loop for seconds.
+        await asyncio.to_thread(_help_text)
         args = self._build_args(prompt_file=tep, prompt_argv=full)
         chan = _chan_moi()
         chan["qua_file"] = bool(tep and "--prompt-file" in args)

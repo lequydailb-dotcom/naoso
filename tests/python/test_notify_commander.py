@@ -85,8 +85,11 @@ def items():
 st = NP.status()
 # Owner, 2026-11-14: an assistant's own suggestions (Auto) are their own group and ring from "important"; every other
 # group keeps the 2026-10-29 default.
-check("every group starts on 'urgent only', assistant suggestions on 'important'",
-      all(g["mode"] == ("important" if g["group"] == "suggest" else "urgent") and g["set_by"] == "default"
+# Chat answers (group "answer") ring as before, on "all"; the owner lowers them here.
+# Store updates (group "update") ring too, on "all": one notice per new version.
+check("every group starts on 'urgent only', assistant suggestions on 'important', chat answers and updates on 'all'",
+      all(g["mode"] == {"suggest": "important", "answer": "all", "update": "all"}.get(g["group"], "urgent")
+          and g["set_by"] == "default"
           for g in st["groups"]) and st["default"] == "urgent" and len(st["groups"]) == len(NP.GROUPS), st["groups"])
 check("levels: a reminder and a question are urgent, a quiet notice is info, the rest important",
       NP.level_of(group="reminder") == "urgent" and NP.level_of(group="question") == "urgent" and
@@ -130,7 +133,8 @@ check("CANARY: the engine down is urgent, broken connections after a restart are
       'connect_health.on_engine_down = lambda text: _loop_notify(text, source="engine", level="urgent")' in src and
       'connect_health.on_connections_down = lambda text: _loop_notify(text, source="connections", level="important")' in src)
 check("CANARY: every chatbot notice is urgent (a customer waits), team questions are urgent questions",
-      'level="urgent"))' in src.split("notify=lambda text: _bo_vao_hom_thu(\"\", text, kind=\"system\", source=\"chatbot\"")[1][:200]
+      'level="urgent", channel=channel))' in src.split(
+          "notify=lambda text, channel=\"\": _bo_vao_hom_thu(\"\", text, kind=\"system\", source=\"chatbot\"")[1][:300]
       and 'group="question" if asks else "team"' in src)
 check("a team asking the owner is recognised", bool(main._TEAM_ASKS_OWNER.search('Nhóm "Bán hàng" xin duyệt: Chạy QC')) and
       not main._TEAM_ASKS_OWNER.search('Việc nhóm "X" bị chặn: thiếu file'))
@@ -271,22 +275,23 @@ core_md = (ROOT / "system/agents/naota-core.md").read_text(encoding="utf-8")
 check("Naota Core's role says it is the notification commander and uses naota_notify", "naota_notify" in core_md)
 
 # ---- 6. the bell ----
-js = (ROOT / "dashboard/notifications.js").read_text(encoding="utf-8")
+# Bell-panel.js draws the bell (one list with a filter); notifications.js keeps the data and the actions.
+js = (ROOT / "dashboard/notifications.js").read_text(encoding="utf-8") + (ROOT / "dashboard/bell-panel.js").read_text(encoding="utf-8")
 html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
 vi = json.loads((ROOT / "dashboard/i18n/vi.json").read_text(encoding="utf-8"))
 en = json.loads((ROOT / "dashboard/i18n/en.json").read_text(encoding="utf-8"))
-check("bell: filtered notices leave the main list for a 'Filtered (N)' view",
-      "!!x.filtered === loc" in js and '"noti.filtered_n"' in js and "data-noti-filtered" in js)
-check("bell: only Needed / Not needed on a notice, sent to /inbox/react; no emoji there (they go on it in Naota Core)",
-      'data-react-a="needed"' in js and 'data-react-a="not_needed"' in js and '"/inbox/react"' in js and
+check("bell: filtered notices leave the main list for the filter menu's 'Filtered notices' view",
+      "!!x.filtered !== filtered" in js and '"noti.m_filtered"' in js and "data-noti-filtered" in js)
+check("bell: only Useful / Not needed on a notice (its ... menu), sent to /inbox/react; no emoji there (they go on it in Naota Core)",
+      'b("needed", "bell"' in js and 'b("not_needed", "bell-off"' in js and '"/inbox/react"' in js and
       "NaotaReactions" not in js and "data-react-v" not in js and "noti-emo" not in js)
-check("bell: a Filter tab with each group's mode, rules and undo", 'id="notiTabFilter"' in html and '"/notify/policy/group"' in js and
-      '"/notify/policy/undo"' in js and '"/notify/policy/rule"' in js)
+check("bell: the filter menu's settings view has each group's mode, rules and undo", 'id="notiFilterBtn"' in html and
+      "data-noti-settings" in js and '"/notify/policy/group"' in js and '"/notify/policy/undo"' in js and '"/notify/policy/rule"' in js)
 keys = set()
 import re  # noqa: E402
 for m in re.finditer(r'"(noti\.[a-z_]*[a-z])"', js):
     keys.add(m.group(1))
-keys |= {f"noti.grp_{g}" for g in NP.GROUPS} | {f"noti.mode_{m}" for m in NP.MODES} | {"noti.filter_btn"}
+keys |= {f"noti.grp_{g}" for g in NP.GROUPS} | {f"noti.mode_{m}" for m in NP.MODES}
 miss = sorted(k for k in keys if k not in vi or k not in en)
 check("every noti.* key the bell uses is in vi and en", not miss, miss)
 check("long explanations sit behind (i): the filter's text is only in an info pair", "NaotaInfo.pair(" in js and

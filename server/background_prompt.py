@@ -35,7 +35,7 @@ CLAUDE_MD_PATH = Path(__file__).resolve().parent.parent / "CLAUDE.md"
 # sha256 of the CLAUDE.md this contract was checked against. Changing CLAUDE.md fails
 # tests/python/test_background_prompt.py until someone reads the new rule, carries it into CONTRACT when a background
 # job needs it, and updates this hash.
-REVIEWED_CLAUDE_MD_SHA256 = "52daf4a7b8c71a25eec4df7f3d557661e2a19482aca72e28d07b80d82aa48e76"
+REVIEWED_CLAUDE_MD_SHA256 = "ffa2f9f30acac0b4e948d06720a16b1629ff1d4cb21bbb922fa6dd7baa01b584"
 DEFAULT_BASIS_POINTS = 1000   # 10% of background jobs
 SALT = "background-prompt-v1"
 
@@ -48,7 +48,8 @@ rules for a job; the longer rules for live chat are not loaded here.
 ## What you can do
 - Every engine gets the same toolkit through the MCP Hub: connected MCPs (POS, ads, calendar, Zalo...), files in \
 the brain, skills (`naota_use_skill`), Kanban jobs (`naota_task`), the owner's own tasks, appointments and habits \
-(`naota_mytask`), agents/workflows/loops/reminders (`naota_schedule`), team chats (`naota_team`), plugin tools, a real \
+(`naota_mytask`, read only in a job: an event worth telling the owner goes in your final answer, never into their \
+task list), agents/workflows/loops/reminders (`naota_schedule`), team chats (`naota_team`), plugin tools, a real \
 shell (`naota_terminal`, Full access) and the web (`naota_web_search`, `naota_web_fetch`). A tool not in your list: \
 find it with `naota_search_tools` and call it through `naota_run_tool`. Never claim you can only chat or cannot do \
 the job.
@@ -102,7 +103,7 @@ step you came up with is not an order: write it in the result. Pick the smallest
 - Before creating, check for duplicates in `Naota/index.md`; update the old one instead of spawning a copy.
 - Load the `naota-builder` skill for the templates; do not write them from memory. Paths are FLAT at the brain root: \
 `agents/<slug>.md`, `workflows/<slug>.md`, `skills/<slug>/SKILL.md`; never `Naota/agents|workflows` (the app never \
-sees them there). Loops: `Naota/loops/<slug>.md`. `description` at most 150 characters; never leave `group` or \
+sees them there). Loops: `Naota/loops/<slug>.md`. `description` at most 1,024 characters; never leave `group` or \
 `tags` empty; slug lowercase ASCII with hyphens. A workflow needing a missing agent: create the agent first.
 - Loops and reminders: prefer `naota_schedule` op=create. Schedule only when its preconditions hold (the data \
 sources it needs are connected, there is a channel to report to); if not, say what is missing. A new loop gets \

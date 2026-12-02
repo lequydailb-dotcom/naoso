@@ -120,10 +120,10 @@ async def _comment_turn(mode, com):
         calls.append((path, payload))
         return {"ok": True, "id": "555_900"}
 
-    async def fake_post_text(client, post_id):
-        return "Áo thun cotton mùa hè, giảm 20% hôm nay"
+    async def fake_post_card(client, chat, post_id="", permalink=""):
+        return {"id": post_id, "url": "https://www.facebook.com/p/1", "text": "Áo thun cotton mùa hè, giảm 20% hôm nay"}
     bot._post_json = fake_post
-    bot._post_text = fake_post_text
+    bot._post_card = fake_post_card
     orig = messenger_bot.comment_mode
     messenger_bot.comment_mode = lambda aid: mode
     try:
@@ -144,7 +144,10 @@ check("reply mode: the bot gets the comment text in the thread's conversation",
       seen.get("text") == "Giá bao nhiêu shop?" and m.get("chat_id") == "cmt:" + TOP and m.get("comment")
       and m.get("user_name") == "Chị Lan" and m.get("message_id") == REPLY, seen)
 check("reply mode: the model is told the reply is public, the inbox title names the post",
-      "CÔNG KHAI" in m.get("ghi_chu_dau", "") and "Áo thun" in m.get("chat_title", ""), m)
+      "PUBLIC COMMENT" in m.get("ghi_chu_dau", "") and "Áo thun" in m.get("chat_title", ""), m)
+check("reply mode: the model is told it cannot message the commenter privately, so it never claims it did",
+      "cannot send them a private message" in m.get("ghi_chu_dau", "")
+      and "never say you have messaged" in m.get("ghi_chu_dau", ""), m.get("ghi_chu_dau"))
 check("reply mode: the answer goes under the top-level comment as plain text, once",
       calls == [(f"{TOP}/comments", {"message": "Dạ 150k ạ, chị nhắn Page để em tư vấn thêm nhé."})], calls)
 check("reply mode: no seen marker or typing on a comment", not any(c[1].get("sender_action") for c in calls), calls)
@@ -313,6 +316,25 @@ check("no token or secret in anything the dashboard reads",
 check("take() hands the long-lived user token to the server side only",
       messenger_oauth.take(state).get("user_token") == USER_LONG)
 
+
+
+def fb_no_long(req):
+    """Meta hands the short-lived token but refuses to make it long-lived."""
+    if req.url.path.endswith("oauth/access_token") and dict(req.url.params).get("fb_exchange_token"):
+        return httpx.Response(400, json={"error": {"code": 1, "message": "Error validating client secret."}})
+    return fb(req)
+
+
+async def with_fb_no_long(fn):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fb_no_long)) as c:
+        return await fn(c)
+
+r = run(with_fb(lambda c: messenger_oauth.start(APP, APP_SECRET, REDIRECT, client=c)))
+r_nl = run(with_fb_no_long(lambda c: messenger_oauth.callback(r["state"], "good", client=c)))
+check("a refused long-lived exchange fails the login instead of keeping the 1-2 hour token",
+      not r_nl["ok"] and messenger_oauth.result(r["state"])["status"] == "error"
+      and not messenger_oauth.take(r["state"]), r_nl)
+
 r = run(with_fb(lambda c: messenger_oauth.start(APP, APP_SECRET, REDIRECT, client=c)))
 r2 = run(messenger_oauth.callback(r["state"], "", "access_denied", "Permissions error"))
 check("cancelling on Facebook says so", not r2["ok"] and messenger_oauth.result(r["state"])["status"] == "error", r2)
@@ -334,14 +356,14 @@ import chatbot_runtime  # noqa: E402
 import chatbot_store  # noqa: E402
 
 recorded = []
-orig = (chatbot_store.get_bot, chatbot_store.ap_ngoai_le, chatbot_runtime.ghi_tin_khach)
+orig = (chatbot_store.get_bot, chatbot_store.ap_ngoai_le, chatbot_runtime.record_customer_message)
 chatbot_store.get_bot = lambda bid: {"id": bid, "name": "Bot", "brain": "x"}
 chatbot_store.ap_ngoai_le = lambda cfg, meta: cfg
-chatbot_runtime.ghi_tin_khach = lambda cfg, meta, text: recorded.append((meta.get("chat_id"), text))
+chatbot_runtime.record_customer_message = lambda cfg, meta, text: recorded.append((meta.get("chat_id"), text))
 try:
     out = run(chatbot_runtime._make_answer_fn("b1")("Còn size M không?", {"chat_id": "cmt:1", "log_only": True}, None))
 finally:
-    chatbot_store.get_bot, chatbot_store.ap_ngoai_le, chatbot_runtime.ghi_tin_khach = orig
+    chatbot_store.get_bot, chatbot_store.ap_ngoai_le, chatbot_runtime.record_customer_message = orig
 check("log-only turn records the comment and stays silent",
       out.get("im_lang") and recorded == [("cmt:1", "Còn size M không?")], (out, recorded))
 
@@ -349,7 +371,7 @@ meta = chatbot_runtime.manual_meta({"channel": "messenger", "channel_account_id"
                                     "external_chat_id": "cmt:" + TOP, "chat_type": "private"},
                                    {"sender_id": "777", "sender_name": "Chị Lan", "external_message_id": REPLY})
 check("asking the bot from the inbox on a comment tells the model it is public",
-      "CÔNG KHAI" in meta.get("ghi_chu_dau", ""), meta)
+      "PUBLIC COMMENT" in meta.get("ghi_chu_dau", ""), meta)
 
 
 # ============================================================
@@ -425,6 +447,56 @@ check("the Page is saved with its comment mode", (acc.get("meta") or {}).get("co
       and res[PAGE]["account"]["comments"] == "reply", acc.get("meta"))
 check("no token in the finish response", "EAApagetok" not in json.dumps(d) and USER_LONG not in json.dumps(d))
 check("the login is kept while a Page failed, so it can be retried", messenger_oauth.take("st-ready") != {})
+
+# Signing in again to add a Page reuses the App secret saved with a connected Page.
+seen_secret = []
+
+
+async def fake_start_secret(*a, **kw):
+    seen_secret.append(a[1])
+    return {"ok": True, "state": "st-y", "url": "https://www.facebook.com/y"}
+
+main.messenger_oauth.start = fake_start_secret
+try:
+    client.post("/messenger/oauth/start", json={"app_id": APP, "app_secret": ""})
+    client.post("/messenger/oauth/start", json={"app_id": APP, "app_secret": "e" * 32})
+    client.post("/messenger/oauth/start", json={"app_id": "111222333", "app_secret": ""})
+finally:
+    main.messenger_oauth.start = orig_start
+check("an empty App secret for a saved app uses the stored one, a typed one wins, an unknown app gets none",
+      seen_secret == [APP_SECRET, "e" * 32, ""], seen_secret)
+d = client.get("/messenger/setup").json()
+check("setup lists the saved app with its Pages and never the secret",
+      [a["app_id"] for a in d.get("apps", [])] == [APP] and "Shop Áo" in d["apps"][0]["pages"]
+      and APP_SECRET not in json.dumps(d), d.get("apps"))
+# A Page or Threads account is one connection of this Naota, not of one brain: the Connections card of EVERY brain lists
+# it and offers its app.
+other_app = "777888999000"
+oid, _ = channel_accounts.create_account({"channel": "messenger", "external_id": "888999000111", "brain": "brain-a",
+                                          "token": "888999000111 EAAother" + "o" * 40 + " " + "f" * 32,
+                                          "label": "Shop Nón", "meta": {"app_id": other_app, "bot_name": "Shop Nón"}})
+tid, _ = channel_accounts.create_account({"channel": "threads", "external_id": "424242", "brain": "brain-a",
+                                          "token": "THtok" + "t" * 40, "label": "@shopnon",
+                                          "meta": {"username": "shopnon", "app_id": other_app}})
+for b in ("brain-b", "brain-a", ""):
+    q = {"brain": b} if b else {}
+    ms = client.get("/messenger/setup", params=q).json()
+    th = client.get("/threads/setup", params=q).json()
+    check(f"the Connections card of brain '{b or '(none)'}' lists the Pages and Threads accounts of every brain",
+          {"888999000111", PAGE} <= {a["page_id"] for a in ms.get("accounts", [])}
+          and "424242" in {a["user_id"] for a in th.get("accounts", [])}
+          and other_app in {a["app_id"] for a in ms.get("apps", [])}, (b, ms.get("accounts"), th.get("accounts")))
+check("listing every brain never sends a token or a secret",
+      "EAAother" not in json.dumps(ms) and "f" * 32 not in json.dumps(ms) and "THtok" not in json.dumps(th))
+channel_accounts.delete_account(oid)
+channel_accounts.delete_account(tid)
+
+r = client.get("/messenger/oauth/result", params={"state": "st-ready"}).json()
+conn = {p["id"]: p.get("connected") for p in r.get("pages", [])}
+check("the login result marks the Page this Naota already has",
+      conn == {PAGE: True, "222333444555": False}, conn)
+check("marking does not touch the pending login",
+      all("connected" not in p for p in messenger_oauth._pending["st-ready"]["pages"]))
 
 r = client.post("/messenger/comments", json={"account_id": acc.get("id"), "mode": "off"})
 check("comment mode can be changed afterwards", r.status_code == 200 and r.json()["account"]["comments"] == "off"

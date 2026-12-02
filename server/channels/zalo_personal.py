@@ -15,9 +15,11 @@ import asyncio
 import re
 import sys
 import time
+from pathlib import Path
 from typing import Optional
 
 from channels import KenhSpec
+import bot_split as _bot_split
 import localefmt
 import zalo_markup
 
@@ -83,7 +85,8 @@ TAG_FAIL_LIMIT = 3          # từng đó lần tag hỏng LIÊN TIẾP thì ngh
 TAG_PAUSE = 600             # giây nghỉ tag sau khi hỏng liên tiếp; tin vẫn đi bằng MCP như cũ
 # Trần một tin. Zalo từ chối cả tin quá dài (quanh 2000 ký tự) và khách không nhận được gì.
 # 1500 chừa chỗ cho "@Tên" khi tag trong nhóm.
-TIN_TOI_DA = 1500
+# The number lives in the channel capability table of bot_split, next to the other channels' limits.
+TIN_TOI_DA = _bot_split.CHANNELS["zalo_personal"].max_len
 NGHI_GIUA_DOAN = 1.2        # giây nghỉ giữa hai đoạn của một câu trả lời dài, cho giống người gõ và giữ thứ tự
 # Chỗ cắt tốt theo thứ tự ưu tiên: hết đoạn văn, hết dòng, hết câu, rồi mới tới khoảng trắng.
 _CHO_CAT = (re.compile(r"\n\s*\n"), re.compile(r"\n"), re.compile(r"[.!?…:;](?=\s)"), re.compile(r"\s"))
@@ -286,7 +289,7 @@ async def _send_tagged(conn: dict, chat_id: str, text: str, mention, styles=()) 
         final, pos, ln = tagged_text(text, name)
         specs.append((pos, uid, ln))
     # Every other "@Name" the message carries, never the account itself, never inside the reply tag.
-    minh = str(zc.danh_tinh(cid).get("uid") or "")
+    minh = str(zc.identity(cid).get("uid") or "")
     specs += tag_ten_trong_cau(final, _danh_ba_nhom(cid, chat_id), bo_qua={u for u in (uid, minh) if u},
                                chiem=[(p, n) for p, _u, n in specs])
     if not specs:
@@ -584,6 +587,34 @@ async def send_reaction(tk: dict, chat_id: str, msg_id: str, name: str, chat_typ
     return True, ""
 
 
+# Rename from the inbox. A group gets a new name for every member (`group rename`); a person gets
+# the owner's own nickname for them, which only this account sees (`friend alias`), like renaming a contact in Zalo.
+RENAMES = {"group": "title", "private": "alias"}
+RENAME_TIMEOUT = 40
+
+
+async def rename(tk: dict, chat_id: str, name: str, chat_type: str = "private"):
+    """Rename a chat on Zalo through the CLI, in the session of the signed-in account. `(ok, error)`."""
+    import zalo_cli
+    import zalo_personal_channel
+    conn = zalo_personal_channel.ket_noi_theo_id(str(tk.get("id") or tk.get("external_id") or ""))
+    home = zalo_cli.home_of(conn) if conn else ""
+    if not home:
+        return False, localefmt.chu("tài khoản Zalo này chưa đăng nhập hoặc đã tắt", "this Zalo account is not signed in or is off")
+    group = str(chat_type or "") == "group"
+    cmd = ["group", "rename"] if group else ["friend", "alias"]
+    ok, _d, err = await zalo_cli.run_cli({"home": home}, cmd, [str(chat_id), str(name)], timeout=RENAME_TIMEOUT)
+    if not ok:
+        return False, str(err or "")[:300]
+    if group:
+        # The read loop names a group from its own thread table (refreshed every few minutes): without this the next
+        # message there would still carry the old name.
+        zalo_personal_channel.note_thread_name(str(conn.get("id") or ""), str(chat_id), str(name))
+    else:
+        zalo_personal_channel.note_alias(str(conn.get("id") or ""), str(chat_id), str(name))
+    return True, ""
+
+
 async def gui_anh(tk: dict, chat_id: str, paths, chat_type: str = "private"):
     """Send images the bot asked for, after its text. `(ok, error)`.
 
@@ -601,6 +632,35 @@ async def gui_anh(tk: dict, chat_id: str, paths, chat_type: str = "private"):
         return False, localefmt.chu("không có ảnh hoặc thư mục phiên để gửi", "no image or session folder to send with")
     loai = "1" if str(chat_type or "") == "group" else "0"
     ok, _data, err = await zalo_cli.run_cli({"home": home}, ["msg", "send-image"], [str(chat_id)] + ds, ["-t", loai])
+    return (True, "") if ok else (False, str(err or "")[:300])
+
+
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+
+
+async def send_file(tk: dict, chat_id: str, path: str, caption: str = "", chat_type: str = "private"):
+    """Send one image or file the owner picked in the inbox. `(ok, error)`, as `gui`.
+
+    An image goes the way the bot's images go (`gui_anh`), a caption after it as its own message; any other file
+    through the MCP file tool (`zalo_cli.send_files`), which takes the caption itself. Each is remembered as our own
+    send first, so its echo is not taken for the owner writing by hand."""
+    import zalo_cli
+    import zalo_personal_channel as zc
+    conn = zc.ket_noi_theo_id(str(tk.get("id") or tk.get("external_id") or ""))
+    if not conn:
+        return False, localefmt.chu("tài khoản Zalo này không còn ở trang Kết nối (hoặc đang tắt)",
+                                     "this Zalo account is no longer on the Connections page (or is turned off)")
+    cid, f = str(conn.get("id") or ""), Path(str(path))
+    if f.suffix.lower() in IMAGE_SUFFIXES:
+        zc.ghi_da_gui_anh(cid, str(chat_id), 1)
+        ok, err = await gui_anh({"id": cid}, chat_id, [str(f)], chat_type)
+        if ok and str(caption or "").strip():
+            zc.ghi_da_gui(cid, str(chat_id), caption)
+            return await gui({"id": cid}, chat_id, caption, chat_type)
+        return ok, err
+    zc.ghi_da_gui(cid, str(chat_id), caption or f.name)
+    ok, _data, err = await zalo_cli.send_files(cid, zalo_cli.home_of(conn), str(chat_id), [f],
+                                               1 if str(chat_type or "") == "group" else 0, caption)
     return (True, "") if ok else (False, str(err or "")[:300])
 
 
@@ -728,7 +788,7 @@ class Transport:
 
     def _nho_anh_tron(self, ev: dict, thread: str):
         import zalo_personal_channel as zc
-        minh = zc.danh_tinh(self.conn_id).get("uid")
+        minh = zc.identity(self.conn_id).get("uid")
         nguoi = str(ev.get("sender_id") or "")
         url = str((ev.get("metadata") or {}).get("image_url") or "")
         if not nguoi or not url or (minh and nguoi == minh):
@@ -895,7 +955,7 @@ class Transport:
             return
         # Tin do CHÍNH nick này gửi (id đã học từ tin của nó) không bao giờ là khách, kể cả khi MCP
         # không gắn cờ "của mình": không thì bot tự trả lời chính nó.
-        minh = zc.danh_tinh(self.conn_id).get("uid")
+        minh = zc.identity(self.conn_id).get("uid")
         if minh and str(ev.get("sender_id") or "") == minh:
             return
         if nhom:
@@ -933,6 +993,12 @@ class Transport:
         }
         if is_reaction:
             meta["reaction"] = True
+        # Text of the message this one quotes: a staff member replying to the bot's question names its
+        # request code there (staff_requests.pick). A quoted photo carries a JSON payload, not words: left out.
+        rt = md0.get("replyTo") if isinstance(md0.get("replyTo"), dict) else {}
+        quoted = str(rt.get("text") or rt.get("msg") or "").strip()
+        if quoted and not quoted.startswith("{"):
+            meta["reply_to_text"] = quoted[:1000]
         # Labels the owner put on this chat in the Zalo app (naota-zalo 1.6.0): the bot can skip chats tagged
         # e.g. "Gia đình" (`chatbot_runtime._ly_do_im`) and sees the tags in its prompt. Cached per connection, so this
         # await costs nothing on most messages; any failure leaves the list empty and the turn runs as before.
@@ -994,7 +1060,7 @@ class Transport:
             if self.policy is not None:
                 # Tên gọi tự suy của nick (nhãn kết nối, tên hiển thị học được) để nhận ra gọi tên trơn
                 # ("nhi mai ơi"); tin nào gọi chắc chắn thì `prepare` đặt `meta["mentioned"]`.
-                meta["aliases_auto"] = [conn.get("label") or "", zc.danh_tinh(self.conn_id).get("ten") or ""]
+                meta["aliases_auto"] = [conn.get("label") or "", zc.identity(self.conn_id).get("ten") or ""]
                 meta["ts"] = float(ev.get("created_at") or time.time())
                 try:
                     pol = self.policy.prepare(text, meta)

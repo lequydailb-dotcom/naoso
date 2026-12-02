@@ -39,6 +39,7 @@ DECISIONS = {"approve": "approved", "reject": "rejected", "changes": "changes_re
 TEXT_MAX = 2000
 EVIDENCE_MAX = 10
 JOIN_MAX_CALLS = 15        # calls one card may list once sibling steps of a wave joined it (3 steps x 5 calls)
+JOB_WIDE_MAX_REUSES = 20   # times one read approved for the whole job may be reused by other steps
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS team_approvals(
@@ -192,7 +193,7 @@ class ApprovalStore:
         now = self.clock()
         aid = "ap_" + secrets.token_hex(8)
         fps = [{"fp": str(f.get("fp")), "label": _clip(f.get("label"), 300), "call": _clip(f.get("call"), 1500),
-                "used_at": None}
+                "used_at": None, **({"job_wide": True} if f.get("job_wide") is True else {})}
                for f in (fingerprints or []) if isinstance(f, dict) and f.get("fp")]
         with self._Tx(self) as c:
             old = c.execute("SELECT * FROM team_approvals WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
@@ -224,7 +225,7 @@ class ApprovalStore:
             for f in fingerprints or []:
                 if isinstance(f, dict) and f.get("fp") and f["fp"] not in have and len(fps) < JOIN_MAX_CALLS:
                     fps.append({"fp": str(f["fp"]), "label": _clip(f.get("label"), 300), "call": _clip(f.get("call"), 1500),
-                                "used_at": None})
+                                "used_at": None, **({"job_wide": True} if f.get("job_wide") is True else {})})
                     have.add(f["fp"])
             text = _clip(f"{r['action']}\n\n{_clip(who, 80) or requested_by}: {_clip(action, 800)}")
             kind = "action" if fps and r["kind"] == "question" else r["kind"]
@@ -356,6 +357,28 @@ class ApprovalStore:
                         return r["approval_id"]
         return None
 
+    def reuse_job_read(self, team_id: str, task_id: str, fp: str, step_id: str = "") -> Optional[str]:
+        """A read the owner approved once (the card marked it `job_wide`, see team_gate.job_wide_read) holds
+        for every step of the same job, used or not. Only that job of that team: never another job or team, and never a
+        request that was rejected, revoked, cancelled, superseded or expired. Returns the approval id, or None."""
+        if not (team_id and task_id and fp):
+            return None
+        with self._Tx(self) as c:
+            rows = c.execute("SELECT approval_id, fingerprints_json FROM team_approvals WHERE team_id=? AND task_id=? "
+                             "AND status IN ('approved','consumed') ORDER BY created_at DESC",
+                             (team_id, task_id)).fetchall()
+            for r in rows:
+                for f in json.loads(r["fingerprints_json"] or "[]"):
+                    if f.get("fp") == fp and f.get("job_wide") is True:
+                        # A cap, so one approval cannot fetch the same address without end across a long job.
+                        used = c.execute("SELECT COUNT(*) FROM team_approval_events WHERE approval_id=? AND kind='reused'",
+                                         (r["approval_id"],)).fetchone()[0]
+                        if used >= JOB_WIDE_MAX_REUSES:
+                            return None
+                        self._event(c, r["approval_id"], "reused", "host", {"fp": fp, "step_id": step_id})
+                        return r["approval_id"]
+        return None
+
     def consume(self, aid: str, reason: str = "step_done") -> bool:
         now = self.clock()
         with self._Tx(self) as c:
@@ -415,6 +438,7 @@ def view(ap: Optional[dict]) -> Optional[dict]:
                                    "title", "action", "scope", "impact", "evidence", "deadline_at", "status",
                                    "decided_by", "decision_note", "decided_at", "consumed_at", "close_reason",
                                    "message_id", "created_at")} | {
-        "actions": [{"label": f.get("label"), "call": f.get("call") or "", "used": bool(f.get("used_at"))}
+        "actions": [{"label": f.get("label"), "call": f.get("call") or "", "used": bool(f.get("used_at")),
+                     "job_wide": f.get("job_wide") is True}
                     for f in ap.get("fingerprints") or []],
         "held_steps": len(ap.get("held_ops") or [])}

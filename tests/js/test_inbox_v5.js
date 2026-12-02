@@ -57,7 +57,13 @@ check("summary: several = how many, their names below, their channels for the lo
 const pk = V.pickerHtml(ACC, ["telegram:a"], { "telegram:a": 4, "zalo:1": 1 }, "", L, (c) => "N:" + c, I);
 check("picker: search box, 'All channels' with the total 'Needs you', then each channel with its real logo",
   /class="ib-pk-q"/.test(pk) && /ib-pk-all"> ?<span class="ib-pk-logo">\[layers\]/.test(pk.replace(' checked', '')) && /<span class="ib-cnt">5<\/span>/.test(pk) &&
-  /<zalo><span>N:zalo<\/span>/.test(pk) && /<telegram><span>N:telegram<\/span>/.test(pk));
+  /<span class="ib-pk-glogo"><zalo><\/span><span class="ib-pk-gname">N:zalo<\/span>/.test(pk) &&
+  /<span class="ib-pk-glogo"><telegram><\/span><span class="ib-pk-gname">N:telegram<\/span>/.test(pk));
+// A channel is a section title, its "whole channel" tick at
+// the right end (after the name and the count), never first like an account row's.
+check("a channel title: logo, name, how many accounts, then its tick at the right end",
+  /<label class="ib-pk-grp" title="ib\.pk_grp_all#N:telegram">[\s\S]*?<span class="ib-pk-gn">2<\/span><input type="checkbox" class="ib-pk-ch" aria-label="ib\.pk_grp_all#N:telegram" data-ch="telegram"/.test(pk)
+  && !/<label class="ib-pk-grp"[^>]*><input/.test(pk));
 check("each nick or Page has a checkbox, its bot (or 'no A.I. yet') and its own 'Needs you' count",
   /data-k="telegram:a" checked>/.test(pk) && /data-k="zalo:1">/.test(pk) && /ib\.pk_ai#CSKH/.test(pk) && /ib\.pk_no_ai/.test(pk) &&
   /data-k="telegram:a" checked><span class="ib-pk-logo"><telegram><\/span><span class="ib-pk-t"><b>Nước mắm &lt;Cô Ba&gt;/.test(pk));
@@ -90,7 +96,8 @@ check("Info stays closed until asked, the choice kept in this browser on wide sc
   /function infoOpen\(\) \{ return narrow\(\) \? _infoN : _info; \}/.test(CV) && /localStorage\.getItem\(INFO_KEY\) === "1"/.test(CV) &&
   /if \(narrow\(\)\) _infoN = !!on;/.test(CV) && /localStorage\.setItem\(INFO_KEY/.test(CV) && /max-width: 1200px/.test(CV));
 const PI = CV.slice(CV.indexOf("  function paintInfo() {"), CV.indexOf("  async function saveNote("));
-check("Info: customer, contact (private chats), tags, note, A.I. in this chat, channel", /ib-kh/.test(PI) && /c\.chat_type !== "group" \|\| c\.contact/.test(PI) &&
+check("Info: customer, phone and email (private chats), tags, note, A.I. in this chat, channel", /ib-kh/.test(PI) &&
+  /c\.chat_type !== "group" \|\| phone \? contactLine\(c, "phone", phone\)/.test(PI) && /c\.chat_type !== "group" \|\| email \? contactLine\(c, "email", email\)/.test(PI) &&
   /class="ht-tagrow"/.test(PI) && /class="ib-notebox"/.test(PI) && /ib\.i_ai/.test(PI) && /ib\.i_channel/.test(PI));
 check("Info 'Who replies' offers off and the three modes; 'In groups, speaks up when' only for an allowed group",
   /\[\["off", t\("ib\.i_off"\)\], \["ai", t\("ib\.m_ai"\)\], \["draft", t\("ib\.m_draft"\)\], \["human", t\("ib\.m_human"\)\]\]/.test(PI) &&

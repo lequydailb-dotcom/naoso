@@ -842,6 +842,23 @@ def _ten_goi_dong(goi: str, email: str = "", folder=None, chi_ten_that: bool = F
         return "" if chi_ten_that else goi
 
 
+def _auth_status_json(r) -> dict:
+    """The JSON `claude auth status --json` printed. Raises when it printed none, so the caller reports "unknown",
+    never "signed out": a Claude Code older than 2.1.41 has no `auth` command at all and prints only an error, which
+    the card used to read as signed out forever, however often the owner signed in."""
+    out = (getattr(r, "stdout", "") or "").strip()
+    i = out.find("{")
+    if i < 0:
+        said = " ".join(((getattr(r, "stderr", "") or "") + " " + out).split())[:200]
+        raise ValueError(localefmt.chu("Claude Code không trả lời lệnh kiểm tra đăng nhập (có thể là bản cũ)",
+                                       "Claude Code did not answer the sign-in check (it may be an old version)")
+                         + (f": {said}" if said else ""))
+    d = json.loads(out[i:])
+    if not isinstance(d, dict):
+        raise ValueError("claude auth status: not a JSON object")
+    return d
+
+
 def auth_status(bo_qua_cache: bool = False):
     """Trạng thái đăng nhập Claude Code: {connected, email, plan, org}.
 
@@ -878,13 +895,24 @@ def auth_status(bo_qua_cache: bool = False):
         # 8 giây cho đường VẼ TRANG, 25 giây cho nút "Kiểm tra lại" (bo_qua_cache=True). Người
         # bấm nút thì sẵn lòng chờ; người chỉ mở trang thì không, và họ không có cách nào biết
         # mình đang chờ cái gì.
+        # The same credentials the turns run with (claude_auth.env_cho_cli): with a long-lived token saved
+        # the CLI reports "oauth_token" and is signed in whatever its own login file says.
+        try:
+            import claude_auth
+            _env = claude_auth.env_cho_cli()
+        except Exception:  # noqa: BLE001 - an unreadable setting only means the plain check
+            _env = {}
         r = subprocess.run([cli, "auth", "status", "--json"], capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
-                           timeout=25 if bo_qua_cache else 8, creationflags=_no_window())
-        d = json.loads((r.stdout or "").strip() or "{}")
+                           timeout=25 if bo_qua_cache else 8, creationflags=_no_window(),
+                           env=({**os.environ, **_env} if _env else None))
+        d = _auth_status_json(r)
         goi = d.get("subscriptionType", "") or ""
+        am = str(d.get("authMethod", "") or "")
         ra = {"connected": bool(d.get("loggedIn")), "email": d.get("email", ""),
-              "plan": _ten_goi_dong(goi, d.get("email", "")) or d.get("authMethod", ""), "org": d.get("orgName", ""),
+              # "oauth_token" is how the CLI names a long-lived token: a method, not a plan name to show.
+              "plan": _ten_goi_dong(goi, d.get("email", "")) or ("" if am == "oauth_token" else am),
+              "org": d.get("orgName", ""), "auth_method": am,
               # The plan CODE alone (pro, max...), never the auth method: the usage ring names the plan.
               "goi": goi,
               # The plan's name as Anthropic names it today ("Ultra"), read from the CLI's own profile copy.
@@ -914,11 +942,20 @@ def auth_status_folder(folder) -> dict:
     cli = find_claude_cli()
     if not cli or not folder:
         return {"connected": False}
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(folder)}
+    # Ask with the account's own long-lived token, never account 1's from the server's environment.
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    try:
+        import plan_accounts
+        own = plan_accounts.claude_token(folder)
+    except Exception:  # noqa: BLE001
+        own = ""
+    if own:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = own
     try:
         r = subprocess.run([cli, "auth", "status", "--json"], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=15, creationflags=_no_window(),
-                           env={**os.environ, "CLAUDE_CONFIG_DIR": str(folder)})
-        d = json.loads((r.stdout or "").strip() or "{}")
+                           errors="replace", timeout=15, creationflags=_no_window(), env=env)
+        d = _auth_status_json(r)
         return {"connected": bool(d.get("loggedIn")), "email": d.get("email", ""),
                 "plan": _ten_goi_dong(d.get("subscriptionType", "") or "", d.get("email", ""), folder=folder)}
     except Exception as e:  # noqa: BLE001
@@ -1514,6 +1551,14 @@ def _cai_dem_cache() -> bool:
 
     def map_message(msg):
         out = goc(msg)
+        if type(msg).__name__ == "AssistantMessage" and not getattr(msg, "parent_tool_use_id", None):
+            usage = getattr(msg, "usage", None)
+            keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+            if isinstance(usage, dict) and all(type(usage.get(k, 0)) is int and usage.get(k, 0) >= 0 for k in keys):
+                count = sum(usage.get(k, 0) for k in keys)
+            else:
+                count = 0
+            out[0].insert(0, {"type": "request_context", "input_tokens": count})
         if type(msg).__name__ == "ResultMessage":
             try:
                 n = int((getattr(msg, "usage", None) or {}).get("cache_read_input_tokens") or 0)
@@ -1838,18 +1883,23 @@ def codex_mcp_open_login_terminal(name):
 _SANDBOX_HONG = re.compile(r"bwrap:|Failed to make / slave", re.I)
 
 _NOTE_SANDBOX_HONG = (
-    "⚠ NAOSO tự kiểm: rào sandbox riêng của Codex (ChatGPT) KHÔNG khởi động được trong môi "
-    "trường này, nên mọi lệnh đọc/ghi file của nó đều bị chặn ngay từ đầu. Đây là giới hạn của "
-    "container chứ không phải lỗi của lượt chạy, và thử lại bao nhiêu lần cũng vậy. Hai lối ra: "
-    "đặt biến môi trường NAOTA_CODEX_SANDBOX=off để Codex chạy không có rào riêng (chính "
-    "container vẫn là rào), hoặc chuyển việc nền này sang bộ não Claude."
+    "⚠ NAOSO tự kiểm: rào sandbox riêng của Codex (ChatGPT) KHÔNG khởi động được trên máy này (hệ "
+    "điều hành chặn user namespace, hay gặp trong container và trên Ubuntu 24.04), nên mọi lệnh đọc/ghi "
+    "file của nó đều bị chặn ngay từ đầu. Đây là giới hạn của máy chứ không phải lỗi của lượt chạy, và "
+    "thử lại bao nhiêu lần cũng vậy. Hai lối ra: thêm dòng NAOTA_CODEX_SANDBOX=off vào tệp .env trong "
+    "thư mục NAOSO (bản Docker tự dựng: vào mục environment của compose) rồi khởi động lại NAOSO, hoặc "
+    "chuyển việc nền này sang bộ não Claude. Tắt rào thì việc nền ChatGPT ở mức chỉ đọc không còn bị "
+    "chặn ghi file; rào tiền, đơn, đăng bài, gửi tin nằm ở MCP Hub nên vẫn giữ nguyên."
 )
 _NOTE_SANDBOX_HONG_EN = (
-    "⚠ NAOSO self-check: Codex's own sandbox (ChatGPT) CANNOT start in this "
-    "environment, so every file read/write command it runs is blocked from the start. This is a limit of "
-    "the container, not a failure of this run, and retrying will not change it. Two ways out: "
-    "set the environment variable NAOTA_CODEX_SANDBOX=off so Codex runs without its own sandbox (the "
-    "container itself is still the sandbox), or move this background work to the Claude brain."
+    "⚠ NAOSO self-check: Codex's own sandbox (ChatGPT) CANNOT start on this machine (the system "
+    "blocks user namespaces, common inside a container and on Ubuntu 24.04), so every file read/write "
+    "command it runs is blocked from the start. This is a limit of the machine, not a failure of this run, "
+    "and retrying will not change it. Two ways out: add the line NAOTA_CODEX_SANDBOX=off to the .env file "
+    "in the NAOSO folder (a self-built Docker setup: under environment in compose), then restart NAOSO, or "
+    "move this background work to the Claude brain. With the sandbox off, a ChatGPT background job at the "
+    "read-only level is no longer stopped from writing files; the money, order, posting and messaging "
+    "guards live in the MCP Hub and stay in place."
 )
 
 
@@ -2107,6 +2157,62 @@ def _codex_tool_name(it: dict) -> str:
     return str(it.get("tool") or it.get("name") or it.get("server") or it.get("type") or "")[:80]
 
 
+# Text-only Codex (moved here from team_engine so every text-only caller shares ONE recipe: the group
+# turn, `aux_engine.strip_tools` and the Auto goal turn). Native tools are switched off with `-c features.<name>=false`.
+# A name a given Codex does not know is ignored (tested), so the list may be longer than what one build has.
+# Seen in practice (GPT-6 astra): with only `code_mode_host` off, Codex 0.171 still handed the model code
+# mode's run-code tool; the model called it, got "code-mode host is disabled", and told the team it "could not read the
+# config". `code_mode` and `code_mode_only` go off too.
+CODEX_TEXT_ONLY_OFF_FEATURES = (
+    "shell_tool", "unified_exec", "view_image", "goals", "apps", "multi_agent", "multi_agent_v2", "image_generation",
+    "browser_use", "browser_use_external", "computer_use", "plugins", "tool_suggest", "skill_search", "sleep_tool",
+    "code_mode", "code_mode_only", "code_mode_host", "in_app_browser", "shell_snapshot", "js_repl", "memories")
+_CODEX_TEXT_ONLY_PREFIXES = ("mcp_servers", "features.", "web_search", "service_tier=")
+
+
+def codex_text_only(cc):
+    """Put a CodexCLI in text-only mode: no profile (`-p` is where the hub lives), no hub turn key, no live steering,
+    `mcp_servers={}`, web search off, every native tool feature off, and ALWAYS `--sandbox read-only`, also when the
+    machine sets `NAOTA_CODEX_SANDBOX=off`: a text-only turn runs no command, so a sandbox that cannot start in Docker
+    does not hurt the answer, while a leftover tool (`apply_patch`) is refused at the policy layer.
+
+    Checked with Codex 0.172.0 against a fake Responses server: gpt-5.5 is offered only
+    `request_user_input` and `apply_patch` (without these flags: exec_command, web_search, view_image, goals and more);
+    an `apply_patch` to an absolute or a relative path answers "patch rejected: writing is blocked by read-only
+    sandbox", and `exec_command`/`shell` answer "unsupported call". gpt-6-astra still lists code mode and the agent
+    tools, but `exec` answers "code-mode host is disabled" and `spawn_agent` "unsupported call". No file was written."""
+    cc.profile = None
+    cc.hub_turn = False
+    cc.steer = False
+    cc.sandbox = "read-only"
+    cfg = [c for c in (cc.extra_config or []) if not str(c).startswith(_CODEX_TEXT_ONLY_PREFIXES)]
+    cfg.append("mcp_servers={}")
+    cfg.append('web_search="disabled"')
+    cfg += [f"features.{f}=false" for f in CODEX_TEXT_ONLY_OFF_FEATURES]
+    # Fast mode: text-only turns run at the normal tier whatever config.toml says.
+    cfg.append('service_tier="default"')
+    cc.extra_config = cfg
+    cc.text_only = True
+    return cc
+
+
+def codex_is_text_only(cc) -> bool:
+    """True only when `cc` still holds exactly what `codex_text_only` set: a later `-c` that re-adds an MCP server,
+    turns a feature back on, or a profile, hub key, steering or a looser sandbox makes it False."""
+    if getattr(cc, "text_only", False) is not True:
+        return False
+    if getattr(cc, "profile", None) or getattr(cc, "hub_turn", False) or getattr(cc, "steer", False):
+        return False
+    if getattr(cc, "sandbox", None) != "read-only":
+        return False
+    cfg = [str(c) for c in (getattr(cc, "extra_config", None) or [])]
+    want = {"mcp_servers={}", 'web_search="disabled"'} | {f"features.{f}=false" for f in CODEX_TEXT_ONLY_OFF_FEATURES}
+    if not want.issubset(cfg):
+        return False
+    # Nothing else may touch MCP, features or web search (the last `-c` for a key wins in Codex).
+    return all(c in want for c in cfg if c.startswith(("mcp_servers", "features.", "web_search")))
+
+
 class CodexCLI:
     def __init__(self, cwd: Optional[str] = None, tag: str = "chat", model: Optional[str] = None,
                  instructions: Optional[str] = None):
@@ -2219,6 +2325,7 @@ class CodexCLI:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
         SENTINEL = object()
+        exit_info = {"rc": None}   # the process's exit code, read when the stream ends
 
         def reader_thread():
             proc = None
@@ -2324,9 +2431,14 @@ class CodexCLI:
                         asyncio.run_coroutine_threadsafe(queue.put(line), loop)
                 proc.wait()
                 st.join(timeout=2)
-                if proc.returncode not in (0, None) and stderr_lines and not tinfo["timed_out"]:
+                exit_info["rc"] = proc.returncode
+                # A non-zero exit is an error also with nothing on stderr (before, the chat then showed
+                # "(no content returned)"). A process killed by a signal (Stop, a cancelled turn) stays quiet as before.
+                if proc.returncode not in (0, None) and not tinfo["timed_out"] \
+                        and (stderr_lines or proc.returncode > 0):
                     asyncio.run_coroutine_threadsafe(
-                        queue.put({"__error__": codex_error_text(proc.returncode, stderr_lines)}), loop)
+                        queue.put({"__error__": codex_error_text(proc.returncode, stderr_lines or ["(no output)"])}),
+                        loop)
             except Exception as e:
                 traceback.print_exc()
                 asyncio.run_coroutine_threadsafe(queue.put({"__error__": f"Codex subprocess: {type(e).__name__}: {e}"}), loop)
@@ -2348,11 +2460,21 @@ class CodexCLI:
         # (codex_steer); they used to reach the chat glued together ("...xong.Bước tiếp...").
         import text_breaks
         shown = text_breaks.Joiner()
+        ended = False   # the turn ended (finished or failed): it has an outcome
         while True:
             item = await queue.get()
             if item is SENTINEL:
+                if not ended and (exit_info["rc"] or 0) >= 0:
+                    # Codex went away without ending the turn and without an error (exit 0 before the
+                    # end event). Say so instead of leaving an empty bubble.
+                    yield {"type": "error", "content": localefmt.chu(
+                        "Codex dừng giữa chừng, chưa trả lời và không báo lỗi. Thử gửi lại; vẫn vậy thì đổi model "
+                        "khác (model này có thể chưa dùng được với gói ChatGPT đang đăng nhập).",
+                        "Codex stopped before answering and reported no error. Send again; if it repeats, pick "
+                        "another model (this one may not be available on the ChatGPT plan signed in).")}
                 break
             if isinstance(item, dict) and "__error__" in item:
+                ended = True
                 # Lỗi chỉ có trên stderr (Codex thoát trước khi phát sự kiện JSON nào) vẫn có thể là mất
                 # rollout: gắn cờ để caller dựng lại ngữ cảnh từ lịch sử, như nhánh sự kiện JSON ở dưới.
                 yield {"type": "error", "content": item["__error__"],
@@ -2435,6 +2557,7 @@ class CodexCLI:
                     # nhưng vẫn đẩy payload lên cho caller moi đường dẫn file vừa ghi.
                     yield {"type": "item", "item": it}
             elif t == "turn.completed":
+                ended = True
                 u = ev.get("usage") or {}
                 final_text = codex_answer_text(messages)
                 # Dán lời giải thích vào chính bản báo cáo. Không dán thì thứ tới tay chủ là
@@ -2467,6 +2590,7 @@ class CodexCLI:
                     ghi_codex_ws_hong(msg)
                 yield {"type": "retry", "content": msg}
             elif t in ("error", "turn.failed", "thread.error", "stream.error"):
+                ended = True
                 msg = ev.get("message") or (ev.get("error") or {}).get("message") or json.dumps(ev)[:200]
                 yield {"type": "error", "content": "Codex: " + str(msg),
                        "resume_failed": resume_requested and _looks_like_codex_resume_error(str(msg))}

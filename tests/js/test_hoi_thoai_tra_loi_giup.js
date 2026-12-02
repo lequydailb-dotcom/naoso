@@ -34,26 +34,35 @@ const V = win.NaotaInboxV5;
 
 // ---- 1. composer ----
 const COMP = fnBody("function veCompose(c) {");
-check("composer: one box, 'A.I. reply' next to Send (only when a bot is on duty, not while messaging a commenter privately)", /class="ib-cin"/.test(COMP) &&
-  /\(laBot && !priv \? '<button type="button" class="s-btn-ghost ib-ask"/.test(COMP) && /class="s-btn ht-send"/.test(COMP));
+check("composer: one box, 'A.I. reply' next to Send (only when a bot is on duty)", /class="ib-cin"/.test(COMP) &&
+  /\(laBot \? '<button type="button" class="s-btn-ghost ib-ask ib-icon-btn"/.test(COMP) && /class="s-btn ht-send ib-icon-btn"/.test(COMP));
+// The A.I. button had gone from the private composer.
+check("'A.I. reply' also in the 'Message privately' composer, with its own hint, and the thread's draft hidden there",
+  !/laBot && !priv/.test(COMP) && /t\(priv \? "ht\.priv_ai_t" : "ib\.ai_reply_t"\)/.test(COMP) && /if \(priv\) draft = null;/.test(COMP));
 check("no notes around the reply box; a personal account says 'Send as <name>' in the placeholder",
   !/ib\.send_takes_over|ib\.cmd_hint|ht-compose-note/.test(COMP) && /var ten = k\.kind === "account" \? accLabel\(c\) \|\| k\.nhan : "";/.test(COMP) &&
   /t\(laBot \? "ib\.cin_ph_as_ai" : "ib\.cin_ph_as", \{ ten: ten \}\)/.test(COMP));
 const AI = fnBody("async function aiReply(c, lenh, kind) {");
 check("'A.I. reply' sends the typed text as the instruction, always as a draft, and asks for the streamed stages",
-  /\/ai-reply", \{ method: "POST", body: fd\(\{ mode: "draft", instruction: lenh \|\| "", stream: "1" \}\) \}/.test(AI));
+  /var body = \{ mode: "draft", instruction: lenh \|\| "", stream: "1" \};/.test(AI) &&
+  /\/ai-reply", \{ method: "POST", body: fd\(body\) \}/.test(AI));
+check("in the private composer it names the comment (private_to) and the answer fills the box, never the thread's draft",
+  /var priv = kind === "ask" \? privOn\(c\) : null;/.test(AI) && /if \(priv\) body\.private_to = priv\.cid;/.test(AI) &&
+  /if \(d\.private\) \{/.test(AI) && /ta\.value = String\(d\.text \|\| ""\)/.test(AI) && /privOn\(c\) && _conv && _conv\.id === c\.id/.test(AI));
 check("the A.I. button passes what is typed; Rewrite passes the draft's own order", /aiReply\(c, ta\.value\.trim\(\), "ask"\)/.test(CV) &&
   /aiReply\(c, dr\.instruction \|\| "", "redo"\)/.test(CV));
 check("while the A.I. writes, its buttons are locked and say so (no double press)", /if \(_aiBusy\) return;/.test(AI) &&
   /_aiBusy === "ask" \? spin\(\) : ic\("sparkles"\)/.test(COMP) && /_aiBusy \? " disabled" : ""/.test(COMP));
-check("after a good answer the order leaves the box; an error or a silent A.I. says it in one line", /if \(kind === "ask"\) \{ var ta = /.test(AI) &&
-  /ta\.value = ""/.test(AI) && /ht\.act_fail/.test(AI) && /ib\.ai_silent/.test(AI));
+check("after a good answer the order leaves the box; an error or a silent A.I. says it in one line", /var ta = kind === "ask" && /.test(AI) &&
+  /if \(same\) ta\.value = ""/.test(AI) && /ht\.act_fail/.test(AI) && /ib\.ai_silent/.test(AI));
 check("lỗi mạng cũng được báo, không nuốt", /catch \(e\) \{ loi = e\.message; \}/.test(AI));
 
 // ---- 2. draft box ----
 const d1 = V.draftHtml({ text: "Dạ <b>", instruction: "báo giá sỉ" }, "", null);
-check("draft box: the order in its title, the text editable and escaped, Discard / Rewrite / Send",
-  /ib\.dr_cmd#báo giá sỉ/.test(d1) && /<textarea class="ib-draft-t" rows="3">Dạ &lt;b&gt;<\/textarea>/.test(d1) &&
+// The owner's order is NOT repeated over the draft (owner: it took half the phone screen); the title says
+// only that Naota followed the order, and the order itself stays in a hover tooltip.
+check("draft box: a short title without the order, the text editable and escaped, Discard / Rewrite / Send",
+  /<span title="báo giá sỉ">ib\.dr_cmd<\/span>/.test(d1) && d1.split("báo giá sỉ").length === 2 && /<textarea class="ib-draft-t" rows="3">Dạ &lt;b&gt;<\/textarea>/.test(d1) &&
   /ib-dr-drop/.test(d1) && /ib-dr-redo/.test(d1) && /ib-dr-send/.test(d1));
 check("a draft of the drafts mode has no order in its title", /ib\.dr_ready/.test(V.draftHtml({ text: "x" })));
 const d2 = V.draftHtml({ text: "x" }, "send", (n) => "[" + n + "]");
@@ -122,6 +131,7 @@ check("CSS: dashed draft box, composer row, phone layout puts the box on its own
   /\.ib-cin \{ display: flex;/.test(CSS) && /\.ib-cin textarea \{ flex-basis: 100%; \}/.test(CSS));
 const keys = ["ib.ai_reply", "ib.ai_reply_t", "ib.ai_busy", "ib.cin_ph_ai", "ib.dr_cmd", "ib.dr_ready", "ib.dr_drop", "ib.dr_redo",
   "ib.dr_send", "ib.ask_ai_now", "ib.ai_silent", "ib.t_sent", "ib.t_sent_taught", "ib.t_dropped", "ht.act_fail", "ht.act_send_failed"];
+check("the draft title has no {lenh} slot in vi or en", !/\{lenh\}/.test(VI["ib.dr_cmd"]) && !/\{lenh\}/.test(EN["ib.dr_cmd"]));
 check("khoá có ở cả vi và en", keys.every((k) => VI[k] && EN[k]), keys.filter((k) => !VI[k] || !EN[k]).join(","));
 check("the old two buttons and their keys are gone", !/renderActions|onAction\(|setActionNote|ht\.act_answer|ht\.act_draft"|ht\.why_/.test(CV) &&
   ["ht.act_answer", "ht.act_draft", "ht.act_back", "ht.why_human", "ht.act_overwrite"].every((k) => !(k in VI) && !(k in EN)));

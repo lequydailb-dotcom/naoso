@@ -1341,6 +1341,35 @@ async def openai_compat_chat_with_mcp(api_key, model, messages, reasoning, mcp_t
         yield ev
 
 
+def muse_chat_url() -> str:
+    """Chat address of the 'muse' provider: {gateway}/v1/chat/completions (muse.base: Models page, env, default)."""
+    import config as cfgmod
+    import muse
+    return muse.chat_url(cfgmod.read_settings().get("model", {}) or {})
+
+
+async def muse_stream(api_key, model, messages, reasoning="off"):
+    """Muse through Muse Gateway, no tools. The gateway has no reasoning setting, and it needs the
+    last message from the user (muse.gateway_messages folds trailing notes into one). The requested model is sent as
+    is, the gateway's default only when none was given."""
+    import muse
+    async for ev in _openai_compat_stream(muse_chat_url(), "Muse", api_key or "none", muse.model_name(model),
+                                          muse.gateway_messages(messages), "off", False):
+        yield ev
+
+
+async def muse_chat_with_mcp(api_key, model, messages, reasoning, mcp_tools, mcp_route):
+    """Muse + the MCP tool loop. Muse cannot call tools natively, so every round goes through
+    `muse.ToolTextTransport` (tools written into the prompt, calls read back from the reply)."""
+    import muse
+    headers = {"Authorization": f"Bearer {api_key or 'none'}", "Content-Type": "application/json"}
+    use = muse.model_name(model)   # the agent's model, not always the default
+    yield {"type": "meta", "model": use}
+    async for ev in _cc_tool_loop(muse_chat_url(), headers, use, messages, mcp_tools, mcp_route, {}, "Muse",
+                                  transport=muse.ToolTextTransport()):
+        yield ev
+
+
 async def ollama_local_chat_with_mcp(api_key, model, messages, reasoning, mcp_tools, mcp_route):
     """Ollama máy nhà + vòng tool-calling MCP. Model local biết gọi tool (qwen3, mistral...)
     thì có đủ đồ nghề của NAOSO y như mọi provider API khác."""
@@ -1931,7 +1960,9 @@ def _note_question(messages) -> None:
             c = " ".join(str(b.get("text") or "") for b in c
                          if isinstance(b, dict) and b.get("type") in ("text", "input_text"))
         if isinstance(c, str) and c.strip():
-            section_select.QUESTION.set(c[-2000:])
+            # The turn's skill suggestions may open the message (skill_finder): the request is the rest.
+            import skill_finder
+            section_select.QUESTION.set(skill_finder.strip_suggestions(c)[-2000:])
         return
 
 
@@ -2371,7 +2402,7 @@ def _gon_ket_qua_cu(hoi_thoai, ngan_sach: int | None = None) -> int:
 
 
 async def _cc_tool_loop(url, headers, model, messages, mcp_tools, mcp_route, reasoning_extra, label,
-                        cache_system=False, thinking_fallback=None):
+                        cache_system=False, thinking_fallback=None, transport=None):
     """Vòng Chat Completions + tool (OpenAI/OpenRouter). Non-stream từng vòng; yield tool_call + text cuối.
     cache_system=True (OpenRouter + model Claude): đánh cache_control lên system - OpenAI/Gemini
     tự cache nên không cần.
@@ -2383,7 +2414,12 @@ async def _cc_tool_loop(url, headers, model, messages, mcp_tools, mcp_route, rea
       - a turn that must force a tool runs with thinking off from the start, because a forced
         tool_choice is also a 400 in thinking mode;
       - a 400 about thinking itself (NAOSO history never stored `reasoning_content` for older
-        turns) drops to thinking off for the rest of the turn instead of failing it."""
+        turns) drops to thinking off for the rest of the turn instead of failing it.
+
+    transport (Muse): an httpx transport every round is sent through instead of the network. Muse Gateway
+    has no `tools` field, so `muse.ToolTextTransport` writes the tools into the prompt and reads the calls back out of
+    the reply; this loop sees an ordinary OpenAI endpoint. Such a round is never streamed (the calls are only known
+    once the whole reply is in)."""
     import mcp_client
     tools = _mcp_to_openai_tools(mcp_tools)
     msgs = _or_mark_system(messages) if cache_system else list(messages)
@@ -2474,7 +2510,7 @@ async def _cc_tool_loop(url, headers, model, messages, mcp_tools, mcp_route, rea
             )
         payload.update(reasoning_extra or {})
         async def _gui(payload=payload):
-            async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), transport=transport) as client:
                 r = await _observed_post(lambda: client.post(url, headers=headers, json=payload))
                 # Một số endpoint OpenAI-compatible chỉ nhận "required", không nhận named choice.
                 if (r.status_code in (400, 422) and requirement_pending
@@ -2484,7 +2520,7 @@ async def _cc_tool_loop(url, headers, model, messages, mcp_tools, mcp_route, rea
             return r
         # vòng stream nhả chữ xem trước. Vòng đang ÉP gọi tool thì không: chữ ở vòng đó là
         # câu trả lời có thể bị loại (model lờ tool bắt buộc), không được hiện ra.
-        stream_vong = stream_vong_bat(label) and not requirement_pending
+        stream_vong = stream_vong_bat(label) and not requirement_pending and transport is None
         vong_hien = ""
         try:
             if stream_vong:

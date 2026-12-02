@@ -209,7 +209,7 @@ def _lam_stream_co_tool(prov):
 main._api_stream = _stream_khong_tool
 for _ten in ("openrouter_chat_with_mcp", "openai_chat_with_mcp", "gemini_chat_with_mcp",
              "groq_chat_with_mcp", "deepseek_chat_with_mcp", "ollama_chat_with_mcp", "ollama_local_chat_with_mcp", "openai_compat_chat_with_mcp",
-             "anthropic_chat_with_mcp", "anthropic_compat_chat_with_mcp", "responses_with_mcp"):
+             "anthropic_chat_with_mcp", "anthropic_compat_chat_with_mcp", "muse_chat_with_mcp", "responses_with_mcp"):
     setattr(main.engine, _ten, _lam_stream_co_tool(_ten))
 # Gói ChatGPT: đường có tool đọc creds OAuth. Không giả thì nó rơi vào nhánh "chưa đăng nhập".
 main.openai_oauth.valid_creds = lambda: {"access_token": "tok", "account_id": "acc"}
@@ -239,6 +239,10 @@ class _EngineAdminGia:
         self.instructions = kw.get("instructions", "")
         self.system_prompt = kw.get("system_prompt", "")
         self.tag = kw.get("tag", "")
+        # Codex takes its thinking level as `-c model_reasoning_effort=...` here (claude_cli.CodexCLI). Since the default
+        # level became "high" a turn with no settings reaches that code, as it does on a real machine.
+        self.extra_config = []
+        self.effort = None
 
     def is_available(self):
         return True

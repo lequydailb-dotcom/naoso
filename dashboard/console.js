@@ -237,6 +237,9 @@
   const liteMode = () => !graphEnabled;
 
   const esc = (s) => (s || "").toString().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  // After an automatic rollback the updater keeps the failed start's error line (updater.record_startup_failure), so the
+  // screen says why instead of only "the new version failed".
+  const _updCause = (st) => (st && st.cause ? " " + esc(window.t("cs.upd_rb_cause")) + " <code>" + esc(st.cause) + "</code>." : "");
   // (i) button (info-tip.js): long explanations hide behind it. Without info-tip.js
   // (Node tests) the text is drawn open so nothing is lost.
   const _infoLabel = () => (typeof window.t === "function" ? window.t("info.more") : "i");
@@ -389,6 +392,22 @@
     const m = /^#task=([kmr]:[\w.-]{1,80})$/.exec(String(hash == null ? "" : hash));
     return m ? m[1] : "";
   }
+  // `#ht=<id>` names one conversation of the Inbox (Hộp thư), so a report about a customer can carry a button that opens
+  // that chat. Only a plain positive number counts.
+  function deepLinkConv(hash) {
+    const m = /^#ht=([1-9][0-9]{0,11})$/.exec(String(hash == null ? "" : hash));
+    return m ? parseInt(m[1], 10) : 0;
+  }
+  // conversations.js loads lazily: go to its page, wait (up to ~15 s) until it is there, then open the chat.
+  async function openConvLink(id) {
+    Alpine.store("nav").go("conversations");
+    for (let i = 0; i < 150; i++) {
+      const C = window.NaotaConversations;
+      if (C && typeof C.mo === "function") { C.mo({ tab: "inbox", conv: id }); return true; }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return false;
+  }
   // Open the Tasks page, then that item. tasks.js loads lazily, so wait (up to ~15 s: a slow VPS or a phone on a weak line) until it has its data. An id
   // this brain does not have leaves the reader on the Tasks page with a line saying so, never on a blank screen.
   async function openTaskLink(id) {
@@ -539,13 +558,18 @@
   // Hai đường vào giống hệt link file: cú bấm thường (chat-render.js) và deep-link "#cs=".
   function moCongSu(spec) {
     const m = /^(agent|workflow):([^:]+)(?::(.+))?$/.exec(String(spec == null ? "" : spec).trim());
-    if (!m || !window.NaotaWorkspace) return false;
-    window.NaotaWorkspace.openCommand(m[1], m[2]).then((ok) => {
-      if (ok && m[3] && window.NaotaSessions) window.NaotaSessions.open(m[3]);
+    // Workspace.js is a lazy file, so "not loaded yet" is no longer "no such page": load, then open.
+    if (!m || !(window.NaotaWorkspace || window.NaotaNapCham)) return false;
+    _goiNhom("congviec", () => {
+      if (!window.NaotaWorkspace) return;
+      window.NaotaWorkspace.openCommand(m[1], m[2]).then((ok) => {
+        if (ok && m[3] && window.NaotaSessions) window.NaotaSessions.open(m[3]);
+      });
     });
     return true;
   }
   if (typeof window !== "undefined") window.NaotaOpenCongSu = moCongSu;
+  if (typeof window !== "undefined") window.NaotaOpenConv = openConvLink;
   // Mở note trong editor cây từ đường dẫn TƯƠNG ĐỐI GỐC BRAIN (như openNodePopup). Người gọi: click node
   // đồ thị (app.js onGraphNodeClick) VÀ wikilink [[..]] trong chat-render.js - đều truyền MỘT chuỗi path.
   // ĐỪNG gán đè hàm này bằng openNote thô: mất bước suy tên/đuôi file → note .md rơi nhánh "hãy tải về"
@@ -620,8 +644,10 @@
   // Trang nào cần nhóm code nạp chậm nào (nap-cham.js, khối naota-lazy trong index.html).
   const NHOM_TRANG = {
     workspace: ["congviec"], teams: ["congviec", "teams"], packs: ["packs"], plugins: ["packs"], mcp: ["packs"],
-    conversations: ["hoithoai"], chatbots: ["hoithoai"], usage: ["usage"], webhooks: ["webhooks"],
+    conversations: ["hoithoai"], chatbots: ["hoithoai", "congviec"], usage: ["usage"], webhooks: ["webhooks"],
     tasks: ["nhiemvu"], office: ["vanphong"],
+    // studio.js and workspace.js load with "congviec", so every page in STUDIO_PAGES waits for it too.
+    skills: ["congviec"],
   };
   // Performance: pointing at (or touching) a page in the side rail starts loading that page's code, so by the
   // time the click lands it is usually there. Costs nothing on a group that is already loaded.
@@ -1391,7 +1417,7 @@
           const stash = state.state.stashed ? ic("package") + " " + window.t("cs.upd_stashed") : "";
           progress(phase, stash);
           if (result === "success") { clearInterval(poll); status.innerHTML = OK_ICON + " " + window.t("cs.upd_done_reload"); setTimeout(_taiLaiKhiSan, 1500); return; }
-          if (result === "rolled_back") { clearInterval(poll); window.__naotaUpdating = false; status.innerHTML = "↩ " + window.t("cs.upd_rb_a") + " <b>" + window.t("cs.upd_rb_b") + "</b>."; update.disabled = false; return; }
+          if (result === "rolled_back") { clearInterval(poll); window.__naotaUpdating = false; status.innerHTML = "↩ " + window.t("cs.upd_rb_a") + " <b>" + window.t("cs.upd_rb_b") + "</b>." + _updCause(state.state); update.disabled = false; return; }
           if (["pull_failed", "rollback_failed", "error"].includes(result)) {
             clearInterval(poll); window.__naotaUpdating = false; q("updVerProgress").style.display = "none";
             status.innerHTML = WARN_ICON + " " + esc(state.state.error || window.t("cs.upd_err")) + " " + window.t("cs.upd_see") + " <code>update.log</code>."; update.disabled = false; return;
@@ -3162,7 +3188,7 @@
           const stashNote = s.state.stashed ? ic("package") + " " + window.t("cs.ov_stashed") : "";
           renderProgress(ph, stashNote);
           if (res === "success") { clearInterval(poll); st.innerHTML = OK_ICON + " " + esc(window.t("cs.upd_done_reload")); setTimeout(_taiLaiKhiSan, 1500); return; }
-          if (res === "rolled_back") { clearInterval(poll); window.__naotaUpdating = false; renderProgress("done", stashNote); st.innerHTML = "↩ " + esc(window.t("cs.upd_rb_a")) + " <b>" + esc(window.t("cs.upd_rb_b")) + "</b>. " + esc(window.t("cs.upd_see")) + " <code>update.log</code>."; verUpd.disabled = false; return; }
+          if (res === "rolled_back") { clearInterval(poll); window.__naotaUpdating = false; renderProgress("done", stashNote); st.innerHTML = "↩ " + esc(window.t("cs.upd_rb_a")) + " <b>" + esc(window.t("cs.upd_rb_b")) + "</b>." + _updCause(s.state) + " " + esc(window.t("cs.upd_see")) + " <code>update.log</code>."; verUpd.disabled = false; return; }
           if (res === "pull_failed" || res === "rollback_failed" || res === "error") {
             clearInterval(poll); window.__naotaUpdating = false;
             const pb = document.getElementById("ovVerProgress"); if (pb) pb.style.display = "none";
@@ -3729,7 +3755,7 @@
     const order = (R.order || []).filter(id => pById(id) && !(id === "anthropic-cli" && claudeOut));
     const connList = order.map(pById);
     const offList = provList.filter(p => order.indexOf(p.id) < 0);
-    const prof = (id) => (R.profiles || {})[id] || { model: "", reasoning: "off" };
+    const prof = (id) => (R.profiles || {})[id] || { model: "", reasoning: "high" };
     const multiKey = R.multi_key || [];
     const accts = m.accounts || {};
     ACCT_NAMES = {};
@@ -3741,7 +3767,7 @@
       const a = l.find(x => x.main || x.id === "main");
       if (a && a.label) ACCT_NAMES[pid] = a.label;
     });
-    const bgCfg = R.background || { provider: "anthropic-cli", model: "", reasoning: "off" };
+    const bgCfg = R.background || { provider: "anthropic-cli", model: "", reasoning: "high" };
     const bgP = pById(bgCfg.provider) || {};
     const bgUse = R.bg_in_use || null;
     const ui = el._ordUi || (el._ordUi = { showOff: false, set: false });
@@ -3781,7 +3807,7 @@
       const pr = prof(p.id);
       return `<div class="ord-chips" data-p="${esc(p.id)}">
           <button type="button" class="mb-chip ord-mchip" data-ordpop="model" aria-expanded="false" title="${esc(t("models.change_model"))}">${ic("cpu")}<span class="ord-mtxt">${esc(pr.model || defName(p.id))}</span>${ic("chevron-up", { cls: "ord-up" })}</button>
-          ${effChip(p.id, pr.reasoning)}
+          ${p.id === "muse" ? "" : effChip(p.id, pr.reasoning)}
           ${ordBadges(p, ord)}
         </div>`;
     };
@@ -3851,9 +3877,15 @@
       const rows = n < 2 ? "" : list.map((a, i) => {
         const isCur = !!cur && cur.id === a.id;
         const name = a.label || (a.main ? t("models.pacct_main") : t("models.pacct_n", { n: i + 1 }));
-        const st = !a.enabled ? t("models.acct_off") : !a.signed_in ? t("models.pacct_out") : a.resting_until > nowS
+        // A Claude account on a long-lived token also shows when the token ends (Anthropic gives a year).
+        const tokEnd = a.signed_in && a.token_expires_at
+          ? " · " + (a.token_expired ? t("models.tok_expired")
+            : t("models.tok_until", { ngay: new Date(a.token_expires_at * 1000).toLocaleDateString(LOC(), { dateStyle: "medium" }),
+                                      n: Math.max(0, a.token_days_left || 0) }))
+          : "";
+        const st = (!a.enabled ? t("models.acct_off") : !a.signed_in ? t("models.pacct_out") : a.resting_until > nowS
           ? t("models.acct_rest", { gio: new Date(a.resting_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) })
-          : t("models.pacct_ok");
+          : t("models.pacct_ok")) + tokEnd;
         const cls = !a.enabled ? "off" : !a.signed_in ? "off" : a.resting_until > nowS ? "rest" : "ready";
         const pills = (isCur && useChat ? `<span class="ord-pill chat">${esc(t("models.acct_chat"))}</span>` : "")
           + (isCur && useBg ? `<span class="ord-pill bg">${esc(t("models.acct_bg"))}</span>` : "");
@@ -3885,6 +3917,7 @@
     const PLAN_TAG = { "openai-oauth": "models.tag_chatgpt", "grok-cli": "models.tag_xai", "antigravity-cli": "models.tag_google",
                        "anthropic-cli": "models.tag_claude" };
     const kindTag = (p) => {
+      if (p.id === "muse") return t("models.tag_muse");
       if (p.id === "anthropic-cli" && p.auth_mode === "api_key") return t("models.tag_api");
       if (PLAN_TAG[p.id]) return p.plan ? t("models.tag_plan", { goi: p.plan }) : t(PLAN_TAG[p.id]);
       if (isGw(p.id)) return t("models.tag_keys", { n: (accts[p.id] || []).length || (p.configured ? 1 : 0) });
@@ -3902,6 +3935,7 @@
           ${o.check ? `<button type="button" class="ord-act" ${o.check}="1">${ic("refresh-cw")}<span>${esc(t("models.check_short"))}</span></button>` : ""}
           ${o.add === "plan" ? `<button type="button" class="ord-act" data-addacc="${esc(p.id)}">${ic("user-plus")}<span>${esc(t("models.pacct_add"))}</span></button>` : ""}
           ${o.add === "key" ? `<button type="button" class="ord-act" data-addkey="${esc(p.id)}">${ic("plus")}<span>${esc(t("models.acct_add"))}</span></button>` : ""}
+          ${o.add === "muse" ? `<button type="button" class="ord-act" data-museadd="1">${ic("user-plus")}<span>${esc(t("models.pacct_add"))}</span></button>` : ""}
           ${canDisc ? `<button type="button" class="ord-act danger" data-disccard="${esc(p.id)}">${ic("log-out")}<span>${esc(t("models.disconnect"))}</span></button>` : ""}
         </div>`;
     };
@@ -3927,7 +3961,55 @@
       const head = p.tu_cai === "failed" ? t("models.cli_auto_failed", { ten }) : t("models.cli_install");
       return `<div class="prov-steps"><div>${esc(head)}<br><code>${esc(p.cai_lenh || "")}</code></div></div>`;
     };
+    // Muse: accounts are pasted cookies kept by Muse Gateway (server/muse.py); no Effort. Extra
+    // model names go in the gateway sheet. Not connected: name, cookie, Connect, help and gateway folded.
+    const MUSE_IC = { ready: "circle-check", rest: "circle-alert", off: "pause" };
+    const museRows = (list) => list.map(a => {
+      const cls = !a.enabled ? "off" : (a.error && !a.online) ? "rest" : "ready";
+      const st = cls === "off" ? t("models.acct_off") : cls === "rest" ? t("models.muse_acct_err") : t("models.acct_ready");
+      const name = a.label || t("models.muse_acct_n");
+      return `<li class="ord-acct${a.enabled ? "" : " off"}" data-muse-acct="${esc(a.id)}">
+          <span class="ord-ai">${ic("user")}</span>
+          <span class="ord-atxt"><span class="ord-aname">${esc(name)}</span>
+            <span class="ord-ast ${cls}">${ic(MUSE_IC[cls])}${esc(st)}</span></span>
+          <span class="ord-actl">
+            <button type="button" class="ord-ib" data-muse-menu="${esc(a.id)}" aria-haspopup="dialog" aria-label="${esc(t("models.acct_menu", { ten: name }))}">${ic("ellipsis")}</button>
+          </span>
+        </li>`;
+    }).join("");
+    const museForm = (p, mu) => `<div class="prov-action muse-form" style="flex-wrap:wrap">
+          <input class="js-input prov-acname" data-muse-f="label" maxlength="60" autocomplete="off" spellcheck="false" placeholder="${esc(t("models.acname_ph"))}">
+          <textarea class="js-input muse-cookie" data-muse-f="cookie" rows="3" autocomplete="off" spellcheck="false" placeholder="${esc(t("models.muse_cookie_ph"))}"></textarea>
+          <button class="gcard-btn" data-muse-connect="1">${esc(t("models.muse_connect"))}</button>
+          <span id="museMsg" class="gcard-meta" style="flex:1;min-width:200px"></span>
+        </div>
+        <details class="prov-help"><summary>${esc(t("models.muse_cookie_q"))}</summary>
+          <ol class="muse-steps"><li>${esc(t("models.muse_step1"))}</li><li>${esc(t("models.muse_step2"))}</li>
+            <li>${esc(t("models.muse_step3"))}</li><li>${esc(t("models.muse_step4"))}</li></ol></details>
+        <details class="prov-help"${mu.ok === false ? " open" : ""}><summary>${esc(t("models.muse_gw_q"))}</summary>
+          <div class="muse-gw">
+            <input class="js-input" data-muse-f="base" inputmode="url" autocomplete="off" spellcheck="false" placeholder="${esc(t("models.muse_base_ph"))}" value="${esc(p.muse_base || "")}">
+            <input class="js-input" data-muse-f="key" type="password" autocomplete="off" placeholder="${esc(t(mu.key_from === "page" ? "models.muse_key_keep" : "models.muse_key_ph"))}">
+            <div class="gcard-meta">${esc(t("models.muse_gw_note"))}</div>
+          </div></details>`;
+    const museCard = (p, ord) => {
+      const mu = p.muse || {};
+      const on = !!p.configured;
+      const list = mu.accounts || [];
+      const ok = list.filter(a => a.enabled && !(a.error && !a.online)).length;
+      const st = on ? t("models.st_connected") + (list.length ? " · " + t("models.pacct_keys", { ok, n: list.length }) : "")
+        : t("models.st_not_connected");
+      return `${cardOpen(p, ord)}
+          ${provHead(p, on, "", st, true, ord)}
+          ${infoBody(esc(t("models.muse_note")))}
+          ${mu.ok === false ? `<div class="prov-note warn"><div>${WARN_ICON} <b>${esc(t("models.muse_gw_down"))}</b></div><div>${esc(mu.error || "")}</div></div>` : ""}
+          ${on && ord && list.length ? `<ol class="ord-accts" data-p="muse">${museRows(list)}</ol>` : ""}
+          ${ordActs(p, ord, { add: on && ord ? "muse" : "" })}
+          ${on && ord ? "" : museForm(p, mu)}
+        </div>`;
+    };
     const provCard = (p, ord) => {
+      if (p.id === "muse") return museCard(p, ord);
       const on = p.configured;
       // Máy thiếu binary CLI thì nói TẠI ĐÂY, đừng để user đăng nhập xanh rồi vào chat mới
       // vỡ (báo cáo 16/08: người mới cài "kết nối được nhưng không sử dụng được").
@@ -4039,6 +4121,10 @@
         // Ô chọn nguồn xác thực. Cả hai lựa chọn giữ NGUYÊN năng lực (Bash, WebFetch, MCP, nối
         // phiên cũ); khác nhau ở chỗ ai trả tiền và ai chịu rủi ro. NAOSO cố ý không tắt cứng
         // đường subscription - chủ máy tự cân, nhưng phải cân khi đã BIẾT, nên có cảnh báo.
+        // One way in. Connecting gets a long-lived (1-year) token with a link and a code, the same
+        // steps the old sign-in took, and it is never signed out midway; an Anthropic API key has its own card
+        // ("Anthropic (API)"). The buttons are drawn by refreshClaudeCard once /claude/status answers. A machine still
+        // set to the API key here keeps that choice, checked, so it knows what runs and can move off it.
         const byKey = p.auth_mode === "api_key";
         return `${cardOpen(p, ord)}
           <div class="prov-head${ord ? " ord-head" : ""}">
@@ -4054,18 +4140,19 @@
           ${cliWarn("claude")}
           <div id="cliAction"></div>
           <div class="prov-note" id="cliUpd"></div>
-          <div class="prov-auth">
+          ${byKey ? `<div class="prov-auth">
             <div class="prov-auth-title">${esc(t("models.auth_title"))}${infoBtn()}</div>
-            ${p.auth_warning ? `<div class="prov-auth-warn">${WARN_ICON} ${esc(t("models.auth_warn_short"))}</div>` : ""}
-            ${infoBody(`<div class="prov-auth-note">${esc(t("models.auth_note"))}</div>
-              <div class="prov-auth-note"><b>${esc(t("models.auth_key"))}</b> ${esc(t("models.auth_key_d"))}</div>
-              ${p.auth_warning ? `<div class="prov-auth-warn">${WARN_ICON} ${esc(p.auth_warning)}</div>` : ""}`)}
-            <label class="prov-auth-opt"><input type="radio" name="claudeAuth" value="subscription" ${byKey ? "" : "checked"}>
+            ${infoBody(`<div class="prov-auth-note"><b>${esc(t("models.auth_key"))}</b> ${esc(t("models.auth_key_d"))}</div>
+              <div class="prov-auth-note">${esc(t("models.auth_key_gone"))}</div>`)}
+            <label class="prov-auth-opt"><input type="radio" name="claudeAuth" value="subscription">
               <span><b>${esc(t("models.auth_sub"))}</b> ${esc(t("models.auth_sub_d"))}</span></label>
-            <label class="prov-auth-opt"><input type="radio" name="claudeAuth" value="api_key" ${byKey ? "checked" : ""}>
+            <label class="prov-auth-opt"><input type="radio" name="claudeAuth" value="api_key" checked>
               <span><b>${esc(t("models.auth_key"))}</b>
               ${p.auth_api_key_set ? "" : ` <i>${esc(t("models.auth_key_none"))}</i>`}</span></label>
-          </div>
+          </div>` : p.auth_warning ? `<div class="prov-auth">
+            <div class="prov-auth-warn">${WARN_ICON} ${esc(t("models.auth_warn_short"))}${infoBtn()}</div>
+            ${infoBody(`<div class="prov-auth-warn">${WARN_ICON} ${esc(p.auth_warning)}</div>`)}
+          </div>` : ""}
           ${planAccts(p, ord)}
           ${ordActs(p, ord, { check: "data-cccheck", add: ord && multiPlan.indexOf(p.id) >= 0 && !byKey ? "plan" : "" })}
         </div>`;
@@ -4181,7 +4268,7 @@
               <div class="aux-now-prov">${esc(bgAuto ? bgAutoSub : (bgP.label || bgCfg.provider))}</div>
             </div>
             <div class="aux-now-act ord-chips" data-p="__bg">
-              ${effChip("__bg", bgCfg.reasoning)}
+              ${bgCfg.provider === "muse" ? "" : effChip("__bg", bgCfg.reasoning)}
               <button type="button" class="gcard-btn" id="auxChange" aria-expanded="false">${esc(t("models.change_model"))}</button>
             </div>
           </div>
@@ -4203,6 +4290,7 @@
         renderModelsCloudTab(el);
       };
     });
+
     el.querySelectorAll(".gcard-btn[data-pk]").forEach(b => {
       b.onclick = async () => {
         const pid = b.dataset.pk;
@@ -4334,6 +4422,35 @@
       if (msg) msg.innerHTML = Icons.warn((r && r.error) || t("models.not_works"));
       setTimeout(() => renderModelsCloudTab(el), 1500);
     };
+    // ---- Muse: connect with one pasted cookie ----
+    const mcn = el.querySelector("[data-muse-connect]");
+    if (mcn) mcn.onclick = async () => {
+      const box = (k) => el.querySelector(`[data-muse-f="${k}"]`);
+      const val = (k) => ((box(k) || {}).value || "").trim();
+      const msg = el.querySelector("#museMsg");
+      const muP = providers.find(p => p.id === "muse") || {};
+      if (!val("cookie") && !((muP.muse || {}).accounts || []).length) {
+        if (box("cookie")) box("cookie").focus();
+        if (msg) msg.innerHTML = Icons.warn(t("models.muse_need_cookie"));
+        return;
+      }
+      mcn.disabled = true; const cu = mcn.textContent; mcn.textContent = t("models.trying");
+      if (msg) msg.textContent = t("models.muse_testing");
+      const r = await postJson("/provider/muse/connect", { label: val("label"), cookie: val("cookie"),
+        base: val("base"), key: val("key") }, 180000);
+      mcn.disabled = false; mcn.textContent = cu;
+      if (!r || !r.ok) { if (msg) msg.innerHTML = Icons.warn((r && r.error) || t("app.err_cap")); return; }
+      _daHoiModel.delete("muse");
+      if (r.warn && window.NaotaToast) window.NaotaToast(r.warn);
+      renderModelsCloudTab(el);
+    };
+    // No cached gateway view yet: ask once for a fresh one, then draw again.
+    const museP = providers.find(p => p.id === "muse");
+    if (museP && museP.muse && museP.muse.checking && !el._museAsked) {
+      el._museAsked = true;
+      fetch("/provider/muse/status").then(r => r.json()).then(() => { if (el.isConnected) renderModelsCloudTab(el); })
+        .catch(() => {});
+    } else if (museP && museP.muse && !museP.muse.checking) el._museAsked = false;
     // ---- Grok Build CLI: đăng nhập device code ngay trên trang ----
     const gkl = el.querySelector("[data-groklogin]");
     if (gkl) gkl.onclick = async () => {
@@ -4703,6 +4820,60 @@
     el.querySelectorAll("[data-addkey]").forEach(b => b.onclick = () => (isGw(b.dataset.addkey)
       ? advSheet(b, null, b.dataset.addkey) : addKeySheet(b, b.dataset.addkey)));
 
+    // ---- Muse: every change goes through /provider/muse/ ----
+    const museInfo = () => cardOf("muse").muse || {};
+    const musePost = (url, body) => postJson(url, body, 180000);
+    const museAddSheet = (btn) => formSheet(btn, t("models.pacct_add"), "Muse", [
+      { f: "label", ph: t("models.acname_ph") },
+      { f: "cookie", ph: t("models.muse_cookie_ph"), type: "password" },
+    ], t("models.muse_connect_short"), async (v, box) => {
+      if (!v("cookie")) return need(box, "cookie");
+      const r = await musePost("/provider/muse/account", { op: "add", label: v("label"), cookie: v("cookie") });
+      if (!r || !r.ok) return (r && r.error) || t("app.err_cap");
+      setTimeout(c.again, 0);
+      return r.warn || undefined;
+    }, t("models.muse_add_note"));
+    const museGwSheet = (btn) => formSheet(btn, t("models.muse_gw_t"), museInfo().base || "", [
+      { f: "base", ph: t("models.muse_base_ph"), mode: "url", value: cardOf("muse").muse_base || "" },
+      { f: "key", ph: t(museInfo().key_from === "page" ? "models.muse_key_keep" : "models.muse_key_ph"), type: "password" },
+      { f: "models", ph: t("models.muse_models_ph"), value: (cardOf("muse").muse_models || []).join(", ") },
+    ], t("common.save"), async (v) => {
+      const r = await musePost("/provider/muse/gateway", { base: v("base"), key: v("key"), models: v("models") });
+      if (!r || !r.ok) return (r && r.error) || t("app.err_cap");
+      forgetModelLists();
+      try { await fetch("/provider/models?provider=muse&refresh=1"); } catch (e) {}
+      setTimeout(c.again, 0);
+    }, t("models.muse_gw_note"));
+    const museCookieSheet = (btn, a) => formSheet(btn, t("models.muse_recookie"), a.label || "Muse", [
+      { f: "cookie", ph: t("models.muse_cookie_ph"), type: "password" },
+    ], t("common.save"), async (v, box) => {
+      if (!v("cookie")) return need(box, "cookie");
+      const r = await musePost("/provider/muse/account", { op: "cookie", id: a.id, cookie: v("cookie") });
+      if (!r || !r.ok) return (r && r.error) || t("app.err_cap");
+      setTimeout(c.again, 0);
+      return r.warn || undefined;
+    });
+    el.querySelectorAll("[data-museadd]").forEach(b => b.onclick = () => museAddSheet(b));
+    el.querySelectorAll("[data-muse-menu]").forEach(b => b.onclick = () => {
+      const list = museInfo().accounts || [];
+      const a = list.find(x => x.id === b.dataset.museMenu) || { id: b.dataset.museMenu };
+      const name = a.label || t("models.muse_acct_n");
+      const act = async (body) => {
+        const r = await musePost("/provider/muse/account", Object.assign({ id: a.id }, body));
+        if ((!r || !r.ok) && window.NaotaToast) window.NaotaToast((r && r.error) || t("app.err_cap"));
+        c.again();
+      };
+      menuSheet(b, name, [[
+        { ic: a.enabled ? "pause" : "play", label: t(a.enabled ? "models.acct_disable" : "models.acct_enable"),
+          sub: a.enabled ? t("models.muse_off_d") : "", run: () => act({ op: a.enabled ? "off" : "on" }) },
+        { ic: "cookie", label: t("models.muse_recookie"), sub: a.error || t("models.muse_recookie_d"), run: () => museCookieSheet(b, a) },
+      ], [
+        { ic: "trash-2", label: t("models.acct_rm"), danger: true, run: () => confirmSheet(b, t("models.rm_t", { ten: name }),
+          t(list.length > 1 ? "models.muse_rm_q" : "models.muse_rm_last_q", { ten: name }), t("models.acct_rm"), "trash-2",
+          () => act({ op: "remove" })) },
+      ]], a.error || "");
+    });
+
     // ---- A gateway card (OpenAI Compatible or Claude Compatible): one gateway
     // = a name, an address, a key and (for a seller that lists none) model names. The server checks the address and
     // the key before it saves (/provider/<card>/connect). ----
@@ -4819,10 +4990,17 @@
       go.disabled = true;
       msg.textContent = t("models.opening");
       let r;
-      try {
-        r = await postJson("/plan-accounts/login-start", { provider: pid, account_id: box.dataset.re || "",
-          label: box.querySelector('[data-f="label"]').value.trim() }, 60000);
-      } catch (e) { r = { ok: false, error: String(e) }; }
+      const tUpd = Date.now();
+      for (;;) {
+        try {
+          r = await postJson("/plan-accounts/login-start", { provider: pid, account_id: box.dataset.re || "",
+            label: box.querySelector('[data-f="label"]').value.trim() }, 60000);
+        } catch (e) { r = { ok: false, error: String(e) }; }
+        // An old Claude Code is updated in the background first; the sheet asks again every few seconds.
+        if (!(r && r.updating) || !box.isConnected || Date.now() - tUpd > 8 * 60 * 1000) break;
+        msg.textContent = r.error || t("models.opening");
+        await new Promise((res) => setTimeout(res, 4000));
+      }
       go.disabled = false;
       msg.textContent = "";
       if (!r || !r.ok) { msg.innerHTML = WARN_ICON + " " + esc((r && r.error) || t("app.err_cap")); return; }
@@ -4849,7 +5027,9 @@
           if (d && d.ok) { done(); return; }
           msg.innerHTML = WARN_ICON + " " + esc((d && d.error) || t("app.err_cap"));
         };
-        return;
+        // Claude (2026-11-22, `claude setup-token`): a browser on the machine running NAOSO finishes it without a
+        // code, so the sheet also asks, like ChatGPT and Grok below.
+        if (pid !== "anthropic-cli") return;
       }
       // ChatGPT and Grok finish on the web: ask every 3 seconds, for up to 15 minutes (the code's lifetime).
       const han = Date.now() + 15 * 60 * 1000;
@@ -5059,27 +5239,38 @@
       sh.body.innerHTML = `<input class="mb-search" type="search" enterkeyhint="search" placeholder="${esc(t("mpick.search_ph"))}">`
         + `<div class="ord-mlist"></div>`;
       const ML = window.NaotaModelList;
-      let ids = ML ? ML.peek(pid) : [], q = "";
+      // Every open asks the server again. It
+      // used to open on `peek` and ask only when nothing was in hand, so a list kept from earlier stayed for good: 3
+      // models of a switched-off account while the account in use had 10. What is in hand is drawn at once, with a
+      // "loading" line under it, and the fresh list replaces it when it comes.
+      let ids = ML ? ML.peek(pid) : [], q = "", loading = !!ML;
       const row = (id) => {
         const on = id === (cur.model || "");
         return `<div class="mb-item${on ? " cur" : ""}" role="option" tabindex="0" aria-selected="${on}" data-m="${esc(id)}"><span class="tick">${on ? ic("check", { cls: "ic-ok" }) : ""}</span><span class="ord-mname">${esc(id || defName(pid))}</span></div>`;
       };
+      const wait = `<div class="mb-empty pg-loading">${esc(t("mpick.loading"))}</div>`;
       const draw = () => {
         const box = sh.body.querySelector(".ord-mlist");
-        if (ids == null) { box.innerHTML = `<div class="mb-empty pg-loading">${esc(t("mpick.loading"))}</div>`; return; }
+        if (ids == null) { box.innerHTML = wait; return; }
         const f = q.trim().toLowerCase();
         const hit = (id) => !f || (id || defName(pid)).toLowerCase().includes(f);
         const now = cur.model || "";
         const rest = ids.filter(id => id && id !== now).sort((a, b) => a.localeCompare(b));
         const top = [""].concat(now ? [now] : []).filter(hit);
         const all = rest.filter(hit);
-        box.innerHTML = !top.length && !all.length ? `<div class="mb-empty">${esc(t("mpick.no_match"))}</div>`
+        box.innerHTML = (!top.length && !all.length ? `<div class="mb-empty">${esc(t("mpick.no_match"))}</div>`
           : top.map(row).join("") + (all.length ? `<div class="mb-prov ord-msec"><span>${esc(t("models.sheet_all"))}</span></div>`
-            + all.slice(0, 200).map(row).join("") : "");
+            + all.slice(0, 200).map(row).join("") : ""))
+          + (loading ? wait : "");   // last, so the rows above never jump when the fresh list lands
       };
       draw();
       opened(btn, sh);
-      if (ids == null && ML) ML.models(pid).then(x => { ids = x; if (openPop && openPop.el === pop) draw(); });
+      if (ML) ML.refresh(pid).then(x => {
+        loading = false;
+        // An empty answer does not wipe a list already in hand (the server or the network failed this once).
+        if ((x && x.length) || ids == null) ids = x || [];
+        if (openPop && openPop.el === pop) draw();
+      });
       const inp = sh.body.querySelector(".mb-search");
       inp.oninput = () => { q = inp.value; draw(); };
       sh.body.onclick = (e) => {
@@ -5191,6 +5382,8 @@
          i > 1 && { ic: "arrow-up", label: t("models.move_up"), run: () => save({ order: MO.move(c.order, i, i - 1) }) },
          i >= 0 && i < n - 1 && { ic: "arrow-down", label: t("models.move_down"), run: () => save({ order: MO.move(c.order, i, i + 1) }) }],
         [q("[data-addkey]") && { ic: "key-round", label: t("models.acct_add"), sub: t("models.acct_add_d"), run: () => (isGw(pid) ? advSheet(b, null, pid) : addKeySheet(b, pid)) },
+         q("[data-museadd]") && { ic: "user-plus", label: t("models.pacct_add"), sub: t("models.muse_add_note"), run: () => museAddSheet(b) },
+         pid === "muse" && { ic: "plug-zap", label: t("models.muse_gw_t"), sub: museInfo().base || "", run: () => museGwSheet(b) },
          q("[data-addacc]") && { ic: "user-plus", label: t("models.pacct_add"), sub: t("models.pacct_add_d"), run: () => planSheet(b, pid) },
          // A plan card with one account has no list to rename it from: its name is edited here.
          PLAN_CLI.indexOf(pid) >= 0 && (c.accts[pid] || []).length < 2 && !(pid === "anthropic-cli" && p.auth_mode === "api_key")
@@ -5256,54 +5449,51 @@
       el.querySelector("#cliRecheck").onclick = () => refreshClaudeCard(el, true);
       return;
     }
+    const inOrd = !!(act.closest && act.closest(".ord-card"));
+    const box = (mode) => {
+      act.innerHTML = `<div class="prov-tok" id="cliTok">${claudeTokenBox(d, mode, inOrd)}</div>`;
+      bindClaudeToken(el, d, mode);
+    };
+    // A machine still on an Anthropic API key here: its choice above says what runs.
+    if (d.auth_mode === "api_key") {
+      st.className = "prov-status" + (d.connected ? " on" : "");
+      st.textContent = d.connected ? t("models.st_connected") + " · " + t("models.auth_key") : t("models.st_no_login");
+      act.innerHTML = "";
+      return;
+    }
+    if (d.auth_mode === "token" && d.auth_token && d.auth_token.set) {
+      st.className = "prov-status" + (d.auth_token.expired ? "" : " on");
+      st.textContent = d.auth_token.expired ? t("models.tok_expired") : t("models.st_connected") + acctNameTag("anthropic-cli");
+      box("saved");
+      return;
+    }
     // KHÔNG hỏi được KHÁC hẳn "chưa đăng nhập", và trước bản này hai thứ đó vẽ y như nhau: một
     // lần hết giờ (hay gặp lúc đổi Main Model, khi trang cùng lúc gọi mấy tiến trình con) là
     // thẻ bày ra nút Đăng nhập, người dùng tưởng mất tài khoản rồi đi nối lại - trong khi
-    // chẳng có gì mất cả . Chưa biết thì nói là chưa biết.
+    // chẳng có gì mất cả. Chưa biết thì nói là chưa biết.
     if (!d.connected && d.unknown) {
       st.className = "prov-status";
       st.textContent = t("models.st_unknown");
-      act.innerHTML = `<div class="prov-action">
-          <button class="gcard-btn ghost" id="cliRecheck">${esc(t("models.recheck"))}</button>
-          <button class="gcard-btn ghost" id="cliLogin">${esc(t("models.login_claude"))}</button></div>
-        <div id="cliMsg" class="prov-msg">${d.error ? esc(d.error) : ""}</div>
-        <div class="prov-steps">
+      box("gate");
+      act.insertAdjacentHTML("beforeend", `<div class="prov-steps">
           ${esc(t("models.cli_unk1"))} <b>${esc(t("models.cli_unk2"))}</b>
           ${esc(t("models.cli_unk3"))}
-        </div>`;
-      el.querySelector("#cliRecheck").onclick = () => refreshClaudeCard(el, true);
-      el.querySelector("#cliLogin").onclick = () => startClaudeLogin(el);
+        </div>`);
       return;
     }
     if (d.connected) {
+      // On the CLI's own sign-in with no token behind it: one button adds the token.
       st.className = "prov-status on";
       st.textContent = t("models.st_connected") + acctLine("anthropic-cli", [d.email, d.plan])
         + (d.stale ? " · " + t("models.st_stale") : "");
-      // A card in the usage order has Disconnect in its own button row (and its ⋯ sheet), so none here.
-      if (act.closest && act.closest(".ord-card")) { act.innerHTML = ""; return; }
-      act.innerHTML = `<div class="prov-action"><button class="gcard-btn ghost" id="cliLogout">${esc(t("models.disconnect"))}</button></div>`;
-      el.querySelector("#cliLogout").onclick = async () => {
-        // Signing out drops the plan login on this machine and only a fresh sign-in brings it
-        // back, so one stray tap must not do it (code 19).
-        if (!confirm(t("models.cc_logout_confirm"))) return;
-        const b = el.querySelector("#cliLogout"); b.disabled = true; b.textContent = t("models.disconnecting");
-        try { await fetch("/claude/logout", { method: "POST" }); } catch (e) {}
-        refreshClaudeCard(el);
-      };
-    } else {
-      // The status line stays short; a CLI error (it can run to several sentences) goes in the
-      // message line under the buttons, where it has the full width of the card.
-      st.className = "prov-status";
-      st.textContent = t("models.st_no_login");
-      act.innerHTML = `<div class="prov-action">
-          ${acctNameField("anthropic-cli")}<button class="gcard-btn" id="cliLogin">${esc(t("models.login_claude"))}</button>
-          <button class="gcard-btn ghost" id="cliRecheck">${esc(t("models.recheck"))}</button>${infoBtn()}</div>
-        <div id="cliMsg" class="prov-msg">${d.error ? Icons.warn(d.error) : ""}</div>
-        ${infoBody(`${esc(t("models.cli_login_note"))}
-          <div class="prov-cmd"><code>claude auth login --claudeai</code></div>`)}`;
-      el.querySelector("#cliLogin").onclick = () => startClaudeLogin(el);
-      el.querySelector("#cliRecheck").onclick = () => refreshClaudeCard(el, true);
+      box("switch");
+      return;
     }
+    // The status line stays short; a CLI error (it can run to several sentences) goes in the
+    // message line under the buttons, where it has the full width of the card.
+    st.className = "prov-status";
+    st.textContent = t("models.st_no_login");
+    box("gate");
   }
 
   // Dòng "Claude Code bản nào + nút Cập nhật". Danh sách model của gói Claude đọc từ chính
@@ -5376,66 +5566,219 @@
     };
   }
 
-  async function startClaudeLogin(el) {
-    const name = takeAcctName(el, "anthropic-cli");
-    if (name === null) return;
-    try { await savePlanName("anthropic-cli", name); } catch (e) {}
-    const act = el.querySelector("#cliAction");
-    const msg = el.querySelector("#cliMsg");
-    if (msg) msg.textContent = t("models.getting_link");
+  // ---- Long-lived Claude token: `claude setup-token` run by NAOSO, or a token pasted ----
+  // `mode`: "gate" (not connected), "saved" (a token saved), "switch" (signed in, no token). `d`: /claude/status.
+  // `inOrd`: the card sits in the usage order, whose own row already has Disconnect.
+  function claudeTokenBox(d, mode, inOrd) {
+    const tk = d.auth_token || {};
+    const auto = d.auth_token_auto !== false;
+    // Full sign-in first, the token as its backup (server: claude_auth.login_then_token)
+    const first = d.auth_login_first === true;
+    // Where `setup-token` cannot run from here (Windows), Connect Claude is the full sign-in and the token
+    // is made in a terminal on this machine, then pasted.
+    const help = infoBody(`${esc(t(!auto ? (mode === "gate" ? "models.tok_info_manual" : "models.tok_info_manual_on")
+      : mode === "switch" ? (first ? "models.tok_backup_info" : "models.tok_switch_info")
+      : first && mode === "gate" ? "models.tok_first_info" : "models.tok_info"))}
+      <div class="prov-cmd"><code>claude setup-token</code></div>
+      <div>${esc(t("models.tok_info_plan"))}</div>`);
+    const paste = `<div class="prov-action prov-code" id="cliTokPaste" hidden>
+        <input class="js-input" id="cliTokIn" type="password" placeholder="${esc(t("models.tok_ph"))}"
+          autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done">
+        <button class="gcard-btn ghost" type="button" data-tok-save="1">${esc(t("models.tok_save"))}</button>
+      </div>`;
+    const disc = inOrd ? "" : `<button class="gcard-btn ghost danger" type="button" id="cliLogout">${esc(t("models.disconnect"))}</button>`;
+    const pasteBtn = `<button class="gcard-btn ghost" type="button" data-tok-paste="1">${esc(t("models.tok_paste"))}</button>`;
+    if (mode === "saved") {
+      // Anthropic ends each token after a year and only a new sign-in makes another, so the card shows the date (owner
+      // 22/11/2026: "since it is the rule, keep showing the date"), turns amber in the last two weeks, and the bell
+      // reminds a week before.
+      const day = tk.expires_at ? new Date(tk.expires_at * 1000).toLocaleDateString(LOC(), { dateStyle: "medium" }) : "";
+      const warn = !!tk.expires_at && (tk.expired || (tk.days_left || 0) <= 14);
+      const when = !tk.expires_at ? "" : tk.expired ? t("models.tok_expired")
+        : t("models.tok_until", { ngay: day, n: Math.max(0, tk.days_left || 0) });
+      // Only the full sign-in carries claude.ai connectors; with one it runs, the token is its backup.
+      const conn = d.auth_connectors === true;
+      const connRow = d.auth_connectors === undefined ? "" : `<div class="prov-tok-row${conn ? "" : " warn"}">${ic(conn ? "plug" : "unplug")}
+          <span>${esc(t(conn ? "models.conn_on" : "models.conn_off"))}</span></div>`;
+      return `<div class="prov-tok-row${warn ? " warn" : ""}">${ic(warn ? "triangle-alert" : "key-round")}
+          <span>${esc(t("models.tok_saved", { tail: tk.tail || "" }))}${when ? " · " + esc(when) : ""}</span>${infoBtn()}</div>
+        ${connRow}
+        ${help}
+        <div class="prov-action">
+          ${conn || d.auth_connectors === undefined ? "" : `<button class="gcard-btn" type="button" data-conn-login="1">${esc(t("models.conn_btn"))}</button>`}
+          ${auto ? `<button class="gcard-btn${warn ? "" : " ghost"}" type="button" data-tok-get="1">${esc(t("models.tok_new"))}</button>` : ""}
+          ${pasteBtn}${disc}
+        </div>
+        ${paste}
+        <div id="cliTokMsg" class="prov-msg"></div>`;
+    }
+    if (mode === "switch") {
+      // first: signed in, no token behind it (Later on step 2): amber row, one button for the token
+      return `${first ? `<div class="prov-tok-row warn">${ic("triangle-alert")}<span>${esc(t("models.tok_backup_off"))}</span>${infoBtn()}</div>` : ""}
+        <div class="prov-action">
+          ${auto ? `<button class="gcard-btn${first ? "" : " ghost"}" type="button" data-tok-get="1">${esc(t(first ? "models.tok_backup_btn" : "models.tok_switch"))}</button>` : pasteBtn}
+          ${first ? pasteBtn : infoBtn()}${disc}
+        </div>
+        ${help}
+        ${paste}
+        <div id="cliTokMsg" class="prov-msg"></div>`;
+    }
+    // A Claude Code too old to sign in (claude_update.MIN_SIGNIN): Connect Claude updates it first, the row says so.
+    const oldRow = d.cli_outdated ? `<div class="prov-tok-row warn">${ic("triangle-alert")}
+        <span>${esc(t("models.cc_old", { v: d.cli_version || "?" }))}</span></div>` : "";
+    return `${oldRow}<div class="prov-action">
+        ${acctNameField("anthropic-cli")}<button class="gcard-btn" type="button" data-tok-get="1">${esc(t("models.tok_connect"))}</button>
+        ${pasteBtn}
+        <button class="gcard-btn ghost" type="button" id="cliRecheck">${esc(t("models.recheck"))}</button>${infoBtn()}
+      </div>
+      ${help}
+      ${paste}
+      <div id="cliTokMsg" class="prov-msg">${d.error ? Icons.warn(d.error) : ""}</div>`;
+  }
+
+  function bindClaudeToken(el, d, mode) {
+    const box = el.querySelector("#cliTok");
+    if (!box) return;
+    const msg = () => box.querySelector("#cliTokMsg");
+    const done = () => { renderModelsCloudTab(el); };
+    const pasteBtn = box.querySelector("[data-tok-paste]");
+    if (pasteBtn) pasteBtn.onclick = () => {
+      const row = box.querySelector("#cliTokPaste");
+      if (!row) return;
+      row.hidden = false;
+      const inp = row.querySelector("#cliTokIn");
+      if (inp) inp.focus();
+    };
+    const inp = box.querySelector("#cliTokIn");
+    const saveBtn = box.querySelector("[data-tok-save]");
+    if (inp && saveBtn) inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); } });
+    if (saveBtn) saveBtn.onclick = async () => {
+      const val = ((inp && inp.value) || "").replace(/\s+/g, "");
+      if (!val) { if (inp) inp.focus(); return; }
+      saveBtn.disabled = true;
+      const fd = new FormData(); fd.append("token", val);
+      let r;
+      try { r = await (await fetch("/claude/token", { method: "POST", body: fd })).json(); }
+      catch (e) { saveBtn.disabled = false; const m = msg(); if (m) m.textContent = t("common.net_err"); return; }
+      saveBtn.disabled = false;
+      if (r && r.ok) { done(); return; }
+      const m = msg(); if (m) m.innerHTML = Icons.warn((r && r.error) || t("models.tok_bad"));
+    };
+    const discBtn = box.querySelector("#cliLogout");
+    if (discBtn) discBtn.onclick = async () => {
+      // Disconnecting drops the token (and the CLI's own sign-in); only connecting again brings it back.
+      if (!confirm(t("models.cc_logout_confirm"))) return;
+      discBtn.disabled = true; discBtn.textContent = t("models.disconnecting");
+      try { await fetch("/claude/logout", { method: "POST" }); } catch (e) {}
+      done();
+    };
+    const re = box.querySelector("#cliRecheck");
+    if (re) re.onclick = () => refreshClaudeCard(el, true);
+    const getBtn = box.querySelector("[data-tok-get]");
+    if (getBtn) getBtn.onclick = async () => {
+      const name = takeAcctName(el, "anthropic-cli");
+      if (name === null) return;
+      try { await savePlanName("anthropic-cli", name); } catch (e) {}
+      // Linux: full sign-in, then the token. A Mac: the token. No pseudo-terminal (Windows): the full sign-in alone,
+      // the one way in that runs there (`setup-token` needs a terminal).
+      const auto = d.auth_token_auto !== false;
+      const flow = mode === "gate" && d.auth_login_first === true ? "first" : auto ? "token" : "signin";
+      startClaudeToken(el, box, flow, d.cli_outdated ? (d.cli_version || "?") : "");
+    };
+    const connBtn = box.querySelector("[data-conn-login]");
+    if (connBtn) connBtn.onclick = () => startClaudeToken(el, box, "login");
+  }
+
+  // `flow`: "token" runs `claude setup-token` (one-year token); "login" `claude auth login` (claude.ai connectors).
+  const CLAUDE_FLOWS = {
+    token: { start: "/claude/token/start", poll: "/claude/token/poll", code: "/claude/token/code", s1: "models.tok_s1",
+             done: (d) => !!(d && d.token) },
+    login: { start: "/claude/login-start", poll: "/claude/login-poll", code: "/claude/login-code", s1: "models.conn_s1",
+             done: (d) => !!(d && d.connected) },
+  };
+  // Connect Claude = full sign-in, then the token (claude.ai already signed in: one Authorize)
+  CLAUDE_FLOWS.first = { ...CLAUDE_FLOWS.login, s1: "models.conn_s1_first", step: "models.tok_step1", next: "backup" };
+  CLAUDE_FLOWS.backup = { ...CLAUDE_FLOWS.token, s1: "models.tok_s1_backup", step: "models.tok_step2", later: true };
+  // No pseudo-terminal (Windows): Connect Claude is the full sign-in alone
+  CLAUDE_FLOWS.signin = { ...CLAUDE_FLOWS.login, s1: "models.conn_s1_first" };
+
+  // `oldVer`: the installed Claude Code is too old to sign in; the server updates it before the link (1-2 minutes).
+  async function startClaudeToken(el, box, flow, oldVer) {
+    const F = CLAUDE_FLOWS[flow] || CLAUDE_FLOWS.token;
+    const m0 = box.querySelector("#cliTokMsg") || box.querySelector("#cliTokMsg2");
+    if (m0) m0.textContent = oldVer ? t("models.cc_upd_first", { v: oldVer }) : t("models.getting_link");
+    // Step 1 of Connect Claude (the full sign-in) did not go through: the token alone still runs Claude Code, without
+    // the claude.ai connectors, so it is one button away instead of a dead end.
+    let halt = null;   // the running sign-in's poll, stopped when the owner moves to the token
+    const skipTo = (m) => {
+      if (!m || flow !== "first") return;
+      m.insertAdjacentHTML("beforeend", `<div class="prov-action"><button class="gcard-btn ghost" type="button" data-tok-skip="1">${esc(t("models.tok_skip"))}</button></div>`);
+      const b = m.querySelector("[data-tok-skip]");
+      if (b) b.onclick = () => { if (halt) halt(); startClaudeToken(el, box, "token"); };
+    };
+    // An old Claude Code is updated in the background before the sign-in (`updating`): ask again every few seconds, so
+    // no request waits minutes (a tunnel cuts it at about 100 s).
     let r;
-    try { r = await (await fetch("/claude/login-start", { method: "POST" })).json(); }
-    catch (e) { if (msg) msg.textContent = t("common.net_err"); return; }
-    if (!r.ok) { if (msg) msg.innerHTML = Icons.warn(r.error || t("models.cant_start")); return; }
-    if (act) act.innerHTML = `
+    const tUpd = Date.now();
+    for (;;) {
+      try { r = await (await fetch(F.start, { method: "POST" })).json(); }
+      catch (e) { if (m0) m0.textContent = t("common.net_err"); return; }
+      if (!(r && r.updating) || !el.isConnected || Date.now() - tUpd > 8 * 60 * 1000) break;
+      if (m0) m0.textContent = t("models.cc_upd_first", { v: r.version || oldVer || "?" });
+      await new Promise((res) => setTimeout(res, 4000));
+    }
+    if (!r || !r.ok) {
+      if (m0) { m0.innerHTML = Icons.warn((r && r.error) || t("models.cant_start")); skipTo(m0); }
+      return;
+    }
+    box.innerHTML = `
       <div class="prov-note" style="line-height:1.7">
-        <b>1)</b> ${esc(t("models.cli_s1"))}<br>
+        ${r.cli_updated ? `<div class="prov-tok-row">${ic("circle-check")}<span>${esc(t("models.cc_upd_signin", { truoc: r.cli_updated.from || "?", sau: r.cli_updated.to || "" }))}</span></div>` : ""}
+        ${F.step ? `<b>${esc(t(F.step))}</b><br>` : ""}
+        <b>1)</b> ${esc(t(F.s1))}<br>
         <a href="${esc(safeHref(r.url))}" target="_blank" rel="noopener" style="color:var(--link-ink);word-break:break-all">${esc(r.url || t("models.no_link"))}</a><br>
         <b>2)</b> ${esc(t("models.cli_s2"))}
         <div class="gcard-meta">${esc(t("models.cli_s2_nocode"))}</div>
         <div class="prov-action prov-code">
-          <input class="js-input" id="cliCode" placeholder="${esc(t("models.code_ph"))}"
+          <input class="js-input" id="cliTokCode" placeholder="${esc(t("models.code_ph"))}"
             autocomplete="one-time-code" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done">
-          <button class="gcard-btn" id="cliCodeBtn">${esc(t("models.code_send"))}</button>
+          <button class="gcard-btn" type="button" id="cliTokCodeBtn">${esc(t("models.code_send"))}</button>
+          ${F.later ? `<button class="gcard-btn ghost" type="button" id="cliTokLater">${esc(t("models.tok_later"))}</button>` : ""}
         </div>
-        <span id="cliMsg2" class="gcard-meta"></span>
+        <span id="cliTokMsg2" class="gcard-meta"></span>
       </div>`;
-    const m2 = el.querySelector("#cliMsg2");
+    const m2 = box.querySelector("#cliTokMsg2");
+    const ci = box.querySelector("#cliTokCode"), cb = box.querySelector("#cliTokCodeBtn");
     let stopped = false, busy = false, timer = 0;
     const t0 = Date.now();
-    // On a machine with a browser the CLI opens the sign-in itself and gets the
-    // answer over localhost, so the web page only says "You're all set up" and never shows a code. This used to ask
-    // /claude/status, whose 90 s cache kept saying "signed out" until the page was reloaded. /claude/login-poll asks
-    // the sign-in process itself, and the card also asks the moment the user comes back to this tab.
+    const finish = () => { if (F.next) startClaudeToken(el, box, F.next); else renderModelsCloudTab(el); };
+    // On a machine with a browser the command finishes by itself after the sign-in (the page shows no code),
+    // so the card asks the command itself, and asks again the moment the owner comes back here.
     const stop = () => {
       stopped = true; clearTimeout(timer);
       window.removeEventListener("focus", now); document.removeEventListener("visibilitychange", now);
     };
+    halt = stop;
     const poll = async () => {
       if (stopped || busy) return;
       clearTimeout(timer);
-      if (!el.isConnected) { stop(); return; }
-      if (Date.now() - t0 > 10 * 60 * 1000) { stop(); if (m2) m2.textContent = t("models.timeout_retry"); return; }
+      if (!el.isConnected || Date.now() - t0 > 15 * 60 * 1000) { stop(); return; }
       busy = true;
-      let d = null; try { d = await (await fetch("/claude/login-poll")).json(); } catch (e) {}
+      let d = null; try { d = await (await fetch(F.poll)).json(); } catch (e) {}
       busy = false;
       if (stopped) return;
-      if (d && d.connected) { stop(); refreshClaudeCard(el); return; }
-      if (d && d.ended) { stop(); if (m2) m2.innerHTML = Icons.warn(d.error || t("models.login_incomplete")); return; }
-      timer = setTimeout(poll, 2000);
+      if (F.done(d)) { stop(); finish(); return; }
+      if (d && d.ended) { stop(); if (m2) { m2.innerHTML = Icons.warn(d.error || t("models.login_incomplete")); skipTo(m2); } return; }
+      timer = setTimeout(poll, 2500);
     };
     const now = () => { if (!document.hidden) poll(); };
     window.addEventListener("focus", now);
     document.addEventListener("visibilitychange", now);
-    timer = setTimeout(poll, 2000);
-    // This row used to be a bare flex div, where the global .gcard-btn
-    // width:100% let the button take the whole row and squeezed the code box to 24px. It is a .prov-action row now
-    // (button sized to its text, box takes the rest and wraps under on a phone). The box gets focus once the link is
-    // opened, Enter sends, and the pasted code loses stray spaces and line breaks (the code itself has none).
-    const cb = el.querySelector("#cliCodeBtn");
-    const ci = el.querySelector("#cliCode");
-    const link = act ? act.querySelector("a[href]") : null;
+    timer = setTimeout(poll, 2500);
+    const link = box.querySelector("a[href]");
     if (link && ci) link.addEventListener("click", () => setTimeout(() => ci.focus(), 300));
+    const later = box.querySelector("#cliTokLater");
+    if (later) later.onclick = () => { stop(); renderModelsCloudTab(el); };
     if (ci && cb) ci.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); cb.click(); } });
     if (cb) cb.onclick = async () => {
       const code = ((ci && ci.value) || "").replace(/\s+/g, "");
@@ -5445,11 +5788,18 @@
       cb.disabled = true;
       const fd = new FormData(); fd.append("code", code);
       let rr;
-      try { rr = await (await fetch("/claude/login-code", { method: "POST", body: fd })).json(); }
+      try { rr = await (await fetch(F.code, { method: "POST", body: fd })).json(); }
       catch (e) { cb.disabled = false; if (m2) m2.textContent = t("common.net_err"); return; }
       cb.disabled = false;
-      if (rr.ok) { stop(); refreshClaudeCard(el); }
-      else if (m2) m2.innerHTML = Icons.warn(rr.error || t("models.code_wrong"));
+      if (rr && rr.ok) { stop(); finish(); return; }
+      // After a refused code Claude wants a fresh sign-in, so the way on is a new link, right under the reason.
+      if (m2) {
+        m2.innerHTML = Icons.warn((rr && rr.error) || t("models.code_wrong"))
+          + `<div class="prov-action"><button class="gcard-btn ghost" type="button" data-tok-again="1">${esc(t("models.tok_again"))}</button></div>`;
+        const again = m2.querySelector("[data-tok-again]");
+        if (again) again.onclick = () => { stop(); startClaudeToken(el, box, flow); };
+        skipTo(m2);
+      }
     };
   }
 
@@ -5647,6 +5997,7 @@
   // chỉ cần biết địa chỉ cửa hàng). Nhãn phải nói đúng chuyện đó, đừng để user đi tìm key.
   const AUTH_BADGE = { apikey: "cs.cn_auth_apikey", qr: "cs.cn_auth_qr", oauth: "cs.cn_auth_oauth", none: "cs.cn_auth_none" };
   let _connPoll = null;
+  let _qrCancel = null;
 
   function closeConnModal() {
     const m = document.getElementById("connectModal");
@@ -5654,6 +6005,8 @@
     // của lượt trước là hộp sau vừa mở đã tự đóng vì cú bấm còn đang nổi bọt lên.
     if (m) { m.classList.remove("open"); m.onclick = null; }
     if (_connPoll) { clearInterval(_connPoll); _connPoll = null; }
+    // A QR sign-in still waiting when the box closes is stopped, so its helper process does not wait out the timeout.
+    if (_qrCancel) { const stop = _qrCancel; _qrCancel = null; try { stop(); } catch (e) {} }
   }
   // `pkm=true`: dùng vỏ hộp thoại MỘT CỘT đã dựng sẵn cho trang Kho (xem khối .pkm trong
   // console.css). `.mp-box` mặc định là lưới hai cột của bộ chọn model; nhồi một màn hình đọc
@@ -5708,13 +6061,7 @@
       + (c.is_default ? ' <span class="cstar">' + ic("star", { cls: "ic-fill" }) + '</span>' : "") + " " + permChip(c.perm) + '</button>';
   }
 
-  // ── Sức khoẻ kết nối (khối A): tô chấm màu chip theo /connect/health + nút Kết nối lại ──
-  // `checked_at` là giây kiểu Unix (`connect_health.py` dùng `time.time()`).
-  //
-  // Hàm này thay `zlAgo` - một cái tên còn sót lại từ module Zalo đã gỡ, KHÔNG hề được định
-  // nghĩa ở đâu. Nó ném ReferenceError ngay giữa vòng tô chấm, mà `forEach` thì không bắt lỗi,
-  // nên mọi kết nối SAU cái đầu tiên có `checked_at` đều không được tô - và vòng làm mới 60
-  // giây lại ném thêm một lần nữa. Hỏng lặng lẽ: chấm cứ xám, không ai biết vì sao.
+  // ── Connection health: chip dots from /connect/health + Reconnect button. `checked_at` is Unix seconds. ──
   function _lucNao(ts) {
     const s = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts || 0)));
     if (s < 60) return window.t("noti.ago_now");
@@ -5735,7 +6082,8 @@
       const rec = h[chip.dataset.conn];
       dot.classList.remove("hok", "herr", "hunk");
       if (!rec) { dot.classList.add("hunk"); chip.title = window.t("cs.cn_h_unchecked"); return; }
-      const when = rec.checked_at ? " · " + window.t("cs.cn_h_checked") + " " + _lucNao(rec.checked_at) : "";
+      let when = rec.checked_at ? " · " + window.t("cs.cn_h_checked") + " " + _lucNao(rec.checked_at) : "";
+      if (rec.expiry_note) when += " · " + rec.expiry_note;   // a sign-in NAOSO cannot renew (oauth_expiry.py)
       if (rec.ok) {
         dot.classList.add("hok");
         chip.title = window.t("cs.cn_h_ok", { so: rec.tools || 0 }) + when;
@@ -5752,7 +6100,7 @@
     el.querySelectorAll(".conn-fix").forEach(b => b.remove());
     (conns || []).forEach(c => {
       const rec = h[c.id];
-      if (!rec || rec.ok || rec.kind !== "auth" || !c.enabled) return;
+      if (!rec || !c.enabled || !((!rec.ok && rec.kind === "auth") || rec.expires_soon)) return;
       const chip = el.querySelector('.conn-chip[data-conn="' + c.id + '"]');
       if (!chip) return;
       const fix = document.createElement("button");
@@ -6051,37 +6399,56 @@
     return window.NaotaPacks.caiGoiKho(pack, { batSan: true, sauKhiCai: () => renderConnect(el) });
   }
 
+  // QR sign-in. Zalo keeps its own endpoints. A connector that declares its own sign-in command (`qr_login`,
+  // e.g. the WhatsApp Store pack) goes through /connect/qr/*: its `warnings` sit behind (i) next to the short risk
+  // line, and the QR button stays off until the owner ticks that they read them.
   function openQrFlow(el, con, isFirst) {
-    const risk = con.risk ? '<div class="conn-risk">' + WARN_ICON + ' ' + esc(con.risk) + '</div>' : "";
+    const generic = !!con.qr_login;
+    const base = generic ? "/connect/qr" : "/connect/zalo";
+    const warns = generic && Array.isArray(con.warnings) ? con.warnings.filter(Boolean) : [];
+    const warnList = warns.length ? '<ol class="conn-warn-list">' + warns.map(w => "<li>" + esc(w) + "</li>").join("") + "</ol>" : "";
+    const warnInfo = warnList && window.NaotaInfo ? window.NaotaInfo.pair(warnList, window.t("cs.cn_qr_warnings")) : warnList;
+    const risk = (con.risk || warnInfo)
+      ? '<div class="conn-risk">' + WARN_ICON + " " + esc(con.risk || "") + (warnInfo ? " " + warnInfo : "") + "</div>" : "";
     const guide = con.guide
       ? '<div class="conn-guide">' + esc(con.guide)
         + (con.guide_url ? ' <a href="' + esc(safeHref(con.guide_url))
           + '" target="_blank" rel="noopener">' + esc(window.t("cs.cn_guide_full")) + ' ↗</a>' : "")
         + '</div>'
       : "";
+    const ack = warns.length
+      ? '<label class="conn-ack"><input type="checkbox" id="qAck"> ' + esc(window.t("cs.cn_qr_ack")) + "</label>" : "";
     const m = connModal(mHead(esc(window.t("cs.cn_connect_head")) + " " + esc((con.name || "").toUpperCase()))
       + '<div class="conn-form">' + risk + guide
       + '<label class="mcp-lb">' + esc(window.t("cs.cn_label_short")) + '<input class="js-input" id="qLabel"></label>'
-      + '<button class="mp-btn primary" id="qGo">' + esc(window.t(con.risk ? "cs.cn_qr_risk" : "cs.cn_qr_show")) + '</button>'
+      + ack
+      + '<button class="mp-btn primary" id="qGo"' + (warns.length ? " disabled" : "") + '>' + esc(window.t(con.risk ? "cs.cn_qr_risk" : "cs.cn_qr_show")) + '</button>'
       + '<div id="qrZone"></div></div>'
       + '<div class="mp-foot"><span class="mp-note" id="qErr"></span><button class="mp-btn" data-act="close">' + esc(window.t("common.close")) + '</button></div>');
+    const ackBox = m.querySelector("#qAck");
+    if (ackBox) ackBox.onchange = () => { m.querySelector("#qGo").disabled = !ackBox.checked; };
     m.querySelector("#qGo").onclick = async () => {
       const err = m.querySelector("#qErr");
       err.textContent = "";
-      const r = await postJson("/connect/zalo/start", { label: m.querySelector("#qLabel").value.trim() });
+      const label = m.querySelector("#qLabel").value.trim();
+      const r = await postJson(base + "/start", generic ? { connector_id: con.id, label } : { label });
       if (!r.ok) { err.textContent = r.error || window.t("app.err_cap"); return; }
+      if (generic) _qrCancel = () => postJson(base + "/cancel", { sid: r.sid });
       m.querySelector("#qGo").style.display = "none";
       const zone = m.querySelector("#qrZone");
       zone.innerHTML = '<div class="mp-note" style="margin-top:8px">' + esc(window.t("cs.cn_qr_booting")) + '</div>';
       _connPoll = setInterval(async () => {
         let st;
-        try { st = await (await fetch("/connect/zalo/status?sid=" + encodeURIComponent(r.sid))).json(); } catch (e) { return; }
+        try { st = await (await fetch(base + "/status?sid=" + encodeURIComponent(r.sid))).json(); } catch (e) { return; }
         if (st.state === "qr" && st.qr) {
-          zone.innerHTML = '<img class="qr-img" src="' + st.qr + '"><div class="mp-note">' + esc(window.t("cs.cn_qr_howto")) + '</div>';
+          zone.innerHTML = '<img class="qr-img" src="' + esc(st.qr) + '"><div class="mp-note">'
+            + esc(window.t(generic ? "cs.cn_qr_howto_app" : "cs.cn_qr_howto")) + '</div>';
+        } else if (st.state === "scanned") {
+          zone.innerHTML = '<div class="mp-note" style="margin-top:8px">' + esc(window.t("cs.cn_qr_scanned")) + '</div>';
         } else if (st.state === "done") {
-          clearInterval(_connPoll); _connPoll = null;
-          zone.innerHTML = '<div class="conn-ok">' + CHECK_ICON + ' ' + esc(window.t("cs.cn_signed_in")) + ' <b>' + esc(st.label || "Zalo") + '</b>'
-            + (isFirst ? '<div class="conn-hint">' + esc(window.t("cs.cn_hint_zalo")) + '</div>' : "") + '</div>';
+          clearInterval(_connPoll); _connPoll = null; _qrCancel = null;
+          zone.innerHTML = '<div class="conn-ok">' + CHECK_ICON + ' ' + esc(window.t("cs.cn_signed_in")) + ' <b>' + esc(st.label || con.name || "") + '</b>'
+            + (isFirst ? '<div class="conn-hint">' + esc(generic ? window.t("cs.cn_hint_qr", { name: con.name || "" }) : window.t("cs.cn_hint_zalo")) + '</div>' : "") + '</div>';
           setTimeout(() => {
             closeConnModal(); renderConnect(el);
             // the extra tools of this service (Zalo: send images, tag people, read group images)
@@ -6090,7 +6457,7 @@
             moiGoiDiKem(el, con.companion_pack);
           }, 1800);
         } else if (st.state === "error") {
-          clearInterval(_connPoll); _connPoll = null;
+          clearInterval(_connPoll); _connPoll = null; _qrCancel = null;
           zone.innerHTML = "";
           err.textContent = st.error || window.t("cs.cn_signin_err");
           m.querySelector("#qGo").style.display = "";
@@ -6596,7 +6963,7 @@
     // native, bốn provider API đi qua vòng gọi tool + hub trong _api_stream_mcp. Gemini từng
     // thiếu trong danh sách này nên khách chạy Gemini bị banner vàng "chưa hỗ trợ gọi công cụ"
     // dù bên dưới đã chạy MCP ngon - nhánh vàng giờ chỉ còn để chặn provider lạ.
-    const MCP_PROVIDERS = ["anthropic-cli", "openrouter", "openai", "anthropic-api", "gemini", "groq", "deepseek", "ollama", "ollama-local", "openai-compat", "anthropic-compat"];
+    const MCP_PROVIDERS = ["anthropic-cli", "openrouter", "openai", "anthropic-api", "gemini", "groq", "deepseek", "ollama", "ollama-local", "openai-compat", "anthropic-compat", "muse"];
     const mainLabel = (provs.find(p => p.id === main.provider) || {}).label || main.provider || "-";
     let warn = "";
     // Only a problem is worth a banner here. The green "your engine uses the Connections store"
@@ -6682,6 +7049,9 @@
       // Connected Facebook Pages (messenger-connect.js), one card in this same list, drawn only once a Page is
       // connected. It used to be a section of its own further down, with the form open in the page.
       + '<div class="prov-list" id="mcpMessenger"></div>'
+      // The NAOSO Gate card (gate-brain.js): the brain the Gate uses when ChatGPT or Claude names none. Drawn
+      // only while the NAOSO Gate package is installed.
+      + '<div class="prov-list" id="mcpGate"></div>'
       + '<div class="mp-empty" id="connNone" hidden>' + esc(window.t("cs.cn_conn_search_none")) + '</div></div>'
       // Lối đi tiếp, đặt ngay dưới danh sách. Không có nó thì tab này là ngõ cụt với
       // người chưa đấu gì: họ nhìn một ô trống mà không biết bước kế tiếp ở đâu.
@@ -6730,6 +7100,7 @@
     window.NaotaConnModal = { open: connModal, head: mHead, close: closeConnModal };
     if (window.NaotaMessenger) window.NaotaMessenger.mount(document.getElementById("mcpMessenger"));
     if (window.NaotaGithubRepos) window.NaotaGithubRepos.mount(document.getElementById("mcpGithub"));
+    if (window.NaotaGateBrain) window.NaotaGateBrain.mount(document.getElementById("mcpGate"));
     el.querySelectorAll("#catGrid [data-msc-open]").forEach(b => b.onclick = () => {
       if (window.NaotaMessenger && window.NaotaMessenger.openForm) window.NaotaMessenger.openForm(null);
     });
@@ -6832,6 +7203,13 @@
         const okM = !q || msg.textContent.toLowerCase().includes(q);
         msg.style.display = okM ? "" : "none";
         if (okM && q && msg.textContent.trim()) hits++;
+      }
+      // The NAOSO Gate card follows the same rule.
+      const gate = document.getElementById("mcpGate");
+      if (gate) {
+        const okG = !q || gate.textContent.toLowerCase().includes(q);
+        gate.style.display = okG ? "" : "none";
+        if (okG && q && gate.textContent.trim()) hits++;
       }
       const tab = document.getElementById("mcpTabDaNoi");
       if (tab) tab.classList.toggle("searching", !!q);
@@ -7284,7 +7662,14 @@
             ${Icons.kenh(c.key, { size: "18px" })}<span>${esc(c.tab || c.title)}</span><i class="ach-dot st-${state[c.key].state}" aria-hidden="true"></i></button>`).join("")}
         </div>
         <section id="ach-panel" class="ach-panel" role="tabpanel" tabindex="0"></section>
+        <div class="ach-opt"><label for="achTrace"><input type="checkbox" id="achTrace"${(s.chat || {}).tool_trace === true ? " checked" : ""}> ${esc(t("ach.tool_trace"))}</label>${infoBtn()}</div>
+        ${infoBody(esc(t("ach.tool_trace_h")))}
       </div>`;
+    el.querySelector("#achTrace").onchange = async (e) => {
+      const c = e.target, ok = (await saveSetting("chat", { tool_trace: c.checked })).ok;
+      if (!ok) c.checked = !c.checked;
+      toast(t(ok ? "ach.tool_trace_saved" : "ach.tool_trace_fail"), !ok);
+    };
     const go = el.querySelector("[data-ach-go]");
     if (go) go.onclick = (e) => { e.preventDefault(); navigateTo("chatbots"); };
     const keys = ADMIN_CH.map(c => c.key);
@@ -7742,7 +8127,8 @@
     setup: "change", username_changed: "change", password_changed: "change", "2fa_enabled": "change",
     "2fa_disabled": "change", "2fa_recovery_regenerated": "change", token_created: "change", token_revoked: "change",
     login_disabled: "change", env_account_created: "change", env_account_reset: "change", env_2fa_reset: "change",
-    auth_changed_outside: "change", agent_secret_blocked: "change",
+    auth_changed_outside: "change", agent_secret_blocked: "change", setup_blocked: "change",
+    account_clear_blocked: "change", github_connected: "change", github_changed: "change", github_disconnected: "change",
   };
   let _secFilter = "all";
 
@@ -8209,6 +8595,8 @@
     const gen = _renderGen;
     const $ = (id) => document.getElementById(id);
     if (!$("voiceCard")) return;
+    // Mic and speaker lists (audio-devices.js): names appear once the mic is allowed, so read them again here.
+    try { if (window.NaotaAudioDevices) window.NaotaAudioDevices.refresh(); } catch (e) {}
     let o = null;
     try { o = await (await fetch("/voice/options?brains=0", { cache: "no-store" })).json(); } catch (e) { o = null; }
     if (gen !== _renderGen) return;
@@ -9254,7 +9642,8 @@
   // rời trang. Cùng một cuộc trò chuyện hiển thị ở cả màn NAOSO lẫn tab này.
   // ============================================
   // attachBar lives INSIDE #hudVoice so it is no longer borrowed on its own.
-  const CHAT_NODE_IDS = ["callBar", "chatArea", "bgStrip", "goalBar", "modelBar", "hudVoice"];
+  // bgStrip left this list: it lives in the header status line now, the same on every page.
+  const CHAT_NODE_IDS = ["callBar", "chatArea", "goalBar", "modelBar", "hudVoice"];
   let _chatSlots = [];        // vị trí gốc từng node để trả về đúng chỗ trong HUD
 
   function _injectChatCss() {
@@ -9354,14 +9743,15 @@
       .chatpage-main.edit-on > .chatpage-slot > *{ max-width:none; }
       .chatpage-main.edit-on > .chatpage-slot > .transcript{ grid-row:2; grid-column:2;
         min-height:0; overflow-y:auto; border-left:1px solid var(--border); padding-left:12px; }
-      .chatpage-main.edit-on > .chatpage-slot > .bg-strip{ grid-row:3; grid-column:1 / -1; }
       .chatpage-main.edit-on > .chatpage-slot > .attach-bar{ grid-row:4; grid-column:1 / -1; }
       .chatpage-main.edit-on > .chatpage-slot > .model-bar{ grid-row:5; grid-column:1 / -1; }
       .chatpage-main.edit-on > .chatpage-slot > .hud-voice{ grid-row:6; grid-column:1 / -1; }
       /* Nút thu khung hội thoại phải - đè lên góc trên-phải cột hội thoại (grid cho phép
          hai item cùng ô; slot display:contents nên không dùng position:absolute được). */
+      /* z-index 6, above the chat outline strip (#chatMarks, z-index 4, chat-marks.js): that strip runs the full height of
+         the right edge, so at 3 it covered this button, a hover opened the outline and a click never reached the button. */
       .chatpage-main.edit-on > .chatpage-slot > .cedit-thu-btn{ display:flex; grid-row:2;
-        grid-column:2; justify-self:end; align-self:start; z-index:3; margin:2px 2px 0 0;
+        grid-column:2; justify-self:end; align-self:start; z-index:6; margin:2px 2px 0 0;
         align-items:center; justify-content:center; width:26px; height:26px; border-radius:7px;
         border:1px solid var(--border); background:var(--bg2); color:var(--text3); cursor:pointer; }
       .chatpage-main.edit-on > .chatpage-slot > .cedit-thu-btn:hover{ color:var(--accent-ink); border-color:var(--accent); }
@@ -9653,8 +10043,8 @@
         const s = _navStore();
         if (!g || !s) return false;
         if (s.collapsed) s.toggleCollapsed();   // đang thu gọn thì bung ra, không thì mục vẫn vô hình
-        const trongMenu = [...RAIL_MENU, ...RAIL_MENU_ADV];
-        if ((g.ids || []).some(id => trongMenu.includes(id))) s.advOpen = true;
+        const inMenu = [...RAIL_MENU, ...RAIL_MENU_ADV];
+        if ((g.ids || []).some(id => inMenu.includes(id))) s.advOpen = true;
         return true;
       },
       setCollapsed(thu) {
@@ -11237,6 +11627,8 @@
         if (p) Alpine.store("nav").go(p);
         const tk = deepLinkTask(h);
         if (tk) openTaskLink(tk);
+        const cv = deepLinkConv(h);
+        if (cv) openConvLink(cv);
       } catch (e) {}
     };
     window.addEventListener("hashchange", runDeepLink);

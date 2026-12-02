@@ -111,7 +111,10 @@ async def _chuong(owner_chat, text, **kw):
 main._bo_vao_hom_thu = _chuong
 
 # OpenRouter is a connected card with two models, so the Gate can pin one and the turn can really run on it.
-main.cfgmod.update_settings({"model": {"openrouter_key": "test-key",
+# The card's own level is set to "off" on purpose: the default level is "high", and the check below
+# needs a chat level that sends no reasoning field, so a one-message effort that leaked would show.
+main.cfgmod.update_settings({"model": {"openrouter_key": "test-key", "reasoning": "off",
+                                       "profiles": {"openrouter": {"model": "", "reasoning": "off"}},
                                        "catalog": {"openrouter": ["test-model", "test-model-2"]}}})
 CAI_DAT_TRUOC = json.dumps(main.cfgmod.read_settings().get("model", {}), sort_keys=True)
 
@@ -199,8 +202,9 @@ check("Read only still lists both (they only read)", "naota_chat_models" in sug 
 props = full["naota_chat_send"]["inputSchema"]["properties"]
 check("naota_chat_send takes model and effort, effort on Naota's ladder",
       "model" in props and props["effort"].get("enum") == list(engine.REASONING_LEVELS), props.get("effort"))
-check("naota_chat_send keeps id and message as the only required fields",
-      full["naota_chat_send"]["inputSchema"]["required"] == ["id", "message"])
+# Id is optional too; leaving it out opens a new chat (test_naota_gate_chat.py).
+check("naota_chat_send keeps message as the only required field",
+      full["naota_chat_send"]["inputSchema"]["required"] == ["message"])
 check("the tools never show on Naota's own engines", "naota_chat_models" not in ten_tool("full", None))
 
 txt, loi = goi("naota_chat_models", {"id": WEB})

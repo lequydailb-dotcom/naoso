@@ -59,12 +59,12 @@
   var CAP_KEY = { task_turns: "teams.cap.task_turns", task_steps: "teams.cap.task_steps", daily_turns: "teams.cap.daily_turns",
     mentions: "teams.cap.mentions", help_depth: "teams.cap.help_depth", busy_wait_s: "teams.cap.busy_wait_s",
     judge_daily: "teams.cap.judge_daily", volunteer_k: "teams.cap.volunteer_k", judge_off_batch: "teams.cap.judge_off_batch",
-    reply_parallel: "teams.cap.reply_parallel", auto_jobs: "teams.cap.auto_jobs" };
+    reply_parallel: "teams.cap.reply_parallel", auto_jobs: "teams.cap.auto_jobs", react_k: "teams.cap.react_k" };
   var TAB_KEY = { info: "teams.tab_info", jobs: "teams.tab_jobs", team: "teams.tab_team" };
   var LATE = ["late_cancelled", "late", "old_revision", "member_left", "leader_changed", "lease_lost"];
   // Trần chủ nhóm chỉnh được (team_store.OWNER_CAPS). Bốn trần đầu có "Không giới hạn" (lưu null, GOAL T1 mục 9).
   var CAP_FIELDS = ["task_turns", "task_steps", "help_depth", "mentions", "busy_wait_s", "judge_daily",
-    "volunteer_k", "auto_jobs"];
+    "volunteer_k", "react_k", "auto_jobs"];
   var OWNER_UNL = ["task_turns", "task_steps", "help_depth", "judge_daily"];
   // Ô chọn chế độ (T3 phần J): phán xử khi Cộng hưởng của trợ lý tắt, 1 = lọc code + lô, 0 = chỉ lọc code. Chỉ chủ chỉnh.
   // reply_parallel, 1 = mọi người được @ trả lời cùng lúc, 0 = lần lượt theo thứ tự @.
@@ -781,14 +781,16 @@
     // Pinned decision: the label is the unpin button. Not pinned yet: Pin sits in the hover actions and the long-press sheet.
     var decision = meta.decision ? '<button type="button" class="tm-decision" data-decision="' + esc(m.id) + '" data-on="0" title="' +
       esc(tw("teams.decision_unpin")) + '">' + ic("pin") + esc(tw("teams.decision_pinned")) + "</button>" : "";
-    // Reactions of the leader and members: read-only chips with the assistant's name (T2 contract 5).
-    var foot = decision + JR.agentChipsHtml(m.agent_reactions, { prefix: "tm" });
+    var foot = decision;
+    // Reactions of the leader and members (T2 contract 5): one read-only pill on the bubble's bottom edge, like Zalo;
+    // hover or tap it for who reacted. On an assistant bubble it sits left of the owner's like corner.
+    var agentRx = JR.agentChipsHtml(m.agent_reactions, { prefix: "tm" });
     var corner = mine ? "" : reactCornerHtml(m, ctx.lastAgent !== undefined && ctx.lastAgent !== null &&
       Number(ctx.lastAgent) === Number(m.id));
     var cls = "tm-msg" + (mine ? " tm-msg-owner" : " tm-msg-agent") + (late ? " tm-msg-late" : "") + (asksMe ? " tm-msg-asks" : "") +
       (meta.job_result ? " tm-msg-result" : "") + (hit ? " tm-msg-hit" : "") + (open ? " is-sheet" : "");
     var bubble = '<div class="tm-bubble">' + (head.length ? '<div class="tm-head">' + head.join("") + "</div>" : "") +
-      body + lateLine + notes + prop + (foot ? '<div class="tm-foot">' + foot + "</div>" : "") + corner + "</div>";
+      body + lateLine + notes + prop + (foot ? '<div class="tm-foot">' + foot + "</div>" : "") + agentRx + corner + "</div>";
     // The assistant's picture opens that assistant's settings right here (name, role, model, prompt, skills).
     var face = "";
     if (!mine) {
@@ -2218,7 +2220,9 @@
           esc(tw("teams.ap.quote_row")) + '" title="' + esc(tw("teams.ap.quote_row")) + '">' + ic("quote") + "</button>" : "") + "</div>";
     }).join("") + "</div>" : "";
     body += apFoldHtml("list-todo", "teams.ap.calls", (ap.actions || []).map(function (a) {
-      return "<li><code>" + esc(a.call || a.label) + "</code>" + (a.used ? " · " + esc(tw("teams.ap.used")) : "") + "</li>";
+      return "<li><code>" + esc(a.call || a.label) + "</code>" +
+        (a.job_wide ? " · " + esc(tw("teams.ap.job_wide")) : "") +
+        (a.used ? " · " + esc(tw("teams.ap.used")) : "") + "</li>";
     }));
     body += apFoldHtml("file-text", "teams.ap.evidence", (ap.evidence || []).map(function (e) {
       return '<li title="' + esc(e) + '">' + esc(apShortRef(e)) + "</li>";
@@ -3036,7 +3040,7 @@
         var ios = D.isIOS && D.isIOS();
         setNote(tw(code === "denied" ? (ios ? "dict.denied_ios" : "teams.mic_denied")
           : code === "service" ? (ios ? "dict.service_ios" : "dict.service") : code === "unsupported" ? "teams.mic_unsupported"
-          : code === "nothing" ? "dict.nothing" : "teams.mic_failed"));
+          : code === "nothing" ? (D.nothingKey ? D.nothingKey() : "dict.nothing") : "teams.mic_failed"));
       }
     });
     S.dict.start();
@@ -3398,32 +3402,50 @@
   // Different assistants in a team chat show who is answering.
   // One strip above the input, like a group chat's "is typing": each member whose turn is at
   // the engine, with its picture. Fed by the team_typing event and by GET /teams/{id} when the chat opens.
-  var TYPING_MAX = 4;
-  function typingHtml(list, members) {
+  // On an iPhone three members at work took three full lines above the input, so two or more members fold
+  // into ONE row, their pictures overlapped side by side and "3 members are working", with an up arrow that unfolds the
+  // full list (one line each, the old view) above it. One member keeps the single named line, nothing to fold.
+  var TYPING_FACES = 5;
+  function typingRows(list) {
     var seen = {}, rows = [];
     (list || []).forEach(function (t) {
       if (!t || !t.agent_key || seen[t.agent_key]) return;
       seen[t.agent_key] = 1;
       rows.push(t);
     });
+    return rows;
+  }
+  function typingHtml(list, members, open) {
+    var rows = typingRows(list);
     if (!rows.length) return "";
-    var shown = rows.slice(0, TYPING_MAX);
-    return shown.map(function (t) {
+    var dots = '<span class="tm-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
+    function line(t) {
       var m = memberOf(members, t.agent_key) || { name: t.agent_key };
       var name = m.name || m.slug || t.agent_key;
       var reply = /reply|volunteer/.test(String(t.role || ""));
       return '<span class="tm-typing-who">' + agentAva(m, 18) + '<span class="tm-typing-text">' +
-        esc(tw(reply ? "teams.typing_reply" : "teams.typing_work", { name: name })) + "</span>" +
-        '<span class="tm-dots" aria-hidden="true"><i></i><i></i><i></i></span></span>';
-    }).join("") + (rows.length > TYPING_MAX
-      ? '<span class="tm-typing-more">' + esc(tw("teams.typing_more", { n: rows.length - TYPING_MAX })) + "</span>" : "");
+        esc(tw(reply ? "teams.typing_reply" : "teams.typing_work", { name: name })) + "</span>" + dots + "</span>";
+    }
+    if (rows.length === 1) return line(rows[0]);
+    var faces = rows.slice(0, TYPING_FACES).map(function (t) {
+      return agentAva(memberOf(members, t.agent_key) || { name: t.agent_key }, 22);
+    }).join("") + (rows.length > TYPING_FACES ? '<span class="tm-typing-plus">+' + (rows.length - TYPING_FACES) + "</span>" : "");
+    var label = tw(open ? "teams.typing_fold" : "teams.typing_unfold");
+    return (open ? '<div class="tm-typing-list">' + rows.map(line).join("") + "</div>" : "") +
+      '<button type="button" class="tm-typing-sum" data-typing-toggle="1" aria-expanded="' + (open ? "true" : "false") +
+      '" aria-label="' + esc(label) + '" title="' + esc(label) + '"><span class="tm-typing-faces" aria-hidden="true">' + faces +
+      '</span><span class="tm-typing-text">' + esc(tw("teams.typing_many", { n: rows.length })) + "</span>" + dots +
+      '<span class="tm-typing-chev" aria-hidden="true">' + ic(open ? "chevron-down" : "chevron-up") + "</span></button>";
   }
   function drawTyping() {
     var el = S && S.el && S.el.querySelector(".tm-typing");
     if (!el) return;
-    var h = S.team ? typingHtml(S.typing, S.team.members) : "";
+    // Back to one working member (or none): the next crowd starts folded again.
+    if (typingRows(S.typing).length < 2) S.typingOpen = false;
+    var h = S.team ? typingHtml(S.typing, S.team.members, !!S.typingOpen) : "";
     el.innerHTML = h;
     el.hidden = !h;
+    el.classList.toggle("is-open", !!S.typingOpen);
   }
 
   function drawHint() {
@@ -3768,7 +3790,7 @@
     if (S.side) S.tab = defaultTab(null, listed && listed.counts);
     S.picker = null; S.draft = null; S.picked = []; S.retrying = {};
     S.replyTo = null; S.plusOpen = false; S.renamingHead = false; forgetAtts(S.atts); S.atts = []; S.folder = null; S.repos = []; S.ghIcon = null; S.info = null; S.infoFind = null; S.assets = null;
-    S.typing = []; S.pinned = []; S.pinsOpen = false; S.unclamped = {}; S.listCache = null; S.outbox = []; stopReveal();
+    S.typing = []; S.typingOpen = false; S.pinned = []; S.pinsOpen = false; S.unclamped = {}; S.listCache = null; S.outbox = []; stopReveal();
     closeFolderPanel();
     closeGithubPanel();
     stopMic();
@@ -5613,6 +5635,7 @@
     }
     if (d.reply) return startReply(d.reply);
     if (d.copy) return copyMsg(d.copy);
+    if (d.typingToggle) { S.typingOpen = !S.typingOpen; drawTyping(); return; }
     if (d.replyCancel) {
       S.replyTo = null; S.pending = null; drawComposer();
       var ri = S.el.querySelector(".tm-input");

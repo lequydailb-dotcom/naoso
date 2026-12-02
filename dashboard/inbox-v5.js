@@ -87,9 +87,16 @@
       });
       if (!ds.length) return;
       var nOn = ds.filter(function (a) { return s.indexOf(a.account_key) >= 0; }).length;
-      h += '<label class="ib-pk-grp"><input type="checkbox" class="ib-pk-ch" data-ch="' + esc(ch) + '"' +
-        (nOn === ds.length ? " checked" : "") + (nOn && nOn < ds.length ? ' data-half="1"' : "") + '>' + L(ch) +
-        '<span>' + esc(labelOf ? labelOf(ch) : ch) + '</span></label>';
+      // a channel is
+      // a section title, not one more row shaped like its accounts. A tinted band, the name in small capitals with how
+      // many nicks or Pages it holds, and the "tick the whole channel" box at the right end instead of the left, where
+      // every account row has its own.
+      var name = labelOf ? labelOf(ch) : ch;
+      h += '<label class="ib-pk-grp" title="' + esc(tt("ib.pk_grp_all", { channel: name })) + '">' +
+        '<span class="ib-pk-glogo">' + L(ch) + '</span><span class="ib-pk-gname">' + esc(name) + '</span>' +
+        '<span class="ib-pk-gn">' + ds.length + '</span>' +
+        '<input type="checkbox" class="ib-pk-ch" aria-label="' + esc(tt("ib.pk_grp_all", { channel: name })) + '" data-ch="' + esc(ch) + '"' +
+        (nOn === ds.length ? " checked" : "") + (nOn && nOn < ds.length ? ' data-half="1"' : "") + '></label>';
       ds.forEach(function (a) {
         var on = s.indexOf(a.account_key) >= 0, n = Number(y[a.account_key]) || 0;
         h += '<label class="ib-pk-it' + (on ? " on" : "") + '"><input type="checkbox" class="ib-pk-acc" data-k="' + esc(a.account_key) + '"' +
@@ -247,8 +254,11 @@
   // ---- the draft box (a draft the bot wrote in "drafts" mode, or the answer to the owner's "A.I. reply") -------------
   function draftHtml(d, busy, icon) {
     var I = icon || noIcon, x = d || {};
-    var head = x.instruction ? tt("ib.dr_cmd", { lenh: x.instruction }) : tt("ib.dr_ready");
-    return '<div class="ib-draft"><div class="ib-draft-h">' + I("sparkles") + ' <span>' + esc(head) + '</span></div>' +
+    // The owner's order is not repeated over the draft (owner: on a phone it pushed the draft off screen).
+    // The title only says NAOSO followed it; the order stays in a hover tooltip.
+    var head = x.instruction ? tt("ib.dr_cmd") : tt("ib.dr_ready");
+    var tip = x.instruction ? ' title="' + esc(x.instruction) + '"' : "";
+    return '<div class="ib-draft"><div class="ib-draft-h">' + I("sparkles") + ' <span' + tip + '>' + esc(head) + '</span></div>' +
       '<textarea class="ib-draft-t" rows="3">' + esc(x.text || "") + '</textarea>' +
       // "Bot học câu này" (owner 2026-11-19): ticked by default; shown when the draft carries the owner's order, and
       // revealed by conversations.js once the owner rewrites the draft. Unticked for something about one customer only.

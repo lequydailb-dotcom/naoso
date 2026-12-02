@@ -457,7 +457,10 @@ def json_an_toan(o) -> str:
 
 # Khớp `_KHOI_NGU_CANH` của dashboard/app.js (chuNguoiGo): khối đầu tin do giao diện tự chèn.
 KHOI_NGU_CANH = ("[FILE ĐANG MỞ trong trình sửa của NAOSO:", "[File đính kèm", "[NGỮ CẢNH GIAO DIỆN:",
-                 "[SKILL: ", "[CHẾ ĐỘ KẾ HOẠCH:", "[MỤC TIÊU:", "[GỬI QUA NAOSO GATE:")
+                 "[SKILL: ", "[CHẾ ĐỘ KẾ HOẠCH:", "[MỤC TIÊU:",
+                 # The customer chat a "Talk to the agent" turn carries (inbox_agent_chat.CONTEXT_PREFIX).
+                 "[CUSTOMER CHAT:",
+                 "[GỬI QUA NAOSO GATE:")
 _COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 
 

@@ -56,6 +56,7 @@ _EN = {
     "Phiên đăng nhập Claude Code đã hết hạn và không tự làm mới được.":
         "The Claude Code session has expired and could not refresh itself.",
     "Chưa kết nối ChatGPT (OAuth).": "ChatGPT (OAuth) is not connected.",
+    "Token dài hạn của Claude đã hết hạn.": "The long-lived Claude token has expired.",
     "Đang khởi động (lần chạy đầu có thể phải tải gói cài đặt) - chưa phải lỗi. Chờ một lát rồi "
     "bấm Kiểm tra.":
         "Still starting (a first run may be downloading its package) - not an error yet. Wait a "
@@ -83,6 +84,9 @@ def _hien(rec: dict) -> dict:
     if vi:
         import localefmt
         d["message"] = localefmt.chu(vi, en or _EN.get(vi) or vi)
+    if d.get("expires_at"):
+        import oauth_expiry
+        d["expiry_note"] = oauth_expiry.card_note(d["expires_at"], bool(d.get("expires_soon")))
     return d
 
 
@@ -173,6 +177,10 @@ async def check_one(conn, pool=None) -> dict:
                            message="Chưa hoàn tất đăng nhập - bấm Kết nối lại để đăng nhập.")
                 _state[conn["id"]] = rec
                 return rec
+            # A sign-in NAOSO cannot renew (Meta's ~60-day token): its end date goes on the card, and the owner is
+            # reminded in the bell before it runs out (oauth_expiry.py).
+            import oauth_expiry
+            rec.update(await oauth_expiry.review(conn["id"], conn.get("label") or "", oauth_mcp))
             # Đăng nhập rồi nhưng token THIẾU PHẠM VI QUYỀN: tools/list của Google không cần
             # token nên ping bên dưới vẫn xanh, chỉ tool thật mới chết. Không soi ở đây thì
             # trang Kết nối nói dối là mọi thứ ổn (vụ Lịch thiếu calendar.events.freebusy).
@@ -283,6 +291,12 @@ def forget(conn_id) -> None:
 
 _engines: dict = {}       # name -> {ok, message, source, ts, notified}
 on_engine_down = None     # main.py gắn: async fn(text) gửi Telegram MỘT lần khi não chuyển chết
+# main.py sets it: fn(token_info) when the long-lived Claude token has TOKEN_REMIND_DAYS or fewer days left.
+# Called on every probe in that window; the receiver keeps it to one notice a day.
+on_claude_token_soon = None
+TOKEN_REMIND_DAYS = 7
+# main.py sets it: fn() run on every probe, for checks of their own (the tokens of extra Claude accounts). Never raises.
+on_probe = None
 
 # Mẫu lỗi đăng nhập trong OUTPUT một lượt chạy engine (vụ: Claude CLI hết phiên,
 # mọi task trả "Failed to authenticate: OAuth session expired and could not be refreshed").
@@ -425,6 +439,16 @@ def flag_engine_auth_error(name, raw) -> bool:
     low = (raw or "").lower()
     if not any(p in low for p in _ENGINE_AUTH_PATTERNS):
         return False
+    if name == "claude":
+        # The machine's login ran this turn with the long-lived token as backup (claude_auth.login_first):
+        # the token takes the next turns, chat and background alike, so the light stays green.
+        try:
+            import claude_auth
+            if claude_auth.note_login_failed(claim=False):
+                print("[engine health] Claude Code's login is gone: the long-lived token takes over", file=sys.stderr)
+                return True
+        except Exception as e:  # noqa: BLE001 - the light below still tells the owner
+            print(f"[engine health] login to token: {type(e).__name__}: {e}", file=sys.stderr)
     _set_engine(name, False, "Hết phiên đăng nhập (phát hiện khi chạy).", "run")
     return True
 
@@ -531,6 +555,11 @@ def probe_engines() -> None:
     đúng lỗi khách gặp (banner đỏ 'bộ não claude mất đăng nhập' trên máy chưa từng cài
     Claude). Đèn do lượt chạy bật (source=run) không bị probe đè sang xanh - lỗi lúc
     chạy là bằng chứng mạnh hơn suy đoán từ file token."""
+    if on_probe:
+        try:
+            on_probe()
+        except Exception as e:  # noqa: BLE001 - a side check never touches the lights
+            print(f"[engine health] probe hook: {type(e).__name__}: {e}", file=sys.stderr)
     live = engines_in_use()
     for name in [n for n in _engines if n not in live]:
         _engines.pop(name, None)
@@ -556,8 +585,23 @@ def probe_engines() -> None:
     # (flag_engine_auth_error có mẫu "invalid api key"), giống mọi provider API khác.
     try:
         import claude_auth
-        if claude_auth.che_do() == claude_auth.API_KEY and claude_auth.api_key():
+        mode = claude_auth.che_do()
+        if mode == claude_auth.API_KEY and claude_auth.api_key():
             ok, msg = True, ""
+        elif mode == claude_auth.TOKEN and claude_auth.oauth_token():
+            # A long-lived token has no login file to read; it is good until its year is up. A token
+            # Anthropic refused before then is caught by the run itself (flag_engine_auth_error).
+            info = claude_auth.token_info()
+            ok = not info.get("expired")
+            msg = "" if ok else "Token dài hạn của Claude đã hết hạn."
+            # Anthropic ends the token after a year and only a new sign-in makes another: a week before, the owner
+            # hears it in the bell, so the bots never stop over it.
+            if ok and info.get("expires_at") and int(info.get("days_left", 999)) <= TOKEN_REMIND_DAYS \
+                    and on_claude_token_soon:
+                try:
+                    on_claude_token_soon(info)
+                except Exception as e:  # noqa: BLE001 - a missed reminder never touches the light
+                    print(f"[engine health] token reminder: {type(e).__name__}: {e}", file=sys.stderr)
         else:
             ok, msg = probe_claude_credentials()
     except Exception:

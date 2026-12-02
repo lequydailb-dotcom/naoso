@@ -112,7 +112,7 @@ Nếu tool bị chặn vì mức quyền, câu trả lời sẽ chứa nguyên v
 | Tạo và xem ảnh (ChatGPT) | `image-chatgpt` | `naota_generate_image`, `naota_describe_image` | ghi (safe); xem ảnh: chỉ đọc | Bật |
 | Đọc video YouTube | `youtube-read` | `naota_youtube_read` | chỉ đọc | Bật |
 | Meta Ads (Graph API) | `meta-ads-graph` | `meta_ads_accounts`, `meta_ads_insights`, `meta_ads_campaigns`, `meta_ads_get` | chỉ đọc | Bật |
-| Facebook Trang (Graph API) | `meta-pages-graph` | `fb_pages_list`, `fb_page_posts`, `fb_page_comments`, `fb_page_post`, `fb_page_photo`, `fb_page_album`, `fb_page_video`, `fb_page_edit`, `fb_page_delete`, `fb_page_reply` | toàn quyền | Bật |
+| Facebook Trang (Graph API) | `meta-pages-graph` | `fb_pages_list`, `fb_page_posts`, `fb_page_comments`, `fb_page_scheduled`, `fb_page_post`, `fb_page_photo`, `fb_page_album`, `fb_page_video`, `fb_page_edit`, `fb_page_delete`, `fb_page_reply` | toàn quyền | Bật |
 | Theo dõi Facebook (Apify) | `fb-monitor-apify` | `fb_monitor` | chỉ đọc | Bật |
 | Nhật ký dùng tool | `tool-audit` | `naota_tool_stats` + hook `post_tool_call` | chỉ đọc | **Tắt** |
 
@@ -336,11 +336,18 @@ cụ NAOSO đã có, cửa này có thêm năm công cụ chỉ AI bên ngoài t
 |---|---|---|
 | `naota_chat_find` | Tìm hội thoại theo tên (không phân biệt dấu) hoặc nội dung | Mọi mức |
 | `naota_chat_read` | Đọc các tin cuối của một hội thoại | Mọi mức |
-| `naota_chat_send` | Nhắn vào hội thoại như chủ gõ, chờ câu trả lời | Chỉ Toàn quyền |
+| `naota_chat_send` | Nhắn vào hội thoại như chủ gõ (không đưa `id` thì mở hội thoại mới), chờ câu trả lời | Chỉ Toàn quyền |
 | `naota_chat_result` | Đọc câu trả lời khi NAOSO làm lâu | Mọi mức |
 | `naota_chat_note` | Ghi lại cuộc chat bên ngoài: chủ nói gì, đã chốt gì | Ghi nháp, Toàn quyền |
 | `naota_sync_setup` | Bật NAOSO Sync trên máy của AI viết code: trả về một lệnh cài, AI tự chạy | Ghi nháp, Toàn quyền |
+| `naota_brains` | Liệt kê các brain: tên, đường dẫn, brain mặc định, brain dùng gần nhất | Mọi mức |
 
+- **Chọn brain:** claude.ai không gửi được header nên không tự chọn được brain. Mọi công cụ đọc hay ghi
+  brain ở cửa Gate (file, ghi chép, việc, nhắc hẹn...) nhận thêm `brain` tuỳ chọn: tên brain (không phân biệt hoa
+  thường, dấu) hoặc đường dẫn, chỉ khớp với các brain có thật trên máy; tên lạ thì bị từ chối kèm danh sách tên đúng.
+  Không đưa `brain` thì dùng **Brain mặc định cho NAOSO Gate** chủ chọn ở thẻ NAOSO Gate trang Kết nối; để "Brain
+  dùng gần nhất" thì như cũ (brain của cuộc chat vừa đụng tới). Mọi kết quả ghi nói đã ghi vào brain nào, và lời dặn
+  của cửa Gate bảo AI hỏi chủ chọn brain trước khi ghi khi có nhiều brain. Luật nằm ở `server/gate_brain.py`.
 - **Tin nhắn chạy đúng như chủ gõ:** đi qua chính vòng chat của dashboard, nên chữ chạy trên mọi tab
   đang mở, có nút Dừng, lưu vào Lịch sử, ghi `memory/conversations` và vào vòng tự học. Bong bóng
   tin mang nhãn **từ ChatGPT** hay **từ Claude**.

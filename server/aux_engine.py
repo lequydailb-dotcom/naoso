@@ -48,7 +48,7 @@ CODEX = "openai-oauth"
 GROK_CLI = "grok-cli"
 ANTIGRAVITY = "antigravity-cli"
 API_PROVIDERS = ("openrouter", "openai", "gemini", "groq", "deepseek", "anthropic-api", "ollama",
-                 "ollama-local", "openai-compat", "anthropic-compat")
+                 "ollama-local", "openai-compat", "anthropic-compat", "muse")
 
 # provider -> tên trường chứa API key trong settings["model"]
 _KEY_FIELD = {
@@ -69,6 +69,9 @@ _KEY_FIELD = {
     "openai-compat": "openai_compat_key",
     # Anthropic-compatible gateway: usable once its base URL is set, like openai-compat.
     "anthropic-compat": "anthropic_compat_key",
+    # Muse: the gateway's admin key, which may also come from the gateway's own config.json on this
+    # machine. Usable once the card is connected (`muse_on`), see `api_key_for`.
+    "muse": "muse_key",
 }
 
 # mode của NAOSO -> sandbox của Codex CLI. Bản đồ thật nằm ở `claude_cli.codex_sandbox_cho_mode`
@@ -89,6 +92,26 @@ _AUTH_FINAL_PATTERNS = ("please run /login", "not logged in", "invalid api key",
                         "could not be refreshed", "refresh token was already used",
                         "log out and sign in again")
 _AUTH_FINAL_MAX = 400   # câu lỗi đăng nhập luôn ngắn; final dài là nội dung thật, đừng nghi oan
+
+# Providers signed in as the Models page counts them, `fn(settings) -> [id, ...]` (main._routing_connected_ids, set by
+# main at import). None when this module runs alone: the chain then follows the saved order only, as it used to.
+CONNECTED_IDS = None
+
+# Effort of one Codex / Grok Build / Antigravity link, `fn(engine, provider, level)` (main._link_effort, set by main at
+# import).: those links ran at the CLI's own default whatever effort the step asked for (an assistant's own
+# level, or a fallback card's setting). None when this module runs alone: such links keep their default, as before.
+LINK_EFFORT = None
+
+
+def _apply_link_effort(engines, prov: str, level: str):
+    if LINK_EFFORT is None or not level or level == "off":
+        return engines
+    for e in engines:
+        try:
+            LINK_EFFORT(e, prov, level)
+        except Exception as ex:  # noqa: BLE001 - a depth setting must never cost the link
+            print(f"[aux] effort {prov}/{level}: {type(ex).__name__}: {ex}", file=sys.stderr)
+    return engines
 
 
 def final_loi_dang_nhap(text: str) -> bool:
@@ -337,6 +360,9 @@ def api_key_for(provider: str, settings: dict = None) -> str:
         return (m.get(field) or "none") if (m.get("openai_compat_base") or "").strip() else ""
     if provider == "anthropic-compat":
         return (m.get(field) or "none") if (m.get("anthropic_compat_base") or "").strip() else ""
+    if provider == "muse":
+        import muse
+        return (muse.admin_key(m) or "none") if muse.connected(m) else ""
     if provider == "ollama-local":
         # Ollama at home has no auth: an empty key is normal. Same placeholder as the chat path (main.py, the key of a
         # routed provider) and `ollama_local_chat_with_mcp`. Before this, `_ApiAuxEngine` read "" as "no key", so a
@@ -401,6 +427,12 @@ def availability(spec: dict, settings: dict = None) -> tuple:
         s = settings if settings is not None else cfgmod.read_settings()
         if not (s.get("model", {}) or {}).get("anthropic_compat_base"):
             return False, "Chưa đặt Base URL cho Anthropic Compatible - vào trang Models."
+        return True, ""
+    if prov == "muse":
+        import muse
+        s = settings if settings is not None else cfgmod.read_settings()
+        if not muse.connected(s.get("model", {}) or {}):
+            return False, "Muse chưa kết nối - vào trang Models, dán cookie một tài khoản Muse."
         return True, ""
     if prov in API_PROVIDERS:
         if not api_key_for(prov, settings):
@@ -533,7 +565,8 @@ class _ApiAuxEngine:
                   "ollama": eng.ollama_chat_with_mcp,
                   "ollama-local": eng.ollama_local_chat_with_mcp,
                   "openai-compat": eng.openai_compat_chat_with_mcp,
-                  "anthropic-compat": eng.anthropic_compat_chat_with_mcp}[self.provider]
+                  "anthropic-compat": eng.anthropic_compat_chat_with_mcp,
+                  "muse": eng.muse_chat_with_mcp}[self.provider]
             # Việc nền có tool là việc CỦA CHỦ (task, loop, workflow, team), nên chạy với trần vòng của
             # chủ (mặc định 500) chứ không phải trần 30 của bot nói chuyện với khách. Trước 05/11/2026
             # việc nền bằng API key dừng ở vòng 30: điền Google Sheet, dựng video đều đứt giữa chừng.
@@ -548,7 +581,8 @@ class _ApiAuxEngine:
                   "ollama": eng.ollama_stream,
                   "ollama-local": eng.ollama_local_stream,
                   "openai-compat": eng.openai_compat_stream,
-                  "anthropic-compat": eng.anthropic_compat_stream}[self.provider]
+                  "anthropic-compat": eng.anthropic_compat_stream,
+                  "muse": eng.muse_stream}[self.provider]
             stream = fn(key, self.model, messages, self.reasoning)
 
         # Đường API sinh "text" theo mảnh; việc nền chỉ đọc "final" nên gom lại rồi phát MỘT lần.
@@ -768,6 +802,32 @@ class _FallbackChain:
 
     def __init__(self, engines):
         object.__setattr__(self, "_engines", [e for e in (engines or []) if e is not None])
+        object.__setattr__(self, "_last_run", {})
+
+    @staticmethod
+    def _link_spec(e) -> tuple[str, str]:
+        prov = str(
+            getattr(e, "account_provider", None)
+            or getattr(e, "provider", None)
+            or _PLAN_CLASS_PROVIDER.get(type(e).__name__)
+            or CLAUDE
+        )
+        mod = str(getattr(e, "model", None) or "")
+        return prov, mod
+
+    def last_run(self) -> dict:
+        return dict(object.__getattribute__(self, "_last_run") or {})
+
+    @classmethod
+    def _error_run_info(cls, link, err_text: str, engines, p_prov: str, p_model: str, reason: str) -> dict:
+        if link is None:
+            return {"provider": p_prov, "model": p_model, "error": err_text[:240]}
+        prov, mod = cls._link_spec(link)
+        info = {"provider": prov, "model": mod, "error": err_text[:240]}
+        if engines and link is not engines[0]:
+            info["fallback_from"] = p_prov
+            info["fallback_reason"] = str(reason or "primary unavailable")[:240]
+        return info
 
     def _all(self):
         return object.__getattribute__(self, "_engines")
@@ -835,11 +895,24 @@ class _FallbackChain:
     async def query(self, prompt: str):
         fail = "chuỗi engine việc nền rỗng"
         dau = ""      # lỗi của mắt xích ĐẦU TIÊN thật sự chạy - thường là lỗi có nghĩa nhất
+        engines = self._all()
+        p_prov, p_model = self._link_spec(engines[0]) if engines else ("", "")
+        skip_reason = ""
+        if engines:
+            now = time.monotonic()
+            rem = _resting(engines[0], now)
+            if rem > now:
+                skip_reason = f"{p_prov} in cooldown ({int(rem - now)}s)"
+        last_ran_engine = None
+        primary_err = ""
+        object.__setattr__(self, "_last_run", {})
         for e in self._order():
             try:
                 if not e.is_available():
                     fail = f"{self._name(e)} không sẵn sàng"
+                    skip_reason = skip_reason or fail
                     continue
+                last_ran_engine = e
                 got_final, got_error, acted = False, None, False
                 async for ev in _query_retrying_hub(e, prompt, self._name(e)):
                     t = (ev or {}).get("type")
@@ -855,6 +928,11 @@ class _FallbackChain:
                                   "không thử mắt kế tiếp.", file=sys.stderr)
                             # Giữ cả lỗi của mắt TRƯỚC (vd Claude hết lượt gói): tasks._het_luot
                             # đọc nó để hoãn tới giờ gói mở lại. Lý do hub đứng đầu vì ô lỗi bị cắt.
+                            if engines and e is engines[0] and not primary_err:
+                                primary_err = str(got_error)
+                            object.__setattr__(self, "_last_run", self._error_run_info(
+                                e, str(got_error), engines, p_prov, p_model, primary_err or skip_reason or dau,
+                            ))
                             yield {"type": "error",
                                    "content": got_error + (f" | {dau}" if dau else "")}
                             return
@@ -889,8 +967,16 @@ class _FallbackChain:
                 if got_final:
                     _COOLDOWN.pop(_cool_key(e), None)            # it works again: no more rest
                     _score_link(e)
+                    c_prov, c_model = self._link_spec(e)
+                    run_info = {"provider": c_prov, "model": c_model}
+                    if engines and e is not engines[0]:
+                        run_info["fallback_from"] = p_prov
+                        run_info["fallback_reason"] = str(dau or skip_reason or "primary unavailable")[:240]
+                    object.__setattr__(self, "_last_run", run_info)
                     return                                       # mắt này chạy ngon → xong
                 fail = got_error or f"{self._name(e)} kết thúc mà không có final"
+                if engines and e is engines[0] and not primary_err:
+                    primary_err = str(fail)
                 _score_link(e, fail)
                 self._rest(e, fail)
                 if acted:
@@ -899,10 +985,15 @@ class _FallbackChain:
                     # says why. This is what lets `full` jobs have a fallback chain at all.
                     print(f"[aux router] {self._name(e)} hỏng SAU khi đã gọi công cụ - dừng, không chạy lại "
                           "bằng engine khác.", file=sys.stderr)
+                    object.__setattr__(self, "_last_run", self._error_run_info(
+                        e, str(fail), engines, p_prov, p_model, primary_err or skip_reason or dau,
+                    ))
                     yield {"type": "error", "content": str(fail) + (f" | {dau}" if dau and dau != str(fail) else "")}
                     return
             except Exception as exc:
                 fail = f"{self._name(e)}: {type(exc).__name__}: {exc}"
+                if engines and e is engines[0] and not primary_err:
+                    primary_err = str(fail)
                 _score_link(e, fail)
                 self._rest(e, fail)
             print(f"[aux router] {self._name(e)} lỗi → thử mắt xích kế tiếp. Lý do: {str(fail)[:300]}",
@@ -912,7 +1003,40 @@ class _FallbackChain:
         # là câu "hết lượt gói Claude" của mắt đầu bị nuốt, và hàng đợi việc không nhận ra để hoãn
         # tới giờ gói mở lại (tasks._het_luot đọc câu này).
         noi = str(fail) if (not dau or dau == str(fail)) else f"{dau} | {fail}"
+        object.__setattr__(self, "_last_run", self._error_run_info(
+            last_ran_engine, noi, engines, p_prov, p_model, primary_err or skip_reason,
+        ))
         yield {"type": "error", "content": noi}
+
+
+def execution_info(engine, configured: dict = None) -> dict:
+    """Return actual provider/model and fallback metadata from an engine or fallback chain."""
+    info = {}
+    if isinstance(engine, _FallbackChain):
+        info = engine.last_run()
+        if not info.get("provider"):
+            engines = engine._all()
+            if engines:
+                prov, mod = _FallbackChain._link_spec(engines[0])
+                info = {"provider": prov, "model": mod}
+    elif engine is not None:
+        prov, mod = _FallbackChain._link_spec(engine)
+        info = {"provider": prov, "model": mod}
+    if not info.get("provider") and isinstance(configured, dict):
+        info["provider"] = str(configured.get("provider") or CLAUDE)
+        if not info.get("model"):
+            info["model"] = str(configured.get("model") or "")
+    if "fallback_from" not in info and isinstance(configured, dict):
+        cfg_prov = str(configured.get("provider") or "").strip()
+        if cfg_prov and info.get("provider") and info["provider"] != cfg_prov:
+            info["fallback_from"] = cfg_prov
+            info.setdefault("fallback_reason", "configured provider unavailable")
+    return {
+        k: v
+        for k, v in info.items()
+        if k in ("provider", "model", "fallback_from", "fallback_reason")
+        and (v != "" or k in ("provider", "model"))
+    }
 
 
 def cli_cho_bash(cli) -> bool:
@@ -964,12 +1088,17 @@ def _build_codex(spec, claude_cli_obj, mode, tag, codex_profile=None):
         cc.hub_turn = bool(cc.profile) and bool(cfgmod.read_settings().get("mcp", {}).get("hub", True))
     except Exception as e:  # noqa: BLE001 - no key means "nobody", never a broken job
         print(f"[aux codex turn] {e}", file=sys.stderr)
+    # Brain and level ride as `-c mcp_servers.naota.http_headers.*` overrides, which only make sense when the profile's
+    # `naota` entry IS the hub. With the hub off (or no profile) there is no `naota` entry, and a header override alone
+    # creates a half entry without `url`: Codex then refuses to load its config ("invalid transport in
+    # mcp_servers.naota") and the background job never starts. Same rule as `hub_turn` above.
     try:
         import mcp_hub
-        mcp_hub.dat_codex_vault(cc.extra_config, getattr(claude_cli_obj, "naota_vault", None))
-        # The job's own level, not the profile's `full` (see mcp_hub.dat_codex_mode).
-        mcp_hub.dat_codex_mode(cc.extra_config,
-                               mode or getattr(claude_cli_obj, "naota_mode", None) or "full")
+        if cc.hub_turn:
+            mcp_hub.dat_codex_vault(cc.extra_config, getattr(claude_cli_obj, "naota_vault", None))
+            # The job's own level, not the profile's `full` (see mcp_hub.dat_codex_mode).
+            mcp_hub.dat_codex_mode(cc.extra_config,
+                                   mode or getattr(claude_cli_obj, "naota_mode", None) or "full")
     except Exception as e:
         print(f"[aux codex vault] {e}", file=sys.stderr)
     # Việc nền theo lịch: hub bắt buộc, không app ChatGPT - xem mcp_hub.CODEX_REQUIRED_KEY. Chat
@@ -1140,8 +1269,9 @@ def strip_tools(engine, base):
     set, empty MCP file, empty cwd), so it is safe as is. Every other link is stripped or DROPPED:
 
     - API engines: `no_tools` skips `discover_all`.
-    - Codex: no `-p` profile (that is where the hub entry lives) and `mcp_servers={}` wipes any MCP the user's
-      own config.toml declares.
+    - Codex: `claude_cli.codex_text_only`: no `-p` profile (that is where the hub entry lives),
+      `mcp_servers={}`, its native shell, web and file tools switched off, and a read-only sandbox. Before, only the
+      MCP was wiped, so a judge turn on Codex still had a shell.
     - Grok: its MCP file lives in the working directory (the empty sandbox folder), so the hub entry is removed.
     - Antigravity (`agy`) and anything unknown: dropped. `agy` reads MCP servers from the shared HOME file, which
       also serves the owner's own chats, so there is no way to take the hub away for one turn.
@@ -1162,11 +1292,9 @@ def strip_tools(engine, base):
                 e.no_tools = True
                 keep.append(e)
                 continue
-            from claude_cli import CodexCLI
+            from claude_cli import CodexCLI, codex_text_only
             if isinstance(e, CodexCLI):
-                e.profile = None
-                e.extra_config = [c for c in (e.extra_config or []) if not str(c).startswith("mcp_servers")]
-                e.extra_config.append("mcp_servers={}")
+                codex_text_only(e)
                 keep.append(e)
                 continue
             import grok_cli
@@ -1249,18 +1377,18 @@ def _links_for_step(step: dict, cli, mode, tag, codex_profile, settings, claude_
         return []
     try:
         if prov == CODEX:
-            return _per_account(CODEX, _build_codex(sp, cli, mode, tag, codex_profile), settings,
-                                lambda: _build_codex(sp, cli, mode, tag, codex_profile))
+            return _apply_link_effort(_per_account(CODEX, _build_codex(sp, cli, mode, tag, codex_profile), settings,
+                                                   lambda: _build_codex(sp, cli, mode, tag, codex_profile)), prov, level)
         if prov == GROK_CLI:
-            return _per_account(GROK_CLI, _build_grok(sp, cli, mode, tag), settings,
-                                lambda: _build_grok(sp, cli, mode, tag))
+            return _apply_link_effort(_per_account(GROK_CLI, _build_grok(sp, cli, mode, tag), settings,
+                                                   lambda: _build_grok(sp, cli, mode, tag)), prov, level)
         if prov == ANTIGRAVITY:
-            return [_build_antigravity(sp, cli, mode, tag)]
+            return _apply_link_effort([_build_antigravity(sp, cli, mode, tag)], prov, level)
         if prov in API_PROVIDERS:
             s = settings if settings is not None else cfgmod.read_settings()
             m = s.get("model", {}) or {}
             field = _KEY_FIELD.get(prov, "")
-            accs = ([] if prov in ("openai-compat", "anthropic-compat", "ollama-local")
+            accs = ([] if prov in ("openai-compat", "anthropic-compat", "ollama-local", "muse")
                     else model_routing.usable_accounts(m, prov, field))
             mk = lambda key="", acc="": _ApiAuxEngine(   # noqa: E731
                 provider=prov, model=sp["model"], system_prompt=getattr(cli, "system_prompt", None),
@@ -1284,7 +1412,8 @@ def swap(cli, mode: str = None, tag: str = None, spec: dict = None,
     """Engine Claude đã dựng -> ROUTER việc nền (model-routing-spec part 2.4).
 
     Order: the background model (or `spec`, e.g. an assistant's own model) -> fallback 1, 2, ... of the Models page
-    usage order, each on the model picked on its card -> MAIN last, on its starting config. An API card contributes
+    usage order, each on the model picked on its card.: the usage order is walked from the top (MAIN, then
+    fallback 1, 2, ...), each card at its own model and effort; MAIN used to come last. An API card contributes
     one link per usable key. The chain is the same at every permission level: a link that already called a tool and
     then broke stops the chain (_FallbackChain), so nothing is sent twice. Earlier the chain was fixed
     (Claude, the main brain, OpenRouter free) and `full` jobs had none.
@@ -1301,8 +1430,20 @@ def swap(cli, mode: str = None, tag: str = None, spec: dict = None,
         # Older settings that were never migrated have no stored order: MAIN plus every API card holding a key, which is
         # exactly what the migration will store.
         conn = None
-        if not model_routing.stored_order(m):
+        stored = model_routing.stored_order(m)
+        if not stored:
             conn = [model_routing.main_provider(m)] + [p for p in API_PROVIDERS if api_key_for(p, s)]
+        elif CONNECTED_IDS is not None:
+            # A card signed in after the order was saved (Antigravity signs in from a terminal) joins the
+            # chain at the end, as the Models page draws it. Claude Code and ChatGPT were both signed out and the jobs
+            # never reached the Antigravity that was signed in. Cards of the saved order all stay, as before.
+            try:
+                extra = [p for p in (CONNECTED_IDS(s) or []) if p not in stored]
+            except Exception as e:  # noqa: BLE001 - the saved order still runs
+                print(f"[aux router] signed-in cards: {type(e).__name__}: {e}", file=sys.stderr)
+                extra = []
+            if extra:
+                conn = stored + extra
         chain, claude_used = [], []
         # A plan's quota belongs to the account, not the model: a second Claude step after Claude ran dry would only
         # cost another failed call, so each plan provider appears once.

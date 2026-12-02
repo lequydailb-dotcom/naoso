@@ -52,19 +52,21 @@ check("team Done / Delete use the same marks, Delete all asks first",
 
 // ---- reasoning and private chat ----
 const st = read("studio.js");
-check("the assistant editor has a reasoning select, medium by default, saved with the form",
-  st.includes('const curReason = (a && a.reasoning) || "medium";') && st.includes('<select id="agReasoning">')
-  && st.includes('reasoning: (box.querySelector("#agReasoning") || {}).value || "medium",'));
+// Every default level is high, assistants included (medium before).
+check("the assistant editor has a reasoning select, high by default, saved with the form",
+  st.includes('const curReason = (a && a.reasoning) || "high";') && st.includes('<select id="agReasoning">')
+  && st.includes('reasoning: (box.querySelector("#agReasoning") || {}).value || "high",'));
 check("from a team the editor has Message privately", st.includes("opts.chatButton && a && a.slug") &&
   tj.includes("St.editAgent({ slug: slug }, { chatButton: true,") && tj.includes('data-agent-chat="'));
 const mp = read("model-picker.js");
-check("in an assistant's chat the effort chip shows and sets that assistant's level",
-  mp.includes("agentEff = d && d.agent_slug ?") && mp.includes("await saveAgentEffort(agentEff.slug, v)")
-  && mp.includes("`/agents/${encodeURIComponent(slug)}/reasoning`"));
-//: choosing a model in any assistant's chat pins that chat only, never the main chat's model.
+// the chip starts from the assistant's level but sets THIS window's own level only.
+check("in an assistant's chat the effort chip shows the assistant's level and sets the window's own",
+  mp.includes("agentEff = d && d.agent_slug ?") && mp.includes("(agentEff ? agentEff.level : state.reasoning)")
+  && mp.includes("await pinEffort(sid, v)") && !mp.includes("saveAgentEffort"));
+// Choosing a model in any assistant's chat pins that chat only, never the main chat's model.
+// No chat touches the main model any more (it reordered the usage order).
 check("in an assistant's chat a model choice does not touch the main chat's model",
-  mp.includes("if (!agentEff) await saveModel({ main: { provider: prov, model: model } });")
-  && !/async function chonModel\(prov, model\) \{\s*await saveModel\(\{ main/.test(mp));
+  !mp.includes("saveModel({ main:") && mp.includes("await pinToSession(sid, prov, model);"));
 check("an assistant's chat with its own model can go back to following the main chat's model",
   mp.includes('class="mb-follow"') && mp.includes('await pinToSession(sid, "", "")'));
 const css = read("console.css");
