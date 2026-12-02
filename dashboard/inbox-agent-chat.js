@@ -28,7 +28,7 @@
   var tick = null;
 
   function t(k, p) { return window.t ? window.t(k, p) : k; }
-  // The agent's face: the avatar picked on its card on the Partners page, drawn by NaotaAvatar (the Naota
+  // The agent's face: the avatar picked on its card on the Partners page, drawn by NaotaAvatar (the NAOSO
   // shape and colours, or the uploaded picture), so the panel shows the agent the owner talks to rather than its bot's
   // icon. Until the agent is known, or without the drawer, the bot's icon or the A.I. sparkles (no robot icon in the
   // inbox, owner's rule). `size` 38 for the head, 24 beside each answer.

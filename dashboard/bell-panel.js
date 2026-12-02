@@ -1,12 +1,12 @@
 /* bell-panel.js - what the bell's panel shows.
 
    The three tabs (Mine / News / Filter) became ONE list grouped by day, with a filter button.
-     - Four kinds, a coloured dot each: needs you (red), job results (green), reminders (blue), news from Naota (purple).
+     - Four kinds, a coloured dot each: needs you (red), job results (green), reminders (blue), news from NAOSO (purple).
      - One column per notice: a small line (dot, kind, time, unread dot, the ... button), then the title and the line
        under it across the whole width. A notice that needs you carries its main button.
      - The ... menu holds what used to sit on the card: mark read, "useful, keep telling me" / "no need to tell me this
-       kind" (Naota Core learns from them, /inbox/react), delete (news: hide).
-     - The filter menu ends with Naota Core's two views: the notices it kept quiet, and its settings (each group's mode,
+       kind" (NAOSO Core learns from them, /inbox/react), delete (news: hide).
+     - The filter menu ends with NAOSO Core's two views: the notices it kept quiet, and its settings (each group's mode,
        rules, undo), which were the Filter tab.
    Read notices still leave the list, with a "Show N read" link at the bottom.
 
@@ -126,7 +126,7 @@
   function listHtml(S) {
     var filtered = S.view === "filtered";
     var all = rows(S, filtered);
-    // Naota Core files the notices it quiets as already read, so its view lists them all, read or not.
+    // NAOSO Core files the notices it quiets as already read, so its view lists them all, read or not.
     var show = all.filter(function (r) { return filtered || r.unread || S.xemDaDoc; });
     var nRead = filtered ? 0 : all.filter(function (r) { return !r.unread; }).length;
     var h = (filtered ? head("noti.filtered_title") : "") +
@@ -169,7 +169,7 @@
       opt("data-noti-settings", "c-quiet", "settings", t("noti.m_settings"), t("noti.m_settings_d"), 0, S.view === "filter");
   }
 
-  // ---- Naota Core's settings (the old Filter tab): each group's mode, rules, recent changes with undo ----
+  // ---- NAOSO Core's settings (the old Filter tab): each group's mode, rules, recent changes with undo ----
   async function loadPolicy() {
     var st = fetch("/push/stats", { cache: "no-store" }).then(function (r) { return r.json(); }).catch(function () { return null; });
     try { A.state.policy = await (await fetch("/notify/policy", { cache: "no-store" })).json(); } catch (e) { A.state.policy = { ok: false }; }

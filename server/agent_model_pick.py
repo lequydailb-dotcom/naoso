@@ -1,6 +1,6 @@
 """agent_model_pick.py - pick a model for a NEW assistant from the models this machine can run.
 
-Before, an assistant made from chat, installed from the Store or learned by Naota was left on
+Before, an assistant made from chat, installed from the Store or learned by NAOSO was left on
 "Default", so it ran whatever the main card ran, whatever its work.
 
 Two steps, both plain rules so the result is the same every time and says why:
@@ -15,7 +15,7 @@ Two steps, both plain rules so the result is the same every time and says why:
      made from that account's OWN model list (`model.auto_background`, auto_background.py): "light" for light work,
      "mid" for standard work. Heavy work runs the model the owner set on the card. The same for
      Codex, Antigravity and Grok Build, not only Claude Code. No model name is written here for these cards: their
-     names change faster than Naota ships (the rule auto_background.py already follows).
+     names change faster than NAOSO ships (the rule auto_background.py already follows).
    - A card with no picks yet keeps the model set on it for every tier; the tier still sets the thinking level.
    The usage order is never changed.
 
@@ -28,7 +28,7 @@ from typing import Iterable, Optional
 
 TIERS = ("deep", "standard", "light")
 
-# Groups the Store and Naota use for assistants. A group says more than a word in the text, so it decides on its own.
+# Groups the Store and NAOSO use for assistants. A group says more than a word in the text, so it decides on its own.
 GROUP_TIER = {
     "lập trình": "deep", "bảo mật": "deep", "kiểm thử": "deep", "làm game": "deep", "bản đồ gis": "deep",
     "điện toán không gian": "deep", "học thuật": "deep", "tài chính": "deep", "y tế": "deep", "nghiên cứu": "deep",
@@ -102,7 +102,7 @@ def tier_of(meta: Optional[dict], body: str = "") -> str:
 
 
 def _family_model(models, family: str) -> str:
-    """First model id of a Claude line in a card's list (newest first in the lists Naota ships)."""
+    """First model id of a Claude line in a card's list (newest first in the lists NAOSO ships)."""
     for m in models or ():
         s = str(m or "")
         if family in s.lower():

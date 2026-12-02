@@ -1,11 +1,11 @@
 """The Windows watchdog follows the autostart switch.
 
-`naota-watchdog.ps1` registers a per-user Task Scheduler task that restarts Naota when /health stops answering.
+`naota-watchdog.ps1` registers a per-user Task Scheduler task that restarts NAOSO when /health stops answering.
 `install.ps1` sets it up on a new machine only, so every machine installed before it never got one. Here the server
-keeps it in step with the autostart switch, the one place the owner already said "keep Naota running":
+keeps it in step with the autostart switch, the one place the owner already said "keep NAOSO running":
 
   - autostart on and no task: register it once at start-up (and when the switch is turned on);
-  - autostart turned off: remove it, a watchdog would otherwise start Naota the owner meant to keep off;
+  - autostart turned off: remove it, a watchdog would otherwise start NAOSO the owner meant to keep off;
   - `naota-watchdog.bat uninstall` leaves `watchdog-off` in the state dir, and then nothing here registers it again.
 
 Everything is best effort and never raises: a missing script, an old Windows without the ScheduledTasks module, or a
@@ -20,7 +20,7 @@ from pathlib import Path
 
 import winproc
 
-TASK_NAME = "Naota Watchdog"
+TASK_NAME = "NAOSO Watchdog"
 OFF_MARKER = "watchdog-off"
 TIMEOUT_S = 120
 

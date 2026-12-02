@@ -1,10 +1,10 @@
 """Ask the staff, then tell the customer ("Hỏi nội bộ rồi báo khách").
 
 A customer asks a dedicated bot something only a person at the shop knows: a price, the stock, a free slot, a delivery
-date. The bot calls the tool `ask_staff(question)`. Naota sends the question, with a short request code, to the bot's
+date. The bot calls the tool `ask_staff(question)`. NAOSO sends the question, with a short request code, to the bot's
 staff contact (`staff_contact` of the bot record: one chat on the SAME channel account the bot runs on), records a
 pending request here, and the bot tells the customer it is checking. When the staff member answers in that chat (a reply
-to the request message, a message holding the code, or, with exactly one request open, a plain next message), Naota
+to the request message, a message holding the code, or, with exactly one request open, a plain next message), NAOSO
 runs a bot turn in the customer's chat with the answer as context, so the bot phrases it in its own voice, sends it
 through the channel's normal transport and writes it to the inbox (`chatbot_runtime.relay_staff_answer`).
 
@@ -60,7 +60,7 @@ CODE_RE = re.compile(r"(?<![0-9A-Za-z])#?([A-Za-z][2-9][A-Za-z][2-9])(?![0-9A-Za
 _NO_WORDS = ("[Khách gửi một ảnh, không kèm lời nhắn]", "(người dùng gửi file)")
 
 TOOL_DESCRIPTION = ("Ask the shop's staff something only a person knows (a price, stock, a free slot, a delivery "
-                    "date). Naota sends your question to the staff and passes their answer into this chat later. "
+                    "date). NAOSO sends your question to the staff and passes their answer into this chat later. "
                     "After calling it, tell the customer briefly that you are checking.")
 
 _SCHEMA = """

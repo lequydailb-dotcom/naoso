@@ -25,12 +25,12 @@
   function area() { return document.getElementById("chatArea"); }
   function bar() { var a = area(); return a ? a.querySelector(":scope > .chat-pinbar") : null; }
 
-  // Who wrote a pin: the partner open on the Partners page, else Naota.
+  // Who wrote a pin: the partner open on the Partners page, else NAOSO.
   function who(p) {
     if (p.role === "user") return tw("ht.ban");
     var W = window.NaotaWorkspace;
     var n = W && W.currentName ? W.currentName() : "";
-    return n || "Naota";
+    return n || "NAOSO";
   }
   function preview(p) { return { icon: "", text: window.NaotaPinBar ? window.NaotaPinBar.plain(p.text) : String(p.text || "") }; }
 

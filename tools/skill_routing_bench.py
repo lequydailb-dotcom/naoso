@@ -1,4 +1,4 @@
-"""Measure how well Naota finds the right skill for a request: the old router against skill_finder.
+"""Measure how well NAOSO finds the right skill for a request: the old router against skill_finder.
 
     python tools/skill_routing_bench.py                       # the synthetic 44-skill brain of the tests
     python tools/skill_routing_bench.py --brain <brain dir> --cases <cases.json>

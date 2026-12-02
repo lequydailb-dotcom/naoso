@@ -115,7 +115,7 @@ def wire(deps: Deps) -> None:
 def agent_of(conv: dict) -> dict:
     """The agent behind the bot of conversation `conv`: {"ok": True, "brain", "root", "slug", "name", "avatar",
     "bot_name", "bot_icon"}, or {"ok": False, "code": "no_bot" | "no_agent"}. `avatar` is the face picked on the agent's
-    card (agent_avatar.for_agent: the Naota shape and colours, or the uploaded picture), so the panel shows the agent
+    card (agent_avatar.for_agent: the NAOSO shape and colours, or the uploaded picture), so the panel shows the agent
     itself rather than its bot's icon."""
     bot = chatbot_store.get_bot(str((conv or {}).get("bot_id") or "")) if (conv or {}).get("bot_id") else None
     if not bot:
@@ -187,7 +187,7 @@ _KEY_RE = re.compile(r"[0-9a-f]{16}")
 # ---------------------------------------------------------------- what the agent reads each turn
 
 _HOW_TO_ANSWER = (
-    "You are talking with your owner (the shop owner), NOT with the customer, in a side panel of the Naota inbox "
+    "You are talking with your owner (the shop owner), NOT with the customer, in a side panel of the NAOSO inbox "
     "next to this customer's chat. Nobody but the owner sees this panel. Help the owner handle this customer: read "
     "the chat, explain, advise, and take what the owner teaches you.\n"
     "- When you propose a message for the customer, put exactly that message, nothing else, in a fenced block that "
@@ -584,7 +584,7 @@ def _name_session(sid: str, conv: dict) -> None:
 # ---------------------------------------------------------------- the two cards
 
 def use_reply(conv_id: int, text: str) -> dict:
-    """"Put it in the reply box": the proposed message becomes the chat's waiting draft, exactly where a Naota draft
+    """"Put it in the reply box": the proposed message becomes the chat's waiting draft, exactly where a NAOSO draft
     lands, so the owner edits and sends it there (and "Bot học câu này" still works)."""
     t = str(text or "").strip()
     if not t:
@@ -764,7 +764,7 @@ def register_routes(app, deps: Deps) -> None:
     async def inbox_agent_chat_send(conv_id: int, text: str = Form(""), stream: str = Form(""), files: str = Form("")):
         """One message to the agent. `files`: a JSON list of paths `/upload` returned (`staged`). `stream=1`: a
         `text/event-stream` of {"type": "stage", "stage"} lines, then {"type": "done", "status", "body"} (the same
-        shape as the inbox's "Naota soạn"). The turn is not cancelled when the page leaves (the answer is still saved
+        shape as the inbox's "NAOSO soạn"). The turn is not cancelled when the page leaves (the answer is still saved
         in the discussion); only Stop (`.../agent-chat/stop`) cancels it."""
         paths = _files(files)
         if str(stream).strip() not in ("1", "true"):

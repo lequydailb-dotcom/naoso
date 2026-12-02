@@ -1,6 +1,6 @@
 """End-to-end encrypted Zalo messages: recognise the ciphertext and show a sentence instead.
 
-After signing a personal Zalo account into Naota, a private chat showed lines like
+After signing a personal Zalo account into NAOSO, a private chat showed lines like
 "AzMo6XoI2Qow1goSlQVA+XAu8TEhg5qq..." instead of the messages, old and new alike. That chat has Zalo's end-to-end
 encryption turned on. Zalo then hands every device the Signal-protocol ciphertext, and only the devices that joined
 the encryption hold the keys. naota-zalo signs in like Zalo Web, which never gets those keys, so the text cannot be

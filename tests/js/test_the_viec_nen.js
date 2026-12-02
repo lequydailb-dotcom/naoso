@@ -74,9 +74,9 @@ check("tên việc được escape", m._bubble._html.indexOf("<b>tên</b>") === 
 check("có nút mở trang Việc bấm được", /class="viec-mo"/.test(m._bubble._html) && typeof m._nut._nghe.click === "function");
 m = msgGia("x");
 V.ve(m, { status: "blocked", title: "a" });
-// A paused job is Naota's to handle, so the card says "paused, Naota is on it", not "blocked".
-check("việc tạm dừng: lớp viec-blocked + nhãn tạm dừng, Naota đang lo",
-  m.classList.contains("viec-blocked") && m._bubble._html.indexOf("tạm dừng, Naota đang lo") !== -1);
+// A paused job is NAOSO's to handle, so the card says "paused, NAOSO is on it", not "blocked".
+check("việc tạm dừng: lớp viec-blocked + nhãn tạm dừng, NAOSO đang lo",
+  m.classList.contains("viec-blocked") && m._bubble._html.indexOf("tạm dừng, NAOSO đang lo") !== -1);
 
 // ---- 3. ve: dòng đã giao (giọng nói) nằm DƯỚI bong bóng, không biến bong bóng thành thẻ ----
 m = msgGia("Ừ, để xem ngay.");

@@ -101,7 +101,7 @@ def doan_chat_id(vault, now: float = 0.0) -> str:
     """chat_id của khung chat DUY NHẤT đang chạy trên brain này, không chắc thì "".
 
     Lượt có ngữ cảnh thì dùng ngữ cảnh (không đoán). Không có ngữ cảnh mà brain đang chạy việc nền thì cũng không
-    đoán: thà để kết quả về hộp thư và Naota Core còn hơn nhét vào khung chat của người không hề giao việc."""
+    đoán: thà để kết quả về hộp thư và NAOSO Core còn hơn nhét vào khung chat của người không hề giao việc."""
     known = _caller_chat()
     if known is not None:
         return known

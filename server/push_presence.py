@@ -2,7 +2,7 @@
 
 The owner reported: "every answer buzzes the phone while I am reading it on the computer; talking and chatting at the
 same time, it buzzes non-stop". The quiet check in dashboard/sw.js only sees the tabs of its OWN device, so the phone,
-with no Naota tab in front, showed every "Naota has answered" notice the computer was already displaying.
+with no NAOSO tab in front, showed every "NAOSO has answered" notice the computer was already displaying.
 
 So each dashboard tab reports here which chat it shows and whether the owner is in front of it (tab visible, and the
 window focused or touched in the last two minutes; dashboard/push.js). A push about a chat (`quiet_if_visible` plus

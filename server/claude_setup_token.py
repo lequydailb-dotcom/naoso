@@ -1,8 +1,8 @@
-"""`claude setup-token` run by Naota, so a long-lived Claude Code token takes one button and a pasted code.
+"""`claude setup-token` run by NAOSO, so a long-lived Claude Code token takes one button and a pasted code.
 
 Owner's report that day: Claude Code's sign-in "reached its time limit and cannot be renewed", and every bot and
 background job stopped with it. Anthropic's own answer for unattended runs is a one-year token made by
-`claude setup-token`, handed to the CLI as CLAUDE_CODE_OAUTH_TOKEN (claude_auth.TOKEN). Most owners run Naota on a VPS
+`claude setup-token`, handed to the CLI as CLAUDE_CODE_OAUTH_TOKEN (claude_auth.TOKEN). Most owners run NAOSO on a VPS
 with no terminal at hand, so the Models card runs the command for them, the same way it already runs
 `claude auth login` (claude_cli.auth_login_ui_start): it shows the sign-in link, takes the code the page shows, and
 keeps the token the command prints.
@@ -174,8 +174,8 @@ def start(cli: str, env: dict = None) -> dict:
             "This machine cannot get the token automatically. Open a terminal, run claude setup-token, then paste the "
             "token here.")}
     if not cli:
-        return {"ok": False, "error": localefmt.chu("Chưa cài Claude Code trên máy chạy Naota.",
-                                                    "Claude Code is not installed on the machine running Naota.")}
+        return {"ok": False, "error": localefmt.chu("Chưa cài Claude Code trên máy chạy NAOSO.",
+                                                    "Claude Code is not installed on the machine running NAOSO.")}
     stop()
     import fcntl
     import pty
@@ -268,7 +268,7 @@ def send_code(code: str) -> dict:
 
 
 def poll() -> dict:
-    """The token, when the command finished without a pasted code (a browser on the machine running Naota answers it
+    """The token, when the command finished without a pasted code (a browser on the machine running NAOSO answers it
     over localhost), or whether it is still waiting."""
     with _lock:
         proc = _S["proc"]

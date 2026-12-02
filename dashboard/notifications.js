@@ -14,15 +14,15 @@
   // News items removed with their X. News comes from the changelog feed, so it cannot be deleted at the
   // source: this device remembers the ids and never shows them again, not even under "Show read".
   var HIDE_KEY = "naota.notifications.hidden";
-  // `f` the filter (all, need, done, remind, news), `view` list / filtered (Naota Core kept them quiet) / filter (its
+  // `f` the filter (all, need, done, remind, news), `view` list / filtered (NAOSO Core kept them quiet) / filter (its
   // settings), `menu` the filter menu open, `pop` the notice whose ... menu is open.
   var state = { items: [], read: new Set(), loadedAt: 0, loading: false,
                 thu: [], thuChuaDoc: 0, f: "all", view: "list", menu: false, pop: null, note: {}, policy: null,
                 // The list shows unread only;
                 // `xemDaDoc` is the "Show N read" link at the bottom, for this opening of the panel only.
                 xemDaDoc: false, an: new Set(), flash: "" };
-  // Naota Core as the notification commander (docs/dev/2026-10-naota-core-chi-huy-thong-bao.md): notices its
-  // rules kept quiet are `filtered`; the bell's filter menu shows them and Naota Core's settings (bell-panel.js).
+  // NAOSO Core as the notification commander (docs/dev/2026-10-naota-core-chi-huy-thong-bao.md): notices its
+  // rules kept quiet are `filtered`; the bell's filter menu shows them and NAOSO Core's settings (bell-panel.js).
   var FILTER_KEY = "naota.notifications.filter";
   function icon(n) { return typeof window.ic === "function" ? window.ic(n) : ""; }
   function loadAn() {
@@ -212,7 +212,7 @@
   }
   // Bấm một mẩu thư = quay về ĐÚNG hội thoại đã hỏi. Mở hội thoại MỚI ở đây là sai: toàn bộ
   // ngữ cảnh nằm trong hội thoại cũ, hỏi tiếp ở chỗ khác là phải kể lại từ đầu.
-  // (Naota Core spec 9): an item of another brain switches the dashboard to that brain FIRST (only on this
+  // (NAOSO Core spec 9): an item of another brain switches the dashboard to that brain FIRST (only on this
   // click, never when a report arrives), so the chat opens in the right brain and what you type goes there.
   // Returns true when it switched (the caller then waits for the pages to redraw on the new brain).
   function chuyenBrainNeuCan(item) {
@@ -227,9 +227,9 @@
   function moThu(item) {
     item.read = true;
     docThu({ id: item.id }).then(render);
-    // A notice with no chat of its own opens in Naota Core (copied there with its source
-    // and time, once); a notice that answers a chat opens that chat. No separate "Ask Naota Core" button.
-    // "Store has updates" opens the Naota Store, whose banner lists what can be updated.
+    // A notice with no chat of its own opens in NAOSO Core (copied there with its source
+    // and time, once); a notice that answers a chat opens that chat. No separate "Ask NAOSO Core" button.
+    // "Store has updates" opens the NAOSO Store, whose banner lists what can be updated.
     if (item.channel === "store:updates" && (window.NaotaPacks || window.NaotaNapCham)) {
       closePanel();
       // packs.js nạp chậm (nap-cham.js).
@@ -241,7 +241,7 @@
     // A bot's "needs a human" opens that customer chat.
     var mChat = /^chatbot-chat:([1-9][0-9]{0,11})$/.exec(String(item.channel || ""));
     if (mChat && window.NaotaOpenConv) { closePanel(); window.NaotaOpenConv(+mChat[1]); return; }
-    // A reminder from the Tasks page's "Mine" opens that task there, in its brain, not Naota Core.
+    // A reminder from the Tasks page's "Mine" opens that task there, in its brain, not NAOSO Core.
     var my = myTaskRef(item);
     if (my) {
       closePanel();
@@ -276,7 +276,7 @@
   function moThuTiep(item) {
     // Hội thoại của một TRỢ LÝ / QUY TRÌNH phải mở ở trang Cộng sự, không đổ vào khung chat
     // của bộ não chính. Đổ nhầm thì hai chuyện xảy ra cùng lúc: người dùng nhìn một đoạn chat
-    // với trợ lý trên màn Naota mà không hiểu vì sao, và phiên đang mở trở thành phiên của
+    // với trợ lý trên màn NAOSO mà không hiểu vì sao, và phiên đang mở trở thành phiên của
     // trợ lý - tin gõ tiếp bay thẳng vào đó (đúng lỗi bản cũ đã chữa cho đường rời
     // trang, hòm thư mở lại nó bằng một cửa khác).
     // Thư về một NHÓM chat (kênh "team:<id>", vd. việc nhóm bị chặn) mở đúng nhóm ở trang Nhóm, nơi có nút giải quyết.
@@ -319,7 +319,7 @@
     }
     openInChat();
   }
-  // Naota Core (spec 7.3): the notice goes into this person's own Naota Core chat, with its source and time,
+  // NAOSO Core (spec 7.3): the notice goes into this person's own NAOSO Core chat, with its source and time,
   // and the chat opens there. The shared notice itself never changes.
   async function hoiCore(src, id) {
     var brain = "brain";
@@ -347,7 +347,7 @@
       state.note[item.id] = [window.t("noti.react_saved")].concat(r.messages || []).join(" ");
       state.policy = null;
       // Not needed also reads this notice, so it leaves
-      // the list at once. Its card is gone, so what Naota Core learned shows above the list instead.
+      // the list at once. Its card is gone, so what NAOSO Core learned shows above the list instead.
       if (body.axis === "not_needed") {
         state.flash = state.note[item.id];
         delete state.note[item.id];
@@ -360,7 +360,7 @@
       render();
     } catch (e) { state.note[item.id] = window.t("noti.react_err"); render(); }
   }
-  // A markdown link shows its words only: `[Naota K8 Buổi 2](https://...)` -> `Naota K8 Buổi 2`, images keep their
+  // A markdown link shows its words only: `[NAOSO K8 Buổi 2](https://...)` -> `NAOSO K8 Buổi 2`, images keep their
   // alt text. The raw link printed in a card's title and its unbroken URL ran past the card's edge.
   // The server strips links from new notices; this covers the ones already in the bell, whose title was cut at 120
   // characters, often in the middle of the URL (no closing bracket).
@@ -620,7 +620,7 @@
     } catch (e) {}
   }
 
-  // A "Naota has answered" push opens its chat (/?mo_phien=<id>). The chat code may still be loading on a cold start.
+  // A "NAOSO has answered" push opens its chat (/?mo_phien=<id>). The chat code may still be loading on a cold start.
   function moPhien(sid) {
     var lan = 0;
     (function thu() {

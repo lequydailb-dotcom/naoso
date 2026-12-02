@@ -4,6 +4,12 @@
 
 NAOTA release history. Newest first.
 
+## [1.90.1] - 2026-12-02
+### Added
+- **NAOSO merges the whole NAOTA 1.61 to 1.90 line and keeps the NAOSO branding.** NAOTA's new features (Agent workbench with file attachments, private replies to commenters, inbox that reloads only on change, multi-project assistants...) are all in this build.
+### Improved
+- **3D office: each assistant's desk shows their role**, and each automated job's desk shows its last run time (from 1.60.5).
+
 ## [1.90.0] - 2026-12-02
 ### Added
 - **The Ask the agent panel has a + to attach pictures and files.** The agent opens them before it answers. Pasting a picture into the box works too, and a sent message keeps its files after a reload.
@@ -383,6 +389,33 @@ NAOTA release history. Newest first.
 
 ### Improved
 - **Stop gives the text back almost at once,** without waiting for Claude Code or Codex to rewrite it. A Gemini key now hears the dictation mic too.
+
+## [1.60.5] - 2026-11-29
+### Improved
+- **3D office: each assistant's desk shows their role** so you can see who does what at a glance.
+- **3D office: each automated job's desk shows its last run time** so you know when it last ran without opening its card.
+
+## [1.60.4] - 2026-11-23
+### Fixed
+- **The display name NAOTA is now NAOSO everywhere users see it:** the interface, notifications, chat bubbles, exports, docs, the browser notification title and accessibility labels.
+- **Technical names are unchanged** so existing data and settings keep working: `NAOTA_*` environment variables, the `Naota/` folder in the brain, `naota_*` tool names, and the startup entry name.
+
+## [1.60.3] - 2026-11-23
+### Fixed
+- **The footer keeps your own name.** "by Lê Quý Đại" and the Zalo number are back instead of the old author line.
+
+## [1.60.2] - 2026-11-23
+### Fixed
+- **The 3D office numbers bar shows proper labels.** It used to show raw keys like `office.st_today`.
+
+## [1.60.1] - 2026-11-22
+### Added
+- **All of the newest NAOTA release (1.47 to 1.60) is merged into NAOSO.** Every feature from those versions is in NAOSO, including the mascot in the new logo shape.
+### Fixed
+- **The Update button pulls from the NAOSO repo.** Every place now uses one release address, so it no longer merges from another repo and reports a conflict.
+- **Installs with a different git history are no longer stuck.** When git cannot merge, the app saves the old code to a `backup/` branch and syncs to the new release. Your data and keys stay as they are.
+### Improved
+- **The display name is NAOSO everywhere**, while your data, keys and the internal NAOTA technical names stay unchanged.
 
 ## [1.60.0] - 2026-11-22
 ### Improved

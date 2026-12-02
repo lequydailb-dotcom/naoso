@@ -582,7 +582,7 @@ _APP_ROWS = [
     ("supabase", "supabase", "database"),
 ]
 
-# Sources that are gateways by name, for a connector whose tools Naota never sees (a claude.ai account connector).
+# Sources that are gateways by name, for a connector whose tools NAOSO never sees (a claude.ai account connector).
 GATEWAY_NAMES = {"composio", "rube", "zapier", "pipedream"}
 
 # A tool that searches a hidden tool set: COMPOSIO_SEARCH_TOOLS, RUBE_SEARCH_TOOLS, search_tools, get_more_tools.

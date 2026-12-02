@@ -1,13 +1,13 @@
 # ============================================================================
-# NAOTA - watchdog for Windows (the Windows twin of watchdog.sh on the Mac).
+# NAOSO - watchdog for Windows (the Windows twin of watchdog.sh on the Mac).
 # Run it through naota-watchdog.bat; Task Scheduler runs it through naota-watchdog.vbs (hidden window).
 #
 # Why: once the server died with no traceback and no crash event, and on Windows
-# nothing brought it back: the Run key "Naota" only starts Naota at logon. This watchdog asks
+# nothing brought it back: the Run key "Naota" only starts NAOSO at logon. This watchdog asks
 # /health every 60 seconds; after NAOTA_WATCHDOG_FAILS (3) misses in a row it runs start-naota.vbs,
 # which kills whatever is left (dead or hung) and starts a fresh server.
 #
-#   naota-watchdog.bat install     register the per-user task "Naota Watchdog" (no admin needed)
+#   naota-watchdog.bat install     register the per-user task "NAOSO Watchdog" (no admin needed)
 #   naota-watchdog.bat uninstall   remove the task for good (the server will not register it again)
 #   naota-watchdog.bat check       one check (the task calls this; running it by hand is fine)
 #   naota-watchdog.bat status      installed or not + current miss count + last log lines
@@ -24,7 +24,7 @@
 param([string]$Action = "status")
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$TaskName = "Naota Watchdog"
+$TaskName = "NAOSO Watchdog"
 
 function Read-DotEnv([string]$Key) {
   $envFile = Join-Path $Root ".env"
@@ -103,7 +103,7 @@ function Invoke-Check {
     return
   }
   if (Test-Path $StopMarker) {
-    # Stopped on purpose with stop-naota.bat: stay quiet until someone starts Naota again.
+    # Stopped on purpose with stop-naota.bat: stay quiet until someone starts NAOSO again.
     Set-FailCount 0
     return
   }
@@ -141,7 +141,7 @@ switch ($Action.ToLower()) {
       -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
     try {
       Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger @($every, $logon) -Settings $set `
-        -Description "Restarts Naota when http://127.0.0.1:$Port/health stops answering." -Force -ErrorAction Stop | Out-Null
+        -Description "Restarts NAOSO when http://127.0.0.1:$Port/health stops answering." -Force -ErrorAction Stop | Out-Null
     } catch {
       Write-Host "Could not register the task: $($_.Exception.Message)"
       exit 1
@@ -170,7 +170,7 @@ switch ($Action.ToLower()) {
     } else {
       Write-Host "Watchdog is NOT installed. Install with: naota-watchdog.bat install"
     }
-    if (Test-Path $StopMarker) { Write-Host "Naota was stopped on purpose (stop-naota.bat): the watchdog waits." }
+    if (Test-Path $StopMarker) { Write-Host "NAOSO was stopped on purpose (stop-naota.bat): the watchdog waits." }
     Write-Host "Misses in a row right now: $(Get-FailCount)"
     if (Test-Path $LogFile) {
       Write-Host "--- last log lines ---"

@@ -89,7 +89,7 @@ def _why(res: dict) -> str:
     if ly_do == "khong_nghe_ro":
         return "không nghe ra lời nào trong tin thoại"
     if ly_do == "thieu_key":
-        return ("Naota chưa có bộ nghe: cài Bộ nghe offline ở trang Công cụ, hoặc thêm key Groq/OpenAI/Gemini "
+        return ("NAOSO chưa có bộ nghe: cài Bộ nghe offline ở trang Công cụ, hoặc thêm key Groq/OpenAI/Gemini "
                 "hay đăng nhập gói ChatGPT ở trang Models")
     if ly_do == "qua_lon":
         return "tin thoại quá lớn để nghe"

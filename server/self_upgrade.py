@@ -37,7 +37,8 @@ from typing import Any, Awaitable, Callable, Iterable, Optional
 
 from config import STATE_DIR
 
-SOURCE_REPO = "vuongtex/naota"             # the repo every install updates from (updater.release_source)
+import release_repo
+SOURCE_REPO = release_repo.REPO           # the repo every install updates from (updater.release_source)
 STORE_DIR = STATE_DIR / "self_upgrade"
 OWNER_SCHEDULED = ("kanban", "reminder")     # background work the owner set up runs with the owner's word
 MAX_CHARS = 200_000
@@ -95,7 +96,7 @@ def resolve(brain_root: str, path: str) -> tuple:
     try:
         rel = full.relative_to(root).as_posix()
     except ValueError:
-        raise ImproveError(_c("Chỉ sửa được file trong brain. Mã nguồn Naota sửa qua op=source.",
+        raise ImproveError(_c("Chỉ sửa được file trong brain. Mã nguồn NAOSO sửa qua op=source.",
                               "Only files inside the brain. Naota's own code goes through op=source."))
     parts = tuple(rel.split("/"))
     if any(x.startswith(".") for x in parts) or parts[-1] in _DENY_NAMES:
@@ -146,9 +147,9 @@ def validate(kind: str, rel: str, text: str) -> str:
             if not desc.strip():
                 return _c("Skill cần description.", "A skill needs a description.")
             if len(desc) > SKILL_DESC_MAX:
-                return _c(f"description của skill dài {len(desc)} ký tự, tối đa {SKILL_DESC_MAX} (Naota chỉ đọc "
+                return _c(f"description của skill dài {len(desc)} ký tự, tối đa {SKILL_DESC_MAX} (NAOSO chỉ đọc "
                           f"{SKILL_DESC_MAX} ký tự đầu để tìm skill).", f"The skill description is {len(desc)} characters, "
-                          f"at most {SKILL_DESC_MAX} (Naota reads only that much to find a skill).")
+                          f"at most {SKILL_DESC_MAX} (NAOSO reads only that much to find a skill).")
     return ""
 
 
@@ -359,7 +360,7 @@ def source_status(sid: str, brain_root: str) -> dict:
 def can_write_source() -> bool:
     """True only when GitHub says the connected account may push to the official repo, i.e. a maintainer's install.
 
-    Every install ships `op=source`, so before 2026-11-20 a user's Naota cloned the public repo, edited it for a whole
+    Every install ships `op=source`, so before 2026-11-20 a user's NAOSO cloned the public repo, edited it for a whole
     turn and then failed the push with "account X cannot write to vuongtex/naota". Owner, 20/11/2026: keep the
     value (users sending fixes) without that dead end, the smallest way: no write access means no clone and no edit,
     the model writes a bug report instead (`report_url`). Not connected, or GitHub not answering who may push

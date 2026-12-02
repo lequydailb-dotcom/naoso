@@ -5,7 +5,7 @@ The bell's commander (notify_policy.py) decides whether a notice is loud. This m
 - A. Learning from behaviour. Every push carries an id; dashboard/sw.js reports a tap ("open") or a swipe ("close").
   A push untouched for a day counts as ignored. A kind of notice the owner ignored `STREAK` times in a row, or opened
   less than `LOW_RATE` of the time over `MIN_RESOLVED` pushes, is handed back as a mute candidate; main.py turns it
-  into a notify_policy rule set by Naota Core, which the owner can undo in the bell's filter. Urgent kinds never are.
+  into a notify_policy rule set by NAOSO Core, which the owner can undo in the bell's filter. Urgent kinds never are.
 - C. A daily budget (`push.daily_budget`, default 8, 0 = no limit): past it, a notice that is not urgent stops ringing
   and waits for the next digest.
 - D. A digest at `DIGEST_TIMES`: the important notices that did not ring are counted in one push ("5 notices worth a

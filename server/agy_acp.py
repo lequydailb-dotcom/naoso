@@ -16,7 +16,7 @@ The protocol (JSON-RPC 2.0, one JSON object per line on stdin and stdout), as ag
 - session/new {cwd, mcpServers} -> {sessionId, models, configOptions}. agy loads the HOME mcp_config files on its own
   but NOT the workspace one (<cwd>/.agents/mcp_config.json), which stream-json does: checked with a probe server only
   that file named, stream-json called it and ACP did not see it. So `mcp_servers` passes the workspace entries, and
-  always the hub entry Naota wrote for THIS turn (cli.hub_entry): the HOME file is shared by every brain, and two
+  always the hub entry NAOSO wrote for THIS turn (cli.hub_entry): the HOME file is shared by every brain, and two
   brains starting at once could otherwise read each other's X-Naota-Vault. Both http and stdio entries work, and a
   passed "naota" is the one used when HOME has one too. An MCP tool then runs as `mcp_<server>_<tool>` (not the
   `call_mcp_tool` of stream-json), and its step carries no output.
@@ -168,7 +168,7 @@ def acp_server(name: str, entry) -> Optional[dict]:
 
 
 def mcp_servers(cli) -> list:
-    """The MCP servers Naota passes to the session (see the module docstring): the workspace mcp_config entries of
+    """The MCP servers NAOSO passes to the session (see the module docstring): the workspace mcp_config entries of
     the turn's folder, then the hub entry of this turn, which replaces a workspace "naota"."""
     out: dict = {}
     try:
@@ -376,7 +376,7 @@ def new_state(servers: Optional[list] = None) -> dict:
 
 
 def translate(update: dict, st: dict) -> list:
-    """One session/update -> Naota events. Answer text comes out as {"type": "_text"} for the caller's pieces."""
+    """One session/update -> NAOSO events. Answer text comes out as {"type": "_text"} for the caller's pieces."""
     import antigravity_cli
     if not isinstance(update, dict):
         return []
@@ -595,8 +595,8 @@ async def run(cli, prompt: str) -> AsyncIterator[dict]:
                                                            "Antigravity CLI stopped mid-turn."))
         if timed_out:
             errors.append(agy._cau_bao_het_gio("print timeout", cap))
-        errors = [localefmt.chu("Antigravity CLI chưa đăng nhập. Gõ `agy` một lần trên máy chạy Naota.",
-                                "Antigravity CLI is not signed in. Type `agy` once on the machine running Naota.")
+        errors = [localefmt.chu("Antigravity CLI chưa đăng nhập. Gõ `agy` một lần trên máy chạy NAOSO.",
+                                "Antigravity CLI is not signed in. Type `agy` once on the machine running NAOSO.")
                   if agy._la_loi_chua_dang_nhap(e) else e for e in errors]
         if (not ok and not text and not used_tool and not timed_out
                 and any(agy._la_loi_tam_thoi(e) for e in errors)):

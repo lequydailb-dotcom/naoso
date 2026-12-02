@@ -6,6 +6,12 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.90.1] - 2026-12-02
+### Thêm mới
+- **NAOSO gộp toàn bộ bản NAOTA 1.61 đến 1.90 và giữ nguyên thương hiệu NAOSO.** Các tính năng mới của NAOTA (Bàn với Agent có đính kèm file, nhắn riêng cho người bình luận, hộp thư tải lại khi có thay đổi, cộng sự nhiều project...) đều có trong bản này.
+### Cải thiện
+- **Văn phòng 3D: mỗi nhân viên có chức danh ngay trên bàn** và mỗi việc tự động hiện lần chạy cuối trên bàn (từ 1.60.5).
+
 ## [1.90.0] - 2026-12-02
 ### Thêm mới
 - **Khung Bàn với Agent có nút + để đính kèm ảnh và file.** Agent mở file ra đọc rồi mới trả lời. Dán ảnh thẳng vào ô cũng được, và tin đã gửi vẫn hiện kèm file sau khi tải lại trang.
@@ -385,6 +391,33 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 ### Cải thiện
 - **Bấm dừng là có chữ gần như ngay,** không còn chờ Claude Code hay Codex viết lại. Khoá Gemini cũng nghe được mic chép lời.
+
+## [1.60.5] - 2026-11-29
+### Cải thiện
+- **Văn phòng 3D: mỗi nhân viên có chức danh ngay trên bàn** để nhìn là biết ai làm việc gì.
+- **Văn phòng 3D: bàn của mỗi việc tự động hiện lần chạy cuối** để biết việc đã chạy khi nào mà không cần mở thẻ.
+
+## [1.60.4] - 2026-11-23
+### Sửa lỗi
+- **Đổi tên hiển thị NAOTA thành NAOSO ở mọi nơi người dùng thấy:** giao diện, thông báo, bong bóng chat, lệnh xuất, tài liệu, tên trên thông báo trình duyệt và nhãn trợ năng.
+- **Tên kỹ thuật được giữ nguyên** để dữ liệu và cấu hình cũ không hỏng: biến môi trường `NAOTA_*`, thư mục `Naota/` trong bộ não, tên công cụ `naota_*`, tên mục khởi động cùng máy.
+
+## [1.60.3] - 2026-11-23
+### Sửa lỗi
+- **Chân trang giữ đúng tên anh.** Dòng "by Lê Quý Đại" và số Zalo hiện lại, không còn tên tác giả cũ.
+
+## [1.60.2] - 2026-11-23
+### Sửa lỗi
+- **Thanh số liệu của Văn phòng 3D hiện đúng tiếng Việt.** Trước đó nó hiện chữ thô như `office.st_today`.
+
+## [1.60.1] - 2026-11-22
+### Thêm mới
+- **Gộp toàn bộ bản NAOTA mới nhất (1.47 đến 1.60) vào NAOSO.** Mọi tính năng của các bản đó đều có trong NAOSO, gồm linh vật mang dáng logo mới.
+### Sửa lỗi
+- **Nút Cập nhật lấy đúng kho NAOSO.** Mọi chỗ dùng chung một địa chỉ kho duy nhất, không còn gộp từ kho khác rồi báo lỗi xung đột.
+- **Bản cài có lịch sử khác kho không còn kẹt.** Khi git không gộp được, app lưu mã cũ vào nhánh `backup/` rồi đồng bộ về bản mới. Dữ liệu và khoá của anh giữ nguyên.
+### Cải thiện
+- **Tên hiển thị là NAOSO ở mọi nơi**, còn dữ liệu, khoá và tên kỹ thuật của NAOTA giữ nguyên.
 
 ## [1.60.0] - 2026-11-22
 ### Cải thiện

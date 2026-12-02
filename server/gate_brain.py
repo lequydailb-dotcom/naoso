@@ -1,4 +1,4 @@
-"""Naota Gate: which brain an outside AI reads and writes.
+"""NAOSO Gate: which brain an outside AI reads and writes.
 
 Why this exists
 ---------------
@@ -54,7 +54,7 @@ def _resolved(p) -> str:
 
 
 def registered() -> List[dict]:
-    """Every brain on this Naota, in the owner's order (the brain picker's): [{"folder", "name", "path"}].
+    """Every brain on this NAOSO, in the owner's order (the brain picker's): [{"folder", "name", "path"}].
 
     `folder` is the brain's address and never changes; `name` is what the owner sees (brain_label, the folder until
     renamed); `path` is the resolved folder."""
@@ -114,7 +114,7 @@ def resolve(value, brains: Optional[List[dict]] = None) -> Tuple[Optional[dict],
         hit = next((b for b in brains if b["path"] == want), None)
         if hit and not _refused(hit["path"]):
             return hit, ""
-        return None, (f'"{v}" is not the path of a Naota brain. Pass a name or path from naota_brains. '
+        return None, (f'"{v}" is not the path of a NAOSO brain. Pass a name or path from naota_brains. '
                       f"Valid brains: {names_list(brains)}.")
     hits = [b for b in brains if v in (b["name"], b["folder"])]
     if not hits:
@@ -196,9 +196,9 @@ def label_of(raw) -> str:
 # How the brain of one call was chosen, as the result line says it.
 _HOW = {
     "argument": "named in this call",
-    "gate-default": "the default brain for Naota Gate",
-    "phien": "the brain the owner used last (no default brain is set for Naota Gate)",
-    "duy-nhat": "the only brain on this Naota",
+    "gate-default": "the default brain for NAOSO Gate",
+    "phien": "the brain the owner used last (no default brain is set for NAOSO Gate)",
+    "duy-nhat": "the only brain on this NAOSO",
     "header": "set by the client's X-Naota-Vault header",
 }
 
@@ -208,13 +208,13 @@ def result_line(vault_root, how: str) -> str:
     if not vault_root:
         return no_brain_hint()
     why = _HOW.get(how, "")
-    return f'[Naota brain: "{label_of(vault_root)}" ({vault_root})' + (f", {why}" if why else "") + "]"
+    return f'[NAOSO brain: "{label_of(vault_root)}" ({vault_root})' + (f", {why}" if why else "") + "]"
 
 
 def no_brain_hint() -> str:
-    return ("(Naota Gate could not tell which brain to use: this Naota has more than one brain and none was named. "
+    return ("(NAOSO Gate could not tell which brain to use: this NAOSO has more than one brain and none was named. "
             "Call naota_brains, ask the owner which brain they mean, then pass it as brain. The owner can also pick a "
-            "default brain for Naota Gate on the Connections page.)")
+            "default brain for NAOSO Gate on the Connections page.)")
 
 
 def listing(last_used_path: str = "") -> dict:
@@ -247,7 +247,7 @@ def listing(last_used_path: str = "") -> dict:
 
 
 def card_state() -> dict:
-    """The Naota Gate card on the Connections page: whether the Gate package is installed, its page, the brains and
+    """The NAOSO Gate card on the Connections page: whether the Gate package is installed, its page, the brains and
     the default the owner picked ("" = Brain used last)."""
     installed, page = gate_installed()
     brains = registered()
@@ -262,7 +262,7 @@ GATE_PLUGIN = "naota-gate"
 
 
 def gate_installed() -> Tuple[bool, str]:
-    """(installed and on, its page) for the Naota Gate package. Never raises: a hint on the Connections page."""
+    """(installed and on, its page) for the NAOSO Gate package. Never raises: a hint on the Connections page."""
     try:
         import packs
         dirs = packs.plugin_dirs()

@@ -1,7 +1,7 @@
 """A bot answer sent as several short chat messages instead of one long block.
 
 Requirement: the bot can decide to send several short messages to a customer instead of one long, hard-to-read message. The Agent decides: it writes a line holding only `SPLIT_MARK` between the
-messages, the channel sends each part as its own message. Naota never splits on its own (a blank line inside one
+messages, the channel sends each part as its own message. NAOSO never splits on its own (a blank line inside one
 message is normal writing), it only honours the marker.
 
 Which channels send parts separately is the capability table `CHANNELS` (personal Zalo was the only

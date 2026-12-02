@@ -255,7 +255,7 @@
   function draftHtml(d, busy, icon) {
     var I = icon || noIcon, x = d || {};
     // The owner's order is not repeated over the draft (owner: on a phone it pushed the draft off screen).
-    // The title only says Naota followed it; the order stays in a hover tooltip.
+    // The title only says NAOSO followed it; the order stays in a hover tooltip.
     var head = x.instruction ? tt("ib.dr_cmd") : tt("ib.dr_ready");
     var tip = x.instruction ? ' title="' + esc(x.instruction) + '"' : "";
     return '<div class="ib-draft"><div class="ib-draft-h">' + I("sparkles") + ' <span' + tip + '>' + esc(head) + '</span></div>' +

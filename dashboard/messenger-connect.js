@@ -264,7 +264,7 @@
   function pickHtml(pages) {
     if (!pages || !pages.length) return "";
     return '<div class="msc-pick-list"><div class="msc-form-head"><b>' + esc(tw("msc.pick_head", { n: pages.length })) + "</b></div>"
-      // A Page this Naota already has comes back unticked and tagged, so signing in again to add one Page does not
+      // A Page this NAOSO already has comes back unticked and tagged, so signing in again to add one Page does not
       // redo the others; ticking it anyway refreshes its token. When every Page is already connected, Facebook
       // reused the earlier choice: say how to pick more.
       + (pages.every(function (pg) { return pg.connected; }) ? '<div class="lv-note">' + esc(tw("msc.pick_all_old")) + "</div>" : "")

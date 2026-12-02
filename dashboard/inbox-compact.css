@@ -171,7 +171,7 @@ button.ib-post-go { border: 0; background: none; border-radius: 10px; cursor: po
 .ib-v5 .ib-cin .s-btn, .ib-v5 .ib-cin .s-btn-ghost { min-height: 38px; font-size: 13px; padding: 0 12px; border-radius: 11px; }
 .ib-v5 .ib-cin .ib-ask { background: var(--ib-ai-wash); color: var(--ib-ai-ink); border: 1px solid color-mix(in srgb, var(--ib-ai) 35%, transparent); }
 .ib-v5 .ib-cin .ht-send { font-size: 14px; }
-/* Naota draft and Send: icons only, square, the name in the tooltip. */
+/* NAOSO draft and Send: icons only, square, the name in the tooltip. */
 .ib-v5 .ib-cin .ib-icon-btn { width: 38px; padding: 0; justify-content: center; }
 .ib-v5 .ib-cin .ib-icon-btn svg { width: 18px; height: 18px; }
 /* The mic (speak, the words land in the box): an icon only, red and breathing while it listens. */

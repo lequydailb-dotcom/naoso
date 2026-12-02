@@ -121,9 +121,9 @@ def _finish_ok(sess, obj):
     if dup:
         name = str(dup.get("label") or account)
         sess.update(state="error", duplicate=True, error=localefmt.chu(
-            f"Tài khoản vừa quét đã kết nối sẵn ở \"{name}\", nên Naota không thêm lần nữa. Nếu kết nối đó đã bị "
+            f"Tài khoản vừa quét đã kết nối sẵn ở \"{name}\", nên NAOSO không thêm lần nữa. Nếu kết nối đó đã bị "
             "đăng xuất (không còn chạy), xoá nó ở trang Kết nối rồi quét lại.",
-            f"The account you scanned is already connected as \"{name}\", so Naota did not add it again. If that "
+            f"The account you scanned is already connected as \"{name}\", so NAOSO did not add it again. If that "
             "connection was logged out (it no longer works), delete it on the Connections page and scan again."))
         return
     label = str(obj.get("name") or account or sess["label"] or sess["connector_id"]).strip()[:60]
@@ -246,8 +246,8 @@ def start(connector_id: str, label: str | None = None) -> dict:
     argv = _argv(con, spec)
     if not argv:
         return {"ok": False, "error": localefmt.chu(
-            "Cần cài Node.js 20+ (lệnh npx) trên máy chạy Naota, tải tại nodejs.org",
-            "Node.js 20+ (the npx command) must be installed on the machine running Naota, from nodejs.org")}
+            "Cần cài Node.js 20+ (lệnh npx) trên máy chạy NAOSO, tải tại nodejs.org",
+            "Node.js 20+ (the npx command) must be installed on the machine running NAOSO, from nodejs.org")}
     sid = uuid.uuid4().hex[:10]
     home = str(STATE_DIR / "connector-home" / f"{connector_id}-{mcp_store._slugify(label or connector_id)}-{sid[:6]}")
     os.makedirs(home, exist_ok=True)

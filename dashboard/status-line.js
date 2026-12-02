@@ -9,7 +9,7 @@
  *     ("K9 team call · 19:30 · in 12 min") and the work pill shrinks to a chip on the right.
  *
  * Which notices slide down (the owner approved these rules on the design page):
- *   1. only what rings the bell's "Mine" tab: unread, not filtered by Naota Core or by "Not needed". News (releases)
+ *   1. only what rings the bell's "Mine" tab: unread, not filtered by NAOSO Core or by "Not needed". News (releases)
  *      lives in /notifications, not the inbox, so it never slides;
  *   2. not a result of the chat the owner is looking at: it already landed in that chat;
  *   3. three or more waiting at once become one line, "5 new: a · b · c", that opens the bell.

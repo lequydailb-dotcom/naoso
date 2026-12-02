@@ -1,18 +1,18 @@
-"""Giữ Claude Code trên máy luôn ở bản mới, để model mới tự hiện trong Naota.
+"""Giữ Claude Code trên máy luôn ở bản mới, để model mới tự hiện trong NAOSO.
 
 Danh sách model của gói Claude Code đọc từ CHÍNH binary `claude` (`claude_cli.list_models`),
-nên Naota chỉ thấy model mới khi Claude Code đã lên bản biết model đó. Lỗi thật đã gặp: Sonnet 5.5 ra rồi mà Naota không có. Binary trên máy đứng ở 2.1.232 suốt
+nên NAOSO chỉ thấy model mới khi Claude Code đã lên bản biết model đó. Lỗi thật đã gặp: Sonnet 5.5 ra rồi mà NAOSO không có. Binary trên máy đứng ở 2.1.232 suốt
 nhiều tuần, vì:
 
-- Claude Code chỉ tự cập nhật khi người ta mở nó gõ tay. Naota gọi nó chạy ngầm, nên không
-  bao giờ kích hoạt được đường đó. Máy chỉ dùng Claude qua Naota là kẹt vĩnh viễn.
+- Claude Code chỉ tự cập nhật khi người ta mở nó gõ tay. NAOSO gọi nó chạy ngầm, nên không
+  bao giờ kích hoạt được đường đó. Máy chỉ dùng Claude qua NAOSO là kẹt vĩnh viễn.
 - `~/.claude.json` có thể mang `autoUpdates: false`, và app Claude Desktop đặt
   `DISABLE_AUTOUPDATER=1` cho các tiến trình nó đẻ ra.
 
-Nên Naota tự chạy `claude update` mỗi ngày một lần, và có nút bấm để chạy ngay.
+Nên NAOSO tự chạy `claude update` mỗi ngày một lần, và có nút bấm để chạy ngay.
 
 Bản Docker KHÔNG đi đường này: CLI cài bằng `npm -g` dưới quyền root trong ảnh, tiến trình
-Naota chạy bằng user `naota` nên không ghi đè được. Ở đó Claude Code mới tới theo ảnh Naota mới
+NAOSO chạy bằng user `naota` nên không ghi đè được. Ở đó Claude Code mới tới theo ảnh NAOSO mới
 (CI ép lấy bản mới nhất mỗi lần build, xem `.github/workflows/docker-publish.yml`).
 """
 from __future__ import annotations
@@ -117,9 +117,9 @@ def cap_nhat(ly_do: str = "tay") -> dict:
     now = time.time()
     if deploy_info.deploy_mode() == "docker":
         return {"ok": False, "docker": True,
-                "error": localefmt.chu("Bản Docker nhận Claude Code mới theo mỗi bản cập nhật Naota, "
+                "error": localefmt.chu("Bản Docker nhận Claude Code mới theo mỗi bản cập nhật NAOSO, "
                                        "không cập nhật riêng được.",
-                                       "The Docker build gets a new Claude Code with each Naota update; "
+                                       "The Docker build gets a new Claude Code with each NAOSO update; "
                                        "it cannot be updated on its own.")}
     cli = claude_cli.find_claude_cli()
     if not cli:
@@ -147,7 +147,7 @@ def cap_nhat(ly_do: str = "tay") -> dict:
 
 
 # ---- A sign-in needs a recent enough Claude Code ----
-# Owner's report that day: many owners stuck on "Not signed in" after updating Naota. Connect Claude runs
+# Owner's report that day: many owners stuck on "Not signed in" after updating NAOSO. Connect Claude runs
 # `claude auth login` (step 1 , with the code the sign-in page shows pasted back) and the card asks
 # `claude auth status --json`. Claude Code has `claude auth` only since 2.1.41, and its `auth login` takes a pasted code
 # only since 2.1.126 (Claude Code's changelog). A machine with the daily update off, or one whose update kept failing,
@@ -172,7 +172,7 @@ def version_tuple(v) -> tuple:
 
 def older_than(v, floor: str) -> bool:
     """Whether a KNOWN version is older than `floor`. An unknown version is never called old: the sign-in then says
-    for itself what is wrong, instead of Naota updating on a guess."""
+    for itself what is wrong, instead of NAOSO updating on a guess."""
     have, need = version_tuple(v), version_tuple(floor)
     return bool(have) and have < need
 
@@ -209,14 +209,14 @@ def outdated_for_signin(cli: str = None) -> bool:
 
 
 def _too_old(ver: str, why: str = "") -> dict:
-    """The answer when the CLI is too old and Naota could not bring it up: the version, and the one command to run."""
+    """The answer when the CLI is too old and NAOSO could not bring it up: the version, and the one command to run."""
     why = f" ({why})" if why else ""
     return {"ok": False, "outdated": True, "version": ver, "error": localefmt.chu(
-        f"Claude Code trên máy là bản {ver}, quá cũ để đăng nhập (cần {MIN_SIGNIN} trở lên). Naota chưa tự cập nhật "
-        f"được{why}. Mở terminal trên máy chạy Naota (Windows: PowerShell), gõ: claude update (cài bằng npm thì gõ: "
+        f"Claude Code trên máy là bản {ver}, quá cũ để đăng nhập (cần {MIN_SIGNIN} trở lên). NAOSO chưa tự cập nhật "
+        f"được{why}. Mở terminal trên máy chạy NAOSO (Windows: PowerShell), gõ: claude update (cài bằng npm thì gõ: "
         "npm install -g @anthropic-ai/claude-code@latest), xong bấm Kết nối Claude lại.",
-        f"Claude Code on this machine is version {ver}, too old to sign in ({MIN_SIGNIN} or newer is needed). Naota "
-        f"could not update it{why}. Open a terminal on the machine running Naota (Windows: PowerShell), run: claude "
+        f"Claude Code on this machine is version {ver}, too old to sign in ({MIN_SIGNIN} or newer is needed). NAOSO "
+        f"could not update it{why}. Open a terminal on the machine running NAOSO (Windows: PowerShell), run: claude "
         "update (installed with npm: npm install -g @anthropic-ai/claude-code@latest), then click Connect Claude "
         "again.")}
 
@@ -224,8 +224,8 @@ def _too_old(ver: str, why: str = "") -> dict:
 def _updating(ver: str) -> dict:
     """The answer while `claude update` runs in the background: the card asks again every few seconds."""
     return {"ok": False, "updating": True, "version": ver, "error": localefmt.chu(
-        f"Claude Code bản {ver} đã cũ, Naota đang cập nhật lên bản mới rồi mới đăng nhập. Chờ 1-2 phút.",
-        f"Claude Code {ver} is too old: Naota is updating it before the sign-in. This takes 1-2 minutes.")}
+        f"Claude Code bản {ver} đã cũ, NAOSO đang cập nhật lên bản mới rồi mới đăng nhập. Chờ 1-2 phút.",
+        f"Claude Code {ver} is too old: NAOSO is updating it before the sign-in. This takes 1-2 minutes.")}
 
 
 def _update_worker(cli: str, ver: str) -> None:
@@ -276,8 +276,8 @@ def ensure_for_signin(cli: str = None, strict: bool = True, now: float = None) -
                 return {"ok": True, "version": ver}
             why = ""
             if deploy_info.deploy_mode() == "docker":
-                why = localefmt.chu("bản Docker nhận Claude Code mới theo bản Naota, hãy cập nhật Naota",
-                                    "the Docker build gets Claude Code with Naota, update Naota")
+                why = localefmt.chu("bản Docker nhận Claude Code mới theo bản NAOSO, hãy cập nhật NAOSO",
+                                    "the Docker build gets Claude Code with NAOSO, update NAOSO")
             elif env_off():
                 why = localefmt.chu(f"máy đặt {_ENV}=0", f"this machine sets {_ENV}=0")
             elif recent:

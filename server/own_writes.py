@@ -1,7 +1,7 @@
 """Files the server itself rewrites inside a brain, so a team step is not blamed for them.
 
 A gated team step fingerprints the files of its folders that run or configure code (team_gate.protect_snapshot) and
-stops for the owner when one changed. Naota rewrites some of those files on its own: the engine setup puts the hub entry
+stops for the owner when one changed. NAOSO rewrites some of those files on its own: the engine setup puts the hub entry
 into `<brain>/.agents/mcp_config.json` (Antigravity) and `<brain>/.grok/config.toml` (Grok), and another member of the
 same team can start that setup in the middle of the step. Those writes are not the step's.
 

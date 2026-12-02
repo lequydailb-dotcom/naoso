@@ -2,20 +2,20 @@
 
 *[Tiếng Việt](../10-models-va-engine.md) · **English***
 
-The **Models** page is where you pick Naota's "brain": signing into AI providers, ordering them by use (the top card is the main model, the cards below are fallbacks), choosing a model and a thinking level for each provider, and choosing a cheap model for background work. This page decides how smart Naota is and whose quota it spends.
+The **Models** page is where you pick Naota's "brain": signing into AI providers, ordering them by use (the top card is the main model, the cards below are fallbacks), choosing a model and a thinking level for each provider, and choosing a cheap model for background work. This page decides how smart NAOSO is and whose quota it spends.
 
-If you are just starting, read [Getting started & first-run setup](01-getting-started.md) first. To attach external tools to Naota, see [Connections & business data](09-connections-and-business-data.md).
+If you are just starting, read [Getting started & first-run setup](01-getting-started.md) first. To attach external tools to NAOSO, see [Connections & business data](09-connections-and-business-data.md).
 
 ## What this feature is
 
-Naota can run on many different "engines" (AI providers). The providers you connected sit in one **Usage order** list: the top card is **MAIN** (the conversation model), the cards below are **Fallback 1, 2...**, and chat moves down automatically when the card above runs out of quota. In addition:
+NAOSO can run on many different "engines" (AI providers). The providers you connected sit in one **Usage order** list: the top card is **MAIN** (the conversation model), the cards below are **Fallback 1, 2...**, and chat moves down automatically when the card above runs out of quota. In addition:
 
-- **Background model**: a cheaper model for what Naota runs while you are away: loops, Kanban work, reminders, self-learning, source ingestion.
+- **Background model**: a cheaper model for what NAOSO runs while you are away: loops, Kanban work, reminders, self-learning, source ingestion.
 - **Effort (thinking level)**: how hard the model thinks before answering. Each provider card has its own level, and the background model has its own too.
 
-The most important thing to understand: **changing model does NOT cost Naota any capability.** Every provider gets the same toolkit through Naota's connection hub (MCP Hub): calling the Connections you wired, reading and writing files in the brain, running skills, queueing Kanban work (the `naota_task` tool), creating agents/workflows/loops/reminders (the `naota_schedule` tool).
+The most important thing to understand: **changing model does NOT cost NAOSO any capability.** Every provider gets the same toolkit through Naota's connection hub (MCP Hub): calling the Connections you wired, reading and writing files in the brain, running skills, queueing Kanban work (the `naota_task` tool), creating agents/workflows/loops/reminders (the `naota_schedule` tool).
 
-| Route | Provider | Naota MCP · brain file tools · skills | Shell commands (Bash) |
+| Route | Provider | NAOSO MCP · brain file tools · skills | Shell commands (Bash) |
 |---|---|---|---|
 | Through **Claude Code** | Claude Code | Yes, native MCP + native skills | **Yes** |
 | Through **Codex** | OpenAI OAuth (ChatGPT) | Yes, MCP through the hub (local connections such as Zalo/Webcake included) + Codex's OWN MCP registry (servers you added with `codex mcp add`) + skills through the router (`naota_use_skill` / reading `skills/` files) | **Yes** |
@@ -45,11 +45,11 @@ Beyond those, every capability is identical. Specifically: calling every connect
 
 > **API engines can queue Kanban work.** The older route was `POST /kanban/task`, which requires Bash and curl, so only Claude Code and Codex could do it, even though the documentation promised every brain could. The `naota_task` tool through the hub now makes that promise true.
 
-In short: **capability lives in Naota, not in the model.** The three CLI engines (**Claude Code** on a Claude plan, **Codex** on a ChatGPT plan, **Antigravity CLI** on a Google plan) use the subscription you already pay for and can additionally run shell commands; the six API providers need only an API key and do everything else, orchestration, loops and skills included. Agents in a Workflow can also pick a model per provider, see [Agents & Workflows](07-agents-and-workflows.md).
+In short: **capability lives in NAOSO, not in the model.** The three CLI engines (**Claude Code** on a Claude plan, **Codex** on a ChatGPT plan, **Antigravity CLI** on a Google plan) use the subscription you already pay for and can additionally run shell commands; the six API providers need only an API key and do everything else, orchestration, loops and skills included. Agents in a Workflow can also pick a model per provider, see [Agents & Workflows](07-agents-and-workflows.md).
 
-## Where to find it in Naota
+## Where to find it in NAOSO
 
-1. Open the Naota dashboard (port `7777` by default).
+1. Open the NAOSO dashboard (port `7777` by default).
 2. In the left sidebar, open the **Connections** group and click **Models**.
 3. The **Cloud Model** tab shows 2 blocks in order: **◆ Usage order** ("signed-in providers, the top card is MAIN") and **◆ Background model** ("loops · Kanban tasks · reminders · self-learning"). At the bottom is a **＋ Connect another provider (N)** button, which reveals the providers not yet connected. When no provider is signed in yet (a first visit), this button moves to the **top** with the provider list already open. Each block has an (i) button next to its name for a short explanation.
 
@@ -63,50 +63,50 @@ The table below lists the available providers. **Connected** providers sit in th
 |---|---|---|
 | **Claude Code** | Click **Connect Claude** to get a long-lived token for your Claude plan (lasts a year), no key needed | Full MCP/skills/shell. Usually the default MAIN card |
 | **OpenAI OAuth (ChatGPT)** | Device code (ChatGPT plan sign-in) | Runs through Codex, wires the Connections store through the hub and uses skills through the router |
-| **xAI Grok Build CLI** | Sign in **on the Models page itself** (device code), no key needed | Uses your existing **SuperGrok / X Premium+** plan. Runs through the `grok` binary. Full MCP/skills/shell, and can resume a conversation thread. It is the **only CLI card that can sign in while Naota runs on a VPS**, see [B1a](#b1a-connecting-grok-build-cli-using-a-supergrok--x-premium-plan) |
+| **xAI Grok Build CLI** | Sign in **on the Models page itself** (device code), no key needed | Uses your existing **SuperGrok / X Premium+** plan. Runs through the `grok` binary. Full MCP/skills/shell, and can resume a conversation thread. It is the **only CLI card that can sign in while NAOSO runs on a VPS**, see [B1a](#b1a-connecting-grok-build-cli-using-a-supergrok--x-premium-plan) |
 | **Google Antigravity CLI** | Type `agy` **once in a terminal**, no key needed | Google's designated replacement for Gemini CLI. Runs through the `agy` binary. Full MCP/skills/shell, and can pick **exactly the Antigravity IDE model lineup** (non-Google models included) |
 | **OpenRouter** | Paste an API key | Many models in one place, MCP + file tools + skills through the hub |
 | **Anthropic (API)** | Paste an API key | MCP + file tools + skills through the hub (since 0.9) |
 | **OpenAI (ChatGPT API)** | Paste an API key | MCP + file tools + skills through the hub |
 | **Google Gemini (API)** | Paste an API key | MCP + file tools + skills through the hub |
 | **Groq (API)** | Paste an API key | MCP + file tools + skills through the hub. Very fast inference, well suited as the background model. This key is also what enables **voice commands on Telegram and Zalo** (Whisper turning speech into text), see [Telegram](11-telegram.md) and [Zalo Bot channel](26-zalo-bot-channel.md); wiring the key is enough, you need not switch the main model to Groq |
-| **DeepSeek (API)** | Paste an API key from platform.deepseek.com | MCP + file tools + skills through the hub. Models `deepseek-flash` (cheap, takes images) and `deepseek-v4-pro`. With thinking depth set to **Off** DeepSeek answers directly; turned on, it thinks first, and if an older conversation does not fit that mode Naota answers in normal mode with a one-line notice |
+| **DeepSeek (API)** | Paste an API key from platform.deepseek.com | MCP + file tools + skills through the hub. Models `deepseek-flash` (cheap, takes images) and `deepseek-v4-pro`. With thinking depth set to **Off** DeepSeek answers directly; turned on, it thinks first, and if an older conversation does not fit that mode NAOSO answers in normal mode with a one-line notice |
 | **Ollama Cloud** | Paste an API key from ollama.com | MCP + file tools + skills through the hub. Large open-source models (gpt-oss, qwen3-coder, deepseek) running on Ollama's servers |
 
-Each provider card shows **● Connected** or **○ Not connected**, the number of available models, and a type label next to the name: **MCP/skills** (Claude Code), **Device code** (ChatGPT), **Naota MCP** (API providers). In the Usage order the top card carries a **MAIN** label and the cards after it read **Fallback 1**, **Fallback 2**... (see section D).
+Each provider card shows **● Connected** or **○ Not connected**, the number of available models, and a type label next to the name: **MCP/skills** (Claude Code), **Device code** (ChatGPT), **NAOSO MCP** (API providers). In the Usage order the top card carries a **MAIN** label and the cards after it read **Fallback 1**, **Fallback 2**... (see section D).
 
-> The API providers used to be labelled **chat**, which made people think they could only chat. Wrong: they call the Connections store, read and write the brain and run skills exactly like the two CLI engines. The label is now **Naota MCP**, which is accurate.
+> The API providers used to be labelled **chat**, which made people think they could only chat. Wrong: they call the Connections store, read and write the brain and run skills exactly like the two CLI engines. The label is now **NAOSO MCP**, which is accurate.
 
 ## How to use it (step by step)
 
 ### A. Connecting Claude Code (default)
 
-This is the default engine. It can use every tool, skill and memory, plus run shell commands. It is not mandatory: if you have no Claude plan, skip this and go straight to section B (ChatGPT) or C (API keys), where Naota has the same functionality minus shell commands.
+This is the default engine. It can use every tool, skill and memory, plus run shell commands. It is not mandatory: if you have no Claude plan, skip this and go straight to section B (ChatGPT) or C (API keys), where NAOSO has the same functionality minus shell commands.
 
 **Connect Claude** does **two steps in a row**:
 
 - **Step 1: the full claude.ai sign-in** (`claude auth login`). It carries the Gmail, Calendar, Drive... you added on claude.ai, and Claude Code runs on it.
-- **Step 2: a long-lived token as the backup** (`claude setup-token`). The sign-in can run out midway, saying it reached its time limit and cannot be renewed. Naota then moves to the token by itself, so bots and background work do not stop.
+- **Step 2: a long-lived token as the backup** (`claude setup-token`). The sign-in can run out midway, saying it reached its time limit and cannot be renewed. NAOSO then moves to the token by itself, so bots and background work do not stop.
 
-One sign-in cannot give both: Anthropic gives a long-lived token chat access only, without the claude.ai connectors. By step 2 claude.ai is already signed in, so it is one click on **Authorize** and a pasted code. On a **Mac** (the sign-in lives in the Keychain, which Naota cannot read) the token stays the one way in, as before. On **Windows** **Connect Claude** is step 1, the full claude.ai sign-in, with no step 2, because `setup-token` cannot run from the card there; a backup token is made with a command and pasted (see below).
+One sign-in cannot give both: Anthropic gives a long-lived token chat access only, without the claude.ai connectors. By step 2 claude.ai is already signed in, so it is one click on **Authorize** and a pasted code. On a **Mac** (the sign-in lives in the Keychain, which NAOSO cannot read) the token stays the one way in, as before. On **Windows** **Connect Claude** is step 1, the full claude.ai sign-in, with no step 2, because `setup-token` cannot run from the card there; a backup token is made with a command and pasted (see below).
 
 **An old Claude Code is updated at sign-in**. Signing in on the card needs Claude Code **2.1.126** or newer (the first version whose sign-in takes a pasted code). On an older one the card shows an amber "Claude Code ... is too old" line, and **Connect Claude** runs `claude update` first (1 to 2 minutes) and then gives the link, even with the **Update Claude Code automatically every day** switch off. The update runs in the background and the card asks again every few seconds, so nothing times out midway. When it cannot update (Claude Code installed with Homebrew, npm without permission, a machine set to `NAOTA_CLAUDE_AUTO_UPDATE=0`), the claude.ai sign-in stops and the card gives the exact command to run; getting the long-lived token still goes on, since `setup-token` works on older versions.
 
 1. Open **Models** and find the **Claude Code** card (while it is not connected, it sits behind the **＋ Connect another provider** button at the bottom of the page).
-2. If it is not connected, the card reads **○ Not signed in** with an **Account name** box and the buttons **Connect Claude**, **Paste a token** and **↻ Check again**. If the machine running Naota has no `claude` command, the card reads **○ Claude Code not installed**, shows one install box (Docker build: update Naota; manual install: one command to copy) and offers only **↻ Check again**.
+2. If it is not connected, the card reads **○ Not signed in** with an **Account name** box and the buttons **Connect Claude**, **Paste a token** and **↻ Check again**. If the machine running NAOSO has no `claude` command, the card reads **○ Claude Code not installed**, shows one install box (Docker build: update NAOSO; manual install: one command to copy) and offers only **↻ Check again**.
 3. Type a name in the **Account name** box (for example "Work Gmail") so it is never mixed up later, then click **Connect Claude**. The card shows "**Step 1 of 2: sign in to claude.ai**" with the link.
 4. Open that link and sign in to your claude.ai account.
-5. If the page shows **a code**, paste it into the "Paste the code here" box and click **Confirm code**. On a machine with a browser the page may show no code: just come back to Naota and the card moves on by itself in a few seconds. If the code is refused, click **Get a new link** to start again.
+5. If the page shows **a code**, paste it into the "Paste the code here" box and click **Confirm code**. On a machine with a browser the page may show no code: just come back to NAOSO and the card moves on by itself in a few seconds. If the code is refused, click **Get a new link** to start again.
 6. The card moves on to "**Step 2 of 2: backup token, lasts a year**" with a new link. Open it, click **Authorize** and paste the code as in step 5. To do it later, click **Later**.
-7. When done, Naota saves the token (encrypted). The card switches to **● Connected**, with a **Token ••••** line showing the token's last four characters and a **claude.ai connectors are on** line.
+7. When done, NAOSO saves the token (encrypted). The card switches to **● Connected**, with a **Token ••••** line showing the token's last four characters and a **claude.ai connectors are on** line.
 
-With **Later** on step 2 Claude Code still runs, but the card shows an amber **No backup token yet** line with a **Get the backup token** button, and 15 to 25 minutes later Naota reminds you once in the bell. When step 1 fails (no link, the sign-in ended, a refused code), a **Use a token instead** button sits next to the reason: Claude Code then runs on the token, only without the claude.ai connectors. On a Mac steps 3 to 7 are only the token part: the card shows "**1)** Open this link and sign in to claude.ai to make the token:". On Windows there is only step 1, with no "Step 1 of 2" line.
+With **Later** on step 2 Claude Code still runs, but the card shows an amber **No backup token yet** line with a **Get the backup token** button, and 15 to 25 minutes later NAOSO reminds you once in the bell. When step 1 fails (no link, the sign-in ended, a refused code), a **Use a token instead** button sits next to the reason: Claude Code then runs on the token, only without the claude.ai connectors. On a Mac steps 3 to 7 are only the token part: the card shows "**1)** Open this link and sign in to claude.ai to make the token:". On Windows there is only step 1, with no "Step 1 of 2" line.
 
-Once connected on a token, the card has **Get a new token**, **Paste a token** and **Disconnect**. **Disconnect** also makes Naota forget the token. **↻ Check again** only appears while not connected, for when you just did something in a terminal and want Naota to look again.
+Once connected on a token, the card has **Get a new token**, **Paste a token** and **Disconnect**. **Disconnect** also makes NAOSO forget the token. **↻ Check again** only appears while not connected, for when you just did something in a terminal and want NAOSO to look again.
 
-**A token made elsewhere.** The small **Paste a token** button takes a token you made with `claude setup-token` on any machine (it starts with `sk-ant-oat01-`). Paste it into the box and click **Save token**. On **Windows** Naota cannot get the token by itself: open PowerShell on that machine, run `claude setup-token`, click **Authorize** on the page that opens, copy the token it prints and click **Paste a token** on the card. (Before 30/11/2026 the Windows card still showed a Connect Claude button that ran `setup-token` and only answered "This machine cannot get the token automatically". That button is now the claude.ai sign-in.)
+**A token made elsewhere.** The small **Paste a token** button takes a token you made with `claude setup-token` on any machine (it starts with `sk-ant-oat01-`). Paste it into the box and click **Save token**. On **Windows** NAOSO cannot get the token by itself: open PowerShell on that machine, run `claude setup-token`, click **Authorize** on the page that opens, copy the token it prints and click **Paste a token** on the card. (Before 30/11/2026 the Windows card still showed a Connect Claude button that ran `setup-token` and only answered "This machine cannot get the token automatically". That button is now the claude.ai sign-in.)
 
-**The token lasts one year.** Anthropic lets each token run for a year, and Naota cannot change that. The card shows the expiry date and the days left, turns amber in the last two weeks, and from a week before Naota puts one notice a day in the bell. Click **Get a new token** on the card and sign in to claude.ai once more for another year. The token still runs your Claude plan, so the note about background work on a plan still applies.
+**The token lasts one year.** Anthropic lets each token run for a year, and NAOSO cannot change that. The card shows the expiry date and the days left, turns amber in the last two weeks, and from a week before NAOSO puts one notice a day in the bell. Click **Get a new token** on the card and sign in to claude.ai once more for another year. The token still runs your Claude plan, so the note about background work on a plan still applies.
 
 **A machine still on the old sign-in.** A machine signed in before this change keeps working until that sign-in runs out. Its card shows **● Connected** with a **Switch to a long-lived token** button, which takes the same link and code steps above to get a one-year token.
 
@@ -116,27 +116,27 @@ This works on a headless VPS too. `claude auth login --claudeai` in a terminal s
 
 ### B. Connecting ChatGPT with a subscription
 
-Use your ChatGPT Plus/Pro plan instead of an API key. This runs through Codex, and Naota pushes your connections (a sales POS, for example) into Codex so ChatGPT can call tools too.
+Use your ChatGPT Plus/Pro plan instead of an API key. This runs through Codex, and NAOSO pushes your connections (a sales POS, for example) into Codex so ChatGPT can call tools too.
 
 While disconnected, the **OpenAI OAuth (ChatGPT)** card has **two** buttons for two sign-in routes:
 
 **Route 1, the "Sign into ChatGPT" button (device code, right for most people):**
 
-1. Click **Sign into ChatGPT**. Naota opens OpenAI's verification page and shows a line like "Open &lt;link&gt; · enter code **XXXX-XXXX**, waiting…".
+1. Click **Sign into ChatGPT**. NAOSO opens OpenAI's verification page and shows a line like "Open &lt;link&gt; · enter code **XXXX-XXXX**, waiting…".
 2. On the page that opened, enter that code.
-3. Naota waits and checks automatically. On success it shows **✓ Connected!** and the card switches to **● Connected** with the account plan.
-4. Naota waits about 16 minutes before giving up with "Expired, try again"; click **Sign into ChatGPT** again for a fresh code.
+3. NAOSO waits and checks automatically. On success it shows **✓ Connected!** and the card switches to **● Connected** with the account plan.
+4. NAOSO waits about 16 minutes before giving up with "Expired, try again"; click **Sign into ChatGPT** again for a fresh code.
 
 **Route 2, the "Through the browser" button (when your workspace BLOCKS device codes):**
 
 Some ChatGPT workspaces disable the device code route, and the first button reports an error. Nothing is broken; use this instead:
 
-1. Click **Through the browser**. Naota opens the ChatGPT sign-in page in a new tab.
-2. After signing in, the browser jumps to a **localhost** address and will most likely **fail to load the page, which is normal**, because Naota does not actually open that port.
-3. **Copy the whole address bar** (it looks like `http://localhost:1455/auth/callback?code=…`), paste it into the field in Naota and click **Confirm**.
-4. Naota extracts the code from that URL and exchanges it for a token. On success it shows **✓ Connected!**.
+1. Click **Through the browser**. NAOSO opens the ChatGPT sign-in page in a new tab.
+2. After signing in, the browser jumps to a **localhost** address and will most likely **fail to load the page, which is normal**, because NAOSO does not actually open that port.
+3. **Copy the whole address bar** (it looks like `http://localhost:1455/auth/callback?code=…`), paste it into the field in NAOSO and click **Confirm**.
+4. NAOSO extracts the code from that URL and exchanges it for a token. On success it shows **✓ Connected!**.
 
-Because it only needs a pasted URL, this route also works when Naota runs on a VPS and the browser is on your machine.
+Because it only needs a pasted URL, this route also works when NAOSO runs on a VPS and the browser is on your machine.
 
 Once connected, the ChatGPT card joins the end of the **Usage order**. To chat with it, drag the card to the top (or press **⇅ Swap**) so it becomes MAIN, then pick a model with the model chip on the card (see section D).
 
@@ -146,12 +146,12 @@ Note: this is an experimental channel (running Codex underneath). For maximum st
 
 ### B1a. Connecting Grok Build CLI (using a SuperGrok / X Premium+ plan)
 
-This is the **xAI** route on the plan you already pay for, rather than buying a separate API key. The big difference from the two Google CLI cards: **you finish the sign-in on the Models page**, even when Naota runs on a browserless VPS.
+This is the **xAI** route on the plan you already pay for, rather than buying a separate API key. The big difference from the two Google CLI cards: **you finish the sign-in on the Models page**, even when NAOSO runs on a browserless VPS.
 
-1. Install the CLI once on the machine running Naota:
+1. Install the CLI once on the machine running NAOSO:
    - Linux/macOS: `curl -fsSL https://x.ai/cli/install.sh | bash`
    - Windows PowerShell: `irm https://x.ai/cli/install.ps1 | iex`
-   - Docker edition: **skip this step**, Naota installs it by itself at startup. While it does, the card says "Naota is installing"; click **Check again** about a minute later.
+   - Docker edition: **skip this step**, NAOSO installs it by itself at startup. While it does, the card says "NAOSO is installing"; click **Check again** about a minute later.
 2. Open **Models**, press **＋ Connect another provider** at the bottom of the page, find the **xAI Grok Build CLI** card and click **Sign in**. It shows a link and a code. Open that link on your machine (a phone works too), enter the code and confirm. The card switches to **● Signed in** with nothing else to click.
 3. The newly signed-in card joins the end of the **Usage order**. Drag it to the top (or press **⇅ Swap**) so it becomes MAIN, then pick a model with the model chip on the card.
 
@@ -161,52 +161,52 @@ This is the **xAI** route on the plan you already pay for, rather than buying a 
 
 A few things worth knowing:
 
-- **Naota's tools are wired into `<brain>/.grok/config.toml`**, section `[mcp_servers.naota]`. Grok reads its configuration by **working directory**, and Naota always runs it with the brain root as the working directory, so each brain gets its own hub and Naota **never touches your personal `~/.grok/config.toml`**. A 10-second check: click **Re-check** on the card; it rewrites the configuration, **rereads that same file** and reports *Naota tools wired* / *Naota tools not wired* / *the connection hub is off*.
-- **Your `config.toml` is not clobbered.** Naota preserves every other section (`[models]`, `[tools]`...). And if the file has a syntax error Naota cannot parse, it **does not overwrite it**: running without tools beats destroying your configuration, and the card then says the tools are not wired rather than showing a false green.
-- **It does resume the CLI conversation thread** (unlike the Antigravity card). `grok` generates its own session id and emits it in the event stream, and Naota only reads that id back rather than inventing one, so there is no saving a wrong id and later attaching to a thread that does not exist. When a thread grows past the threshold, Naota opens a new one and primes it from the saved history.
-- **Naota MEASURES the installed CLI's flags rather than guessing.** Before each turn it asks `grok --help` (cached 5 minutes) and only passes flags the binary declares. An older build missing a flag loses exactly that feature instead of breaking the whole turn with "unknown flag".
+- **Naota's tools are wired into `<brain>/.grok/config.toml`**, section `[mcp_servers.naota]`. Grok reads its configuration by **working directory**, and NAOSO always runs it with the brain root as the working directory, so each brain gets its own hub and NAOSO **never touches your personal `~/.grok/config.toml`**. A 10-second check: click **Re-check** on the card; it rewrites the configuration, **rereads that same file** and reports *NAOSO tools wired* / *NAOSO tools not wired* / *the connection hub is off*.
+- **Your `config.toml` is not clobbered.** NAOSO preserves every other section (`[models]`, `[tools]`...). And if the file has a syntax error NAOSO cannot parse, it **does not overwrite it**: running without tools beats destroying your configuration, and the card then says the tools are not wired rather than showing a false green.
+- **It does resume the CLI conversation thread** (unlike the Antigravity card). `grok` generates its own session id and emits it in the event stream, and NAOSO only reads that id back rather than inventing one, so there is no saving a wrong id and later attaching to a thread that does not exist. When a thread grows past the threshold, NAOSO opens a new one and primes it from the saved history.
+- **NAOSO MEASURES the installed CLI's flags rather than guessing.** Before each turn it asks `grok --help` (cached 5 minutes) and only passes flags the binary declares. An older build missing a flag loses exactly that feature instead of breaking the whole turn with "unknown flag".
 - **The prompt goes through a file, not the command line** (`--prompt-file`), for the same reason as the Antigravity card: Windows caps a command line at 32767 characters and Naota's system prompt already exceeds 36,000.
 - The model list is asked of the CLI rather than kept as a hand-written table, so xAI renaming models does not make the picker stale.
-- **Naota disables the CLI's auto-updater** on every turn (the `--no-auto-update` flag where the CLI has it, plus `GROK_DISABLE_AUTOUPDATER=1` always). The reason: Naota runs `grok` headless on a VPS and inside containers, and letting it download a new build mid-turn either prints extra text into the result stream and corrupts the answer, or writes to a read-only location and dies. To let it self-update, set `GROK_DISABLE_AUTOUPDATER=0` yourself; Naota respects your value. Upgrading by hand always works: `grok update`.
+- **NAOSO disables the CLI's auto-updater** on every turn (the `--no-auto-update` flag where the CLI has it, plus `GROK_DISABLE_AUTOUPDATER=1` always). The reason: NAOSO runs `grok` headless on a VPS and inside containers, and letting it download a new build mid-turn either prints extra text into the result stream and corrupts the answer, or writes to a read-only location and dies. To let it self-update, set `GROK_DISABLE_AUTOUPDATER=0` yourself; NAOSO respects your value. Upgrading by hand always works: `grok update`.
 - A turn has **no time limit** (press Stop to end it); set a cap with the `NAOTA_GROK_TIMEOUT` environment variable (seconds). If the binary lives somewhere unusual, point at it with `NAOTA_GROK_BIN`.
 
 ### B1b. Connecting Antigravity CLI (using your Google plan)
 
-This is the route **Google designated** after cutting Gemini CLI off from personal accounts (2026-06-18), and Naota removed the Gemini CLI engine entirely. The big advantage: you can pick **exactly the model lineup present in the Antigravity IDE**, non-Google models included.
+This is the route **Google designated** after cutting Gemini CLI off from personal accounts (2026-06-18), and NAOSO removed the Gemini CLI engine entirely. The big advantage: you can pick **exactly the model lineup present in the Antigravity IDE**, non-Google models included.
 
-1. Install the CLI once on the machine running Naota:
+1. Install the CLI once on the machine running NAOSO:
    - Linux/macOS: `curl -fsSL https://antigravity.google/cli/install.sh | bash`
    - Windows PowerShell: `irm https://antigravity.google/cli/install.ps1 | iex`
-   - Docker edition: **skip this step**, Naota installs it by itself at startup. While it does, the card says "Naota is installing"; click **Check again** about a minute later.
-2. Type `agy` once **in a terminal on the machine running Naota** (the **Code** page inside Naota is the safest spot - it runs as the exact user Naota runs as). A desktop with a screen opens a browser. A server with no screen (VPS, Docker - including Docker on your own Mac) prints a link instead: open it in a browser on your machine, sign into Google, and the browser then jumps to an `http://localhost:...` address that **fails to load, which is the right step** - copy that whole address from the URL bar and paste it back into the terminal, then Enter. The session lives in the operating system keyring, so this is a one-time step.
+   - Docker edition: **skip this step**, NAOSO installs it by itself at startup. While it does, the card says "NAOSO is installing"; click **Check again** about a minute later.
+2. Type `agy` once **in a terminal on the machine running NAOSO** (the **Code** page inside NAOSO is the safest spot - it runs as the exact user NAOSO runs as). A desktop with a screen opens a browser. A server with no screen (VPS, Docker - including Docker on your own Mac) prints a link instead: open it in a browser on your machine, sign into Google, and the browser then jumps to an `http://localhost:...` address that **fails to load, which is the right step** - copy that whole address from the URL bar and paste it back into the terminal, then Enter. The session lives in the operating system keyring, so this is a one-time step.
 
-   > Why the manual paste: `agy` collects the code through a loopback port on the machine running it, and your browser sits on another machine. The Naota terminal declares itself a remote session (`SSH_CONNECTION`) so `agy` asks where to paste instead of waiting in silence. If your `agy` is older and never asks, open a second terminal session and run `curl "<the localhost address you copied>"`. Unusual setups (X11 forwarding, a desktop with a screen) can turn this off with `NAOTA_TERMINAL_REMOTE=0`.
+   > Why the manual paste: `agy` collects the code through a loopback port on the machine running it, and your browser sits on another machine. The NAOSO terminal declares itself a remote session (`SSH_CONNECTION`) so `agy` asks where to paste instead of waiting in silence. If your `agy` is older and never asks, open a second terminal session and run `curl "<the localhost address you copied>"`. Unusual setups (X11 forwarding, a desktop with a screen) can turn this off with `NAOTA_TERMINAL_REMOTE=0`.
 3. Return to **Models**, press **＋ Connect another provider** at the bottom of the page, find the **Google Antigravity CLI** card and click **Re-check** (it runs a real chat turn). The card switches to **● Signed in**.
 4. The newly signed-in card joins the end of the **Usage order**. Drag it to the top (or press **⇅ Swap**) so it becomes MAIN, then pick a model with the model chip on the card.
 
-The model list **asks `agy models` directly** rather than using a hand-written table, so you see exactly the models your account is granted, and Google renaming models does not make the picker stale. A new model only appears once `agy` itself is on a build that knows it, so Naota runs `agy update` once a day, Docker included (turn it off with the environment variable `NAOTA_AGY_AUTO_UPDATE=0`). If `agy` is up to date and a model is still missing, your Google account has not been granted that model.
+The model list **asks `agy models` directly** rather than using a hand-written table, so you see exactly the models your account is granted, and Google renaming models does not make the picker stale. A new model only appears once `agy` itself is on a build that knows it, so NAOSO runs `agy update` once a day, Docker included (turn it off with the environment variable `NAOTA_AGY_AUTO_UPDATE=0`). If `agy` is up to date and a model is still missing, your Google account has not been granted that model.
 
 A few things worth knowing up front, to avoid confusion:
 
-- **Sign-in happens in the terminal; the dashboard has no button**. An earlier version once built an in-page sign-in flow: Naota opened `agy` in a pseudo-terminal and played postman between it and your browser. It worked on Linux, but what appeared on the page was a terminal box you could not click into, so you still ended up opening a real terminal; and Windows has no pseudo-terminal, so it never worked there at all. `agy` users are developers with a terminal already open, so one command beats a half-finished UI flow. In exchange, Naota holds nobody's token: it lives in the OS keyring.
-- **Read-only mode is lighter here.** On Grok Build, `suggest` maps straight to `--deny` flags so the CLI itself blocks. `agy` has no equivalent, so Naota tightens it with `--sandbox` plus instructions in the system prompt. The money/order/publishing guard still sits in the MCP Hub as it does for every engine.
+- **Sign-in happens in the terminal; the dashboard has no button**. An earlier version once built an in-page sign-in flow: NAOSO opened `agy` in a pseudo-terminal and played postman between it and your browser. It worked on Linux, but what appeared on the page was a terminal box you could not click into, so you still ended up opening a real terminal; and Windows has no pseudo-terminal, so it never worked there at all. `agy` users are developers with a terminal already open, so one command beats a half-finished UI flow. In exchange, NAOSO holds nobody's token: it lives in the OS keyring.
+- **Read-only mode is lighter here.** On Grok Build, `suggest` maps straight to `--deny` flags so the CLI itself blocks. `agy` has no equivalent, so NAOSO tightens it with `--sandbox` plus instructions in the system prompt. The money/order/publishing guard still sits in the MCP Hub as it does for every engine.
 - **`auto` mode does NOT pass `--sandbox`**. Measured on agy 1.2.7: `--sandbox` together with `--dangerously-skip-permissions` makes agy's shell tool run as a background task that agy itself kills 5 seconds after leaving print mode, so auto-mode Kanban/Loop work could not list directories or write files, with no error line anywhere. Dropping the flag loses no protection because the outside-action guard lives in the MCP Hub.
 - **It does not resume the CLI conversation thread.** Each turn opens a new thread primed from the saved history, so **no context is lost** but it costs more tokens.
-- Naota does not install `agy` during setup (unlike the three npm engines): Google's installer is a downloaded script that runs directly, so it is left to you to run when you want.
+- NAOSO does not install `agy` during setup (unlike the three npm engines): Google's installer is a downloaded script that runs directly, so it is left to you to run when you want.
 - **On Windows the prompt no longer goes through the command line**. Windows caps a command line at 32767 characters, and Naota's system prompt on an empty brain already exceeds 36,000, meaning this brain used to be completely dead on Windows, with an error message blaming "the conversation is too long" so no number of new chats escaped it.
-- **Naota MEASURES how your `agy` build accepts a prompt rather than guessing.** This lesson was paid for twice: an earlier version inferred the syntax from the official documentation (CHANGELOG 1.1.1 says `agy` reads stdin when the prompt is not passed as a flag) and sent `--print ""`, and the real `agy` returned `Error: empty prompt` because it validates the flag value before ever looking at stdin. The documentation was right in principle and wrong in syntax. Now, on the first run Naota tries three ways of feeding stdin with a tiny prompt carrying a unique marker, uses whichever echoes the marker back, and remembers it for later. If none work, it writes the context to a file and tells the model to read it; if the model cannot read it either, it says so plainly rather than quietly answering without the rules.
+- **NAOSO MEASURES how your `agy` build accepts a prompt rather than guessing.** This lesson was paid for twice: an earlier version inferred the syntax from the official documentation (CHANGELOG 1.1.1 says `agy` reads stdin when the prompt is not passed as a flag) and sent `--print ""`, and the real `agy` returned `Error: empty prompt` because it validates the flag value before ever looking at stdin. The documentation was right in principle and wrong in syntax. Now, on the first run NAOSO tries three ways of feeding stdin with a tiny prompt carrying a unique marker, uses whichever echoes the marker back, and remembers it for later. If none work, it writes the context to a file and tells the model to read it; if the model cannot read it either, it says so plainly rather than quietly answering without the rules.
 
-- **Where Naota's tools are wired, and why there**. This was wrong in three consecutive builds without any of them exposing it, because this kind of breakage has no error message: `agy` still ran and still answered fluently, it simply had not a single Naota tool, no MCP, no Kanban, no skills. Two mistakes stacked:
-  - **The wrong field name.** Naota wrote `httpUrl`, which is Gemini CLI's schema (a removed engine) copied over. `agy` reads `serverUrl` (Google's migration document says outright that the `url` field was renamed to `serverUrl`). An entry with no field it understands has no address, and it is skipped silently.
-  - **The wrong location.** Naota wrote into the brain. `agy` loads MCP from the **HOME-level** configuration: `~/.gemini/config/mcp_config.json` (current, shared with Antigravity 2.0/IDE) and `~/.gemini/antigravity-cli/mcp_config.json` (the old path). The workspace level `<brain>/.agents/mcp_config.json` genuinely exists in the documentation, but issue #60 in the `antigravity-cli` repository itself records that the CLI **finds and then ignores** `mcpServers` there. Naota now writes both levels: HOME so it works today, workspace so any build that fixes that issue gets per-brain isolation automatically.
+- **Where Naota's tools are wired, and why there**. This was wrong in three consecutive builds without any of them exposing it, because this kind of breakage has no error message: `agy` still ran and still answered fluently, it simply had not a single NAOSO tool, no MCP, no Kanban, no skills. Two mistakes stacked:
+  - **The wrong field name.** NAOSO wrote `httpUrl`, which is Gemini CLI's schema (a removed engine) copied over. `agy` reads `serverUrl` (Google's migration document says outright that the `url` field was renamed to `serverUrl`). An entry with no field it understands has no address, and it is skipped silently.
+  - **The wrong location.** NAOSO wrote into the brain. `agy` loads MCP from the **HOME-level** configuration: `~/.gemini/config/mcp_config.json` (current, shared with Antigravity 2.0/IDE) and `~/.gemini/antigravity-cli/mcp_config.json` (the old path). The workspace level `<brain>/.agents/mcp_config.json` genuinely exists in the documentation, but issue #60 in the `antigravity-cli` repository itself records that the CLI **finds and then ignores** `mcpServers` there. NAOSO now writes both levels: HOME so it works today, workspace so any build that fixes that issue gets per-brain isolation automatically.
 
-  The consequence to know: the HOME file is **yours** and shared with the Antigravity IDE, so the IDE will see Naota's tools too; and two brains running `agy` at once means the later one overwrites the earlier. To keep Naota out of HOME, set `NAOTA_AGY_MCP_HOME=0` (leaving only the workspace path, which means only builds that fixed issue #60). To point at another file, set `NAOTA_AGY_MCP_CONFIG=/path/to/mcp_config.json`. If your `agy` build rejects the configuration over an unknown key, set `NAOTA_AGY_MCP_KEY=serverUrl` (or `=url` for older 1.0.x builds) so Naota writes exactly one key.
+  The consequence to know: the HOME file is **yours** and shared with the Antigravity IDE, so the IDE will see Naota's tools too; and two brains running `agy` at once means the later one overwrites the earlier. To keep NAOSO out of HOME, set `NAOTA_AGY_MCP_HOME=0` (leaving only the workspace path, which means only builds that fixed issue #60). To point at another file, set `NAOTA_AGY_MCP_CONFIG=/path/to/mcp_config.json`. If your `agy` build rejects the configuration over an unknown key, set `NAOTA_AGY_MCP_KEY=serverUrl` (or `=url` for older 1.0.x builds) so NAOSO writes exactly one key.
 
-  **A 10-second self-check:** open **Models**, the **Google Antigravity CLI** card, and click **Re-check**. It rewrites the configuration, rereads that file, and reports one of three things: *Naota tools wired*, *Naota tools not wired*, or *the connection hub is off*. To see the file itself: `cat ~/.gemini/config/mcp_config.json`, which must contain an entry named `naota` with a `serverUrl` pointing at `/hub/mcp`.
+  **A 10-second self-check:** open **Models**, the **Google Antigravity CLI** card, and click **Re-check**. It rewrites the configuration, rereads that file, and reports one of three things: *NAOSO tools wired*, *NAOSO tools not wired*, or *the connection hub is off*. To see the file itself: `cat ~/.gemini/config/mcp_config.json`, which must contain an entry named `naota` with a `serverUrl` pointing at `/hub/mcp`.
 
-- **Vietnamese accents no longer break in transit**. The old symptom: the word "gồm" arriving as `g<?><?>m`, each 3-byte Vietnamese character becoming exactly 3 `<?>` marks. That is the signature of a reader chopping the pipe mid-character and decoding each fragment separately. Naota's own side was measured and ruled out (its reader uses incremental decoding, so a byte split mid-character still reassembles correctly), so the break is in `agy`'s reader. Naota cannot patch the CLI, but it can adjust where it places its own boundaries: it now feeds the prompt in chunks ending exactly on character boundaries, so however the other side reads, nothing breaks. If text still comes back with broken characters, Naota switches to the file route and retries once; if that still breaks, it says plainly that the fault is inside the CLI.
+- **Vietnamese accents no longer break in transit**. The old symptom: the word "gồm" arriving as `g<?><?>m`, each 3-byte Vietnamese character becoming exactly 3 `<?>` marks. That is the signature of a reader chopping the pipe mid-character and decoding each fragment separately. Naota's own side was measured and ruled out (its reader uses incremental decoding, so a byte split mid-character still reassembles correctly), so the break is in `agy`'s reader. NAOSO cannot patch the CLI, but it can adjust where it places its own boundaries: it now feeds the prompt in chunks ending exactly on character boundaries, so however the other side reads, nothing breaks. If text still comes back with broken characters, NAOSO switches to the file route and retries once; if that still breaks, it says plainly that the fault is inside the CLI.
 
-- **A model that already carries its own thinking level gets no separate Reasoning depth**. `agy models` returns names like `gemini-3.8-flash-medium`, so picking the model *is* picking the thinking level, and `agy` refuses to run if it is handed one again: `invalid model selection ... conflicts with --effort=high`, exit code 1, and the whole chat turn is lost rather than merely degraded. Naota now recognises those names, drops the redundant flag, and turns your chosen depth into a hint inside the prompt instead. If some build of `agy` refuses for another reason, Naota reads that error and reruns the turn immediately without the flag.
+- **A model that already carries its own thinking level gets no separate Reasoning depth**. `agy models` returns names like `gemini-3.8-flash-medium`, so picking the model *is* picking the thinking level, and `agy` refuses to run if it is handed one again: `invalid model selection ... conflicts with --effort=high`, exit code 1, and the whole chat turn is lost rather than merely degraded. NAOSO now recognises those names, drops the redundant flag, and turns your chosen depth into a hint inside the prompt instead. If some build of `agy` refuses for another reason, NAOSO reads that error and reruns the turn immediately without the flag.
 
 **If you still hit errors on Windows**, set the environment variable `NAOTA_AGY_PROMPT_DAI=file` to force the file route, and please report back with the error `agy` printed.
 
@@ -224,10 +224,10 @@ Ollama Cloud connects exactly the same way, with a key from ollama.com.
 - Each row shows its number, the key's name, the last 4 characters of the key and a status: **Ready**, **Off**, or **Out of quota, back at HH:MM**.
 - Reorder keys with the up/down arrows or by dragging the row. The **⋯** button at the end of the row offers **Turn off** / **Turn on**, **Change key** (paste the new key, then **Save**) and **Remove**.
 - **＋ Add a key**: give it a recognisable name (for example "Project B key"), paste the key and click **Save**. A new key goes to the end of the list.
-- Naota uses keys **top to bottom**: key 1 until it runs out of quota, then key 2, skipping a resting key straight away; only when every key of this provider is used up does it move to the next card. Once key 1 recovers, it is used first again.
+- NAOSO uses keys **top to bottom**: key 1 until it runs out of quota, then key 2, skipping a resting key straight away; only when every key of this provider is used up does it move to the next card. Once key 1 recovers, it is used first again.
 - The key running right now is highlighted: green **Chat uses this**, purple **Background uses this**.
 - The card's status line sums it up, for example "Connected · 3 model · 2/2 keys usable".
-- Removing the last key disconnects that provider: Naota asks first ("It is the last key: this provider leaves the usage order."), and once you agree the card leaves the Usage order; if it was MAIN, the next card becomes MAIN.
+- Removing the last key disconnects that provider: NAOSO asks first ("It is the last key: this provider leaves the usage order."), and once you agree the card leaves the Usage order; if it was MAIN, the next card becomes MAIN.
 
 Providers where you enter your own address (OpenAI Compatible, Anthropic Compatible, Ollama Local) keep their single address and key form as before (see C1 and G).
 
@@ -244,7 +244,7 @@ Use this when you bought a Claude key (or another model) from a reseller that of
 
 **Get 3 things from the seller** (for the ANTHROPIC endpoint, not the OpenAI one):
 
-- **Base URL**: the address the seller gives for `ANTHROPIC_BASE_URL`, for example `https://api.seller.com` or `https://api.seller.com/anthropic`. Pasting it with `/v1` or `/v1/messages` at the end is fine, Naota trims it.
+- **Base URL**: the address the seller gives for `ANTHROPIC_BASE_URL`, for example `https://api.seller.com` or `https://api.seller.com/anthropic`. Pasting it with `/v1` or `/v1/messages` at the end is fine, NAOSO trims it.
 - **API key**: the string the seller issued, usually starting with `sk-`.
 - **Model name**: for example `claude-sonnet-4-6`. Ask the seller which models your plan includes and copy the names exactly.
 
@@ -252,10 +252,10 @@ Use this when you bought a Claude key (or another model) from a reseller that of
 
 1. Open **Models**, choose the **Cloud Model** tab, press **＋ Connect another provider** at the bottom of the page and find the **Anthropic Compatible** card.
 2. Fill the 3 boxes from top to bottom: Base URL, model names (separate several with commas), API key.
-3. Click **Connect**. Naota sends one very short test message to the seller first; on success the card shows **● Connected** with a model count.
+3. Click **Connect**. NAOSO sends one very short test message to the seller first; on success the card shows **● Connected** with a model count.
 4. Make it the main model as in section D: the **Anthropic Compatible** card has just joined the end of the Usage order, so drag it to the top (or press **⇅ Swap**) and pick the model name with the model chip on the card. Send a test message; a small line under the reply reading "Anthropic Compatible · model-name" means it went the right way.
 
-Naota only saves when the check succeeds, so an error means nothing was saved. The model name box is needed because most such gateways do not list their models, so Naota cannot know which ones the seller has. When a gateway does list them, Naota adds them too.
+NAOSO only saves when the check succeeds, so an error means nothing was saved. The model name box is needed because most such gateways do not list their models, so NAOSO cannot know which ones the seller has. When a gateway does list them, NAOSO adds them too.
 
 **Errors when clicking Connect:**
 
@@ -265,7 +265,7 @@ Naota only saves when the check succeeds, so an error means nothing was saved. T
 | This gateway does not list its models | No model name was entered | Enter the model name the seller gave you and click Connect again |
 | No API found at .../v1/messages | The Base URL is wrong | Ask the seller for the Anthropic endpoint address; the usual mistake is using the OpenAI one |
 | The gateway returned HTTP 400 for model ... | Usually a wrong model name, or a model your plan lacks | Check the spelling, or ask the seller for the exact name |
-| Could not reach ... | The machine running Naota cannot reach that address | Check the Base URL and the network, or ask the seller whether the endpoint is up |
+| Could not reach ... | The machine running NAOSO cannot reach that address | Check the Base URL and the network, or ask the seller whether the endpoint is up |
 
 If chat later reports **429** or **529**, the seller is overloaded or you have used up your quota: wait a moment and retry, or ask the seller about your plan's limits.
 
@@ -273,9 +273,9 @@ If chat later reports **429** or **529**, the seller is overloaded or you have u
 
 - Change the key: enter the new key in the API key box and click **Save**. Leaving the key box empty keeps the old key.
 - Add or remove models: edit the model name box and click **Save**.
-- Switching to a different Base URL requires entering the key again: Naota never sends a saved key to a new address.
+- Switching to a different Base URL requires entering the key again: NAOSO never sends a saved key to a new address.
 - Stop using it: click **Disconnect** (clears the address, key and model names). The card leaves the Usage order; if it was MAIN, the next card becomes MAIN.
-- Naota sends the key both ways (`x-api-key` and `Bearer`), so it works whichever one the seller reads.
+- NAOSO sends the key both ways (`x-api-key` and `Bearer`), so it works whichever one the seller reads.
 - This gateway gets MCP, reading and writing the brain, skills, agents, background work and chatbots like the other API engines. Like every API engine it cannot run shell commands (see "The four things API engines lack").
 
 ### D. Usage order: choosing MAIN and fallbacks
@@ -284,7 +284,7 @@ The **◆ Usage order** block at the top of the Cloud Model tab holds only the p
 
 - **The top card is MAIN** (labelled **MAIN**): this is your chat model.
 - The cards after it read **Fallback 1**, **Fallback 2**... When MAIN is out of quota, or fails before doing anything, chat moves to the next card. A fallback card carrying chat right now shows a green **IN USE** badge.
-- **Once a step has run, a failure does not switch.** An engine that already called a tool (sent a message, posted an article, created an order...) and then fails makes Naota stop and report, rather than run that step again on another provider, so nothing gets sent or posted twice.
+- **Once a step has run, a failure does not switch.** An engine that already called a tool (sent a message, posted an article, created an order...) and then fails makes NAOSO stop and report, rather than run that step again on another provider, so nothing gets sent or posted twice.
 - Falling back only changes the route of that one turn; it **does not change** your saved order or models.
 
 **Changing the order:**
@@ -296,7 +296,7 @@ Whichever card reaches the top becomes MAIN immediately, with nothing to save.
 
 **Each card's model and Effort.** Every card has two chips exactly like the ones under the chat composer:
 
-- **Model chip** (green dot, model name, ▾): opens a list of that provider's models only, with a search box at the top. The first row, **default**, means the provider's default model; when Naota knows which model that is, its name follows in brackets, for example **default (llama-3.3-70b-versatile)**. A plan card (Claude Code, ChatGPT, Grok, Antigravity) with no model set runs whatever the CLI picks for your plan, shown as **CLI default (picked by your plan)**. The list comes from the provider itself, so a renamed model shows up right away.
+- **Model chip** (green dot, model name, ▾): opens a list of that provider's models only, with a search box at the top. The first row, **default**, means the provider's default model; when NAOSO knows which model that is, its name follows in brackets, for example **default (llama-3.3-70b-versatile)**. A plan card (Claude Code, ChatGPT, Grok, Antigravity) with no model set runs whatever the CLI picks for your plan, shown as **CLI default (picked by your plan)**. The list comes from the provider itself, so a renamed model shows up right away.
 - **Effort chip** (level, ▾): opens a 6-step slider **Off**, **Light**, **Medium**, **High**, **Extra**, **Ultra** (see section F).
 
 Each card remembers its own model and Effort, so reordering never loses any card's choice. MAIN's Effort is the level shown on the chat composer's Effort chip.
@@ -311,17 +311,17 @@ Telegram follows MAIN too: changing MAIN on the web changes your Telegram conver
 
 ### D1. Several accounts on one plan
 
-The cards of three plan providers, **ChatGPT (Codex)**, **Grok Build** and **Claude Code**, accept several accounts. When one account is out of quota, Naota carries on with the next account of the same plan before moving to a fallback card.
+The cards of three plan providers, **ChatGPT (Codex)**, **Grok Build** and **Claude Code**, accept several accounts. When one account is out of quota, NAOSO carries on with the next account of the same plan before moving to a fallback card.
 
 **Account 1** is the sign-in the machine already has, done with the existing controls at the top of the card as in sections A, B and B1a. Nothing about it changes.
 
 **Adding an account.** When the card is signed in and sits in the Usage order, an **＋ Add an account** button appears under the sign-in controls:
 
 1. Press **＋ Add an account** and type a name for the account (for example "Pro plan 2" or "Max 200 plan").
-2. Read the gentle warning: "Several accounts on one plan carry a lock risk, though Naota has no reported case. If it happens, please tell the developer through Issues on Naota's GitHub."
+2. Read the gentle warning: "Several accounts on one plan carry a lock risk, though NAOSO has no reported case. If it happens, please tell the developer through Issues on Naota's GitHub."
 3. Press **Get the sign-in link**, open the link on any device, and sign in with the account you want to add.
    - **ChatGPT** and **Grok Build**: the card shows a link plus a code. Once you sign in it finishes on its own: the page checks every 3 seconds, for up to 15 minutes.
-   - **Claude Code**: the card shows a link. After signing in, paste the code shown back into the box on the card and press **Confirm**. An extra account also gets a **long-lived token** like account 1 (Naota runs `claude setup-token` for that account alone), so it is never signed out midway. The token is kept encrypted in the account's folder; removing the account removes the token. An extra account on the old sign-in keeps working until it runs out; **Sign in again** moves it to a token.
+   - **Claude Code**: the card shows a link. After signing in, paste the code shown back into the box on the card and press **Confirm**. An extra account also gets a **long-lived token** like account 1 (NAOSO runs `claude setup-token` for that account alone), so it is never signed out midway. The token is kept encrypted in the account's folder; removing the account removes the token. An extra account on the old sign-in keeps working until it runs out; **Sign in again** moves it to a token.
 4. To stop a sign-in that has not finished, press **Cancel**.
 
 **The Accounts list.** With 2 or more accounts the card shows an **Accounts** block with an (i) button:
@@ -338,30 +338,30 @@ The cards of three plan providers, **ChatGPT (Codex)**, **Grok Build** and **Cla
 - All accounts of a card are used before the next card of the Usage order. The card only counts as out of quota when none of its accounts can run.
 - The same goes for chat (web and Telegram) and background work (each account is its own fallback link).
 
-**Underneath.** Each extra account has its own sign-in folder on the machine (under the Naota state folder, `accounts/<id>/codex`, `accounts/<id>/grok` or `accounts/<id>/claude`), and the CLI runs pointed at it (`CODEX_HOME`, `GROK_HOME`, `CLAUDE_CONFIG_DIR`). Naota copies account 1's settings into it (the Codex config and the Naota hub profile, Grok's `config.toml`, Claude's `settings.json`); sign-ins are never copied.
+**Underneath.** Each extra account has its own sign-in folder on the machine (under the NAOSO state folder, `accounts/<id>/codex`, `accounts/<id>/grok` or `accounts/<id>/claude`), and the CLI runs pointed at it (`CODEX_HOME`, `GROK_HOME`, `CLAUDE_CONFIG_DIR`). NAOSO copies account 1's settings into it (the Codex config and the NAOSO hub profile, Grok's `config.toml`, Claude's `settings.json`); sign-ins are never copied.
 
 **Limits to know:**
 
-- Switching account mid-conversation starts a fresh CLI thread for that turn, and Naota reloads the history.
+- Switching account mid-conversation starts a fresh CLI thread for that turn, and NAOSO reloads the history.
 - Usage meters, image generation, voice and the ChatGPT paths that do not use the Codex CLI still use account 1.
 - Antigravity stays at one account (its token is in the OS keyring).
 - A machine that was already set to an Anthropic API key on the Claude Code card has no account list there. For several Anthropic keys, add them to the **Anthropic (API)** card (section C).
-- On macOS, a Claude account counts as signed in once Naota saw the sign-in finish (the token lives in the Keychain).
+- On macOS, a Claude account counts as signed in once NAOSO saw the sign-in finish (the token lives in the Keychain).
 
 ### D2. Running out of quota during a chat turn
 
-When the route that is running (an account or a key) reports it is out of quota **before writing a single word or calling a tool**, Naota runs the same question again right away on the next route: the next account or key of the same card first, then the next card in the usage order. You do not have to send it again.
+When the route that is running (an account or a key) reports it is out of quota **before writing a single word or calling a tool**, NAOSO runs the same question again right away on the next route: the next account or key of the same card first, then the next card in the usage order. You do not have to send it again.
 
 - A quiet line shows in the chat, for example "Using ChatGPT because Claude Code is out of quota." or "Using ChatGPT (account 2) because account 1 is out of quota.", and the new route's answer appears below it as usual.
-- At most 3 route changes per question. With no route left, Naota reports the quota and schedules the automatic rerun as before.
-- **Out of quota halfway** (part of the answer already written): the answer stops there, with a **Run again now** card. Tapping it asks the same question again on a route that still has quota, and the half answer is replaced by the new one. Naota never reruns this case by itself.
-- **Out of quota after a tool call**: Naota stops and reports, and does not rerun on another route, so nothing gets sent or posted twice.
+- At most 3 route changes per question. With no route left, NAOSO reports the quota and schedules the automatic rerun as before.
+- **Out of quota halfway** (part of the answer already written): the answer stops there, with a **Run again now** card. Tapping it asks the same question again on a route that still has quota, and the half answer is replaced by the new one. NAOSO never reruns this case by itself.
+- **Out of quota after a tool call**: NAOSO stops and reports, and does not rerun on another route, so nothing gets sent or posted twice.
 - Telegram changes route the same way, with the "Using..." line in the status message. A customer chatbot does not: it always runs the model of the Agent it points to.
 - Changing route does not touch your saved order or models. The next turn starts from MAIN again, unless MAIN is still resting.
 
 ### E. Choosing the background model
 
-The **◆ Background model** block decides which model runs what Naota does while you are away: **loops · Kanban work · reminders · self-learning · source ingestion**. This is usually the quietest quota burner, so picking a cheap model here saves visibly.
+The **◆ Background model** block decides which model runs what NAOSO does while you are away: **loops · Kanban work · reminders · self-learning · source ingestion**. This is usually the quietest quota burner, so picking a cheap model here saves visibly.
 
 1. The **◆ Background model** block sits right under the Usage order. The large orange line is the model name, the smaller line under it is the provider. Next to it are the background work's own **Effort** chip and a **Change model ▾** button.
 2. Click **Change model ▾**. On a computer, the two-column picker (provider | model) opens, titled **BACKGROUND MODEL**. On a phone (screen up to 600px wide), it opens a list like the chat composer's model chip: a search box at the top, provider names in capitals that open or collapse when tapped, and a ✓ on the current model. Both **list connected providers only**.
@@ -372,12 +372,12 @@ There is no **Back to default** button any more. To return to a provider's defau
 
 A few things to know:
 
-- **Automatic is the default (since 11/2026).** On Automatic the background model uses MAIN's provider, and Naota picks two models from that provider's own list: a light one for the work Naota starts itself (self-learning, next-message suggestions, judging) and a middle one for the jobs you hand over (reminders, loops, Kanban). The large line reads **Automatic**, the small line names the two models in use. Naota picks by having the main model read that provider's model list once, and picks again only when the list changes (a new model, a plan upgrade); until it can pick, it uses MAIN's model as before. Each pick or change leaves one notice in the bell naming both models.
+- **Automatic is the default (since 11/2026).** On Automatic the background model uses MAIN's provider, and NAOSO picks two models from that provider's own list: a light one for the work NAOSO starts itself (self-learning, next-message suggestions, judging) and a middle one for the jobs you hand over (reminders, loops, Kanban). The large line reads **Automatic**, the small line names the two models in use. NAOSO picks by having the main model read that provider's model list once, and picks again only when the list changes (a new model, a plan upgrade); until it can pick, it uses MAIN's model as before. Each pick or change leaves one notice in the bell naming both models.
 - **Each background job finds the model that is just enough for it.** The two models above are only where a job starts. A reminder, a loop or a kind of Kanban job that fails because the model was too weak runs one model stronger next time; after several good runs in a row it tries a lighter one, and goes back if that does not work. A spent quota, a lost sign-in or a dropped connection does not change the model. Each change leaves a notice in the bell with its reason.
-- **To adjust it, tell Naota; there is no switch.** "Save tokens for me", "the report job must be reliable", "this morning's report was wrong" or "which model is background work running on": Naota records what you want (for everything or for one job), adjusts, and undoes a change when you ask.
-- **A model you choose is never changed.** Press **Change model ▾** and choose a specific model: the background model stays there, even when you change MAIN. To go back, choose **Automatic (recommended)** at the top of the list. On an upgrade from an older version, a background model still on the starting setup Naota had filled in moves to Automatic; one you had changed stays as it is.
+- **To adjust it, tell NAOSO; there is no switch.** "Save tokens for me", "the report job must be reliable", "this morning's report was wrong" or "which model is background work running on": NAOSO records what you want (for everything or for one job), adjusts, and undoes a change when you ask.
+- **A model you choose is never changed.** Press **Change model ▾** and choose a specific model: the background model stays there, even when you change MAIN. To go back, choose **Automatic (recommended)** at the top of the list. On an upgrade from an older version, a background model still on the starting setup NAOSO had filled in moves to Automatic; one you had changed stays as it is.
 - **Every provider you connected is selectable**, not just Claude: Claude Code, ChatGPT/Codex, OpenRouter, OpenAI, Gemini, Anthropic API... Choosing another provider makes background work run on that provider's plan or key rather than eating Claude quota.
-- **Out of quota, it follows the Usage order (tied to the Usage order).** Background work runs on the background model first; when that model is out of quota it moves through **Fallback 1, Fallback 2...** and uses **MAIN last**, each on its provider's default setup (not the model you picked for chat). A provider with several API keys tries each key before moving on, and a plan card with several accounts tries each account first too (see section D1). Naota never slips in a provider you have not connected.
+- **Out of quota, it follows the Usage order (tied to the Usage order).** Background work runs on the background model first; when that model is out of quota it moves through **Fallback 1, Fallback 2...** and uses **MAIN last**, each on its provider's default setup (not the model you picked for chat). A provider with several API keys tries each key before moving on, and a plan card with several accounts tries each account first too (see section D1). NAOSO never slips in a provider you have not connected.
 - **The page only speaks up when needed.** The chain above is not shown all the time. Only when the background model is out of quota does a line appear, for example "Haiku 5.5 is out of quota, background work runs on ChatGPT · GPT-5.5 for now." If the background model's provider is not connected, a warning reads "This provider is not connected, background work starts from Fallback 1." When nothing can run, it says "No account can run background work right now."
 - **Nothing is done twice.** An engine that already used a tool (sent a message, posted an article, created an order...) and then broke stops the job with an error instead of running it again on another engine.
 - **Tools differ between routes.** Claude Code and Codex read and write brain files directly. API models (OpenRouter, OpenAI, Gemini, Anthropic API) read and write through Naota's vault tools and **cannot run shell commands**, so they suit read-summarise-write-a-note work; leave any background job needing shell commands on Claude.
@@ -385,7 +385,7 @@ A few things to know:
 
 ### E1. Which model runs where (lookup table)
 
-Naota has three places to set a model, and the most common question is "which one wins". The order: **the Agent's model** (the Model field in the assistant's settings) beats **the main model**, while **the background model** only applies to background routes.
+NAOSO has three places to set a model, and the most common question is "which one wins". The order: **the Agent's model** (the Model field in the assistant's settings) beats **the main model**, while **the background model** only applies to background routes.
 
 | Where you are | The model that actually runs |
 |---|---|
@@ -395,7 +395,7 @@ Naota has three places to set a model, and the most common question is "which on
 | A step in a workflow | The model of the assistant at that step; left on **Default**, the **background model** |
 | Loops, Kanban work, reminders, self-learning, source ingestion | The background model |
 
-If the provider an assistant picked has its key removed, Naota falls back to the main model rather than leaving the assistant or bot dead silent.
+If the provider an assistant picked has its key removed, NAOSO falls back to the main model rather than leaving the assistant or bot dead silent.
 
 The **Model** field in the assistant's settings uses the same picker as the model bar under the chat: type to search, and providers without an API key still appear with a lock, clicking which takes you to the Models page to unlock them. (The picker in the chat composer itself now lists connected providers only.)
 
@@ -408,7 +408,7 @@ Turn it up to make the model think harder before answering: more accurate, but s
 
 Each card remembers its own level together with its model. MAIN's Effort is the level shown on the chat composer's Effort chip; changing either one changes the other. An assistant (agent) with its own level keeps it.
 
-**The default is High**: a newly connected card, the main chat, background work, Naota Core and an assistant with no level of its own all run at High. The default used to be Off (Medium for assistants), so many people who never opened this chip got weak answers. That update raised every saved Off to High once; if you pick Off again afterwards, Naota keeps it. A model without thinking levels still runs as Off.
+**The default is High**: a newly connected card, the main chat, background work, NAOSO Core and an assistant with no level of its own all run at High. The default used to be Off (Medium for assistants), so many people who never opened this chip got weak answers. That update raised every saved Off to High once; if you pick Off again afterwards, NAOSO keeps it. A model without thinking levels still runs as Off.
 
 > **There is no global Reasoning box any more.** The old **◆ Reasoning** block had 4 buttons, Off, Low, Medium, High, applied to every engine at once. Now each provider has its own level, so moving MAIN to another provider no longer carries over a level that does not suit the new model.
 
@@ -426,14 +426,14 @@ It applies differently per engine:
 
 ### G. Local Model: Ollama on your machine or your VPS
 
-The **Local Model** tab (next to Cloud Model on the Models page) connects Naota to an Ollama you run yourself: open-source models, offline, no usage caps. The matching provider in the model picker is **Ollama (Local)**, distinct from **Ollama Cloud** on the Cloud tab (the paid service through ollama.com).
+The **Local Model** tab (next to Cloud Model on the Models page) connects NAOSO to an Ollama you run yourself: open-source models, offline, no usage caps. The matching provider in the model picker is **Ollama (Local)**, distinct from **Ollama Cloud** on the Cloud tab (the paid service through ollama.com).
 
-**Naota running directly on your machine (Windows/Mac/Linux):** install Ollama with the command the tab shows, then click Connect with the prefilled `http://127.0.0.1:11434`. Done.
+**NAOSO running directly on your machine (Windows/Mac/Linux):** install Ollama with the command the tab shows, then click Connect with the prefilled `http://127.0.0.1:11434`. Done.
 
-**Naota running in Docker/on a VPS:** three steps, done over SSH on the real host, not the terminal inside Naota (that terminal lives in the container, has no root, and anything installed there is wiped on the next update).
+**NAOSO running in Docker/on a VPS:** three steps, done over SSH on the real host, not the terminal inside NAOSO (that terminal lives in the container, has no root, and anything installed there is wiped on the next update).
 
 1. Install Ollama on the host: `curl -fsSL https://ollama.com/install.sh | sh`.
-2. Make Ollama listen on the Docker bridge address. The Local tab already detected the address and generated the command; just copy it. It writes a systemd override with `OLLAMA_HOST=<bridge address>:11434` and restarts. Binding to that exact address means only containers on that host can call it, nothing is exposed to the internet, and no firewall rule is needed. Only when Naota cannot detect the address does the command fall back to `0.0.0.0`, and then you must block port 11434 in the firewall, because Ollama has no password.
+2. Make Ollama listen on the Docker bridge address. The Local tab already detected the address and generated the command; just copy it. It writes a systemd override with `OLLAMA_HOST=<bridge address>:11434` and restarts. Binding to that exact address means only containers on that host can call it, nothing is exposed to the internet, and no firewall rule is needed. Only when NAOSO cannot detect the address does the command fall back to `0.0.0.0`, and then you must block port 11434 in the firewall, because Ollama has no password.
 3. Click **Connect** (the address is prefilled).
 
 Still not connecting after three steps? On the host run `ss -ltnp | grep 11434`: no output means Ollama is not running (`systemctl status ollama`); a line with `127.0.0.1` means step 2 did not take effect.
@@ -451,15 +451,15 @@ Naota's Claude engine runs **exclusively through the Claude Agent SDK** (Anthrop
 
 This is the easiest thing to get wrong, so be clear about it:
 
-- **MAIN = Claude Code**: the strongest option. Native file reads and writes, shell commands, MCP calls, native skills, automatic loops, session resume. The mode that gets the most out of NAOTA.
-- **MAIN = ChatGPT OAuth (Codex)**: it can call the entire Connections store (the hub pushes them into Codex, local connections such as Zalo included), has Codex's own file tools, and uses skills through the router (Naota injects the skill list into the system prompt plus the `naota_use_skill` tool; Codex runs with cwd=brain so it reads `skills/<slug>/SKILL.md` directly). Codex additionally loads its OWN MCP registry (servers you registered with `codex mcp add`, visible in the collapsed "◆ Claude Code and Codex built-in connections" block on the Connections page), the same way the Claude engine uses Claude Code's native MCPs.
+- **MAIN = Claude Code**: the strongest option. Native file reads and writes, shell commands, MCP calls, native skills, automatic loops, session resume. The mode that gets the most out of NAOSO.
+- **MAIN = ChatGPT OAuth (Codex)**: it can call the entire Connections store (the hub pushes them into Codex, local connections such as Zalo included), has Codex's own file tools, and uses skills through the router (NAOSO injects the skill list into the system prompt plus the `naota_use_skill` tool; Codex runs with cwd=brain so it reads `skills/<slug>/SKILL.md` directly). Codex additionally loads its OWN MCP registry (servers you registered with `codex mcp add`, visible in the collapsed "◆ Claude Code and Codex built-in connections" block on the Connections page), the same way the Claude engine uses Claude Code's native MCPs.
 - **MAIN = OpenRouter / OpenAI (API) / Anthropic (API) / Gemini**: since version 0.9 all four call the Connections store through tool-call rounds, with vault file read/write tools and skill activation (`naota_use_skill`). **Background work also runs on these providers** (see section E). The remaining differences from Claude Code: no shell tool (Bash), no WebFetch, and no CLI session resume.
 
-The practical conclusion: for the fullest "working" Naota, keep the **Claude Code** card on top (MAIN). Move to an API provider when you want to try a specific model from another vendor, or to push background work onto a cheaper plan and spare your Claude quota.
+The practical conclusion: for the fullest "working" NAOSO, keep the **Claude Code** card on top (MAIN). Move to an API provider when you want to try a specific model from another vendor, or to push background work onto a cheaper plan and spare your Claude quota.
 
 ## Token saving applies to subscriptions too
 
-The **Token saving mode** block at the top of the **Usage** page (System group) makes Naota send less text per turn: loading only the memory relevant to the question, and loading skills on demand rather than listing them all.
+The **Token saving mode** block at the top of the **Usage** page (System group) makes NAOSO send less text per turn: loading only the memory relevant to the question, and loading skills on demand rather than listing them all.
 
 This works for **all three brain kinds**, not only API-key brains:
 
@@ -471,9 +471,9 @@ This works for **all three brain kinds**, not only API-key brains:
 
 Opening the page shows a **Current brain** block: which kind the current brain is, which saving measures apply to it, and which do not and why. Some measures deliberately only run on API-key brains, for example resending conversation history, because Claude Code and Codex already remember their own thread and sending it again sends it twice.
 
-**When a subscription runs out of turns**, chat follows the **Usage order** you set: when MAIN is out of quota, that turn runs on the Fallback 1 card (with that card's model and Effort), then Fallback 2... A plan card with several accounts uses all of them before moving on (see section D1). Naota only moves to providers **you connected and placed there yourself**, because moving spends another account's quota and can cost real money. To keep a provider from ever stepping in, disconnect it, or for an API provider **Turn off** its keys. Falling back changes nothing saved: the next turn tries MAIN first again. When no card can run, Naota says so plainly: which plan ran out and roughly how long until it resets. Note that this kind of limit counts **turns per hour** rather than length, so shortening questions does not help.
+**When a subscription runs out of turns**, chat follows the **Usage order** you set: when MAIN is out of quota, that turn runs on the Fallback 1 card (with that card's model and Effort), then Fallback 2... A plan card with several accounts uses all of them before moving on (see section D1). NAOSO only moves to providers **you connected and placed there yourself**, because moving spends another account's quota and can cost real money. To keep a provider from ever stepping in, disconnect it, or for an API provider **Turn off** its keys. Falling back changes nothing saved: the next turn tries MAIN first again. When no card can run, NAOSO says so plainly: which plan ran out and roughly how long until it resets. Note that this kind of limit counts **turns per hour** rather than length, so shortening questions does not help.
 
-When the provider states the **reset time**, a card **"Auto-resume at HH:MM"** appears under that notice: at that time Naota asks the same question again and answers in the same conversation, even with the tab closed or the phone screen off (the job lives on the server). The card carries an **"Auto-continue when limits reset"** checkbox (off means it only shows the time; the choice is remembered for next time) and a **"Retry now"** button. Sending a new message while waiting cancels the schedule. Naota only schedules when it knows the reset time, at most 3 times per question, never more than a day ahead; a server restart drops pending schedules, and the limit notice stays in the conversation so you can hit "Resend".
+When the provider states the **reset time**, a card **"Auto-resume at HH:MM"** appears under that notice: at that time NAOSO asks the same question again and answers in the same conversation, even with the tab closed or the phone screen off (the job lives on the server). The card carries an **"Auto-continue when limits reset"** checkbox (off means it only shows the time; the choice is remembered for next time) and a **"Retry now"** button. Sending a new message while waiting cancels the schedule. NAOSO only schedules when it knows the reset time, at most 3 times per question, never more than a day ahead; a server restart drops pending schedules, and the limit notice stays in the conversation so you can hit "Resend".
 
 ## Switching model quickly
 
@@ -485,10 +485,10 @@ You do not even need the Models page: pick a model on the model chip under the c
 
 Changing model while chatting keeps the **conversation continuous**: the new model reads everything said before and continues, without asking you to start over. You can switch as many times as you like within one conversation.
 
-Underneath, Naota does this two ways depending on the brain kind:
+Underneath, NAOSO does this two ways depending on the brain kind:
 
-- **API-key brains** (OpenRouter, OpenAI, Anthropic, Gemini, Groq, Ollama) remember nothing themselves, so Naota resends the conversation history every turn.
-- **Subscription brains** (Claude Code, ChatGPT/Codex, Grok Build) keep their own thread, and Naota reattaches to it because that is cheaper. But as soon as another brain answers a turn, that thread is **missing exactly that turn**. So Naota drops every other brain's thread link after each turn; when you return to that brain, it rebuilds the context from saved history rather than continuing a thread with a hole in it.
+- **API-key brains** (OpenRouter, OpenAI, Anthropic, Gemini, Groq, Ollama) remember nothing themselves, so NAOSO resends the conversation history every turn.
+- **Subscription brains** (Claude Code, ChatGPT/Codex, Grok Build) keep their own thread, and NAOSO reattaches to it because that is cheaper. But as soon as another brain answers a turn, that thread is **missing exactly that turn**. So NAOSO drops every other brain's thread link after each turn; when you return to that brain, it rebuilds the context from saved history rather than continuing a thread with a hole in it.
 
 Put briefly: switching back and forth stays continuous, and only the first turn after a switch costs a little extra because the history is resent.
 
@@ -514,7 +514,7 @@ There used to be a bug in exactly this place: only ChatGPT/Codex threads were un
 | **Accounts** list | Plan provider card with 2 or more accounts | Used top to bottom; states **Signed in** / **Not signed in** / **Off** / **Out of quota, back at HH:MM**; **⋯** for Turn off / Turn on, Sign in again, Remove |
 | **＋ Connect another provider (N)** | Bottom of the page | Show the N providers not yet connected, to sign in / paste a key |
 | **○ Not signed in** | Claude Code card | Claude Code is not connected on this machine |
-| **○ Claude Code not installed** | Claude Code card | The machine running Naota has no `claude` command; follow the install box on the card |
+| **○ Claude Code not installed** | Claude Code card | The machine running NAOSO has no `claude` command; follow the install box on the card |
 | **Connect Claude** | Claude Code card (not connected) | Step 1 is the full claude.ai sign-in (it carries the claude.ai connectors), step 2 a long-lived token that lasts a year as the backup. Mac: only the token part. Windows: only step 1. A Claude Code older than 2.1.126 is updated first |
 | **Use a token instead** | Claude Code card, when step 1 fails | Skips the claude.ai sign-in and gets the long-lived token (it runs, only without the claude.ai connectors) |
 | **Get the backup token** / **Later** | Claude Code card (signed in, no token) | Gets the long-lived token as the sign-in's backup; Later skips it and the card shows an amber reminder line |
@@ -523,7 +523,7 @@ There used to be a bug in exactly this place: only ChatGPT/Codex threads were un
 | **Token ••••** | Claude Code card (connected on a token) | Runs on the long-lived token, with its expiry date and the days left |
 | **Get a new token** | Claude Code card (connected on a token) | Sign in to claude.ai once more for a new token, good for another year |
 | **Switch to a long-lived token** | Claude Code card (machine still on the old sign-in) | Get a long-lived token in place of the old sign-in, which can run out midway |
-| **Disconnect** | Claude Code card | Disconnects, and Naota forgets the token |
+| **Disconnect** | Claude Code card | Disconnects, and NAOSO forgets the token |
 | **↻ Check again** | Claude Code card (only while not connected) | Re-query the connection state |
 | **Sign into ChatGPT** | OpenAI OAuth card | Sign in with a device code |
 | **Through the browser** | OpenAI OAuth card | The fallback when the workspace blocks device codes |
@@ -533,20 +533,20 @@ There used to be a bug in exactly this place: only ChatGPT/Codex threads were un
 
 ## Tips
 
-- If you just want Naota to remember and work smoothly, keep the Claude Code card on top (MAIN). The other providers are for specific needs.
+- If you just want NAOSO to remember and work smoothly, keep the Claude Code card on top (MAIN). The other providers are for specific needs.
 - Put at least one fallback card under MAIN (an API key provider, for example) so chat keeps going when your main plan runs out instead of waiting.
-- If you have several API keys for the same provider, add them all to that card with **＋ Add a key**: Naota uses them in turn and skips any that are resting.
+- If you have several API keys for the same provider, add them all to that card with **＋ Add a key**: NAOSO uses them in turn and skips any that are resting.
 - If you have more than one ChatGPT, Grok or Claude account, add them to that card with **＋ Add an account** (see section D1): when the account above runs out, the one below carries on before another provider is needed. Read the lock-risk warning before adding one.
 - Set the **Background model** to something cheap so loops, Kanban work, reminders, self-learning and ingestion do not eat your main plan's quota. To see what is burning most, look at [Usage: tokens & cost](23-usage-and-cost.md).
 - Push the **Effort** chip to Medium or High for hard questions (analysis, strategy); leave it on Off or Light for quick questions to avoid waiting.
 - OpenRouter is convenient if you want to try many models from many vendors with one key.
-- To let ChatGPT call your sales tools: wire the connection on the [Connections & business data](09-connections-and-business-data.md) page first, and Naota pushes it into Codex.
+- To let ChatGPT call your sales tools: wire the connection on the [Connections & business data](09-connections-and-business-data.md) page first, and NAOSO pushes it into Codex.
 
 ## Common problems
 
 - **The Claude Code card reports that the Claude CLI is not installed**: the machine has no Claude Code CLI. The Claude engine requires it (the SDK calls that CLI underneath). Install it and click **↻ Re-check**. See [Getting started & first-run setup](01-getting-started.md).
 - **ChatGPT sign-in produces no code, or errors immediately**: your workspace may block device codes. Use the **Through the browser** button in section B.
-- **ChatGPT sign-in reports "Expired, try again"**: Naota waits about 16 minutes before giving up. Click **Sign into ChatGPT** again for a new code.
+- **ChatGPT sign-in reports "Expired, try again"**: NAOSO waits about 16 minutes before giving up. Click **Sign into ChatGPT** again for a new code.
 - **The model chip opens an empty list**: that provider could not return its model list yet, or has no models. Click **Re-check** or reconnect that provider, or add models in `settings.json` (under `model.catalog`). See [.env configuration](16-env-configuration.md).
 - **A provider is missing from the Usage order**: it is not connected (or Claude Code is not signed in). Press **＋ Connect another provider** at the bottom of the page.
 - **The model returns nothing**: retry, or pick another model with the model chip on the MAIN card. With the Anthropic API, the message also carries the reason (for example hitting max_tokens: say "continue" and the model writes on).
@@ -555,7 +555,7 @@ There used to be a bug in exactly this place: only ChatGPT/Codex threads were un
 - **A red banner reading "⚠ the claude brain lost its sign-in" on a machine that never had Claude**: fixed. The brain status lights kept state in RAM with nobody clearing it, so a red light lit while Claude was the Main Model hung around forever after you switched to OpenRouter. The lights now only count brains you ACTUALLY selected (the Main Model, plus the background model when its provider is explicit), and clear as soon as you switch provider rather than waiting for the 10-minute sweep.
 - **Disconnecting (or removing the last key of) the provider that is MAIN**: that provider leaves the Usage order and the next card becomes MAIN so chat does not break. That is deliberate, not a fault.
 - **Chat answers from a provider other than MAIN**: MAIN is out of quota (or every one of its keys is resting), so that turn ran on a fallback card, which carries the **IN USE** badge. The next turn tries MAIN first again.
-- **ChatGPT OAuth reports that the Codex CLI is not installed**: this channel needs the Codex CLI on the machine. Both npm CLI engines (Claude Code, Codex) are installed during Naota setup, in the Docker image, `install.sh` and `setup.bat`, so this usually means an older installation and **updating Naota** once is enough. Installing by hand also works: `npm i -g @openai/codex`.
+- **ChatGPT OAuth reports that the Codex CLI is not installed**: this channel needs the Codex CLI on the machine. Both npm CLI engines (Claude Code, Codex) are installed during NAOSO setup, in the Docker image, `install.sh` and `setup.bat`, so this usually means an older installation and **updating NAOSO** once is enough. Installing by hand also works: `npm i -g @openai/codex`.
 
 ## Related
 

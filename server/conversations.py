@@ -50,7 +50,7 @@ DB_PATH = STATE_DIR / "customer_conversations.sqlite3"
 import channels as _channels   # noqa: E402  (nhẹ: sổ không kéo httpx hay MCP lúc import)
 
 # Snapshots of the registry when this module loaded, kept for old callers. Never check a channel against them: a Store
-# pack can add a channel while Naota runs, and its messages must reach the inbox without a restart. Ask the
+# pack can add a channel while NAOSO runs, and its messages must reach the inbox without a restart. Ask the
 # registry instead (`_channels.ids()`, `channel_label`), which follows pack changes.
 KENH = _channels.ids()
 KENH_NHAN = _channels.nhan_theo_id()
@@ -234,7 +234,7 @@ def _nang_cap(db: sqlite3.Connection) -> None:
         _backfill_email(db)
     if "channel_title" not in cot_hoi_thoai:
         # Two-way names: the name the CHANNEL last gave this chat, kept apart from `title`, the name
-        # Naota shows. A rename made in Naota then survives the channel repeating its old name, and a rename made on the
+        # NAOSO shows. A rename made in NAOSO then survives the channel repeating its old name, and a rename made on the
         # channel (a new name the channel never gave before) still comes through. Seeded with the current title, so an
         # old store does not take the next message as a rename.
         db.execute("ALTER TABLE conversations ADD COLUMN channel_title TEXT NOT NULL DEFAULT ''")
@@ -529,8 +529,8 @@ def chuan_hoa(ev: dict) -> dict:
 
 
 # When a name an event carries replaces the stored one (two-way names). Only a name that is neither the
-# one shown (`old`: it may be what Naota itself sent back, e.g. the owner's reply carries the group title it shows) nor
-# the one the channel gave last (`seen`: the channel repeating itself after the owner renamed the chat in Naota). So the
+# one shown (`old`: it may be what NAOSO itself sent back, e.g. the owner's reply carries the group title it shows) nor
+# the one the channel gave last (`seen`: the channel repeating itself after the owner renamed the chat in NAOSO). So the
 # last rename wins, wherever it was made. SQL over an upsert's `excluded` row; `v` is the column.
 _NEW_NAME = "(excluded.{v} != '' AND excluded.{v} != {old} AND excluded.{v} != {seen})"
 
@@ -981,7 +981,7 @@ def own_messages_without_id(channel: str, account_id: str, external_chat_id: str
     """Messages this account sent in a chat (the bot, or the owner from the inbox) since `since` that still have no
     channel message id, newest first: `[{id, text}]`. Never raises.
 
-    Naota writes those rows before Zalo gives the message an id; the id comes back with the message's echo in the read
+    NAOSO writes those rows before Zalo gives the message an id; the id comes back with the message's echo in the read
     loop (`zalo_personal_channel.attach_echo_id`). A customer's reaction names the message by that id, so without
     it a heart on the bot's price quote could not be told apart from a heart on anything else."""
     try:
@@ -1124,7 +1124,7 @@ def set_zalo_delivery(message_id: int, state: str, error: str = "", reason: str 
     'accepted' means the channel reported success, NOT that a recipient read it.
     Idempotent: no later call can overwrite a settled receipt.
 
-    `error` is what the gateway said, word for word. `reason` is one of ZALO_DELIVERY_REASONS, for an outcome Naota
+    `error` is what the gateway said, word for word. `reason` is one of ZALO_DELIVERY_REASONS, for an outcome NAOSO
     itself decided; anything else is dropped.
     """
     if state not in ("accepted", "failed", "unknown", "cancelled"):
@@ -1169,7 +1169,7 @@ def _conv_public(r: dict) -> dict:
         d["pin_ids"] = [int(p["id"]) for p in _pin_list({"pins": d["metadata"].pop("pins")})]
     d["channel_label"] = (_channels.nhan_giao_dien(d.get("channel") or "")
                           if _channels.spec(d.get("channel") or "") else (d.get("channel") or ""))
-    # How a rename from the inbox reaches the platform: "title", "alias" or "" (Naota only). See `channels.rename_kind`.
+    # How a rename from the inbox reaches the platform: "title", "alias" or "" (NAOSO only). See `channels.rename_kind`.
     d["rename_remote"] = _channels.rename_kind(d.get("channel") or "", d.get("chat_type") or "")
     _comment_title(d)
     if not d.get("title"):
@@ -1670,14 +1670,14 @@ def set_customer_name(channel: str, account_id: str, external_user_id: str, name
 
 def rename_conversation(conversation_id: int, name: str, *, channel_title: Optional[str] = None,
                         alias: Optional[str] = None) -> bool:
-    """The owner renames a chat in Naota from the inbox.
+    """The owner renames a chat in NAOSO from the inbox.
 
     `title` becomes `name`; in a chat with one person (`is_profile_chat`) that person's customer name follows, so the
     inbox, the Info panel and the bot all use the new name. What the platform was told decides what else is stored:
       - `channel_title`: the platform now calls the chat this too (a group renamed on Zalo or Telegram), so the next
         message carrying that name is not taken for a rename made over there;
       - `alias`: the nickname set on the platform for this person (a Zalo friend alias), see `sync_aliases`.
-    Neither given (a channel with no rename in its API): Naota keeps the name until the platform reports a NEW one.
+    Neither given (a channel with no rename in its API): NAOSO keeps the name until the platform reports a NEW one.
     False when there is no such conversation or the name is empty."""
     new = _s(str(name or "").strip(), MAX_TEN).strip()
     if not new:
@@ -1740,7 +1740,7 @@ def sync_aliases(channel: str, account_id: str, aliases: Dict[str, str]) -> List
     A person's messages keep carrying their own display name, so an alias never arrives with a message: it is read as
     a list, and each private chat remembers the alias it last applied (`metadata.channel_alias`). A changed alias renames
     the chat and its customer; a removed one gives back the name the person's messages carry (`channel_title`).
-    An alias equal to what is remembered changes nothing, so a rename made in Naota meanwhile stays. Returns the ids of
+    An alias equal to what is remembered changes nothing, so a rename made in NAOSO meanwhile stays. Returns the ids of
     the conversations renamed."""
     tk = _tai_khoan_id(channel, account_id)
     al = {str(k): _s(str(v or "").strip(), MAX_TEN) for k, v in (aliases or {}).items() if str(k or "").strip()}
@@ -1941,7 +1941,7 @@ def dat_ghim(conversation_id: int, pinned: bool) -> bool:
 # The owner pins messages INSIDE a conversation; a bar above the messages shows the first one, "+N" opens the list, a
 # tap goes to the message, "..." moves a pin to the top or unpins it. Kept in `metadata.pins` of the conversation, first
 # = the one the bar shows, each with a snapshot of the message so a pin still reads right once the message is gone from
-# the store. A pinned message is also kept out of the group trim (`_cat_nhom_mot_cuoc`). Naota only: nothing is pinned
+# the store. A pinned message is also kept out of the group trim (`_cat_nhom_mot_cuoc`). NAOSO only: nothing is pinned
 # on the channel itself. Pinning is not a new message, so `updated_at` and the list order are left alone.
 # ============================================================
 MAX_PINS = 20
@@ -2502,7 +2502,7 @@ def _trung_vi(xs: list) -> Optional[float]:
     return round(v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2, 1)
 
 
-# Bug (82 "manual replies" on a Zalo account nobody types on): a `human` row Naota itself sent is machine work.
+# Bug (82 "manual replies" on a Zalo account nobody types on): a `human` row NAOSO itself sent is machine work.
 # Such a row carries `metadata.tu_naota` with a `via` naming the machine path: "tool" when an engine sent it with
 # `inbox_reply` (routes.conversations.owner_reply) or with a Zalo tool (zalo_sent_ledger.MARK). `tu_naota` WITHOUT a
 # `via` is the owner pressing Send in the inbox (perhaps on a bot draft): a person, so it stays a manual reply. A new
@@ -2534,7 +2534,7 @@ def insights(since: float, until: float, account: str = "") -> dict:
     every account, so one account's hand replies lowered another one's A.I. share. `account` (the inbox account key,
     `"<channel>:<id>"`) keeps one account only, and `by_account` gives each account its own A.I., hand and customer counts.
 
-    A message Naota itself sent (a tool, a schedule, an admin chat turn) counts as A.I., not as a hand reply
+    A message NAOSO itself sent (a tool, a schedule, an admin chat turn) counts as A.I., not as a hand reply
     (`_STATS_SENDER`); it is not counted for the chat's bot in `by_bot`."""
     import localefmt
     tz = localefmt.tz()
@@ -2681,7 +2681,7 @@ def chu_thich_anh(text: str) -> str:
 
     MCP của naota-zalo chuẩn hoá tin không phải chữ bằng `extractMessageText` (src/utils/extract-message-text.js; bản 1.6.2 cũ là
     `content.title || content.href || "[<msgType>]"`). Với ảnh hai bản ra cùng kết quả vì ảnh có `description` rỗng: ảnh CÓ chú thích
-    thì `text` là chú thích; ảnh trơn thì `text` là đường dẫn ảnh, hoặc "[chat.photo]". Naota
+    thì `text` là chú thích; ảnh trơn thì `text` là đường dẫn ảnh, hoặc "[chat.photo]". NAOSO
     cũng tự thay chữ trống bằng "[Zalo cá nhân: khách gửi image]". Cả ba loại "nền" đó không phải lời của người gửi nên trả rỗng."""
     t = " ".join(str(text or "").split())
     return "" if (not t or _NEN_ANH.match(t)) else t

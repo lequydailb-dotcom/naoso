@@ -49,7 +49,7 @@ _SPLIT_MARK = re.compile(r"\[\s*tach_tin\s*\]", re.I)
 
 
 def chat_keys(chat: Any) -> frozenset:
-    """The forms one chat id takes: as given, and without the prefix Naota puts in front of it (`zalo:`, `slack:`, the
+    """The forms one chat id takes: as given, and without the prefix NAOSO puts in front of it (`zalo:`, `slack:`, the
     page of a Messenger chat), since a tool names the chat by the platform's raw id."""
     s = str(chat if chat is not None else "").strip()
     if not s or len(s) > MAX_CHAT_ID or any(c.isspace() for c in s):

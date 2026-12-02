@@ -28,6 +28,7 @@ const okk = [1, 1, 0, 1, 1, 1, 0, 1, 0];
 hms.forEach((hm, i) => data.day_feed.push({ ts: i, hm, job: "dang", name: "Đăng theo lịch", result: okk[i] ? "verified_ok" : "verified_fail" }));
 data.day_feed.splice(1, 0, { ts: 0.5, hm: "09:00", job: "r1", name: "Đăng Threads", result: "ok" });
 
+data.jobs.find(j => j.id === "r1").last_at = "09:00";
 const mk = O3.zoneDesks(data, data.depts[0]);
 check("marketing: the assistant, then the broken job first, then the healthy one",
   mk.map(d => d.kind + ":" + d.id).join(",") === "staff:a,job:dang,job:r1");
@@ -35,6 +36,8 @@ check("a paused job's lamp is red, a healthy one green", mk[1].lamp === "bad" &&
 const sales = O3.zoneDesks(data, data.depts[1]);
 check("an empty department gets exactly one empty desk", sales.length === 1 && sales[0].kind === "empty");
 check("a removed job keeps a grey desk", O3.zoneDesks(data, data.depts[2])[0].lamp === "off");
+check("a staff desk carries the role, a job desk its last run time",
+  mk[0].role === "viết" && mk[2].last_at === "09:00");
 
 const L = O3.layout(data);
 check("one zone per department", L.zones.length === 3);
@@ -72,6 +75,23 @@ check("three.js comes only from our own server, by dynamic import", /import\(THR
 const html = fs.readFileSync(path.join(__dirname, "../../dashboard/index.html"), "utf8");
 check("index.html does not load three.js up front", !/<script[^>]+three-0\.160/.test(html));
 check("nothing moves on a timer of its own: the only interval is the replay", (src.match(/setInterval\(/g) || []).length === 1);
+
+// --- the numbers bar: counted from the same data as the desks, never a sample
+{
+  const S = O3.stats(Object.assign({ ai: { cost: 0, turns: 7 } }, data));
+  const by = {}; S.tiles.forEach(t => { by[t.id] = t; });
+  check("stats: staff counts every assistant in every department", by.staff.val === "1");
+  check("stats: runs add up the day's runs of every job", by.runs.val === "10");
+  check("stats: success rate is ok runs over all runs", by.rate.val === "70%" && by.rate.tone === "ask");
+  check("stats: a job with a red lamp is counted as in trouble", by.red.val === "1" && by.red.tone === "bad");
+  check("stats: AI calls shown when the day has them", by.turns && by.turns.val === "7");
+  check("stats: a past day is labelled with its date, not Today", S.today === false && S.day === "2026-11-07");
+  const E = O3.stats({ day: "2026-11-09", today: "2026-11-09", jobs: [], depts: [] });
+  const eb = {}; E.tiles.forEach(t => { eb[t.id] = t; });
+  check("stats: nothing ran means a dash, not a made-up number", eb.rate.val === "-" && eb.runs.val === "0");
+  check("stats: no AI figure when the server sends none", !eb.turns && E.today === true);
+  check("stats: survives missing data", O3.stats(null).tiles.length === 4);
+}
 
 const vi = JSON.parse(fs.readFileSync(path.join(__dirname, "../../dashboard/i18n/vi.json"), "utf8"));
 const en = JSON.parse(fs.readFileSync(path.join(__dirname, "../../dashboard/i18n/en.json"), "utf8"));

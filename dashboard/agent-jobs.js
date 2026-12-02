@@ -191,7 +191,7 @@
       (j.priority ? '<button type="button" class="ws-btn aj-prio" data-aj-prio="' + esc(j.id) + '"' + (working ? " disabled" : "") + ">" +
         esc(tw(j.priority.on ? "ajobs.prio_on" : "ajobs.prio_off")) + "</button>" : "") +
       // A workflow run or a self-run cannot be the subject of a verify job (resolve_link knows goals, team and Kanban
-      // jobs only). NAOTA keeps this button on every job, stuck or running ones included.
+      // jobs only). NAOSO keeps this button on every job, stuck or running ones included.
       (ui.canVerify && j.kind !== "verify" && j.kind !== "auto_run" && j.source !== "workflow" ? '<button type="button" class="ws-btn aj-verify" data-aj-verify="' + esc(j.id) + '">' +
         esc(tw("ajobs.verify_this")) + "</button>" : "") +
       (j.cancel ? '<button type="button" class="ws-btn aj-cancel" data-aj-cancel="' + esc(j.id) + '"' + (busy ? " disabled" : "") + ">" +
@@ -279,7 +279,7 @@
 
   function assignHtml(ui, data) {
     ui = ui || {};
-    // Naota Core takes no jobs of its own (no agent file, no team seat), so it gets no Assign button.
+    // NAOSO Core takes no jobs of its own (no agent file, no team seat), so it gets no Assign button.
     if (ui.noAssign) return "";
     if (!ui.assignOpen) {
       return '<button type="button" class="ws-btn primary aj-assign-open">' + ic("plus") + esc(tw("ajobs.assign")) + "</button>";

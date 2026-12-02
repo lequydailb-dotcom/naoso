@@ -1,7 +1,7 @@
 """Bundled plugin: tool `naota_mytask` - the owner's own tasks, appointments and habits from chat, on every engine.
 
 The Tasks page has a tab "Mine" (server/my_tasks.py). Spec docs/dev/2026-10-nhiem-vu-spec.md 7, 8.4 and 11. Every
-change the owner can make on the page can be asked for in chat ("everything I ask Naota to edit in
+change the owner can make on the page can be asked for in chat ("everything I ask NAOSO to edit in
 the calendar must be editable"), in-process like naota-task (no HTTP route opened for it):
 
     add      a task, a repeat, a habit or an appointment (kind=appt: date, time, end or duration, place, reminder)
@@ -472,7 +472,7 @@ def _tich(args, ctx, done: bool = True) -> str:
         return f"OK: đã bỏ tích \"{t['title']}\"" + (f" ngày {day}." if t.get("repeat") else ".")
     if t.get("habit") and t.get("repeat"):
         st = my_tasks_mod.habit_state(r["task"], today)
-        return (f"OK: đã tích \"{t['title']}\" ngày {day} (Naota tích theo lời người dùng, họ bỏ tích được trên trang Nhiệm vụ). "
+        return (f"OK: đã tích \"{t['title']}\" ngày {day} (NAOSO tích theo lời người dùng, họ bỏ tích được trên trang Nhiệm vụ). "
                 f"Chuỗi giữ lửa: {st['cur']} ngày.")
     return f"OK: đã đánh dấu xong \"{t['title']}\"."
 
@@ -492,7 +492,7 @@ def register(ctx):
         "op=delete: xoá một mục (việc lặp thì xoá cả chuỗi). op=skip: bỏ qua một lần của việc lặp (date, mặc định lần tới). "
         "op=check / uncheck: CHỈ khi người dùng NÓI RÕ đã làm xong (vd 'đọc sách xong rồi'); câu mơ hồ thì KHÔNG tích. "
         "Nhiều mục khớp thì tool trả danh sách: hỏi lại người dùng, đừng đoán. "
-        "Việc Naota làm thì dùng naota_task hoặc naota_schedule, KHÔNG dùng tool này. "
+        "Việc NAOSO làm thì dùng naota_task hoặc naota_schedule, KHÔNG dùng tool này. "
         "Only for what the OWNER asks in a live chat: never add a task to notify the owner of an event (a new order, a "
         "new customer, a webhook); a background job, a reminder, a webhook run or a customer bot cannot change this list.",
         _chay,
@@ -529,7 +529,7 @@ WRITE_OPS = ("add", "update", "delete", "skip", "check", "uncheck")
 NOT_OWNER = ("REFUSED: the Mine tab holds only the owner's own tasks, added when the owner asks in a live chat. This "
              "run is not that (a background job, a reminder, a webhook event or a customer chatbot), so nothing was "
              "changed. To tell the owner about an event (a new order, a new customer), write it in your final answer: "
-             "it reaches the owner's notifications by itself. Work for Naota to do goes to naota_task.")
+             "it reaches the owner's notifications by itself. Work for NAOSO to do goes to naota_task.")
 
 
 def owner_turn_refusal() -> str:

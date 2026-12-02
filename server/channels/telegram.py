@@ -69,7 +69,7 @@ async def send_file(tk: dict, chat_id: str, path: str, caption: str = "", chat_t
 
 
 # Rename from the inbox: a bot that is an admin with "Change group info" can retitle a group
-# (setChatTitle). A person's name is theirs on Telegram, so a private chat is renamed in Naota only.
+# (setChatTitle). A person's name is theirs on Telegram, so a private chat is renamed in NAOSO only.
 RENAMES = {"group": "title"}
 
 

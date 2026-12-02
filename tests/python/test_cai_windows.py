@@ -176,7 +176,7 @@ check("README nhắc phải khởi động lại Naota khi cài thêm CLI",
 check("README không còn mời Gemini CLI (đã gỡ)", "Gemini CLI" not in readme)
 # README.md gốc là tiếng Anh: ba điều trên phải đúng ở cả bản đó.
 check("README (en) nói một lệnh cài hết cho Windows", "install.ps1" in readme_en)
-check("README (en) nhắc phải khởi động lại Naota khi cài thêm CLI", "restart naota" in readme_en.lower())
+check("README (en) nhắc phải khởi động lại Naota khi cài thêm CLI", "restart naoso" in readme_en.lower())
 check("README (en) không mời Gemini CLI", "Gemini CLI" not in readme_en)
 
 if _fails:

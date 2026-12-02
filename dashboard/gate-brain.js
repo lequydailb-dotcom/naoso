@@ -1,11 +1,11 @@
-/* gate-brain.js - the Naota Gate card of the Connections page.
+/* gate-brain.js - the NAOSO Gate card of the Connections page.
  *
- * claude.ai and ChatGPT cannot say which brain they mean, so a call through Naota Gate that names no brain used the
+ * claude.ai and ChatGPT cannot say which brain they mean, so a call through NAOSO Gate that names no brain used the
  * brain of the chat touched last, and a user's personal notes landed in a secondary brain. The card holds one select:
  * the brain the Gate uses when the outside AI names none. Its first option, "Brain used last", is the behaviour before
  * the selector and the default, so nothing changes until the owner picks a brain. The rules live in
  * server/gate_brain.py; this file only draws the card (GET /gate/brains) and saves the choice (POST /gate/default-brain).
- * The card is drawn only while the Naota Gate package is installed. Pure helpers are exported for node tests.
+ * The card is drawn only while the NAOSO Gate package is installed. Pure helpers are exported for node tests.
  * Never use the em dash here.
  */
 (function () {
@@ -46,7 +46,7 @@
       : "";
     return '<div class="prov-card conn-card gate-card">' +
       '<div class="prov-head"><span class="conn-ico">' + h.ic("log-in") + "</span>" +
-      '<div class="prov-info"><div class="prov-name">Naota Gate</div>' +
+      '<div class="prov-info"><div class="prov-name">NAOSO Gate</div>' +
       '<div class="prov-status j-clamp2">' + esc(tr("gate.card_desc")) + "</div></div>" + open + "</div>" +
       '<div class="gate-brain-row"><span class="gate-brain-lbl"><label for="gateBrainSel">' + esc(tr("gate.brain_label")) +
       "</label>" + h.infoBtn() + "</span>" +
@@ -78,7 +78,7 @@
   }
 
   function draw(st) {
-    // No Naota Gate package: nothing to set, so no card (the Store installs it).
+    // No NAOSO Gate package: nothing to set, so no card (the Store installs it).
     if (!st || !st.ok || !st.installed) { host.innerHTML = ""; return; }
     host.innerHTML = cardHtml(st, HELPERS);
     var sel = host.querySelector("[data-gate-brain]");

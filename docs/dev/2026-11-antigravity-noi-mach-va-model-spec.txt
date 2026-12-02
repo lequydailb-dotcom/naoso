@@ -9,7 +9,7 @@ Người làm: một phiên Claude Code chạy trên máy Linux có `agy` ĐÃ �
 Spec này có hai việc, làm theo thứ tự:
 
   Việc A. Model mới của Antigravity (Hydrogen, Carbon, Neon) không hiện trong trình chọn model của
-          Naota, dù người dùng đã đăng ký gói trả phí.
+          NAOSO, dù người dùng đã đăng ký gói trả phí.
   Việc B. Antigravity chậm và hay quên ngữ cảnh vì mỗi lượt chat mở một mạch `agy` mới. Bật nối
           mạch bằng `--conversation`, theo khuôn Grok đang chạy ổn.
 
@@ -74,7 +74,7 @@ bằng transcript, `--resume` lỗi mà không có chữ nào thì xoá id.
 2.1 Triệu chứng
   Google đã đưa model mới vào Antigravity (người dùng gọi là Hydrogen, Carbon, Neon; trong repo đã có
   dấu vết `gemini-4-hydrogen`, Gemini 4 Argon, Gemini 4 Carbon ở `server/engine.py:1132` và
-  `server/usage_pricing.json`). Người dùng trả phí mở trình chọn model của Naota cho Antigravity
+  `server/usage_pricing.json`). Người dùng trả phí mở trình chọn model của NAOSO cho Antigravity
   không thấy các model đó.
 
 2.2 Giả thuyết, xếp theo khả năng. Đo từng cái, ghi kết quả vào mục 9.
@@ -85,17 +85,17 @@ bằng transcript, `--resume` lỗi mà không có chữ nào thì xoá id.
         cat "$NAOTA_STATE_DIR/agy-update.json"     (hoặc gọi GET /antigravity/status, xem cap_nhat)
         agy update && agy --version
       Dấu hiệu: `agy-update.json` có `error`, hoặc `ts` cũ hơn 24 giờ, hoặc bản sau `agy update`
-      khác bản trước. Trong Docker, `agy` nằm ở `~/.local/bin` của user chạy Naota: kiểm tra
+      khác bản trước. Trong Docker, `agy` nằm ở `~/.local/bin` của user chạy NAOSO: kiểm tra
       quyền ghi.
       Sửa nếu đúng: nếu `agy update` hỏng (quyền, mạng, cú pháp lệnh đổi) thì sửa `agy_update.py`;
       nếu chạy được mà không ai biết nó hỏng thì hiện lỗi đó rõ trên thẻ Antigravity ở trang Models.
 
-  H2. Bộ đọc của Naota bỏ sót dòng của `agy models` (định dạng đổi theo bản mới).
+  H2. Bộ đọc của NAOSO bỏ sót dòng của `agy models` (định dạng đổi theo bản mới).
       Đo, chép NGUYÊN VĂN cả hai đầu ra (dùng `cat -A` để thấy TAB):
         agy models | cat -A
         agy models --output-format json
         cd server && python3 -c "import antigravity_cli as a; print(a.list_models())"
-      So số model `agy` in ra với số model Naota bóc được. Các kiểu hỏng cần soi:
+      So số model `agy` in ra với số model NAOSO bóc được. Các kiểu hỏng cần soi:
         - Cột cách nhau bằng MỘT khoảng trắng hoặc " - ": dòng bị bỏ vì cột đầu còn khoảng trắng.
         - Có dòng tiêu đề nhóm, đánh dấu "(new)", "(preview)", ký hiệu đầu dòng lạ.
         - JSON có hình dạng mới: lồng một tầng (`{"model": {"id": ...}}`), chia nhóm theo khoá khác
@@ -105,7 +105,7 @@ bằng transcript, `--resume` lỗi mà không có chữ nào thì xoá id.
       thật (đã che thông tin riêng) làm mẫu vàng trong `tests/python/test_antigravity_cli.py`, cả
       chữ thuần lẫn JSON, giống mục mẫu vàng của `test_grok_cli.py`.
 
-  H3. Naota hỏi sai tài khoản.
+  H3. NAOSO hỏi sai tài khoản.
       `list_models()` luôn chạy với HOME của máy (tài khoản 1). Nếu tài khoản trả phí là tài khoản
       Google PHỤ (thẻ Antigravity, mục tài khoản, chỉ có trên Linux) thì danh sách là của tài khoản
       1, có thể là gói miễn phí.
@@ -119,7 +119,7 @@ bằng transcript, `--resume` lỗi mà không có chữ nào thì xoá id.
 
   H4. Cache cũ che danh sách mới.
       Cache RAM 10 phút ở server, catalog nhớ trong settings, và có thể cả cache ở
-      `dashboard/model-picker.js`. Nếu lần gọi live hỏng, Naota trả danh sách dự phòng (cũ) với
+      `dashboard/model-picker.js`. Nếu lần gọi live hỏng, NAOSO trả danh sách dự phòng (cũ) với
       `live: False`, và người dùng không biết đó là danh sách cũ.
       Đo: gọi `GET /provider/models?provider=antigravity-cli&refresh=1` và xem `live`, `error`.
       Sửa nếu đúng: khi `live` là False, trình chọn phải nói rõ "đang hiện danh sách đã lưu" kèm lý
@@ -170,14 +170,14 @@ bằng transcript, `--resume` lỗi mà không có chữ nào thì xoá id.
       sau phải dùng id MỚI).
   M3. Id sai hoặc đã mất: chạy `--conversation 00000000-0000-0000-0000-000000000000`. Ghi mã thoát,
       câu lỗi, và có in chữ trả lời nào không. Đây là tín hiệu để code biết mà mở mạch mới.
-  M4. Nối mạch qua stdin (đường Naota dùng khi prompt dài):
+  M4. Nối mạch qua stdin (đường NAOSO dùng khi prompt dài):
         printf 'Số vừa rồi là số mấy?' | agy --conversation <id> --output-format stream-json
       Thử đúng công thức stdin mà máy đã đo (`STATE_DIR/antigravity-duong-prompt.json`).
   M5. Đổi `--model` giữa hai lượt cùng một mạch: chạy được không, hay phải mở mạch mới.
   M6. Đổi tài khoản (HOME khác) với cùng id: chắc chắn hỏng, ghi câu lỗi.
   M7. Token: so `input_tokens` trong sự kiện usage của lượt nối mạch với lượt mạch mới. Xác nhận
       lượt nối mạch có tính cả lịch sử phía Google hay không, và có số cache đọc không.
-  M8. Thời gian: với system prompt THẬT của Naota (lấy bằng cách in `sysprompt` ở nhánh chat, hoặc
+  M8. Thời gian: với system prompt THẬT của NAOSO (lấy bằng cách in `sysprompt` ở nhánh chat, hoặc
       gọi `POST /antigravity/check`), đo thời gian tới chữ đầu tiên (`text_delta` đầu) và tổng thời
       gian cho 3 lượt liên tiếp, cách cũ và cách nối mạch. Ghi bảng:
         lượt | cách cũ: chữ đầu / tổng | nối mạch: chữ đầu / tổng
@@ -217,7 +217,7 @@ bằng transcript, `--resume` lỗi mà không có chữ nào thì xoá id.
   d) Công tắc: biến môi trường `NAOTA_AGY_RESUME=0` tắt nối mạch, quay về cách cũ. Mặc định bật
      khi M1-M3 đã đo đúng.
 
-  e) `CLAUDE.md` dòng 20 đang viết "Antigravity CLI has shell and its own tools, but Naota does not
+  e) `CLAUDE.md` dòng 20 đang viết "Antigravity CLI has shell and its own tools, but NAOSO does not
      resume its thread." Sửa cho đúng sự thật mới. File này có trần ngân sách
      (`tests/python/test_prompt_budget.py`): sửa ngắn, chạy test đó.
 
@@ -241,7 +241,7 @@ bằng transcript, `--resume` lỗi mà không có chữ nào thì xoá id.
 ====================================================================================================
 
 PR đó làm hub kể cho Antigravity biết các MCP người dùng tự thêm vào
-`~/.gemini/config/mcp_config.json`. Hiện Naota gọi tên chúng là "tool của MCP '<tên>'" vì CHƯA
+`~/.gemini/config/mcp_config.json`. Hiện NAOSO gọi tên chúng là "tool của MCP '<tên>'" vì CHƯA
 BIẾT `agy` đặt tên tool MCP thế nào. Khi đo M1-M8, nếu có lượt gọi tool MCP, xem trường
 `tool_name` trong sự kiện `step_update` (step_type "tool"). Nếu tên có mẫu ổn định (ví dụ
 `<server>_<tool>` hay `mcp__<server>__<tool>`), sửa `_amb_tools` trong `server/mcp_hub.py` cho

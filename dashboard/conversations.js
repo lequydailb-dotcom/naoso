@@ -1363,7 +1363,7 @@
   }
 
   // Rename: the "..." menu and the pencil next to the name in Info. The server renames on the
-  // platform where it can (Zalo, Telegram groups) and always in Naota; a platform refusal comes back as `warning`.
+  // platform where it can (Zalo, Telegram groups) and always in NAOSO; a platform refusal comes back as `warning`.
   async function renameConv(id) {
     var c = rmItem(id);
     if (!c) return;
@@ -1412,7 +1412,7 @@
     tai(true);
   }
 
-  // Leaving a group also removes its chat from Naota; the question says so before it happens.
+  // Leaving a group also removes its chat from NAOSO; the question says so before it happens.
   async function menuLeave(id) {
     var c = rmItem(id);
     if (!c) return closeRowMenu(false);
@@ -3832,7 +3832,7 @@
       var g = guideUrl(k);
       if (g) lab.insertAdjacentHTML("beforeend", ' · <a class="ht-guide" href="' + esc(g) + '" target="_blank" rel="noopener">'
         + esc(window.t("ht.huong_dan")) + " ↗</a>");
-      // Internal API: Naota generates the key on Save, so there is no token to paste or check.
+      // Internal API: NAOSO generates the key on Save, so there is no token to paste or check.
       box.querySelector("#htTokenRow").hidden = !!k.khoa_tu_sinh || !!(k.token_form && k.token_form.fields);
       // A declared form replaces the token box; the hint under it stays.
       var fhost = box.querySelector("#htFormTK");
@@ -4054,7 +4054,7 @@
     if (note.isConnected) note.textContent = window.t("ht.zo_oauth_het");
   }
 
-  // The key of a generated-key channel (internal API), shown ONCE: Naota keeps only its hash.
+  // The key of a generated-key channel (internal API), shown ONCE: NAOSO keeps only its hash.
   function hienKhoa(khoa) {
     var box = el('<div class="ht-modal"><div class="ht-form">' +
       '<h3>' + esc(window.t("ht.khoa_moi")) + '</h3>' +

@@ -1,7 +1,7 @@
 """Images a dedicated bot sends with its reply.
 
 Before this, every bot turn returned `"files": []` (`main._bot_ket`), so no bot on any channel could send a picture,
-even though the Telegram, Slack and WhatsApp transports already knew how to send `files`. Naota deliberately does
+even though the Telegram, Slack and WhatsApp transports already knew how to send `files`. NAOSO deliberately does
 NOT auto-attach files the turn produced (`main._bot_tra_loi_co_tool`): with a stranger steering the model, "the file
 that happened to appear" is a leak path.
 
@@ -290,7 +290,7 @@ def fetch_remote(url: str, deadline: Optional[float] = None) -> str:
                 if not ip or left <= 0:
                     return ""
                 call, headers, ext_ = web_watch.pinned(cur, ip)
-                headers = dict(headers, **{"User-Agent": "Mozilla/5.0 (Naota bot image)"})
+                headers = dict(headers, **{"User-Agent": "Mozilla/5.0 (NAOSO bot image)"})
                 with client.stream("GET", call, headers=headers, extensions=ext_,
                                    timeout=min(FETCH_TIMEOUT_S, max(0.5, left))) as r:
                     if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):

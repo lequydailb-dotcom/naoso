@@ -143,7 +143,7 @@ def render_capability_summary(c: dict, latest_workflow_line: str = "") -> str:
     """Render already observed capabilities; never discover or load plugins here."""
     if not any(c.values()):
         return ""
-    parts = ["\n\n# === NĂNG LỰC NAOTA HIỆN CÓ (current capabilities: details and triggers in `Naota/index.md`) ==="]
+    parts = ["\n\n# === NĂNG LỰC NAOSO HIỆN CÓ (current capabilities: details and triggers in `Naota/index.md`) ==="]
     if c["agents"]:
         parts.append("Agents: " + ", ".join(a["name"] for a in c["agents"][:30]))
     if c["skills"]:
@@ -165,7 +165,7 @@ def render_capability_summary(c: dict, latest_workflow_line: str = "") -> str:
     return "\n".join(parts)
 
 
-SKILL_LIST_CHAR_BUDGET = 4000   # mirrors skill_router.SKILL_LIST_CHAR_BUDGET (this module imports nothing of Naota)
+SKILL_LIST_CHAR_BUDGET = 4000   # mirrors skill_router.SKILL_LIST_CHAR_BUDGET (this module imports nothing of NAOSO)
 
 
 def skill_router_order(metas: list) -> list:
@@ -206,7 +206,7 @@ def render_skill_router(visible_metas: list, *, skills_dir, hidden_count: int = 
     if cut > 0:
         lines.append(f"…(+{cut} more skills not named here; `naota_use_skill(find=...)` finds them)")
     lines.append(
-        "HOW TO USE: a turn may open with \"[Skills that may fit this request...\": the skills Naota ranked best for "
+        "HOW TO USE: a turn may open with \"[Skills that may fit this request...\": the skills NAOSO ranked best for "
         "it, with their whole description. When the request MATCHES a skill (there, or by its name here), LOAD it "
         "and FOLLOW it - call tool `naota_use_skill(name=<slug>)` if the engine has it; otherwise open "
         f"`{sk_dir}/<slug>/SKILL.md` with a file-reading tool and follow its instructions. To find a skill for a job "
@@ -226,9 +226,9 @@ def render_usage_block(today_total: dict) -> str:
     _t = today_total
     if _t.get("in") or _t.get("out"):
         _c = f", ~${_t.get('cost', 0):.4f}" if _t.get("cost") else ""
-        return (f"\n\n# === MỨC DÙNG HÔM NAY (today's usage, measured by Naota) ===\n"
+        return (f"\n\n# === MỨC DÙNG HÔM NAY (today's usage, measured by NAOSO) ===\n"
                 f"{_t.get('in', 0):,} tokens in + {_t.get('out', 0):,} tokens out over "
-                f"{_t.get('turns', 0)} turns{_c}. Naota MEASURES these tokens ITSELF; they are NOT the "
+                f"{_t.get('turns', 0)} turns{_c}. NAOSO MEASURES these tokens ITSELF; they are NOT the "
                 f"subscription plan's quota (most providers do not expose account quotas through the "
                 f"API). Per-provider detail is in the 'Usage' panel of the dashboard.")
     return ""

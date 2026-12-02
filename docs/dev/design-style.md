@@ -1,12 +1,12 @@
-# Phong cách thiết kế Naota: đọc trước khi làm giao diện
+# Phong cách thiết kế NAOSO: đọc trước khi làm giao diện
 
 File này gom các lần sửa giao diện của bản nguồn (28/06 đến 15/11/2026: commit, `CHANGELOG.md`, chú thích trong mã),
-lấy về NAOTA ở bản 1.43.0. Lời trích trong ngoặc kép là lời chủ bản nguồn lúc sửa.
+lấy về NAOSO ở bản 1.43.0. Lời trích trong ngoặc kép là lời chủ bản nguồn lúc sửa.
 
-**NAOTA thắng khi ngược nhau.** Luật riêng của NAOTA đứng trên file này:
-- Không tự bỏ tính năng: bỏ bất kỳ nút, dòng, hiệu ứng nào cũng phải hỏi chủ NAOTA trước. NAOTA giữ nút Lịch sử và nút
-  reset ở thanh trên cùng (mục 11 ghi bản nguồn đã bỏ hai nút đó; NAOTA không theo).
-- Thanh bên, tên trang và màu thương hiệu của NAOTA giữ như đang có.
+**NAOSO thắng khi ngược nhau.** Luật riêng của NAOSO đứng trên file này:
+- Không tự bỏ tính năng: bỏ bất kỳ nút, dòng, hiệu ứng nào cũng phải hỏi chủ NAOSO trước. NAOSO giữ nút Lịch sử và nút
+  reset ở thanh trên cùng (mục 11 ghi bản nguồn đã bỏ hai nút đó; NAOSO không theo).
+- Thanh bên, tên trang và màu thương hiệu của NAOSO giữ như đang có.
 
 Áp cho: dashboard (`dashboard/`), trang HTML của gói trong kho `naota-store`, và mọi trang HTML làm cho chủ xem. Luật
 cứng đã có test thì vẫn nằm ở `docs/quy-uoc-dev.md`; file này dẫn sang chứ không chép lại.
@@ -19,7 +19,7 @@ Gặp hai luật ngược nhau: cái có ngày mới hơn thắng (xem mục 11)
 
 Chạy hết danh sách này trước khi báo xong một việc có giao diện:
 
-1. **Màn mới hoặc thiết kế lại:** đã có bản HTML cho chủ duyệt chưa? Bản đó dựng từ HTML đang có của Naota, không vẽ
+1. **Màn mới hoặc thiết kế lại:** đã có bản HTML cho chủ duyệt chưa? Bản đó dựng từ HTML đang có của NAOSO, không vẽ
    lại từ đầu. Chỉ bỏ bước này khi chủ bảo làm thẳng.
 2. **Chụp ảnh thật:** khổ điện thoại 390px và máy tính, giao diện sáng và tối. Không tràn ngang, không chữ nào bị cắt,
    bị đè, hay nằm chồng lên ảnh.
@@ -46,7 +46,7 @@ Chạy hết danh sách này trước khi báo xong một việc có giao diện
   - Zalo: nhắn tin, thả cảm xúc;
   - Facebook: bình luận mở popup, ảnh bìa;
   - Skool: phần đầu trang cộng đồng.
-- **Trong Naota, trang Nhiệm vụ là mẫu phong cách.** Webhook, Link chia sẻ, GitHub, Models đều được làm lại "giống phong
+- **Trong NAOSO, trang Nhiệm vụ là mẫu phong cách.** Webhook, Link chia sẻ, GitHub, Models đều được làm lại "giống phong
   cách trang nhiệm vụ".
 - **Đẹp, hiện đại, mượt.** Chê thẳng font "xấu và trông không được hiện đại", nét "răng cưa", icon "méo". Icon nào đang
   đẹp thì giữ ("nhớ giữ icon đẹp đấy nhé").
@@ -103,7 +103,7 @@ Chủ thử trên iPhone, iPad và app thêm vào màn hình chính, thường g
 - **Viên ghim dưới khung chat có nút X (21/11):** "cho anh nút x rõ ràng khi ghim ở khung chat cũng như ở trên mục lựa
   chọn". Viên thư mục và viên repo là một nhóm: tên mở bảng chọn, nút X ở cuối bỏ ghim trong một lần chạm. Nút X luôn
   hiện (nền tròn nhạt), không chờ rê chuột, kể cả khi hai viên chỉ còn icon. Trang Nhóm theo cùng kiểu.
-- **Nút mục lục "≡ n/m" không đè lên tin nhắn**. Trên điện thoại nó đứng ở hàng nhãn có sẵn: cạnh nút phóng to ở màn Naota, cuối thanh trang Trò chuyện, cuối
+- **Nút mục lục "≡ n/m" không đè lên tin nhắn**. Trên điện thoại nó đứng ở hàng nhãn có sẵn: cạnh nút phóng to ở màn NAOSO, cuối thanh trang Trò chuyện, cuối
   hàng tên cộng sự ở trang Cộng sự. Màn có khung chat mới thì chừa chỗ cho nó ở hàng đầu (`chat-marks.js`, `choNut`).
 - **Nút cài app:** luôn có nút "Cài lên điện thoại" trong menu; đã cài thì ẩn đi.
 
@@ -177,12 +177,12 @@ Chủ thử trên iPhone, iPad và app thêm vào màn hình chính, thường g
 - **Icon thay chữ** khi icon đủ nghĩa; không thêm chữ giải thích icon: "icon lửa và số 12 là được" (04/11).
 - **Tới 3 hành động thì hiện thẳng 3 icon,** không gom vào "...". Nhiều hơn thì một nút "..." cho cả hàng; hàng
   trong danh sách hội thoại cũng dùng một nút "..." như app Claude.
-- **Nút hành động trong khung chat chỉ để icon** (27/11, khung chat Chatbot: "nút Naota soạn và nút gửi thì không cần
+- **Nút hành động trong khung chat chỉ để icon** (27/11, khung chat Chatbot: "nút NAOSO soạn và nút gửi thì không cần
   ghi text, chỉ cần giữ icon ... hover vào thì hiển thị"). Tên nằm ở `title` (hiện khi rê chuột) và `aria-label`, mọi
   cỡ màn hình. Khung chat chính và trang Nhóm vốn đã như vậy.
 - **Số đứng bên phải icon của nó.**
-- **Bộ icon:** Lucide (`dashboard/icons.js`), cộng hai icon riêng của Naota (ngôi sao linh vật, mạng nơ-ron). Biểu tượng
-  của Naota là ngôi sao.
+- **Bộ icon:** Lucide (`dashboard/icons.js`), cộng hai icon riêng của NAOSO (ngôi sao linh vật, mạng nơ-ron). Biểu tượng
+  của NAOSO là ngôi sao.
 - **Danh sách:**
   - nút X để bỏ một mục;
   - kéo để đổi chỗ;
@@ -217,11 +217,11 @@ Chủ thử trên iPhone, iPad và app thêm vào màn hình chính, thường g
   - Mạng nơ-ron (không gọi đồ thị);
   - Node, Link;
   - Tags;
-  - "Của Naota" và "Của tôi";
+  - "Của NAOSO" và "Của tôi";
   - Claude, Codex, Grok (không viết CLI hay tên nội bộ);
   - Tài khoản bot;
-  - **Naota soạn** cho nút và chế độ để Naota viết sẵn câu trả lời khách (không gọi "A.I. soạn", 19/11: "đổi luôn chữ
-    A.I. Soạn thành Naota Soạn").
+  - **NAOSO soạn** cho nút và chế độ để NAOSO viết sẵn câu trả lời khách (không gọi "A.I. soạn", 19/11: "đổi luôn chữ
+    A.I. Soạn thành NAOSO Soạn").
 - **Đặt tên theo lợi ích người dùng thấy** ("Tiết kiệm token", không gọi "Chẩn đoán").
 - **Xưng hô theo người dùng.** Chủ là "anh", đừng gọi "chị".
 - **Ngôn ngữ giao diện:** chỉ tiếng Việt và tiếng Anh, qua i18n (`docs/quy-uoc-dev.md`, mục "Chữ hiện lên màn hình").
@@ -233,7 +233,7 @@ Chủ thử trên iPhone, iPad và app thêm vào màn hình chính, thường g
 - **Không im lặng:** nút bị ẩn phải nói vì sao; lỗi không tự biến mất sau vài giây.
 - **Thẻ "Cần bạn" phải nói việc cần làm và có nút làm việc đó**. Ghi cách gỡ, không ghi tình trạng máy;
   nút mở đúng chỗ sửa và nút Thử lại chạy thật. Nút chỉ hiện khi bấm có nghĩa, gọi tên theo việc người dùng nhờ ("Nhờ
-  kiểm tra lại"). Việc kẹt ở chỗ Naota không tự gỡ được thì tự đóng sau vài ngày kèm tin báo,
+  kiểm tra lại"). Việc kẹt ở chỗ NAOSO không tự gỡ được thì tự đóng sau vài ngày kèm tin báo,
   không nằm mãi trên màn hình.
 - **Không lộ máy móc cho khách:** ẩn dấu vết máy móc để khách thấy như người thật đang trả lời.
 
@@ -280,13 +280,13 @@ Chủ thử trên iPhone, iPad và app thêm vào màn hình chính, thường g
 - **Chuông: một danh sách, một nút lọc** (thay luật hai tab và "Đọc tất cả theo tab"; trên điện thoại
   hiện được nhiều chữ hơn). Tin chia theo
   Hôm nay, Hôm qua, Trước đó. Bốn loại, mỗi loại một chấm màu nhỏ: đỏ cần bạn, xanh lá kết quả, xanh dương nhắc hẹn, tím
-  tin từ Naota (thẻ nền tím nhạt riêng). Mỗi tin MỘT cột: dòng nhỏ (chấm, loại, giờ, chấm cam chưa đọc, nút ⋯), rồi tiêu
+  tin từ NAOSO (thẻ nền tím nhạt riêng). Mỗi tin MỘT cột: dòng nhỏ (chấm, loại, giờ, chấm cam chưa đọc, nút ⋯), rồi tiêu
   đề và mô tả, mỗi phần tới hai dòng, chạy hết bề ngang; không ô icon to, không cột giờ bên phải. Việc phụ (đã đọc, có
-  ích, không cần báo, xoá) nằm trong nút ⋯; tin cần bạn có nút chính trên thẻ. Tin Naota Core lọc bớt và cài đặt bộ lọc
+  ích, không cần báo, xoá) nằm trong nút ⋯; tin cần bạn có nút chính trên thẻ. Tin NAOSO Core lọc bớt và cài đặt bộ lọc
   ở cuối menu lọc. "Đọc hết" đọc đúng loại đang xem. Mẫu ở `dashboard/bell-panel.js`.
 - **Tạo động lực:** trang Nhiệm vụ có chuỗi ngày, sao, gợi ý việc khi trống (kiểu trò chơi, 04/11).
 
-## 9. Trang HTML của gói trong Naota Store
+## 9. Trang HTML của gói trong NAOSO Store
 
 Mẫu là trang của gói `naota.gate` 2.2.2 (`packs/naota.gate/plugins/naota-gate/plugin.py`, hàm `_trang_cai_dat`). Thứ
 tự trên trang:
@@ -316,7 +316,7 @@ Mọi giải thích nằm sau nút (i), đóng sẵn.
 - **Tự phản biện trước:** liệt kê chỗ chưa ổn của màn hiện tại, rồi mới đề xuất. Chủ hay giao việc theo kiểu "tự phản
   biện và thiết kế lại".
 - **Duyệt trước, code sau:** màn mới hoặc thiết kế lại thì làm bản HTML cho chủ duyệt trước ("quên không bảo em thiết kế
-  html trước đã, rồi mới code", 05/11). Dựng từ HTML hiện có của Naota, không vẽ lại từ đầu.
+  html trước đã, rồi mới code", 05/11). Dựng từ HTML hiện có của NAOSO, không vẽ lại từ đầu.
 - **Gửi ảnh trước và sau** ở khổ điện thoại, kèm danh sách ngắn những gì đã đổi.
 - **Không thiết kế lại thứ đã có:** "độ sâu suy nghĩ có thiết kế rồi mà đừng thiết kế lại nó nữa". Cái gì có rồi thì
   dùng lại, đừng bê nguyên một bản sao.
@@ -409,5 +409,5 @@ Mọi giải thích nằm sau nút (i), đóng sẵn.
   phù hợp hơn"; thông báo có link dài "bị tràn viền".
 - **22/11:** khung Effort "đang bị lệch"; điện thoại "có đủ không gian để hiển thị để ấn thành 3 nút trên máy tính rồi".
 - **22/11:** "anh muốn đổi lại đưa folder và repo github lên khung trên kiểu như này sẽ dễ nhìn hơn trên điện thoại".
-- **27/11:** nút "Naota soạn" và "Gửi" ở khung chat Chatbot "không cần phải ghi text, chỉ cần giữ icon thôi ... hover vào thì
+- **27/11:** nút "NAOSO soạn" và "Gửi" ở khung chat Chatbot "không cần phải ghi text, chỉ cần giữ icon thôi ... hover vào thì
   hiển thị cái thông tin chức năng lên là được".

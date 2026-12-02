@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="dashboard/logo.svg" width="88" alt="NAOTA logo">
+<img src="dashboard/logo.svg" width="88" alt="NAOSO logo">
 
-# NAOTA
+# NAOSO
 
 ### Your self-hosted AI agent with a swappable brain, and a Second Brain that gets smarter every day.
 
@@ -34,7 +34,7 @@ Run it on your laptop or a small VPS. Talk to it by voice. Plug in Claude, ChatG
 
 🇬🇧 **English** · [🇻🇳 Tiếng Việt](docs/i18n/vi/README.md) · [🇨🇳 简体中文](docs/i18n/zh/README.md) · [🇪🇸 Español](docs/i18n/es/README.md) · [🇯🇵 日本語](docs/i18n/ja/README.md) · [🇮🇳 हिन्दी](docs/i18n/hi/README.md) · [🇧🇷 Português](docs/i18n/pt-BR/README.md) · [🇰🇷 한국어](docs/i18n/ko/README.md) · [🇷🇺 Русский](docs/i18n/ru/README.md) · [🇩🇪 Deutsch](docs/i18n/de/README.md) · [🇫🇷 Français](docs/i18n/fr/README.md) · [🇮🇩 Bahasa Indonesia](docs/i18n/id/README.md) · [🌍 Help translate](CONTRIBUTING.md#translations)
 
-[Quick start](#-quick-start) · [Why Naota](#-why-naota) · [Brains](#-15-brains-one-toolkit) · [Features](#-features) · [Install](#-installation) · [Docs](docs/en/README.md)
+[Quick start](#-quick-start) · [Why NAOSO](#-why-naota) · [Brains](#-15-brains-one-toolkit) · [Features](#-features) · [Install](#-installation) · [Docs](docs/en/README.md)
 
 
 </div>
@@ -43,7 +43,7 @@ Run it on your laptop or a small VPS. Talk to it by voice. Plug in Claude, ChatG
 
 ## ⚡ Quick start
 
-**The easy way: let your own AI install it.** Give this repo link to Claude Code or Codex on your machine and say *"install NAOTA for me"*. It only needs to run one command:
+**The easy way: let your own AI install it.** Give this repo link to Claude Code or Codex on your machine and say *"install NAOSO for me"*. It only needs to run one command:
 
 | Machine | One command installs everything |
 |---|---|
@@ -54,17 +54,17 @@ Run it on your laptop or a small VPS. Talk to it by voice. Plug in Claude, ChatG
 Then open **http://localhost:7777**. The installer sets up Python, the four subscription CLI brains (`claude`, `codex`, `agy`, `grok`) and a `.env`, then starts the server. You sign in to each brain **on the Models page of the dashboard**, no more typing commands.
 
 > [!NOTE]
-> Installed an extra CLI **after** Naota was already running? **Restart Naota.** A running process keeps the PATH it started with, so it cannot see a CLI installed later.
+> Installed an extra CLI **after** NAOSO was already running? **Restart NAOSO.** A running process keeps the PATH it started with, so it cannot see a CLI installed later.
 
 <p align="center">
-<img src="docs/assets/diagrams/install-terminal.svg" width="100%" alt="Animated terminal: the one-line installer sets up Python, the four subscription CLI brains and a .env, then reports that Naota is running at http://localhost:7777">
+<img src="docs/assets/diagrams/install-terminal.svg" width="100%" alt="Animated terminal: the one-line installer sets up Python, the four subscription CLI brains and a .env, then reports that NAOSO is running at http://localhost:7777">
 </p>
 
 ---
 
-## 🤔 Why Naota?
+## 🤔 Why NAOSO?
 
-NAOTA is **not** a chatbot. It is a **self-hosted agentic AI** that runs on your own machine or VPS: it reads and writes files, calls tools over MCP, runs skills, queues background work and schedules itself. All of that sits behind a **voice-controlled dashboard** with a **Second Brain** (memory + wiki) that accumulates knowledge over time.
+NAOSO is **not** a chatbot. It is a **self-hosted agentic AI** that runs on your own machine or VPS: it reads and writes files, calls tools over MCP, runs skills, queues background work and schedules itself. All of that sits behind a **voice-controlled dashboard** with a **Second Brain** (memory + wiki) that accumulates knowledge over time.
 
 ### The lock-in nobody warns you about
 
@@ -79,9 +79,9 @@ All of it sits on the vendor's servers, in the vendor's format. Then a better mo
 
 So you stay. Not because the old model is still the best, but because leaving means starting from zero. And when the vendor raises prices, tightens limits, retires a model or locks your account, there is no plan B.
 
-### Naota turns it around: rent the model, own the brain
+### NAOSO turns it around: rent the model, own the brain
 
-In Naota the model is a part you can swap. Everything you build up lives with you, as files you can open:
+In NAOSO the model is a part you can swap. Everything you build up lives with you, as files you can open:
 
 | What you build up | Where it lives | Format |
 |---|---|---|
@@ -96,13 +96,13 @@ What that buys you:
 
 - **A new model comes out? Switch on the Models page and keep going.** It reads the same memory, runs the same skills, agents and workflows, and calls the same connections through the MCP Hub. Nothing to migrate, nothing to rebuild.
 - **Use several brains at once.** A strong model for the conversation, a cheaper one for background work, a local Ollama model for private notes, all working on the same brain.
-- **Readable without Naota.** Your brain is a folder of markdown. Open it in Obsidian or any editor. If Naota disappeared tomorrow, your knowledge would still be there, in plain text.
+- **Readable without NAOSO.** Your brain is a folder of markdown. Open it in Obsidian or any editor. If NAOSO disappeared tomorrow, your knowledge would still be there, in plain text.
 - **Versioned and portable.** Every learning pass is a git commit you can undo in one tap, and the whole brain can sync to your own private GitHub repo, shared between your laptop and your VPS.
-- **Your data stays on your hardware.** There is no Naota cloud in between. A request goes only to the model provider you picked for it, and with a local Ollama model it never leaves your machine.
+- **Your data stays on your hardware.** There is no NAOSO cloud in between. A request goes only to the model provider you picked for it, and with a local Ollama model it never leaves your machine.
 
-### Naota next to an ordinary chatbot
+### NAOSO next to an ordinary chatbot
 
-| | An ordinary chatbot | **NAOTA** |
+| | An ordinary chatbot | **NAOSO** |
 |---|---|---|
 | **Brain** | Locked to one model, one stateless API call per message | **Swappable**: 15 providers, each with the full set of tools, MCP, skills and sessions, including models running on your own machine through Ollama |
 | **Memory** | Forgets after every session | **A living Second Brain** that remembers you and thickens with every conversation |
@@ -112,20 +112,20 @@ What that buys you:
 | **Your work** | Stays on the vendor's servers, in the vendor's format | **Plain files on your machine**: history, memory, skills, agents and workflows carry over to any new model |
 | **Deployment** | Someone else's cloud | **Self-hosted**: one-click [Hostinger](https://www.hostinger.com?REFERRALCODE=VUONGTEX), Docker, or any VPS |
 
-> 💡 **The philosophy: capability lives in Naota, not in the model.** Every brain gets the same toolbox through one shared connection hub (the MCP Hub). Switching from Claude to Gemini costs you nothing except shell access, which only the CLI engines have.
+> 💡 **The philosophy: capability lives in NAOSO, not in the model.** Every brain gets the same toolbox through one shared connection hub (the MCP Hub). Switching from Claude to Gemini costs you nothing except shell access, which only the CLI engines have.
 
 <p align="center">
-<img src="docs/assets/diagrams/chat-to-action.svg" width="100%" alt="Animated diagram: a chat message goes into Naota, which picks the smallest tool that finishes the job, from answering directly to queuing a task, creating an agent, a workflow, a reminder or a loop">
+<img src="docs/assets/diagrams/chat-to-action.svg" width="100%" alt="Animated diagram: a chat message goes into NAOSO, which picks the smallest tool that finishes the job, from answering directly to queuing a task, creating an agent, a workflow, a reminder or a loop">
 </p>
 
 ---
 
 ## 🧠 15 brains, one toolkit
 
-Pick the brain on the **Models** page and change it whenever you like. Naota supports **15 providers** today.
+Pick the brain on the **Models** page and change it whenever you like. NAOSO supports **15 providers** today.
 
 <p align="center">
-<img src="docs/assets/diagrams/swappable-brain.svg" width="100%" alt="Animated diagram: the Naota core in the middle with its toolkit (MCP Hub, Skills, Second Brain, Tasks, Schedules, Plugins) around it, while the brains take turns plugging in and every tool stays lit">
+<img src="docs/assets/diagrams/swappable-brain.svg" width="100%" alt="Animated diagram: the NAOSO core in the middle with its toolkit (MCP Hub, Skills, Second Brain, Tasks, Schedules, Plugins) around it, while the brains take turns plugging in and every tool stays lit">
 </p>
 
 | Brain | How you pay | Shell, web, sub-agents |
@@ -134,16 +134,16 @@ Pick the brain on the **Models** page and change it whenever you like. Naota sup
 | **ChatGPT** (via Codex) | Your ChatGPT plan | ✅ |
 | **Grok Build** | Your SuperGrok or X Premium+ plan | ✅ |
 | **Antigravity CLI** | Your Google plan (same lineup as the Antigravity IDE, Claude included) | Shell ✅ |
-| **OpenRouter** | API key (hundreds of models behind one key) | via Naota tools |
-| **OpenAI API** · **Anthropic API** · **Google Gemini** · **Groq** · **DeepSeek** | API key | via Naota tools |
-| **Ollama Cloud** · **Ollama on this machine** | API key, or free on your own hardware | via Naota tools |
-| **Any OpenAI-compatible or Anthropic-compatible endpoint** | Whatever that endpoint or reseller needs | via Naota tools |
-| **Muse** (Meta, through Muse Gateway) | Your Muse accounts, connected with a pasted cookie (unofficial) | via Naota tools |
+| **OpenRouter** | API key (hundreds of models behind one key) | via NAOSO tools |
+| **OpenAI API** · **Anthropic API** · **Google Gemini** · **Groq** · **DeepSeek** | API key | via NAOSO tools |
+| **Ollama Cloud** · **Ollama on this machine** | API key, or free on your own hardware | via NAOSO tools |
+| **Any OpenAI-compatible or Anthropic-compatible endpoint** | Whatever that endpoint or reseller needs | via NAOSO tools |
+| **Muse** (Meta, through Muse Gateway) | Your Muse accounts, connected with a pasted cookie (unofficial) | via NAOSO tools |
 
 Every brain can call your connected MCP servers, read and write the brain, run skills, queue Kanban work, and create agents, workflows, loops and reminders. The CLI engines additionally run **shell commands**, **fetch and search the web**, and **spawn parallel sub-agents**.
 
 > [!WARNING]
-> **A note before letting a subscription run background work.** Anthropic scopes Claude Pro/Max to **ordinary personal use** of Claude Code. Continuous background execution (loops, reminders, Kanban jobs, chatbots), running on a VPS, or several people sharing one account fall outside that scope, so there is a risk of the account **being locked**, although Naota has no reported case so far. If it happens to you, please tell the developer through [Issues](https://github.com/vuongtex/naota/issues/new/choose). Naota never reads your login token: it runs the real `claude` binary, but that does not make round-the-clock background use legitimate. To be safe, set Claude Code to run on an **API key** on the Models page, or point the **background-work model** at another provider. The same caution applies to the xAI plan. See `server/claude_auth.py`.
+> **A note before letting a subscription run background work.** Anthropic scopes Claude Pro/Max to **ordinary personal use** of Claude Code. Continuous background execution (loops, reminders, Kanban jobs, chatbots), running on a VPS, or several people sharing one account fall outside that scope, so there is a risk of the account **being locked**, although NAOSO has no reported case so far. If it happens to you, please tell the developer through [Issues](https://github.com/vuongtex/naota/issues/new/choose). NAOSO never reads your login token: it runs the real `claude` binary, but that does not make round-the-clock background use legitimate. To be safe, set Claude Code to run on an **API key** on the Models page, or point the **background-work model** at another provider. The same caution applies to the xAI plan. See `server/claude_auth.py`.
 
 ---
 
@@ -158,15 +158,15 @@ Every brain can call your connected MCP servers, read and write the brain, run s
 <td width="50%" valign="top">
 
 ### 🗣️ Talk to it
-- **Hands-free voice**: speak, Naota listens and answers out loud (Edge TTS free by default, or OpenAI and ElevenLabs).
+- **Hands-free voice**: speak, NAOSO listens and answers out loud (Edge TTS free by default, or OpenAI and ElevenLabs).
 - **Chat sessions** you can save, reopen and full-text search. Long sessions are compacted into summaries instead of being cut off.
-- **Telegram, Slack, WhatsApp, Zalo, a CLI and a web dashboard**, all talking to the same Naota ([setup for Slack and WhatsApp](docs/en/29-slack-whatsapp.md)).
-- **Any language**: Naota replies in the language you write in. The interface ships in English and Vietnamese.
+- **Telegram, Slack, WhatsApp, Zalo, a CLI and a web dashboard**, all talking to the same NAOSO ([setup for Slack and WhatsApp](docs/en/29-slack-whatsapp.md)).
+- **Any language**: NAOSO replies in the language you write in. The interface ships in English and Vietnamese.
 
 ### 🧠 Remember everything
 - **Second Brain**: a markdown vault (Obsidian-compatible) with long-term memory, a Wiki and raw Sources.
 - **Knowledge graph** of your notes joined by `[[wikilink]]`, on a light canvas that works offline.
-- **Self-learning**: after each conversation Naota distils memories, wiki knowledge and skills. Every learning pass is a git commit, so it is **one-tap undoable**.
+- **Self-learning**: after each conversation NAOSO distils memories, wiki knowledge and skills. Every learning pass is a git commit, so it is **one-tap undoable**.
 - **Back up to GitHub**: two-way sync of every brain to a private repo, shared between your laptop and your VPS.
 
 </td>
@@ -179,7 +179,7 @@ Every brain can call your connected MCP servers, read and write the brain, run s
 - **Chatbots**: put an agent in front of your customers on its own Telegram, Slack, WhatsApp, Lark or Zalo bot, with a shared inbox you can take over.
 
 ### 🔌 Connect anything
-- **MCP connection store** with several accounts per service and three permission levels that Naota **hard-enforces**.
+- **MCP connection store** with several accounts per service and three permission levels that NAOSO **hard-enforces**.
 - **Skills and plugins**: drop in a folder to add know-how (skill) or a native Python tool (plugin) for every engine.
 - **Image generation** on the ChatGPT plan you are already signed in to.
 - **Usage tracking**: tokens and cost per day, per provider, split between what you typed and what ran on its own.
@@ -200,10 +200,10 @@ flowchart LR
     subgraph You
         W[Web dashboard<br>voice + graph]
         T[Telegram]
-        C[Naota CLI]
+        C[NAOSO CLI]
         Z[Zalo / bot channels]
     end
-    subgraph Naota["NAOTA (FastAPI, self-hosted)"]
+    subgraph NAOSO["NAOSO (FastAPI, self-hosted)"]
         R[Engine router]
         H[MCP Hub<br>shared toolbox]
         B[(Second Brain<br>Memory + Wiki + Sources)]
@@ -230,12 +230,12 @@ flowchart LR
 ## 🚀 Installation
 
 > [!IMPORTANT]
-> Naota runs an AI brain with **full rights** on the machine. When it runs publicly (Docker, VPS, Hostinger), Naota **forces login by itself**: opening the app shows a create-account or sign-in screen, and nobody can drive it without a password.
+> NAOSO runs an AI brain with **full rights** on the machine. When it runs publicly (Docker, VPS, Hostinger), NAOSO **forces login by itself**: opening the app shows a create-account or sign-in screen, and nobody can drive it without a password.
 
 <details open>
 <summary><b>Option 1: Hostinger Docker Manager (domain + HTTPS, one click)</b></summary>
 
-> 🛒 **No VPS yet?** [Get a Hostinger VPS here](https://www.hostinger.com?REFERRALCODE=VUONGTEX). Docker Manager comes built in, so Naota installs in one click. Once it is ready, come back to the steps below.
+> 🛒 **No VPS yet?** [Get a Hostinger VPS here](https://www.hostinger.com?REFERRALCODE=VUONGTEX). Docker Manager comes built in, so NAOSO installs in one click. Once it is ready, come back to the steps below.
 
 Hostinger VPS → **Docker Manager → Compose → URL** → paste the Hostinger file and press **Deploy**:
 
@@ -243,7 +243,7 @@ Hostinger VPS → **Docker Manager → Compose → URL** → paste the Hostinger
 https://raw.githubusercontent.com/vuongtex/naota/main/docker-compose.hostinger.yml
 ```
 
-The **Environment** box needs only three fields: `DOMAIN_NAME`, `NAOTA_ADMIN_USER`, `NAOTA_ADMIN_PASSWORD`, plus an optional `NAOTA_AUTO_UPDATE` (set it to `true` and Naota updates itself daily).
+The **Environment** box needs only three fields: `DOMAIN_NAME`, `NAOTA_ADMIN_USER`, `NAOTA_ADMIN_PASSWORD`, plus an optional `NAOTA_AUTO_UPDATE` (set it to `true` and NAOSO updates itself daily).
 
 Set `DOMAIN_NAME` so Hostinger's Traefik issues HTTPS:
 - **Free link** (no domain purchase): `DOMAIN_NAME=naota.<vps-hostname>.hstgr.cloud` (hostname under hPanel → VPS, e.g. `naota.srv1234567.hstgr.cloud`).
@@ -290,7 +290,7 @@ chmod +x install.sh && ./install.sh
 
 The script installs Python, Node and the CLI brains, creates a venv, registers a service that starts at boot, and prints the address.
 
-🍎 **macOS, open it like an app:** double-click `NAOTA.app` (or `Start NAOTA.command`). `./install.sh` makes Naota start at login and open the dashboard (turn off: `./bin/naota-autostart.sh uninstall`). Details: [bin/README.md](bin/README.md).
+🍎 **macOS, open it like an app:** double-click `NAOSO.app` (or `Start NAOSO.command`). `./install.sh` makes NAOSO start at login and open the dashboard (turn off: `./bin/naota-autostart.sh uninstall`). Details: [bin/README.md](bin/README.md).
 
 </details>
 
@@ -311,12 +311,12 @@ Stop:                                  stop-naota.bat
 Dashboard:                             http://localhost:7777
 ```
 
-🪟 **Open it like an app:** after the first run, double-click **`NAOTA.bat`**. The server starts in the background and the dashboard opens in **its own window** with its own taskbar entry. The installer makes Naota start at login and open the dashboard (turn off: `naota-autostart.bat uninstall` or the button in Settings).
+🪟 **Open it like an app:** after the first run, double-click **`NAOSO.bat`**. The server starts in the background and the dashboard opens in **its own window** with its own taskbar entry. The installer makes NAOSO start at login and open the dashboard (turn off: `naota-autostart.bat uninstall` or the button in Settings).
 
 </details>
 
 <details>
-<summary><b>Several Naota instances on one VPS</b></summary>
+<summary><b>Several NAOSO instances on one VPS</b></summary>
 
 Brains, settings and accounts stay fully separate per instance. Only three values differ between them: `NAOTA_NAME`, `NAOTA_HOST_PORT`, `DOMAIN_NAME`.
 
@@ -330,16 +330,16 @@ Step by step: [DEPLOY.en.md](DEPLOY.en.md).
 
 ### 🎬 First run
 
-Open Naota and the setup wizard walks you through it, in your browser's language:
+Open NAOSO and the setup wizard walks you through it, in your browser's language:
 
 1. **Admin account**: required when running publicly, to keep strangers out.
 2. **Pick a brain**: sign in once with a subscription, or paste an API key. The Claude Code card has a **"Runs on"** switch between your signed-in plan and an Anthropic API key.
 3. **Pick a model**: switching providers later loses no features (except shell commands, which only the CLI engines have).
-4. **Wire up connections** (optional): open **Connections**, pick a service and paste a key or scan a QR code. Naota then reports on real numbers from it.
+4. **Wire up connections** (optional): open **Connections**, pick a service and paste a key or scan a QR code. NAOSO then reports on real numbers from it.
 
 ---
 
-## 📖 Using Naota
+## 📖 Using NAOSO
 
 The left rail groups the pages into **6 groups** and shows them all at once; only **Advanced** folds, click its name to open it. Every page has a guide in [docs/en/](docs/en/README.md).
 
@@ -348,24 +348,24 @@ The left rail groups the pages into **6 groups** and shows them all at once; onl
 | **Brain** | Graph, Chat, Files, Self-learning | [Chat and voice](docs/en/02-chat-and-voice.md) · [Knowledge graph](docs/en/03-knowledge-graph.md) · [Sessions](docs/en/04-sessions.md) · [File manager](docs/en/05-file-manager.md) · [Self-learning](docs/en/22-self-learning.md) |
 | **Capabilities** | Partners (agents and workflows), Teams, Chatbot, Skills | [Agents and workflows](docs/en/07-agents-and-workflows.md) · [Chatbots](docs/en/25-chatbots.md) · [Customer conversations](docs/en/28-customer-conversations.md) · [Skills](docs/en/06-skills.md) |
 | **Work** | Tasks | [Tasks (Kanban)](docs/en/21-kanban-work.md) · [Recurring jobs and reminders](docs/en/08-recurring-jobs.md) |
-| **Connections** | Connections, Naota Store, Channels | [Connections and business data](docs/en/09-connections-and-business-data.md) · [Telegram](docs/en/11-telegram.md) · [Zalo](docs/en/12-zalo-agent-mcp.md) |
+| **Connections** | Connections, NAOSO Store, Channels | [Connections and business data](docs/en/09-connections-and-business-data.md) · [Telegram](docs/en/11-telegram.md) · [Zalo](docs/en/12-zalo-agent-mcp.md) |
 | **Advanced** | Terminal, Plugins, Webhooks, Cookies, Share links | [Terminal](docs/en/27-code-terminal.md) · [Plugins](docs/en/20-plugins.md) |
-| **System** | Models, Settings, Account | [Models and engines](docs/en/10-models-and-engines.md) · [Getting started](docs/en/01-getting-started.md) · [Security and accounts](docs/en/14-security-and-accounts.md) · [Usage and cost](docs/en/23-usage-and-cost.md) · [Naota CLI](docs/en/24-cli.md) |
+| **System** | Models, Settings, Account | [Models and engines](docs/en/10-models-and-engines.md) · [Getting started](docs/en/01-getting-started.md) · [Security and accounts](docs/en/14-security-and-accounts.md) · [Usage and cost](docs/en/23-usage-and-cost.md) · [NAOSO CLI](docs/en/24-cli.md) |
 
 More: [Second Brain: memory, Wiki and INGEST](docs/en/13-second-brain.md) · [GitHub backup](docs/en/18-github-backup.md) · [Tasks and Dataview in notes](docs/en/19-tasks-and-dataview.md) · [Branding and custom domains](docs/en/15-branding-and-domains.md) · [Troubleshooting](docs/en/17-troubleshooting.md)
 
 ### A few things to try
 
-- **Ask for numbers:** *"How is revenue today compared with yesterday?"* Naota calls the right connection and answers with real figures plus suggestions.
-- **Digest knowledge:** drop in a file or a note. Naota summarises it, extracts insight, writes it into the Wiki and proposes tasks.
+- **Ask for numbers:** *"How is revenue today compared with yesterday?"* NAOSO calls the right connection and answers with real figures plus suggestions.
+- **Digest knowledge:** drop in a file or a note. NAOSO summarises it, extracts insight, writes it into the Wiki and proposes tasks.
 - **Hand over background work:** **Tasks** → **+ Assign goal** → *"summarise this week's sales, find slow-moving stock, draft three captions to push it"*. The AI specs it, runs it and reports back.
 - **Schedule something:** *"remind me every weekday at 8:30 to check the ads budget"*, in chat or on the **Scheduled** page.
-- **Use your voice:** press the mic (or turn on hands-free), speak, and Naota answers out loud.
+- **Use your voice:** press the mic (or turn on hands-free), speak, and NAOSO answers out loud.
 
 
 ## ⚙️ Configuration (`.env`)
 
-Every line can stay empty and Naota still runs. Copy `env.example` → `.env` and add what you need. The full list with an explanation per variable is in [docs/en/16-env-configuration.md](docs/en/16-env-configuration.md).
+Every line can stay empty and NAOSO still runs. Copy `env.example` → `.env` and add what you need. The full list with an explanation per variable is in [docs/en/16-env-configuration.md](docs/en/16-env-configuration.md).
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -404,7 +404,7 @@ In the app: **Settings → Updates → Update now**, with a progress bar and a r
 
 | Symptom | What to do |
 |---|---|
-| The Models page says a CLI is not installed, but it is | **Restart Naota**: the running process keeps the PATH from when it started. |
+| The Models page says a CLI is not installed, but it is | **Restart NAOSO**: the running process keeps the PATH from when it started. |
 | Port 7777 is taken and the new build will not start | Stop the old process first (`stop-naota.bat`, or kill the PID), then start again. |
 | Hostinger cannot pull the image | Set the GHCR package to **Public** and wait for the GitHub Action build to finish. |
 | A brain says it is not signed in | **Models** → that provider's card → sign in. |
@@ -426,7 +426,7 @@ naota/
 ├── tests/           # Python + JS test suite (python tests/run.py)
 ├── install.sh · install.ps1 · update.sh
 ├── Dockerfile · docker-compose*.yml
-└── CLAUDE.md        # The system prompt Naota runs on
+└── CLAUDE.md        # The system prompt NAOSO runs on
 ```
 
 ---
@@ -457,7 +457,7 @@ Bug reports, ideas, translations and pull requests are all welcome, in English o
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md), and report security problems privately as described in [SECURITY.md](SECURITY.md).
 
-If Naota is useful to you, a ⭐ on the repo helps other people find it.
+If NAOSO is useful to you, a ⭐ on the repo helps other people find it.
 
 [![Star History Chart](https://api.star-history.com/svg?repos=vuongtex/naota&type=Date)](https://star-history.com/#vuongtex/naota&Date)
 
@@ -466,12 +466,12 @@ If Naota is useful to you, a ⭐ on the repo helps other people find it.
 ## 🙏 Credits
 
 - **Brains:** [Claude Code](https://claude.com/claude-code) and the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview) (Anthropic), [Codex CLI](https://developers.openai.com/codex/cli) (OpenAI), [Grok Build](https://x.ai) (xAI), [Antigravity](https://antigravity.google) (Google), plus the APIs of [OpenRouter](https://openrouter.ai), OpenAI, [Google Gemini](https://ai.google.dev), Anthropic, [Groq](https://groq.com) and [Ollama](https://ollama.com).
-- **Tool standard:** [Model Context Protocol](https://modelcontextprotocol.io). The whole Naota connection store runs on it.
+- **Tool standard:** [Model Context Protocol](https://modelcontextprotocol.io). The whole NAOSO connection store runs on it.
 - The Second Brain and digital Bullet Journal patterns.
 
 ## 📄 License
 
-© 2026 Hoàng Ngọc Vương ([vuong.ai](https://vuong.ai)). All rights reserved. Members of the NAOTA community may download, install and use NAOTA free of charge. See [LICENSE](LICENSE).
+© 2026 Hoàng Ngọc Vương ([vuong.ai](https://vuong.ai)). All rights reserved. Members of the NAOSO community may download, install and use NAOSO free of charge. See [LICENSE](LICENSE).
 
 
 <div align="center">

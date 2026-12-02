@@ -1,9 +1,9 @@
-/* Linh vật Naota (dashboard/pet.js) - khoá những dây nối hỏng LẶNG LẼ.
+/* Linh vật NAOSO (dashboard/pet.js) - khoá những dây nối hỏng LẶNG LẼ.
 
        node tests/js/test_linh_vat.js
 
    Con pet không có lỗi nào lên console khi nó sai: nó chỉ đơn giản là ngồi im, hay nhìn thẳng
-   thay vì liếc, hay trơ ra một biểu cảm trong khi Naota đang nghĩ. Nên những thứ dưới đây phải
+   thay vì liếc, hay trơ ra một biểu cảm trong khi NAOSO đang nghĩ. Nên những thứ dưới đây phải
    có test, không thể trông vào việc nhìn màn hình:
 
      1. MỌI lớp trạng thái mà app.js có thể bắn qua setOrbState đều có mục trong STATES.
@@ -104,18 +104,18 @@ check("css: [hidden] thắng được display:flex", /\.pet\[hidden\], \.pet-men
 check("css: menu neo tuyệt đối, không nằm trong flex 56px", /\.pet-menu \{[^}]*position: absolute;/.test(css));
 
 // ---- 5. Dấu ấn thay logo ----
-// NAOTA 1.0.0: chỗ logo luôn là logo chữ NAOTA, linh vật không thay vào nữa.
-check("linh vật không thay logo NAOTA",
+// NAOSO 1.0.0: chỗ logo luôn là logo chữ NAOSO, linh vật không thay vào nữa.
+check("linh vật không thay logo NAOSO",
   /function dungDauAn\(\) \{ return false && !!cfg\.enabled && !_logoRieng; \}/.test(pet));
 check("tắt dấu ấn thì trả lại thẻ <img> nguyên bản", /o\.innerHTML = o\.dataset\.brandGoc;/.test(pet));
-// Chữ "NAOTA" nằm CẠNH dấu ấn trong cùng khối .rail-brand. Nếu pet.js thay ruột của cả
+// Chữ "NAOSO" nằm CẠNH dấu ấn trong cùng khối .rail-brand. Nếu pet.js thay ruột của cả
 // khối thì mỗi lần đổi hình dáng hay bảng màu là chữ bị xoá theo - nên nó phải nhắm vào ô
 // con .brand-mark, và index.html phải có sẵn ô con đó.
 check("dấu ấn thay ruột ô .brand-mark, không thay cả khối thương hiệu",
   /var LO_DAU_AN = "\.rail-brand \.brand-mark, \.brand \.brand-icon";/.test(pet));
-check("index.html: .rail-brand có ô dấu ấn riêng và chữ NAOTA",
+check("index.html: .rail-brand có ô dấu ấn riêng và chữ NAOSO",
   /<div class="rail-brand"><span class="brand-mark">/.test(html)
-  && /<span class="rail-brand-text">NAOTA<\/span>/.test(html));
+  && /<span class="rail-brand-text">NAOSO<\/span>/.test(html));
 check("css: thu gọn thanh bên thì giấu chữ, chỉ còn dấu ấn",
   /\.rail\.collapsed \.rail-brand-text \{ display: none; \}/.test(railCss));
 // Quầng sáng cam phải ở ô DẤU ẤN chứ không ở cả khối: filter của cha ăn xuống cả cây con và
@@ -442,4 +442,4 @@ check("menu dùng icon lucide chứ không phải emoji",
   && /ic: icon\("message-circle"\)/.test(pet));
 
 if (fails.length) { console.log("\nFAIL:", fails.length, fails); process.exit(1); }
-console.log("\nOK - linh vật Naota");
+console.log("\nOK - linh vật NAOSO");

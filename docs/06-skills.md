@@ -2,13 +2,13 @@
 
 ***Tiếng Việt** · [English](en/06-skills.md)*
 
-Skill là "kỹ năng đóng gói" cho Naota: một hướng dẫn viết sẵn để AI làm đúng một loại việc theo chuẩn của bạn (ví dụ viết email bán hàng, dựng trang bán hàng, nghiên cứu chuyên sâu). Khi bạn nói một câu khớp với mô tả của skill, Naota tự lấy hướng dẫn đó ra dùng, không cần bạn dán lại quy trình mỗi lần.
+Skill là "kỹ năng đóng gói" cho NAOSO: một hướng dẫn viết sẵn để AI làm đúng một loại việc theo chuẩn của bạn (ví dụ viết email bán hàng, dựng trang bán hàng, nghiên cứu chuyên sâu). Khi bạn nói một câu khớp với mô tả của skill, NAOSO tự lấy hướng dẫn đó ra dùng, không cần bạn dán lại quy trình mỗi lần.
 
-Trang này hướng dẫn quản lý skill trong dashboard: xem theo nhóm, tìm kiếm, bật/tắt, thêm, sửa, xoá, xuất/nhập, gọi tay bằng menu lệnh, và cách nhờ Naota tự tạo skill bằng lời.
+Trang này hướng dẫn quản lý skill trong dashboard: xem theo nhóm, tìm kiếm, bật/tắt, thêm, sửa, xoá, xuất/nhập, gọi tay bằng menu lệnh, và cách nhờ NAOSO tự tạo skill bằng lời.
 
 ## Tính năng này là gì
 
-Một skill trong Naota là một thư mục chứa file `SKILL.md`, đặt tại `skills/<slug>/SKILL.md` bên trong brain đang chọn (Naota tự mirror sang `.claude/skills` để Claude Code nạp native; brain cũ để ở `.claude/skills` sẽ được tự dời sang `skills/`). File này có 3 phần đầu (frontmatter) quan trọng:
+Một skill trong NAOSO là một thư mục chứa file `SKILL.md`, đặt tại `skills/<slug>/SKILL.md` bên trong brain đang chọn (NAOSO tự mirror sang `.claude/skills` để Claude Code nạp native; brain cũ để ở `.claude/skills` sẽ được tự dời sang `skills/`). File này có 3 phần đầu (frontmatter) quan trọng:
 
 - `name`: tên hiển thị của skill.
 - `description`: mô tả ngắn, chính là **trigger** - quyết định KHI NÀO skill được kích hoạt. Trường này có luật viết riêng, đọc kỹ mục ngay bên dưới trước khi điền.
@@ -16,34 +16,34 @@ Một skill trong Naota là một thư mục chứa file `SKILL.md`, đặt tạ
 
 Phần còn lại của file là nội dung hướng dẫn chi tiết cho AI khi skill chạy.
 
-Bản chuẩn (canonical) của skill nằm ở `skills/<slug>/SKILL.md` - đúng cái dashboard hiển thị và đúng cái Naota nạp qua router. Ngoài ra Naota còn giữ một bản **mirror** ở `.claude/skills/<slug>` để Claude Code nạp native. Bản mirror giống hệt bản gốc, chỉ khác một chỗ: nếu `description` dài quá 150 ký tự thì bản mirror bị rút xuống 150 ký tự kèm dấu "…" (bản trong `skills/` giữ nguyên chữ bạn viết). Lý do: Claude Code tự liệt kê mọi skill kèm mô tả ở đầu mỗi phiên, nên bản đó giữ gọn. Naota thì đọc trọn mô tả ở `skills/`.
+Bản chuẩn (canonical) của skill nằm ở `skills/<slug>/SKILL.md` - đúng cái dashboard hiển thị và đúng cái NAOSO nạp qua router. Ngoài ra NAOSO còn giữ một bản **mirror** ở `.claude/skills/<slug>` để Claude Code nạp native. Bản mirror giống hệt bản gốc, chỉ khác một chỗ: nếu `description` dài quá 150 ký tự thì bản mirror bị rút xuống 150 ký tự kèm dấu "…" (bản trong `skills/` giữ nguyên chữ bạn viết). Lý do: Claude Code tự liệt kê mọi skill kèm mô tả ở đầu mỗi phiên, nên bản đó giữ gọn. NAOSO thì đọc trọn mô tả ở `skills/`.
 
 ## Luật viết `description` (đọc trước khi tạo skill)
 
 Đây là chỗ hay làm người dùng tắc mà không hiểu vì sao. Khi bạn bấm **💾 Lưu**, server kiểm tra `description` và **từ chối lưu** nếu vi phạm một trong hai luật:
 
-**1. Tối đa 1.024 ký tự** (chuẩn Agent Skills; trước đó là 150). Naota đọc trọn mô tả để tìm skill, nên phần vượt trần mới bị bỏ qua. Skill nhập từ Anthropic hay kho khác viết theo chuẩn này dùng được nguyên văn.
+**1. Tối đa 1.024 ký tự** (chuẩn Agent Skills; trước đó là 150). NAOSO đọc trọn mô tả để tìm skill, nên phần vượt trần mới bị bỏ qua. Skill nhập từ Anthropic hay kho khác viết theo chuẩn này dùng được nguyên văn.
 
 **2. Không mở đầu bằng cụm sáo rỗng.** Các cụm bị chặn: "Kích hoạt khi...", "Sử dụng skill này khi...", "Dùng skill này khi...", "Skill này dùng / Skill này được dùng...", "Use this skill when...", "Activate when...". Mọi skill đều mở y hệt nhau nên cụm đó đốt ngân sách ký tự mà không phân biệt được skill nào với skill nào. Lý do từ chối gợi ý luôn cách viết đúng: nêu thẳng năng lực, ví dụ "Tóm tắt biên bản họp thành danh sách việc cần làm."
 
-Cách viết đúng: câu đầu nêu thẳng skill **làm được gì**, các câu sau nói **khi nào dùng**, bằng đúng những chữ bạn hay nói khi nhờ việc đó. Ví dụ dài, danh sách tình huống thì đưa xuống mục `## Khi nào dùng` trong **thân** file `SKILL.md`: Naota cũng đọc mục đó khi tìm skill.
+Cách viết đúng: câu đầu nêu thẳng skill **làm được gì**, các câu sau nói **khi nào dùng**, bằng đúng những chữ bạn hay nói khi nhờ việc đó. Ví dụ dài, danh sách tình huống thì đưa xuống mục `## Khi nào dùng` trong **thân** file `SKILL.md`: NAOSO cũng đọc mục đó khi tìm skill.
 
 Luật này áp cho cả biểu mẫu trên dashboard lẫn skill do trang **Tự học** đề xuất (skill vi phạm bị chặn, ghi vào danh sách bỏ qua).
 
 ## Trigger hoạt động thế nào
 
-Naota tìm skill theo bốn lớp:
+NAOSO tìm skill theo bốn lớp:
 
 1. **Danh sách tên.** System prompt nêu tên (slug) của mọi skill đang bật, gom theo nhóm. Danh sách cố định nên không làm mất cache prompt.
-2. **Gợi ý theo lượt.** Mỗi lượt Naota chấm mọi skill theo câu bạn vừa gõ (và vài câu trước nếu câu này ngắn như "ok làm tiếp"), dựa trên trọn mô tả, mục `## Khi nào dùng`, tiêu đề và nhóm. Vài skill khớp nhất đi kèm đầu tin nhắn gửi model, cùng mô tả đầy đủ. Câu không khớp skill nào thì không kèm gì.
+2. **Gợi ý theo lượt.** Mỗi lượt NAOSO chấm mọi skill theo câu bạn vừa gõ (và vài câu trước nếu câu này ngắn như "ok làm tiếp"), dựa trên trọn mô tả, mục `## Khi nào dùng`, tiêu đề và nhóm. Vài skill khớp nhất đi kèm đầu tin nhắn gửi model, cùng mô tả đầy đủ. Câu không khớp skill nào thì không kèm gì.
 3. **Tìm khi cần.** Model gọi `naota_use_skill(find=...)` để tìm skill theo việc cần làm; `naota_search_tools` và `find_skills()` trong `naota_code` cũng trả skill.
 4. **Tự học.** Skill nào được nạp sau một câu mà gợi ý bỏ sót thì câu đó được ghi cho skill ấy (`Naota/skill-routing.json`), lần sau nói tương tự là tìm ra.
 
-Ở mức tiết kiệm token, Naota nạp sẵn thân skill khi chắc chắn đó là skill cần dùng. Trên Claude Code skill vẫn nạp native như cũ.
+Ở mức tiết kiệm token, NAOSO nạp sẵn thân skill khi chắc chắn đó là skill cần dùng. Trên Claude Code skill vẫn nạp native như cũ.
 
 Vì vậy chất lượng của một skill phụ thuộc lớn vào cách bạn viết `description`. Mô tả nêu đúng năng lực và đúng từ khoá thì skill "bắt" đúng lúc. Mô tả chung chung sẽ khiến skill hoặc không bao giờ chạy, hoặc chạy nhầm.
 
-Lưu ý: skill dùng được trên **mọi engine**. Claude Code nạp native; ChatGPT/Codex, OpenRouter và OpenAI/Anthropic/Google Gemini API dùng skill qua router (Naota bơm danh sách skill vào system prompt) và tool `naota_use_skill`. Xem [Models & engine](10-models-va-engine.md) để biết chi tiết từng engine.
+Lưu ý: skill dùng được trên **mọi engine**. Claude Code nạp native; ChatGPT/Codex, OpenRouter và OpenAI/Anthropic/Google Gemini API dùng skill qua router (NAOSO bơm danh sách skill vào system prompt) và tool `naota_use_skill`. Xem [Models & engine](10-models-va-engine.md) để biết chi tiết từng engine.
 
 ## Gọi skill bằng tay: menu lệnh "/"
 
@@ -54,27 +54,27 @@ Không phải lúc nào cũng phải chờ trigger tự bắt. Gõ dấu **`/`**
 
 Cách dùng: gõ tiếp vài chữ để lọc dần (khớp theo slug trước, rồi tới tên), dùng phím **mũi tên lên/xuống** để chọn, **Enter** hoặc **Tab** để chốt, **Esc** để đóng menu. Bấm chuột vào một dòng cũng được.
 
-Chọn một skill thì ô chat được điền sẵn `/slug ` và con trỏ đứng chờ - bạn gõ tiếp nội dung yêu cầu rồi Enter để gửi. Naota dịch câu đó thành lời nhắc: "Hãy dùng skill `<slug>` với yêu cầu: ... Nếu không có skill tên này thì cứ xử lý yêu cầu của tôi bình thường." Chọn một lệnh phiên thì nó chạy ngay, không cần Enter.
+Chọn một skill thì ô chat được điền sẵn `/slug ` và con trỏ đứng chờ - bạn gõ tiếp nội dung yêu cầu rồi Enter để gửi. NAOSO dịch câu đó thành lời nhắc: "Hãy dùng skill `<slug>` với yêu cầu: ... Nếu không có skill tên này thì cứ xử lý yêu cầu của tôi bình thường." Chọn một lệnh phiên thì nó chạy ngay, không cần Enter.
 
-Trên Telegram, nhắn `/<slug>` (kèm nội dung phía sau nếu cần) cho ra đúng mẫu tương tự. Riêng khi engine đang là OpenRouter, Naota trả lời "⚠ Skill cần engine Claude CLI. Gửi /cli để đổi, rồi /<slug> lại."
+Trên Telegram, nhắn `/<slug>` (kèm nội dung phía sau nếu cần) cho ra đúng mẫu tương tự. Riêng khi engine đang là OpenRouter, NAOSO trả lời "⚠ Skill cần engine Claude CLI. Gửi /cli để đổi, rồi /<slug> lại."
 
 ## Trần 20 skill của router
 
-Danh sách skill mà Naota bơm vào system prompt và vào mô tả tool `naota_use_skill` bị **cắt ở 20 skill**. Phần dư chỉ còn một dòng "…(+N skill nữa - xem `Naota/index.md`)".
+Danh sách skill mà NAOSO bơm vào system prompt và vào mô tả tool `naota_use_skill` bị **cắt ở 20 skill**. Phần dư chỉ còn một dòng "…(+N skill nữa - xem `Naota/index.md`)".
 
 Hệ quả cần biết: nếu brain của bạn bật nhiều hơn 20 skill, những skill từ thứ 21 trở đi **không nằm trong router**, nên trên các engine dùng router (ChatGPT/Codex, OpenRouter, OpenAI/Anthropic/Google Gemini API) chúng sẽ không tự kích hoạt. Chúng vẫn còn nguyên và vẫn nạp được: gọi tay bằng `/slug` là chạy bình thường, vì tool `naota_use_skill` nhận mọi slug đang bật chứ không chỉ 20 cái được liệt kê.
 
-Cách xử lý: tắt bớt skill không dùng tới để 20 chỗ trong router dành cho những skill bạn thật sự muốn Naota tự bắt.
+Cách xử lý: tắt bớt skill không dùng tới để 20 chỗ trong router dành cho những skill bạn thật sự muốn NAOSO tự bắt.
 
 ## Skill hệ thống và skill của bạn
 
-Naota chia skill làm 2 loại:
+NAOSO chia skill làm 2 loại:
 
-- **Skill hệ thống** (thẻ có nhãn "hệ thống"): chức năng mặc định của NAOTA, hiện gồm 7 cái:
+- **Skill hệ thống** (thẻ có nhãn "hệ thống"): chức năng mặc định của NAOSO, hiện gồm 7 cái:
 
   | Slug | Làm gì |
   |---|---|
-  | `naota-builder` | Tạo hoặc sửa năng lực của Naota: agent, skill, workflow, loop, plugin |
+  | `naota-builder` | Tạo hoặc sửa năng lực của NAOSO: agent, skill, workflow, loop, plugin |
   | `ingest-source` | Tiêu hoá một source thô vào Second Brain, chưng cất thành tri thức wiki |
   | `query-wiki` | Khai thác tri thức trong Second Brain, trả lời có trích dẫn |
   | `lint-wiki` | Rà soát sức khoẻ wiki, trả về danh sách vấn đề |
@@ -82,10 +82,10 @@ Naota chia skill làm 2 loại:
   | `html-to-webcake` | Chuyển một trang HTML thành file `.pke` mở được trong trình dựng trang Webcake |
   | `security-audit` | Rà soát bảo mật mã nguồn theo quy trình của Cloudflare: tìm lỗ hổng có bằng chứng, kiểm chứng độc lập, báo cáo kèm cách sửa |
 
-  Bản gốc nằm trong thư mục cài đặt của app (không nằm trong brain), nên chúng **có mặt ở mọi brain** và **tự cập nhật khi bạn cập nhật NAOTA** lên phiên bản mới. Loại này không xoá được từ dashboard (lỡ xoá file thủ công thì lần khởi động sau tự cài lại); muốn ngừng dùng thì **tắt** như skill thường - trạng thái tắt được giữ nguyên qua mọi lần cập nhật.
+  Bản gốc nằm trong thư mục cài đặt của app (không nằm trong brain), nên chúng **có mặt ở mọi brain** và **tự cập nhật khi bạn cập nhật NAOSO** lên phiên bản mới. Loại này không xoá được từ dashboard (lỡ xoá file thủ công thì lần khởi động sau tự cài lại); muốn ngừng dùng thì **tắt** như skill thường - trạng thái tắt được giữ nguyên qua mọi lần cập nhật.
 - **Skill của bạn**: tạo qua nút + Skill, qua chat, nhập từ gói `.zip`, hoặc do trang Tự học đề xuất. Đây là dữ liệu của brain - đổi brain thì bộ skill đổi theo, cập nhật app không đụng tới.
 
-Bạn vẫn **Sửa** được skill hệ thống. Khi đó bản trong brain trở thành bản riêng của bạn: Naota giữ đúng chỉnh sửa đó và ngừng tự cập nhật đè lên. Muốn quay về bản chuẩn (kèm tự cập nhật), xoá thư mục skill đó trong `skills/` của brain (bằng trang Tệp tin) rồi khởi động lại - bản hệ thống mới nhất sẽ được cài lại sạch.
+Bạn vẫn **Sửa** được skill hệ thống. Khi đó bản trong brain trở thành bản riêng của bạn: NAOSO giữ đúng chỉnh sửa đó và ngừng tự cập nhật đè lên. Muốn quay về bản chuẩn (kèm tự cập nhật), xoá thư mục skill đó trong `skills/` của brain (bằng trang Tệp tin) rồi khởi động lại - bản hệ thống mới nhất sẽ được cài lại sạch.
 
 ## Skill khác Plugin chỗ nào
 
@@ -100,7 +100,7 @@ Hai thứ này dễ lẫn vì cùng nằm trong nhóm **Năng lực** trên than
 
 Chọn thế nào: cần **hướng dẫn** làm việc bằng công cụ sẵn có thì viết Skill. Cần một **hành động Python cụ thể** chưa có nguồn nào phủ (tính toán, biến đổi dữ liệu, gọi một API đơn giản) thì viết Plugin. Còn nếu là một nguồn dữ liệu ngoài đã có sẵn server thì đấu MCP ở trang Kết nối, đừng viết plugin. Chi tiết ở [Plugins](20-plugins.md) và [Kết nối & số liệu kinh doanh](09-mcp-va-so-lieu.md).
 
-## Mở ở đâu trong Naota
+## Mở ở đâu trong NAOSO
 
 Mở dashboard (mặc định tại cổng 7777), nhìn thanh điều hướng bên trái, mở nhóm **Năng lực** rồi bấm mục **Skills**. Nhóm này có 4 mục: Agents, Skills, Workflows, Plugins.
 
@@ -128,18 +128,18 @@ Skill đang tắt sẽ hiển thị mờ đi. Khi rê chuột vào thẻ, các n
 
 ### Dòng "đã dùng N lần" và "chưa thấy dùng"
 
-Ở cuối dòng nhóm · slug, Naota hiện một trong hai nhãn:
+Ở cuối dòng nhóm · slug, NAOSO hiện một trong hai nhãn:
 
 - **"đã dùng N lần, gần nhất <ngày>"** khi skill đã được nạp ít nhất một lần.
 - **"chưa thấy dùng"** (chữ mờ, nghiêng) khi skill đã quá 30 ngày mà không có tín hiệu dùng nào.
 
-Đây là **tín hiệu dương một chiều**, cần hiểu đúng kẻo oan cho skill: Naota chỉ đếm được lần nạp đi qua tool `naota_use_skill`. Claude Code nạp skill native qua `.claude/skills` thì **không** đi qua bộ đếm. Vậy nên "đã dùng N lần" chắc chắn đúng, còn "chưa thấy dùng" chỉ có nghĩa là chưa có bằng chứng, **không** có nghĩa skill vô dụng. Rê chuột vào nhãn đó sẽ thấy đúng lời giải thích này. Không có gì tự tắt hay tự xoá dựa trên nhãn này - bạn tự quyết.
+Đây là **tín hiệu dương một chiều**, cần hiểu đúng kẻo oan cho skill: NAOSO chỉ đếm được lần nạp đi qua tool `naota_use_skill`. Claude Code nạp skill native qua `.claude/skills` thì **không** đi qua bộ đếm. Vậy nên "đã dùng N lần" chắc chắn đúng, còn "chưa thấy dùng" chỉ có nghĩa là chưa có bằng chứng, **không** có nghĩa skill vô dụng. Rê chuột vào nhãn đó sẽ thấy đúng lời giải thích này. Không có gì tự tắt hay tự xoá dựa trên nhãn này - bạn tự quyết.
 
 Số liệu này lưu ở `Naota/skill-usage.json` trong brain, tách khỏi file `SKILL.md` để mỗi lần dùng skill không đẻ ra một thay đổi rác trong git của brain.
 
 ## Tìm kiếm skill
 
-Gõ vào ô **Tìm skill…** ở đầu danh sách. Naota lọc ngay khi bạn gõ, so khớp từ khoá với cả tên, mô tả và slug của skill. Bộ lọc tìm kiếm chồng lên bộ lọc nhóm: nếu đang đứng ở một nhóm cụ thể, tìm kiếm chỉ chạy trong nhóm đó; muốn tìm toàn bộ thì bấm **Tất cả** trước.
+Gõ vào ô **Tìm skill…** ở đầu danh sách. NAOSO lọc ngay khi bạn gõ, so khớp từ khoá với cả tên, mô tả và slug của skill. Bộ lọc tìm kiếm chồng lên bộ lọc nhóm: nếu đang đứng ở một nhóm cụ thể, tìm kiếm chỉ chạy trong nhóm đó; muốn tìm toàn bộ thì bấm **Tất cả** trước.
 
 ## Bật và tắt skill (từng cái)
 
@@ -147,11 +147,11 @@ Gõ vào ô **Tìm skill…** ở đầu danh sách. Naota lọc ngay khi bạn 
 2. Tìm skill cần đổi trạng thái.
 3. Bấm vào ô đánh dấu (checkbox) ở đầu thẻ skill. Có dấu tích là bật, bỏ tích là tắt.
 
-Khi bạn tắt một skill, Naota chuyển thư mục skill đó vào một chỗ riêng tên là `.disabled` (đường dẫn thành `skills/.disabled/<slug>`) và gỡ bản mirror trong `.claude/skills`. Đây là cách **tắt thật**: skill nằm trong `.disabled` sẽ không được engine nạp nữa, nên Naota không còn tự dùng nó. Khi bật lại, thư mục được chuyển ngược ra `skills/<slug>` và mirror lại cho Claude native.
+Khi bạn tắt một skill, NAOSO chuyển thư mục skill đó vào một chỗ riêng tên là `.disabled` (đường dẫn thành `skills/.disabled/<slug>`) và gỡ bản mirror trong `.claude/skills`. Đây là cách **tắt thật**: skill nằm trong `.disabled` sẽ không được engine nạp nữa, nên NAOSO không còn tự dùng nó. Khi bật lại, thư mục được chuyển ngược ra `skills/<slug>` và mirror lại cho Claude native.
 
 Bật/tắt không xoá nội dung skill. Bạn có thể tắt tạm rồi bật lại bất cứ lúc nào mà không mất hướng dẫn đã viết.
 
-Nếu có lỗi khi đổi trạng thái, Naota báo "Không đổi được trạng thái" kèm lý do.
+Nếu có lỗi khi đổi trạng thái, NAOSO báo "Không đổi được trạng thái" kèm lý do.
 
 ## Thêm skill mới (từng bước)
 
@@ -160,10 +160,10 @@ Nếu có lỗi khi đổi trạng thái, Naota báo "Không đổi được tr�
    - **Tên skill**: tên dễ nhớ, ví dụ "Viết email bán hàng".
    - **Nhóm**: gõ tên nhóm, ví dụ "Marketing". Ô này có gợi ý sẵn các nhóm bạn đã dùng để bấm chọn cho nhất quán. Không nên để trống (sẽ vào "Chung").
    - **Mô tả (description - quyết định khi nào skill kích hoạt)**: một câu nêu thẳng skill làm được gì, **tối đa 1.024 ký tự**, không mở đầu bằng "Kích hoạt khi..." (xem mục "Luật viết `description`" ở trên). Viết sai luật thì server từ chối và skill không được lưu.
-   - **Nội dung (SKILL.md - hướng dẫn cho AI)**: viết hướng dẫn chi tiết cho AI khi skill chạy (các bước, khung mẫu, quy tắc). Đây là chỗ đặt mục `## Khi nào dùng` với đầy đủ ví dụ trigger. Nếu để trống, Naota tự tạo nội dung tối thiểu từ tên và mô tả.
+   - **Nội dung (SKILL.md - hướng dẫn cho AI)**: viết hướng dẫn chi tiết cho AI khi skill chạy (các bước, khung mẫu, quy tắc). Đây là chỗ đặt mục `## Khi nào dùng` với đầy đủ ví dụ trigger. Nếu để trống, NAOSO tự tạo nội dung tối thiểu từ tên và mô tả.
 3. Bấm **💾 Lưu**. Muốn bỏ thì bấm **Huỷ**.
 
-Khi lưu, Naota tự sinh **slug** từ tên skill: chuyển thành chữ thường, bỏ dấu tiếng Việt, thay khoảng trắng bằng gạch nối (ví dụ "Viết email" thành `viet-email`). Slug ASCII không dấu giúp mọi engine nạp skill ổn định hơn. Thư mục `skills/<slug>/SKILL.md` được tạo tự động, bạn không cần tự tạo file.
+Khi lưu, NAOSO tự sinh **slug** từ tên skill: chuyển thành chữ thường, bỏ dấu tiếng Việt, thay khoảng trắng bằng gạch nối (ví dụ "Viết email" thành `viet-email`). Slug ASCII không dấu giúp mọi engine nạp skill ổn định hơn. Thư mục `skills/<slug>/SKILL.md` được tạo tự động, bạn không cần tự tạo file.
 
 ## Sửa skill
 
@@ -174,7 +174,7 @@ Khi lưu, Naota tự sinh **slug** từ tên skill: chuyển thành chữ thư�
 
 Sửa skill giữ nguyên slug và thư mục cũ, chỉ ghi đè nội dung `SKILL.md`. Đây là chỗ để bạn tinh chỉnh `description` cho skill kích hoạt đúng hơn, hoặc bổ sung thêm bước vào hướng dẫn.
 
-Sửa một skill đang **tắt** thì nó vẫn ở trạng thái tắt sau khi lưu, Naota không tự bật lên.
+Sửa một skill đang **tắt** thì nó vẫn ở trạng thái tắt sau khi lưu, NAOSO không tự bật lên.
 
 ## Đổi nhóm skill
 
@@ -183,7 +183,7 @@ Cách đơn giản nhất: bấm **Sửa** skill, đổi ô **Nhóm**, rồi **�
 ## Xoá skill
 
 1. Rê chuột vào thẻ skill, bấm **Xoá**.
-2. Naota hỏi xác nhận: `Xoá skill "<tên>"? Sẽ xoá cả thư mục skills/<slug>.`
+2. NAOSO hỏi xác nhận: `Xoá skill "<tên>"? Sẽ xoá cả thư mục skills/<slug>.`
 3. Bấm đồng ý để xoá.
 
 Xoá là thao tác dứt điểm: cả thư mục skill bị xoá khỏi ổ đĩa, không đưa vào thùng rác. Nếu chỉ muốn ngừng dùng tạm thời, hãy **tắt** thay vì xoá. Skill hệ thống không có nút Xoá.
@@ -191,24 +191,24 @@ Xoá là thao tác dứt điểm: cả thư mục skill bị xoá khỏi ổ đ�
 ## Xuất và nhập skill
 
 - **⤓ Xuất** (trên từng thẻ skill): tải về một gói `.zip` chứa skill đó để gửi cho người khác. Skill **hệ thống** không có nút này vì brain nào cũng đã có sẵn.
-- **⤒ Nhập** (ở đầu trang, cạnh nút + Skill): chọn file để đưa vào brain đang chọn. Nhận `.zip` (gói Naota), `.md` lẻ, hoặc gói `.skill` của Claude (Naota tự nhận diện `SKILL.md` trong gói và đưa vào đúng thư mục). Naota hỏi trước: "Nếu đã có agent/skill/workflow TRÙNG TÊN thì GHI ĐÈ bằng bản mới?" - bấm OK để ghi đè, bấm Huỷ để giữ bản cũ và chỉ nhập cái chưa có. Nhập xong Naota liệt kê đã nhập gì, bỏ qua gì.
+- **⤒ Nhập** (ở đầu trang, cạnh nút + Skill): chọn file để đưa vào brain đang chọn. Nhận `.zip` (gói NAOSO), `.md` lẻ, hoặc gói `.skill` của Claude (NAOSO tự nhận diện `SKILL.md` trong gói và đưa vào đúng thư mục). NAOSO hỏi trước: "Nếu đã có agent/skill/workflow TRÙNG TÊN thì GHI ĐÈ bằng bản mới?" - bấm OK để ghi đè, bấm Huỷ để giữ bản cũ và chỉ nhập cái chưa có. Nhập xong NAOSO liệt kê đã nhập gì, bỏ qua gì.
 
 Lưu ý: nội dung skill là hướng dẫn cho AI làm theo, nên chỉ nhập gói từ nguồn bạn tin tưởng. Chi tiết cơ chế đóng gói kèm phụ thuộc ở [Agents & Workflows](07-agents-va-workflows.md).
 
-## Khuyên dùng trong Naota Store
+## Khuyên dùng trong NAOSO Store
 
-Tab đầu tiên của **Naota Store** là **Khuyên dùng**: skill chép **nguyên văn** từ repo GitHub của chính tác giả (ví dụ bộ skill chính chủ của Remotion, hay Lemo-Opuscar để dựng phim ngắn bằng code). Không dịch, không sửa, đọc đúng như tác giả viết.
+Tab đầu tiên của **NAOSO Store** là **Khuyên dùng**: skill chép **nguyên văn** từ repo GitHub của chính tác giả (ví dụ bộ skill chính chủ của Remotion, hay Lemo-Opuscar để dựng phim ngắn bằng code). Không dịch, không sửa, đọc đúng như tác giả viết.
 
 - Mỗi thẻ có dòng **Cập nhật từ tác giả** dẫn tới repo GitHub kèm ngày lấy bản mới nhất.
-- Mỗi ngày kho so lại với repo gốc. Tác giả sửa skill thì gói lên bản mới, Naota báo trong chuông, bạn bấm **Cập nhật** (vẫn qua màn hình xác nhận như mọi lần).
-- Skill bạn đã tự sửa thì Naota giữ nguyên khi cập nhật, không ghi đè.
-- Skill kèm tệp riêng (`scripts/`, `references/`...) thì khi nạp, Naota nói cho model biết thư mục của skill để nó tìm đúng các tệp đó.
+- Mỗi ngày kho so lại với repo gốc. Tác giả sửa skill thì gói lên bản mới, NAOSO báo trong chuông, bạn bấm **Cập nhật** (vẫn qua màn hình xác nhận như mọi lần).
+- Skill bạn đã tự sửa thì NAOSO giữ nguyên khi cập nhật, không ghi đè.
+- Skill kèm tệp riêng (`scripts/`, `references/`...) thì khi nạp, NAOSO nói cho model biết thư mục của skill để nó tìm đúng các tệp đó.
 
-## Nhờ Naota tạo skill bằng lời
+## Nhờ NAOSO tạo skill bằng lời
 
-Bạn không bắt buộc phải điền biểu mẫu. Có thể mở cửa sổ trò chuyện và yêu cầu Naota tạo skill giúp, ví dụ: "Tạo cho tôi một skill viết caption Facebook cho shop mỹ phẩm, kích hoạt khi tôi nhờ viết caption bán hàng." Naota sẽ viết `SKILL.md` và lưu vào `skills/`. Cách trò chuyện xem thêm ở [Trò chuyện & giọng nói](02-tro-chuyen-va-giong-noi.md).
+Bạn không bắt buộc phải điền biểu mẫu. Có thể mở cửa sổ trò chuyện và yêu cầu NAOSO tạo skill giúp, ví dụ: "Tạo cho tôi một skill viết caption Facebook cho shop mỹ phẩm, kích hoạt khi tôi nhờ viết caption bán hàng." NAOSO sẽ viết `SKILL.md` và lưu vào `skills/`. Cách trò chuyện xem thêm ở [Trò chuyện & giọng nói](02-tro-chuyen-va-giong-noi.md).
 
-Khi tạo skill mới, Naota được hướng dẫn tự xếp vào đúng nhóm: nó đọc các skill hiện có để biết bạn đang dùng những nhóm nào, rồi chọn nhóm sát nhất. Chỉ khi không nhóm nào hợp nó mới đặt nhóm mới, với tên ngắn gọn theo lĩnh vực (Marketing, Bán hàng, Nội dung, Vận hành, Tài chính, AI, Năng suất, Cá nhân). Nhờ vậy skill mới không bị rơi lung tung vào "Chung".
+Khi tạo skill mới, NAOSO được hướng dẫn tự xếp vào đúng nhóm: nó đọc các skill hiện có để biết bạn đang dùng những nhóm nào, rồi chọn nhóm sát nhất. Chỉ khi không nhóm nào hợp nó mới đặt nhóm mới, với tên ngắn gọn theo lĩnh vực (Marketing, Bán hàng, Nội dung, Vận hành, Tài chính, AI, Năng suất, Cá nhân). Nhờ vậy skill mới không bị rơi lung tung vào "Chung".
 
 ## Skill và Agent
 
@@ -237,7 +237,7 @@ Trong trang **Agents**, khi tạo hoặc sửa một agent, bạn thấy phần 
 ## Mẹo
 
 - Viết `description` câu đầu nêu thẳng năng lực, các câu sau nói khi nào dùng, bằng chữ bạn hay nói. Tối đa 1.024 ký tự.
-- Ví dụ dài và danh sách tình huống đặt ở mục `## Khi nào dùng` trong thân file: Naota đọc cả mục đó khi tìm skill.
+- Ví dụ dài và danh sách tình huống đặt ở mục `## Khi nào dùng` trong thân file: NAOSO đọc cả mục đó khi tìm skill.
 - Một skill nên làm một việc rõ ràng. Việc quá rộng thì trigger dễ nhầm; chia nhỏ thành nhiều skill và đặt cùng một nhóm sẽ dễ quản lý hơn.
 - Bật bao nhiêu skill cũng được: router nêu tên mọi skill, và mỗi lượt chỉ vài skill khớp nhất đi kèm mô tả đầy đủ.
 - Dùng nhóm nhất quán. Khi gõ ô **Nhóm**, ưu tiên chọn từ gợi ý sẵn thay vì tự chế tên mới, để cột nhóm không bị phân mảnh.
@@ -247,10 +247,10 @@ Trong trang **Agents**, khi tạo hoặc sửa một agent, bạn thấy phần 
 ## Sự cố thường gặp
 
 - **Bấm 💾 Lưu mà skill không xuất hiện trong danh sách:** gần như chắc chắn là `description` vi phạm luật (dài quá 1.024 ký tự, hoặc mở đầu bằng "Kích hoạt khi..."). Server từ chối lưu và trang chỉ quay về danh sách chứ không hiện lời báo lỗi. Bấm **+ Skill** lại, rút gọn mô tả xuống dưới 1.024 ký tự và bỏ cụm mở đầu sáo rỗng, rồi lưu lại.
-- **Tạo skill nhưng Naota không tự dùng:** kiểm tra ba thứ theo thứ tự. Một, skill có đang **bật** không (thẻ không bị mờ, ô đánh dấu có tích). Hai, `description` có nêu đúng năng lực không. Ba, brain có đang bật quá 20 skill không - nếu có, skill của bạn có thể đã rơi ra ngoài router; tắt bớt skill khác hoặc gọi tay bằng `/slug`.
+- **Tạo skill nhưng NAOSO không tự dùng:** kiểm tra ba thứ theo thứ tự. Một, skill có đang **bật** không (thẻ không bị mờ, ô đánh dấu có tích). Hai, `description` có nêu đúng năng lực không. Ba, brain có đang bật quá 20 skill không - nếu có, skill của bạn có thể đã rơi ra ngoài router; tắt bớt skill khác hoặc gọi tay bằng `/slug`.
 - **Danh sách trống dù đã tạo skill:** đảm bảo đang xem đúng brain. Nguồn skill là `skills/` của brain đang chọn; đổi brain thì danh sách đổi theo.
 - **Bấm bật/tắt báo lỗi "Không đổi được trạng thái":** thường do quyền ghi thư mục hoặc thư mục đang bị khoá. Xem thêm [Khắc phục sự cố & FAQ](17-khac-phuc-su-co.md).
-- **Skill ghi "chưa thấy dùng" dù bạn biết nó có chạy:** bình thường. Naota chỉ đếm được lần nạp qua tool `naota_use_skill`; Claude Code nạp native thì không qua bộ đếm. Đừng xoá skill chỉ vì nhãn này.
+- **Skill ghi "chưa thấy dùng" dù bạn biết nó có chạy:** bình thường. NAOSO chỉ đếm được lần nạp qua tool `naota_use_skill`; Claude Code nạp native thì không qua bộ đếm. Đừng xoá skill chỉ vì nhãn này.
 - **Thẻ skill không hiện nút Xoá:** đó là skill hệ thống. Muốn ngừng dùng thì tắt.
 - **Lỡ tay Xoá:** xoá là dứt điểm, không khôi phục được từ dashboard. Lần sau nếu chỉ muốn ngừng dùng tạm, hãy tắt.
 - **Nhóm bị rơi vào "Chung":** do để trống ô Nhóm khi lưu. Bấm **Sửa** và điền tên nhóm.
@@ -260,6 +260,6 @@ Trong trang **Agents**, khi tạo hoặc sửa một agent, bạn thấy phần 
 - [Agents & Workflows](07-agents-va-workflows.md) - gán skill cho agent, dựng chuỗi công việc, xuất/nhập gói kèm phụ thuộc.
 - [Plugins](20-plugins.md) - khi bạn cần một tool chạy code thật chứ không phải một bản hướng dẫn.
 - [Models & engine](10-models-va-engine.md) - skill chạy trên mọi engine; xem khác biệt native (Claude Code) vs router (`naota_use_skill`).
-- [Trò chuyện & giọng nói](02-tro-chuyen-va-giong-noi.md) - nhờ Naota tạo skill bằng lời, và menu lệnh "/" trong khung chat.
-- [Tự học](22-tu-hoc.md) - nơi Naota đề xuất skill mới từ hội thoại đã qua.
+- [Trò chuyện & giọng nói](02-tro-chuyen-va-giong-noi.md) - nhờ NAOSO tạo skill bằng lời, và menu lệnh "/" trong khung chat.
+- [Tự học](22-tu-hoc.md) - nơi NAOSO đề xuất skill mới từ hội thoại đã qua.
 - [Second Brain: bộ nhớ, Wiki, INGEST](13-second-brain-bo-nho-wiki.md) - hiểu khái niệm brain nơi skill được lưu.

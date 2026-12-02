@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="dashboard/logo.svg" width="88" alt="Logo NAOTA">
+<img src="dashboard/logo.svg" width="88" alt="Logo NAOSO">
 
-# NAOTA
+# NAOSO
 
 ### Não Ta: bộ não AI của riêng bạn
 
@@ -16,13 +16,13 @@ Làm bởi **[Hoàng Ngọc Vương](https://vuong.ai)** · [naota.vuong.ai](htt
 
 ---
 
-## NAOTA là gì?
+## NAOSO là gì?
 
-NAOTA không phải chatbot. Nó là một **AI làm việc thay bạn**: đọc, ghi file, gọi các kết nối (bán hàng, quảng cáo, lịch, email, Zalo...), chạy kỹ năng, giao việc chạy nền và tự đặt lịch. Mọi thứ gói trong một bảng điều khiển nói chuyện được bằng giọng.
+NAOSO không phải chatbot. Nó là một **AI làm việc thay bạn**: đọc, ghi file, gọi các kết nối (bán hàng, quảng cáo, lịch, email, Zalo...), chạy kỹ năng, giao việc chạy nền và tự đặt lịch. Mọi thứ gói trong một bảng điều khiển nói chuyện được bằng giọng.
 
-- **Bộ não do bạn chọn, đổi lúc nào cũng được.** Dùng gói Claude, ChatGPT, Grok, Antigravity bạn đang có, hoặc chỉ cần một API key. Năng lực nằm ở NAOTA, không nằm ở model.
+- **Bộ não do bạn chọn, đổi lúc nào cũng được.** Dùng gói Claude, ChatGPT, Grok, Antigravity bạn đang có, hoặc chỉ cần một API key. Năng lực nằm ở NAOSO, không nằm ở model.
 - **Second Brain của chính bạn.** Ký ức, wiki, kỹ năng lưu thành file chữ trên máy bạn, có lịch sử, mang đi đâu cũng được.
-- **Báo cáo bằng số thật.** Đấu kết nối nào thì NAOTA báo cáo kinh doanh và cuộc sống từ nguồn đó, không bịa số.
+- **Báo cáo bằng số thật.** Đấu kết nối nào thì NAOSO báo cáo kinh doanh và cuộc sống từ nguồn đó, không bịa số.
 
 ## Hai cách dùng
 
@@ -40,8 +40,8 @@ Cần có Git (Windows: `winget install -e --id Git.Git`). Mở PowerShell hoặ
 | **Windows** | `git clone https://github.com/vuongtex/naota.git naota; cd naota; powershell -ExecutionPolicy Bypass -File install.ps1` |
 | **Linux / macOS** | `git clone https://github.com/vuongtex/naota.git naota && cd naota && chmod +x install.sh && ./install.sh` |
 
-Lệnh cài Python, thư viện, các bộ não CLI, rồi mở NAOTA ở `http://localhost:7777`. Có bản mới thì bấm nút **Cập nhật** trong app. Phải tải bằng `git clone` như trên: tải file ZIP vẫn chạy được nhưng **không cập nhật được**. Trên Windows, lần sau chỉ cần bấm đúp **`NAOTA.bat`**. Các bước chi tiết ở [QUICKSTART.md](QUICKSTART.md), lên VPS xem [DEPLOY.md](DEPLOY.md).
+Lệnh cài Python, thư viện, các bộ não CLI, rồi mở NAOSO ở `http://localhost:7777`. Có bản mới thì bấm nút **Cập nhật** trong app. Phải tải bằng `git clone` như trên: tải file ZIP vẫn chạy được nhưng **không cập nhật được**. Trên Windows, lần sau chỉ cần bấm đúp **`NAOSO.bat`**. Các bước chi tiết ở [QUICKSTART.md](QUICKSTART.md), lên VPS xem [DEPLOY.md](DEPLOY.md).
 
 ## Bản quyền
 
-Bản quyền © 2026 Hoàng Ngọc Vương ([vuong.ai](https://vuong.ai)). Bảo lưu mọi quyền. Thành viên cộng đồng NAOTA được tải về, cài đặt và dùng miễn phí. Xem [LICENSE](LICENSE).
+Bản quyền © 2026 Hoàng Ngọc Vương ([vuong.ai](https://vuong.ai)). Bảo lưu mọi quyền. Thành viên cộng đồng NAOSO được tải về, cài đặt và dùng miễn phí. Xem [LICENSE](LICENSE).
