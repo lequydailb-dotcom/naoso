@@ -6,6 +6,13 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.90.2] - 2026-12-04
+### Sửa lỗi
+- **Nút Cập nhật không lên được bản mới.** Ứng dụng đang hỏi bản mới ở kho gốc của NAOTA (nên báo có 1.96.0) trong khi tải về từ kho NAOSO, nên luôn báo "chưa lên". Giờ mọi kiểm tra phiên bản, nhật ký và thông báo đều đọc từ kho NAOSO (`server/release_repo.py`).
+### Gỡ bỏ
+- **Bỏ lời mời tặng sao GitHub** (thẻ mời, nút Tặng sao, các route và tài nguyên kèm theo).
+- **Bỏ liên kết cộng đồng và chân trang trỏ về kho gốc.** Chân trang đổi thành "by ĐẠI LÊ AI".
+
 ## [1.90.1] - 2026-12-02
 ### Thêm mới
 - **NAOSO gộp toàn bộ bản NAOTA 1.61 đến 1.90 và giữ nguyên thương hiệu NAOSO.** Các tính năng mới của NAOTA (Bàn với Agent có đính kèm file, nhắn riêng cho người bình luận, hộp thư tải lại khi có thay đổi, cộng sự nhiều project...) đều có trong bản này.

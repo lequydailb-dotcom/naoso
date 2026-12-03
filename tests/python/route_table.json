@@ -8911,34 +8911,6 @@
  },
  {
   "order": 894,
-  "type": "_IncludedRouter",
-  "path": null,
-  "name": null,
-  "methods": [],
-  "trong": null
- },
- {
-  "order": 895,
-  "type": "APIRoute",
-  "path": "/star-nudge/check",
-  "name": "star_check",
-  "methods": [
-   "POST"
-  ],
-  "trong": 894
- },
- {
-  "order": 896,
-  "type": "APIRoute",
-  "path": "/star-nudge/action",
-  "name": "star_action",
-  "methods": [
-   "POST"
-  ],
-  "trong": 894
- },
- {
-  "order": 897,
   "type": "APIRoute",
   "path": "/usage/theo-gio",
   "name": "usage_theo_gio",
@@ -8948,7 +8920,7 @@
   "trong": null
  },
  {
-  "order": 898,
+  "order": 895,
   "type": "APIRoute",
   "path": "/plan-limits",
   "name": "plan_limits_get",
@@ -8958,7 +8930,7 @@
   "trong": null
  },
  {
-  "order": 899,
+  "order": 896,
   "type": "APIRoute",
   "path": "/office",
   "name": "office_get",
@@ -8968,7 +8940,7 @@
   "trong": null
  },
  {
-  "order": 900,
+  "order": 897,
   "type": "APIRoute",
   "path": "/office/live",
   "name": "office_live",
@@ -8978,7 +8950,7 @@
   "trong": null
  },
  {
-  "order": 901,
+  "order": 898,
   "type": "APIRoute",
   "path": "/batch",
   "name": "batch_reads",

@@ -19356,7 +19356,10 @@ async def config():
 # ============================================
 # Phiên bản + cập nhật trong UI
 # ============================================
-GITHUB_REPO = "vuongtex/naota"
+import release_repo  # kho phát hành duy nhất của NAOSO (server/release_repo.py)
+GITHUB_REPO = release_repo.REPO
+# Ảnh Docker: NAOSO chưa tự phát hành image, nên giữ tên image gốc cho đường Docker.
+GHCR_REPO = "vuongtex/naota"
 _UPDATE_TASKS = set()   # giữ ref mạnh cho asyncio.create_task (tránh GC nuốt mất task)
 
 
@@ -19561,7 +19564,7 @@ async def _docker_image_published(version: str):
     công khai), không cần token; lỗi mạng thì trả None để không chặn oan."""
     if not version:
         return None
-    repo = GITHUB_REPO.lower()
+    repo = GHCR_REPO.lower()
     try:
         import httpx
         async with httpx.AsyncClient(timeout=8) as client:
@@ -37985,17 +37988,6 @@ plugin_zip_routes.register(app, plugin_zip_routes.PluginZipDeps(
 ))
 
 
-# Invitation to star NAOSO on GitHub, see server/star_nudge.py.
-# Registered LAST so route_table.json only grows at the end.
-import routes.star_nudge as star_nudge_routes   # noqa: E402
-
-star_nudge_routes.register(app, star_nudge_routes.StarNudgeDeps(
-    read_settings=cfgmod.read_settings,
-    update_settings=cfgmod.update_settings,
-    read_sql=lambda sql, params=(): get_store()._read(sql, params),
-    state_dir=Path(cfgmod.STATE_DIR),
-    version=_app_version,
-))
 
 
 # Usage page, hourly view: last 24 hours, the 5-hour window over time, busy hours of the

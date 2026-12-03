@@ -1481,7 +1481,6 @@ function handleMessage(data) {
       }
     } catch (e) {}
     // `cleared`: a notice turned read (approval answered), not new work.
-    if (!data.cleared) { try { if (window.NaotaStar) window.NaotaStar.moment("work"); } catch (e) {} }
     return;
   }
   if (data.type === "status") {
@@ -1606,9 +1605,6 @@ function handleMessage(data) {
       // Có câu trả lời thật thì linh vật vui một nhịp. Đang đọc thành tiếng thì nó tự đợi đọc
       // xong mới nhảy (pet.js giữ cờ choXong), nên gọi ngay ở đây là đủ.
       if (finalText.trim()) petReact("xong");
-      // NAOSO vừa làm một việc nhiều bước cho người dùng: một khoảnh khắc vui để mời tặng sao GitHub
-      // (star-nudge.js tự đợi người dùng rảnh tay, server quyết định có mời không).
-      try { if (finalText.trim() && t && ((t.buoc && t.buoc.so) || 0) >= 3 && window.NaotaStar) window.NaotaStar.moment("work"); } catch (e) {}
       // Mỗi lượt xong, Claude Code / Codex vừa báo hạn mức gói mới: vòng tròn cạnh chip Effort đọc lại (plan-limit.js).
       try { if (window.NaotaPlanLimit) window.NaotaPlanLimit.refresh(); } catch (e) {}
       // data.tts === false: khung "response" này KHÔNG được đọc (vd bản sửa lại sau khi bóc

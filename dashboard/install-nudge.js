@@ -193,8 +193,7 @@
     b.className = "rf-install";
     veNutMenu(b);
     b.onclick = moHuongDan;
-    // Đứng trên "Tặng sao" nếu nút đó đã có (thứ tự nạp script không được quyết định chỗ đứng).
-    chan.insertBefore(b, chan.querySelector(".rf-star"));
+    chan.insertBefore(b, chan.firstChild);
   }
   function goNutMenu() { dong(document.querySelector(".rail-foot .rf-install")); }
 

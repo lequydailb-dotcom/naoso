@@ -367,7 +367,7 @@ def _clean_tracked_tree():
     return status.returncode == 0 and not (status.stdout or "").strip()
 
 
-def _dong_bo_ve_ban_phat_hanh(before):
+def _sync_to_release(before):
     """Không có tổ tiên chung: lưu HEAD cũ vào nhánh backup/ rồi reset --hard về FETCH_HEAD."""
     ten = "backup/truoc-cap-nhat-" + time.strftime("%Y%m%d-%H%M%S")
     saved = run(["git", "branch", ten, before])
@@ -410,7 +410,7 @@ def merge_release():
         # Hai lịch sử không có tổ tiên chung (ví dụ bản cài tải từ kho khác rồi mới đổi nguồn): git không
         # thể gộp, nút Cập nhật sẽ hỏng mãi. Cất nhánh sao lưu rồi đồng bộ thẳng về bản phát hành. Dữ
         # liệu người dùng (brain, khóa, đăng nhập) nằm ngoài git nên giữ nguyên.
-        return _dong_bo_ve_ban_phat_hanh(before)
+        return _sync_to_release(before)
     merged = run(["git", "merge", "--no-edit", "FETCH_HEAD"])
     if merged.returncode == 0:
         if _clean_tracked_tree():
