@@ -5800,8 +5800,7 @@ a.cp-mi.gh-more-conn { text-decoration: none; color: inherit; }
 .msc-cat-act .gcard-btn { flex: 1 1 auto; }
 
 /* Nút "Cài lên điện thoại" ở chân menu (install-nudge.js gắn khi CHƯA chạy dạng app).
-   Cùng khuôn với "Tặng sao" ngay dưới (star-nudge.css): hàng riêng trải hết bề ngang, nhưng tông
-   cam thương hiệu thay vì vàng sao để hai nút không lẫn vào nhau. Chỉ dành cho điện thoại. */
+   Hàng riêng trải hết bề ngang ở chân menu, tông cam thương hiệu. Chỉ dành cho điện thoại. */
 .rail-foot .rf-install {
   order: 3; flex: 1 0 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
   min-height: 40px; margin: 2px 0 0; padding: 0 10px; border-radius: 8px; cursor: pointer; white-space: nowrap;

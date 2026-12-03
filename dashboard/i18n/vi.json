@@ -8288,5 +8288,6 @@
   "office.st_red": "Việc đang lỗi",
   "office.st_red_n": "Việc có đèn đỏ: lỗi hoặc tự dừng",
   "office.st_turns": "Lượt hỏi AI",
-  "office.st_turns_n": "Số lần trợ lý gọi AI trong ngày"
+  "office.st_turns_n": "Số lần trợ lý gọi AI trong ngày",
+  "rail.author": "by ĐẠI LÊ AI"
 }

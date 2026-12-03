@@ -8288,5 +8288,6 @@
   "office.st_red": "Jobs in trouble",
   "office.st_red_n": "Jobs with a red lamp: failed or paused itself",
   "office.st_turns": "AI calls",
-  "office.st_turns_n": "How many times the assistant called AI that day"
+  "office.st_turns_n": "How many times the assistant called AI that day",
+  "rail.author": "by DAI LE AI"
 }

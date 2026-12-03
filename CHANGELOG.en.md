@@ -4,6 +4,13 @@
 
 NAOTA release history. Newest first.
 
+## [1.90.2] - 2026-12-04
+### Fixed
+- **The Update button could not reach a new version.** The app checked the upstream NAOTA repo for the latest version (so it reported 1.96.0) but downloaded from the NAOSO repo, so it always said "not published yet". Every version check, log and notice now reads from the NAOSO repo (`server/release_repo.py`).
+### Removed
+- **Removed the GitHub star invitation** (the invite card, the Star button, and their routes and assets).
+- **Removed community and footer links to the upstream repo.** The footer now reads "by ĐẠI LÊ AI".
+
 ## [1.90.1] - 2026-12-02
 ### Added
 - **NAOSO merges the whole NAOTA 1.61 to 1.90 line and keeps the NAOSO branding.** NAOTA's new features (Agent workbench with file attachments, private replies to commenters, inbox that reloads only on change, multi-project assistants...) are all in this build.

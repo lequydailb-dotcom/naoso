@@ -67,7 +67,7 @@
     + "remote-access/status|auth/tokens|learn/(config|metrics|review|log)|auto-learning|backup/status|"
     + "usage/(insights|theo-gio|tong-quan)|runtime/muc|cache-keepwarm)(\\?|$)");
   // Posts that change nothing a page shows: a chat marked read on every switch, error and diagnostics reports.
-  var NO_CHANGE_POSTS = /^\/(sessions\/[^/?]+\/read|client-errors|diag\/|star-nudge\/check|batch)(\?|$)/;
+  var NO_CHANGE_POSTS = /^\/(sessions\/[^/?]+\/read|client-errors|diag\/|batch)(\?|$)/;
 
   // Key of a read that may be answered from a kept copy, or "". Like khoaGop, other list; a refresh asked explicitly
   // (`refresh=1`, no-store, reload) always goes to the server. A read with its own timeout (AbortController) is
