@@ -350,12 +350,25 @@ async def _discover(url):
 # (`blocked_scopes`, ghi lúc nhận invalid_scope) bị bỏ ở mọi nguồn; `scope_omit` = không gửi scope nào.
 # #1343: a connection set to read-only (`perm` "readonly") does not ask for the write scope the menu offers (impact.com:
 # `mcp:read`, `mcp:write`), so the provider itself refuses writes; the hub's tool-name check stays the main guard.
-# Only names ending in "write" are dropped, and only when a scope other than a sign-in one (openid, profile, email,
-# offline_access) is left, so a server whose only working scope is a write one still signs in. Other spellings
-# (`repo`, `Mail.ReadWrite`, `mcp:admin`) are not touched. Raising the connection above read-only later needs a new
-# sign-in for the write scope; nothing flags that yet.
-_WRITE_SCOPE = re.compile(r"(?:^|[:._/])write$", re.IGNORECASE)
+# Two rules drop a scope at read-only, and only when a scope other than a sign-in one (openid, profile, email,
+# offline_access) is left, so a server whose only working scope is a write one still signs in:
+#   1. its last segment is a write verb (`write`, `trade`, `manage`, `admin`, `delete`, `send`, `publish`, `transfer`,
+#      `withdraw`). Telegram Wallet's MCP offers `perps.trade` next to `perps.readonly`; ending in "write" alone let the
+#      trading scope through on a read-only connection.
+#   2. it shares a prefix with a read-marked scope (`perps.readonly` next to `perps.execute`): the provider named the
+#      read flavour of that family, so the other members are its write side.
+# Scopes outside both rules (`repo`, `Mail.ReadWrite`, `rewrite_rules`) are kept: guessing wrong would break a tool.
+# Raising the connection above read-only later needs a new sign-in for the write scope; nothing flags that yet.
+_WRITE_SCOPE = re.compile(
+    r"(?:^|[:._/])(?:write|trade|trading|manage|admin|delete|send|publish|transfer|withdraw)$", re.IGNORECASE)
+_READ_SCOPE = re.compile(r"(?:^|[:._/])(?:read|readonly|read_only|read-only)$", re.IGNORECASE)
+_SCOPE_TAIL = re.compile(r"[:._/][^:._/]*$")
 _SIGN_IN_SCOPES = {"openid", "profile", "email", "offline_access"}   # sign-in only, no tool works with these alone
+
+
+def _scope_family(scope):
+    """`perps.readonly` -> `perps`; a scope with no separator has no family."""
+    return _SCOPE_TAIL.sub("", scope) if _SCOPE_TAIL.search(scope) else ""
 
 
 def _pick_scopes(md, ent, perm=None):
@@ -367,7 +380,10 @@ def _pick_scopes(md, ent, perm=None):
         if source:
             picked = [str(x) for x in source if str(x).strip() and str(x) not in blocked]
             if perm == "readonly":
-                read_only = [x for x in picked if not _WRITE_SCOPE.search(x)]
+                read_families = {_scope_family(x) for x in picked if _READ_SCOPE.search(x)} - {""}
+                read_only = [x for x in picked if not _WRITE_SCOPE.search(x)
+                             and (_READ_SCOPE.search(x) or x.lower() in _SIGN_IN_SCOPES
+                                  or _scope_family(x) not in read_families)]
                 if any(x.lower() not in _SIGN_IN_SCOPES for x in read_only):
                     return read_only
             return picked
@@ -400,7 +416,7 @@ def canonical_resource(url, prm_resource=""):
 
 
 def _dcr_redirect_mismatch(reg, redirect_uri):
-    """True when a registration answer lists its callbacks and Naota's is not among them.
+    """True when a registration answer lists its callbacks and NAOSO's is not among them.
 
     Some providers answer DCR with a shared, pre-registered client (Spacemail: client_id "starlight.mcp") whose
     allowlist does not hold the callback NAOSO asked for. Their sign-in page then fails with a generic error and never
@@ -419,13 +435,16 @@ def _scope_bi_tu_choi(desc):
 _SCOPE_THU_LAI = 2   # tự bỏ phạm vi bị từ chối rồi mở lại trang đăng nhập tối đa ngần ấy lần, tránh vòng lặp
 
 
-async def start_auth(conn_id, redirect_uri, _retry=0):
+async def start_auth(conn_id, redirect_uri, _retry=0, after=None):
     """Bắt đầu OAuth cho 1 connection. Trả {ok, url?} hoặc {ok:False, error}.
 
     2 nhánh:
     - EXPLICIT (connector.auth khai authorize_url + token_url, vd Google): dùng cấu hình khai
       sẵn + client_id/secret user tự tạo (BYO). Dành cho provider KHÔNG hỗ trợ DCR như Google.
-    - DISCOVERY (còn lại, vd Meta): tự tìm metadata + tự đăng ký client (DCR) như chuẩn MCP."""
+    - DISCOVERY (còn lại, vd Meta): tự tìm metadata + tự đăng ký client (DCR) như chuẩn MCP.
+
+    `after`: what the callback does once the token is in, `{"enable": bool, "chat": "web:<sid>", "brain": str}`. A
+    sign-in link sent in chat carries it, so the connection switches itself on and the chat that asked hears back."""
     conn = _conn(conn_id)
     if not conn:
         return {"ok": False, "error": localefmt.chu("Kết nối không tồn tại", "Connection does not exist")}
@@ -478,7 +497,7 @@ async def start_auth(conn_id, redirect_uri, _retry=0):
             try:
                 async with httpx.AsyncClient(timeout=20) as client:
                     r = await client.post(md["registration_endpoint"], json={
-                        "client_name": "NAOTA", "redirect_uris": [redirect_uri],
+                        "client_name": "NAOSO", "redirect_uris": [redirect_uri],
                         "grant_types": ["authorization_code", "refresh_token"],
                         "response_types": ["code"], "token_endpoint_auth_method": "none",
                     })
@@ -501,7 +520,7 @@ async def start_auth(conn_id, redirect_uri, _retry=0):
                 + redirect_uri + "). Trang đăng nhập của họ sẽ báo lỗi dù bạn nhập đúng mật khẩu, nên đừng thử lại "
                 "mật khẩu. Đây là giới hạn phía nhà cung cấp: cần họ cho tự đăng ký đúng địa chỉ này. Trong lúc chờ, "
                 "dùng API key hoặc cách kết nối khác nếu nhà cung cấp có.",
-                "The provider answered with a shared sign-in app that does not accept Naota's return address ("
+                "The provider answered with a shared sign-in app that does not accept NAOSO's return address ("
                 + redirect_uri + "). Their sign-in page will fail even with the right password, so retrying the "
                 "password will not help. This is a provider-side limit: they need to allow registering this address. "
                 "Meanwhile, use an API key or another way to connect if the provider offers one.")}
@@ -540,7 +559,8 @@ async def start_auth(conn_id, redirect_uri, _retry=0):
     _pending[state] = {"conn_id": conn_id, "verifier": verifier, "token_endpoint": token_endpoint,
                        "client_id": client_id, "client_secret": client_secret,
                        "redirect_uri": redirect_uri, "provider": provider, "ts": now,
-                       "discovery": not explicit, "retry": _retry, "resource": resource}
+                       "discovery": not explicit, "retry": _retry, "resource": resource,
+                       "after": dict(after or {})}
     q = {"response_type": "code", "client_id": client_id, "redirect_uri": redirect_uri, "state": state}
     if not is_meta:                   # Meta classic flow KHÔNG dùng PKCE (client_secret đủ)
         q["code_challenge"] = challenge
@@ -564,6 +584,40 @@ async def start_auth(conn_id, redirect_uri, _retry=0):
     store[conn_id] = ent
     _save(store)
     return {"ok": True, "url": authorize_endpoint + "?" + urllib.parse.urlencode(q)}
+
+
+# A self-added (custom) connection that answers 401 is usually an OAuth server: the form and the chat tool both used to
+# stop at "check your key". These two pieces let both offer the sign-in instead.
+async def offers_sign_in(url):
+    """True when the MCP `url` publishes OAuth metadata NAOSO can sign in with (mcp_probe)."""
+    try:
+        return bool(await _discover(url))
+    except Exception:
+        return False
+
+
+_UNAUTHORIZED = re.compile(r"\b401\b|unauthori[sz]ed", re.IGNORECASE)
+
+
+def looks_unauthorized(error):
+    """True when a connection test failed because the server wants credentials (HTTP 401)."""
+    return bool(_UNAUTHORIZED.search(str(error or "")))
+
+
+async def begin_custom_sign_in(conn_id, redirect_uri, after=None):
+    """Switch a self-added connection to OAuth and return start_auth's answer ({ok, url} or {ok: False, error}).
+
+    On failure the connection goes back to header auth unless it already holds a token, so the owner's URL and headers
+    stay as typed and the edit form opens again (same rule as /connect/oauth/start)."""
+    conn = mcp_store.get_connection(conn_id) or {}
+    if not conn:
+        return {"ok": False, "error": localefmt.chu("Kết nối không tồn tại", "Connection does not exist")}
+    previous = conn.get("auth") or "header"
+    mcp_store.update_connection(conn_id, {"auth": "oauth"})
+    res = await start_auth(conn_id, redirect_uri, after=after)
+    if not res.get("ok") and not status(conn_id).get("connected"):
+        mcp_store.update_connection(conn_id, {"auth": previous if previous != "oauth" else "header"})
+    return res
 
 
 def _email_from_id_token(idt):
@@ -597,7 +651,8 @@ async def handle_callback(state, code, error="", error_description=""):
                 ent["scope_omit"] = True   # không biết phạm vi nào sai: thử lại không xin phạm vi nào
             store[p["conn_id"]] = ent
             _save(store)
-            again = await start_auth(p["conn_id"], p["redirect_uri"], _retry=p.get("retry", 0) + 1)
+            again = await start_auth(p["conn_id"], p["redirect_uri"], _retry=p.get("retry", 0) + 1,
+                                     after=p.get("after"))
             if again.get("ok"):
                 return {"ok": False, "retry_url": again["url"], "conn_id": p["conn_id"]}
         detail = f"{error}: {error_description}" if error_description else error
@@ -625,7 +680,7 @@ async def handle_callback(state, code, error="", error_description=""):
                     f"Facebook không cấp mã dài hạn ({why}). Mã ngắn hạn chỉ dùng được 1-2 giờ nên NAOSO không "
                     f"lưu nó. Kiểm tra App secret khớp đúng app, rồi bấm Kết nối lại.",
                     f"Facebook did not issue a long-lived token ({why}). A short-lived one lasts only 1-2 hours, so "
-                    f"Naota does not keep it. Check the App secret belongs to this app, then press Connect again.")}
+                    f"NAOSO does not keep it. Check the App secret belongs to this app, then press Connect again.")}
             tk = ll
         else:
             data = {"grant_type": "authorization_code", "code": code, "redirect_uri": p["redirect_uri"],
@@ -658,7 +713,7 @@ async def handle_callback(state, code, error="", error_description=""):
     store[p["conn_id"]] = ent
     _save(store)
     return {"ok": True, "conn_id": p["conn_id"], "first_auth": first_auth,
-            "email": _email_from_id_token(tk.get("id_token", ""))}
+            "email": _email_from_id_token(tk.get("id_token", "")), "after": p.get("after") or {}}
 
 
 async def _refresh(conn_id, ent):

@@ -2,7 +2,7 @@
 
        node tests/js/test_google_key_reuse.js
 
-   Google shows an OAuth client secret only once, when it is made, so a key kept in another Naota connection is the
+   Google shows an OAuth client secret only once, when it is made, so a key kept in another NAOSO connection is the
    only copy many owners have. The offer used to follow the display group: Google Ads and Analytics sit outside the
    Google card, so they could neither lend their key to Gmail nor borrow Calendar's. This runs the real functions of
    dashboard/console.js on fake catalog entries.
@@ -93,7 +93,7 @@ check("no JSON drop zone on a Meta form", api.jsonDropHtml(cat["meta-ads-graph"]
 
 const row = api.reuseHtml(api.reuseDonors(cat["google-calendar"], ctx), cat["google-calendar"]);
 check("the reuse row carries its explanation behind (i)", row.includes("<i-btn>") && row.includes("<i-body>"));
-check("an OAuth form explains the Naota redirect address", api.reuseInfoKey(cat.gmail) === "cs.cn_reuse_info_oauth");
+check("an OAuth form explains the NAOSO redirect address", api.reuseInfoKey(cat.gmail) === "cs.cn_reuse_info_oauth");
 check("a local-sign-in form (Tasks) explains the localhost:8000 address", api.reuseInfoKey(cat["google-tasks"]) === "cs.cn_reuse_info_local");
 check("a service-account form explains sharing with its email", api.reuseInfoKey(cat["google-search-console"]) === "cs.cn_reuse_info_sa");
 for (const k of ["cs.cn_reuse_info_oauth", "cs.cn_reuse_info_local", "cs.cn_reuse_info_sa"]) {
@@ -130,7 +130,7 @@ check("from the account menu, a Google OAuth account opens the change-key form",
 check("the account menu passes the page context to it", src.includes("closeConnModal(); reconnectAccount(el, c, con, ctx);")
   && src.includes("if (c) openAccountMenu(el, c, byId[c.connector_id], ctx);"));
 check("the red Reconnect chip keeps its one-tap sign-in (no context passed)",
-  src.includes("fix.onclick = () => reconnectAccount(el, c, byId[c.connector_id]);"));
+  src.includes("fix.onclick = () => own ? signInOwn(el, c) : reconnectAccount(el, c, byId[c.connector_id]);"));
 check("borrowing greys out the change-key inputs too", src.includes("'[data-f=\"' + k + '\"], [data-rk=\"' + k + '\"]'"));
 const others = new Function(cut("  function otherAccounts(", "\n  }\n") + "\n  }\nreturn otherAccounts;")();
 check("otherAccounts leaves the account itself out",

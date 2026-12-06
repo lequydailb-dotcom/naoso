@@ -2,7 +2,7 @@
 
     python tests/run.py cai_windows
 
-Ba triệu chứng đã được báo khi nhờ Claude cài Naota trên máy Windows mới, cả ba đều
+Ba triệu chứng đã được báo khi nhờ Claude cài NAOSO trên máy Windows mới, cả ba đều
 cùng một gốc:
 
   1. Cài xong, mở localhost:7777, đăng nhập thì báo "thiếu CLI".
@@ -11,7 +11,7 @@ cùng một gốc:
   3. Có lúc còn báo thiếu claude-agent-sdk.
 
 Gốc bệnh:
-  - Naota dò binary bằng PATH cộng một danh sách thư mục mà TOÀN BỘ là đường Unix/mac
+  - NAOSO dò binary bằng PATH cộng một danh sách thư mục mà TOÀN BỘ là đường Unix/mac
     (/opt/homebrew, ~/.npm-global...). Trên Windows danh sách đó vô dụng.
   - PATH trên Windows nằm trong registry và bị mọi installer ghi vào. `setx` CẮT PATH ở 1024
     ký tự, nên một installer khác (đúng như Antigravity) có thể xoá sạch `%APPDATA%\\npm` khỏi
@@ -119,13 +119,43 @@ check("cả bốn CLI đều có cửa thoát bằng biến môi trường",
 # ============================================================
 _cau = cc.cau_thieu_cli("claude", "Claude")
 check("câu báo có lệnh cài cụ thể", "npm install -g @anthropic-ai/claude-code" in _cau)
-check("câu báo nhắc KHỞI ĐỘNG LẠI NAOTA (tiến trình giữ PATH cũ)",
-      "KHỞI ĐỘNG LẠI NAOTA" in _cau)
+check("câu báo nhắc KHỞI ĐỘNG LẠI NAOSO (tiến trình giữ PATH cũ)",
+      "KHỞI ĐỘNG LẠI NAOSO" in _cau)
 check("câu báo giữ nguyên cụm cũ để người quen vẫn nhận ra", _cau.startswith("Claude CLI chưa cài"))
 for _t, _l in (("codex", "npm install -g @openai/codex"),
                ("agy", "antigravity.google/cli/install"),
                ("grok", "x.ai/cli/install")):
     check(f"câu báo của {_t} có lệnh cài", _l in cc.cau_thieu_cli(_t))
+check("the missing-CLI line names the packaged-app (Claude Desktop) trap on Windows",
+      os.name != "nt" or "Claude Desktop" in _cau)
+
+# Npm run from a terminal inside a packaged (MSIX) app such as Claude Desktop installs into
+# %LOCALAPPDATA%\Packages\<app>\LocalCache\Roaming\npm, invisible to a NAOSO started outside the app.
+_saved_win, _saved_local = cc._is_windows, os.environ.get("LOCALAPPDATA")
+try:
+    cc._is_windows = lambda: True
+    _local = Path(tempfile.mkdtemp(prefix="naota-localappdata-"))
+    os.environ["LOCALAPPDATA"] = str(_local)
+    check("no packaged copy: nothing found", cc.packaged_app_claude() is None)
+    _bin = _local / "Packages" / "Claude_test" / "LocalCache" / "Roaming" / "npm" / "node_modules" / "@anthropic-ai" \
+        / "claude-code" / "bin"
+    _bin.mkdir(parents=True)
+    _exe = _bin / "claude.exe"
+    _exe.write_bytes(b"x" * 100)
+    check("npm's tiny placeholder exe in a packaged app is not taken", cc.packaged_app_claude() is None)
+    with _exe.open("r+b") as _f:
+        _f.truncate(cc._NATIVE_EXE_MIN_BYTES)
+    check("a real Claude Code in a packaged app's private AppData is found", cc.packaged_app_claude() == str(_exe))
+    check("the lookup falls back to it last, after PATH and the remembered path",
+          "_binary_da_nho(\"claude\") or packaged_app_claude()" in src_cc)
+    cc._is_windows = lambda: False
+    check("never looked for outside Windows", cc.packaged_app_claude() is None)
+finally:
+    cc._is_windows = _saved_win
+    if _saved_local is None:
+        os.environ.pop("LOCALAPPDATA", None)
+    else:
+        os.environ["LOCALAPPDATA"] = _saved_local
 check("không còn chỗ nào trả câu trần 'Claude CLI chưa cài'",
       '"Claude CLI chưa cài"' not in src_cc
       and '"Claude CLI chưa cài"' not in (SERVER / "main.py").read_text(encoding="utf-8"))
@@ -171,12 +201,12 @@ check("bản nhớ bị .gitignore che (STATE_DIR mặc định là server/)", _
 readme = (ROOT / "docs" / "i18n" / "vi" / "README.md").read_text(encoding="utf-8")
 readme_en = (ROOT / "README.en.md").read_text(encoding="utf-8")
 check("README nói một lệnh cài hết cho Windows", "install.ps1" in readme)
-check("README nhắc phải khởi động lại Naota khi cài thêm CLI",
+check("README nhắc phải khởi động lại NAOSO khi cài thêm CLI",
       "khởi động lại naota" in readme.lower())
 check("README không còn mời Gemini CLI (đã gỡ)", "Gemini CLI" not in readme)
 # README.md gốc là tiếng Anh: ba điều trên phải đúng ở cả bản đó.
 check("README (en) nói một lệnh cài hết cho Windows", "install.ps1" in readme_en)
-check("README (en) nhắc phải khởi động lại Naota khi cài thêm CLI", "restart naoso" in readme_en.lower())
+check("README (en) nhắc phải khởi động lại NAOSO khi cài thêm CLI", "restart naoso" in readme_en.lower())
 check("README (en) không mời Gemini CLI", "Gemini CLI" not in readme_en)
 
 if _fails:

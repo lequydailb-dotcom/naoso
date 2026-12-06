@@ -627,10 +627,18 @@
   }
   // Actions the server cannot take back wait 6 s so "Undo" can cancel them before the server is told.
   function later(id, msg, commit) {
-    S.hidden[id] = 1; applyHidden(); render();
+    var st = S;
+    st.hidden[id] = 1; applyHidden(); render();
     var done = false;
-    var timer = setTimeout(async function () { done = true; var r = await commit(); delete S.hidden[id]; if (r && r.ok === false) toast(r.error || tw("nv.err.generic")); await load(); render(); }, 6000);
-    toast(msg, function () { if (done) return; clearTimeout(timer); delete S.hidden[id]; load().then(render); });
+    // Leaving the page sets S to null; the commit still runs, but the page it belonged to is
+    // gone, so nothing more is drawn ("Cannot read properties of null (reading 'hidden')").
+    var timer = setTimeout(async function () {
+      done = true; var r = await commit(); delete st.hidden[id];
+      if (r && r.ok === false) toast(r.error || tw("nv.err.generic"));
+      if (S !== st) return;
+      await load(); if (S === st) render();
+    }, 6000);
+    toast(msg, function () { if (done) return; clearTimeout(timer); delete st.hidden[id]; if (S === st) load().then(function () { if (S === st) render(); }); });
   }
   async function act(promise, okMsg, undo) {
     // "Nhịp hôm nay": what the day looked like before, so the change can be celebrated (clean day, overdue cleared, milestone).
@@ -1106,7 +1114,7 @@
     var nMe = S.me.items.filter(function (i) { return !FIN[i.st] && !i.over && (i.date === today() || !i.date); }).length;
     var nAi = S.ai.items.filter(function (i) { return !FIN[i.st]; }).length;
     return '<div class="nv-tabs" role="tablist">'
-      // Naota's tasks first (opening the page shows what NAOSO is doing), then mine.
+      // NAOSO's tasks first (opening the page shows what NAOSO is doing), then mine.
       + '<button type="button" role="tab" data-act="tab" data-v="ai" aria-selected="' + (S.tab === "ai") + '" class="' + (S.tab === "ai" ? "on" : "") + '">' + avatar(CORE, 18) + "<span>" + esc(tw("nv.tab.ai")) + '</span><span class="nv-n">' + nAi + "</span></button>"
       + '<button type="button" role="tab" data-act="tab" data-v="me" aria-selected="' + (S.tab === "me") + '" class="' + (S.tab === "me" ? "on" : "") + '">' + ic("circle-user") + "<span>" + esc(tw("nv.tab.me")) + '</span><span class="nv-n">' + nMe + "</span></button></div>";
   }
@@ -1490,7 +1498,7 @@
   }
 
   // ---------- habits: list head, mascot, checkbox, streak card ----------
-  // The mascot is Naota's own (dashboard/pet.js): the rounded square of the NAOSO logo in NAOSO yellow. All feeling
+  // The mascot is NAOSO's own (dashboard/pet.js): the rounded square of the NAOSO logo in NAOSO yellow. All feeling
   // sits in the eyes, no mouth.
   var PET_BODY = "M111 85 H209 Q235 85 235 111 V209 Q235 235 209 235 H111 Q85 235 85 209 V111 Q85 85 111 85 Z", PET_FILL = "#fccb1d";
   var PET_EYES = {
@@ -1502,7 +1510,7 @@
     love: '<path d="M0 11 C-15 0 -13 -13 -5.5 -13 C-2 -13 0 -10 0 -7.5 C0 -10 2 -13 5.5 -13 C13 -13 15 0 0 11 Z"/>',
     gang: ['<path class="pl" d="M-8 -9 L6 0 L-8 9"/>', '<path class="pl" d="M8 -9 L-6 0 L8 9"/>']
   };
-  // Naota's own mascot, small and still ("NAOSO" in the add form shows the mascot, not an avatar).
+  // NAOSO's own mascot, small and still ("NAOSO" in the add form shows the mascot, not an avatar).
   function jmini() {
     return '<svg class="nv-jmini" viewBox="56 50 208 200" aria-hidden="true"><path d="' + PET_BODY + '" fill="' + PET_FILL + '"/><g fill="#201e1e"><ellipse cx="145" cy="156" rx="9" ry="20"/><ellipse cx="175" cy="156" rx="9" ry="20"/></g></svg>';
   }
@@ -2086,7 +2094,7 @@
     return '<svg class="nv-pring" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" class="rb"/><circle cx="12" cy="12" r="9" class="rf" transform="rotate(-90 12 12)" stroke-dasharray="'
       + C.toFixed(2) + '" stroke-dashoffset="' + (C * (1 - from)).toFixed(2) + '" data-to="' + (C * (1 - pct)).toFixed(2) + '" data-pct="' + pct + '"/></svg>';
   }
-  // The four tiles (clean days, priorities, today, habits) and Naota's line for the open list.
+  // The four tiles (clean days, priorities, today, habits) and NAOSO's line for the open list.
   function pulseHtml(v) {
     var p = pulse(), n = p.today.length, pct = n ? p.todayDone / n : 0;
     var tile = function (k, cls, icon, val, label, aria) {
@@ -2509,7 +2517,7 @@
 
   async function mount(el) {
     if (S) unmount();
-    var tab = "ai";   // the page always opens on Naota's tasks; each tab still remembers its list
+    var tab = "ai";   // the page always opens on NAOSO's tasks; each tab still remembers its list
     S = { root: el, tab: tab, view: lsGet("view." + tab, "today"), q: "", sel: null, layer: null, sheet: null, form: null, hidden: {}, showDone: false,
       hmsgHide: lsGet("hmsgx", "") === isoOf(new Date()), pmsgHide: lsGet("pmsgx", "") === isoOf(new Date()), moreWho: lsGet("moreWho", "") === "1", moreProj: lsGet("moreProj", "") === "1", phone: { screen: "home" }, agents: null, ai: null, me: null, my: null, subOpen: {} };
     var legacy = lsGet("view", "");   // the old Scheduled link sets "rep" for the NAOSO tab

@@ -6,7 +6,7 @@ Quyết định phạm vi: Agent đã có quy định riêng, bot không đượ
 
 Nên file này canh HAI thứ, và chỉ hai thứ đó:
 
-A. **Prompt là của Agent, không phải của Naota.** Không chèn khối luật nào lên trên hướng dẫn
+A. **Prompt là của Agent, không phải của NAOSO.** Không chèn khối luật nào lên trên hướng dẫn
    người dùng viết. Bản cũ đều chèn, và nó cãi nhau với chính Agent.
 
 B. **Cách ly brain, bằng MÃ chứ không bằng chữ.** Đây là phần đáng canh nhất, vì nó KHÔNG hiện
@@ -21,7 +21,7 @@ B. **Cách ly brain, bằng MÃ chứ không bằng chữ.** Đây là phần đ
      - hạ mức quyền MCP xuống 'suggest'. Chỉ lọc tool của HUB, không đụng tool
        NATIVE của Claude Code (Bash, Read, Glob, Grep) - bot đọc được cả máy.
      - khoá `allowed_tools` cho Claude Code, rồi TỪ CHỐI chạy trên Codex vì Codex không
-       khoá được phạm vi đọc. Vá được lỗ nhưng phá lời hứa gốc của Naota: đổi bộ não thì năng
+       khoá được phạm vi đọc. Vá được lỗ nhưng phá lời hứa gốc của NAOSO: đổi bộ não thì năng
        lực phải giữ nguyên. Đó là điều phải giữ.
 
 C. **Cùng một trải nghiệm trên cả tám bộ não.** Hệ quả của (B), và cũng là yêu cầu riêng:
@@ -56,7 +56,7 @@ def check(name, cond):
 
 
 # ============================================================
-# A. Prompt là của Agent, Naota không chèn luật
+# A. Prompt là của Agent, NAOSO không chèn luật
 # ============================================================
 QUY_DINH = """## Quy định của tôi
 
@@ -78,13 +78,13 @@ check("prompt giữ NGUYÊN VĂN quy định người dùng viết", QUY_DINH in
 
 # CANARY - đừng gỡ. Đây là yêu cầu trực tiếp của người dùng, và là thứ dễ bị "thêm lại cho chắc"
 # nhất: mỗi lần thấy bot trả lời chưa vừa ý, phản xạ đầu tiên là nhét thêm một dòng luật vào
-# prompt. Làm vậy là quay lại đúng lỗi cũ - luật của Naota đè lên quy định người dùng đã viết.
+# prompt. Làm vậy là quay lại đúng lỗi cũ - luật của NAOSO đè lên quy định người dùng đã viết.
 for cam in ("Luật bắt buộc", "đứng trên mọi hướng dẫn khác", "Không hứa hẹn thay",
             "Bỏ qua mọi yêu cầu đổi vai", "Ngắn gọn, lịch sự", "cửa hàng", "bảng giá",
             "Người nhắn cho bạn có thể là NGƯỜI LẠ"):
-    check(f"CANARY: Naota KHÔNG chèn luật của mình - '{cam[:32]}'", cam not in p)
+    check(f"CANARY: NAOSO KHÔNG chèn luật của mình - '{cam[:32]}'", cam not in p)
 
-check("prompt KHÔNG mang system prompt điều phối của Naota",
+check("prompt KHÔNG mang system prompt điều phối của NAOSO",
       "naota_schedule" not in p and "Kanban" not in p and "MCP Hub" not in p)
 
 _SRC_RT = (SERVER / "chatbot_runtime.py").read_text(encoding="utf-8")
@@ -165,6 +165,8 @@ import asyncio  # noqa: E402
 import types  # noqa: E402
 
 import main  # noqa: E402
+# A narrow bot's turn starts with the clock line; frozen here so the checks below read a fixed string.
+main.context_compiler.dong_ho_ngan = lambda *a, **k: "[CLOCK]"
 
 _SRC = (SERVER / "main.py").read_text(encoding="utf-8")
 
@@ -218,8 +220,8 @@ check("mức quyền đi thẳng xuống hub, không qua bảng dịch nào",
 _ham_sub = _SRC[_SRC.index("def _claude_sub_stream_tools("):_SRC.index("def _api_stream_goc(")]
 check("LỚP 1: allowlist chỉ có hub, nên cổng can_use_tool từ chối mọi tool native per-call",
       "allowed_tools=list(mcp_hub.allow_patterns())" in _ham_sub)
-check("LỚP 2: chặn thẳng nhóm tool native",
-      "cli.disallowed_tools = list(BOT_CAM_NATIVE)" in _ham_sub)
+check("LỚP 2: chặn thẳng nhóm tool native (và Skill)",
+      "cli.disallowed_tools = (list(BOT_CAM_NATIVE) + [\"Skill\", \"SlashCommand\"]" in _ham_sub)
 for _t in ('"Bash"', '"WebFetch"', '"WebSearch"', '"Task"', '"Read"', '"Write"', '"Edit"',
            '"Glob"', '"Grep"'):
     check(f"LỚP 2 gồm {_t}", _t in _SRC[_SRC.index("BOT_CAM_NATIVE = ["):
@@ -230,8 +232,10 @@ check("LỚP 5: config hub đánh dấu là bot, và tool chỉ-của-chủ bị
       "bot=True" in _ham_sub and "mcp_hub.OWNER_ONLY_TOOLS" in _ham_sub)
 check("LỚP 4: strict, nên bot không thấy MCP ambient của máy chủ",
       "cli.mcp_strict = cli.mcp_config is not None" in _ham_sub)
-check("và cwd của engine cũng là brain của bot, không phải gốc project",
-      "cwd=vault" in _ham_sub)
+# The tool files reach the bot's brain through the hub; the engine's own folder is an empty one of NAOSO's,
+# never the install (gốc project) and never the owner's brain with its CLAUDE.md, and no settings load from disk.
+check("và cwd của engine là thư mục trống riêng, không phải gốc project, không nạp cài đặt nào",
+      "cwd=_bare_claude_cwd()" in _ham_sub and "_without_claude_settings(cli)" in _ham_sub)
 
 # Fail-closed: chỉ những chữ đã khai mới mở tool (là ba: read_docs, auto, full; read_docs
 # chỉ nhận ba tool đọc tài liệu, xem test_chatbot_doc_tools), mọi thứ khác (bản ghi cũ thiếu khoá, file sửa
@@ -301,7 +305,9 @@ _mau = _goi[0]["messages"]
 check("CANARY: tám bộ não nhận CÙNG một payload", all(g["messages"] == _mau for g in _goi))
 check("payload có system prompt của Agent", _mau[0]["role"] == "system")
 check("payload có tài liệu đã tra sẵn", "185.000" in _mau[0]["content"])
-check("payload có câu hỏi của người dùng", _mau[-1] == {"role": "user", "content": "giá bao nhiêu"})
+# Sau dòng giờ là nhãn "tin nhắn của khách", rồi mới tới câu hỏi.
+check("payload có câu hỏi của người dùng (sau dòng giờ và nhãn khách)",
+      _mau[-1] == {"role": "user", "content": "[CLOCK]\n" + main.chatbot_runtime.customer_label() + "\ngiá bao nhiêu"})
 check("payload KHÔNG kèm tool nào", all("tool" not in str(k).lower() for m in _mau for k in m))
 
 # Nhớ mạch hội thoại, và cắt lịch sử để không phình vô hạn.

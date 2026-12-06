@@ -13,7 +13,7 @@ check("parse: /notes hello", (() => { const r = S.parseSlash("/notes hello"); re
 check("parse: /notes tron -> arg rong", (() => { const r = S.parseSlash("/notes"); return r && r.cmd === "notes" && r.arg === ""; })());
 check("parse: chu HOA -> thuong", (() => { const r = S.parseSlash("/Notes X"); return r && r.cmd === "notes" && r.arg === "X"; })());
 check("parse: dau / tron -> null", S.parseSlash("/") === null);
-check("parse: khong phai lenh -> null", S.parseSlash("chao Naota") === null);
+check("parse: khong phai lenh -> null", S.parseSlash("chao NAOSO") === null);
 check("parse: khoang trang dau -> null", S.parseSlash("  /notes") === null);
 check("parse: arg nhieu dong giu nguyen", (() => { const r = S.parseSlash("/notes dong1\ndong2"); return r && r.arg === "dong1\ndong2"; })());
 
@@ -160,7 +160,7 @@ check("css: nền tô lệnh mở bằng box-shadow, không padding (gương ph�
   const m = css.match(/\.ci-hl \.ci-cmd \{([^}]*)\}/); return !!m && m[1].includes("box-shadow") && !/padding/.test(m[1]);
 })());
 
-// ---- 19/11/2026: lệnh gõ GIỮA hay CUỐI câu (chủ repo: "...làm luôn giúp anh /goal" mà Naota chỉ chat thường) ----
+// ---- 19/11/2026: lệnh gõ GIỮA hay CUỐI câu (chủ repo: "...làm luôn giúp anh /goal" mà NAOSO chỉ chat thường) ----
 S.setKnownSkills(["viet-email"]);
 S.setKnownPartners([{ slug: "writer" }, { slug: "seo-pro", name: "SEO" }], [{ slug: "writer", status: "active" }, { slug: "bao-cao", status: "active" }]);
 check("goal cuối câu chạy /goal, nội dung là phần chữ còn lại", (() => {
@@ -188,6 +188,15 @@ check("coLenhLa: skill mới nạp xong thì nhận được", (() => {
   S.setKnownSkills(["viet-email", "skill-moi-cai"]);
   const r = S.route("dùng /skill-moi-cai viết bài"); return !S.coLenhLa("dùng /skill-moi-cai viết bài") && r.type === "skill" && r.cmd === "skill-moi-cai";
 })());
+
+// The caret sat one letter early after an agent chip. `.hud-voice > *` put the mirror on
+// grid lines, so `left` counted from the grid area (after the box's padding) and the mirror ran 6px right of the text.
+check("gương nằm ngoài lưới của khung nhập, đo vị trí từ cùng mép với ô nhập", (() => {
+  const m = css.match(/\.ci-hl \{([^}]*)\}/);
+  return !!m && /grid-column: auto/.test(m[1]) && /grid-row: auto/.test(m[1]);
+})());
+check("gương tự đo lại và bù phần lệch so với chữ của ô nhập",
+  /getBoundingClientRect\(\), b = hl\.getBoundingClientRect\(\)/.test(slashSrc) && /hl\.style\.left = \(parseFloat\(hl\.style\.left\) \+ dx\)/.test(slashSrc));
 
 if (fails.length) { console.log("\nFAIL - test_chat_slash: " + fails.length + " loi"); process.exit(1); }
 console.log("\nOK - test_chat_slash: tat ca pass");

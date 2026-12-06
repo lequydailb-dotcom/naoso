@@ -860,6 +860,9 @@ class LoopFeature:
             cli.mcp_config = mcpf
             cli.mcp_strict = True
             cli.disallowed_tools = ["Task"]
+            # The write-scope hook reads this level. Left unset, a code loop at Full access
+            # counted as "a whitelist with no level" and could not write under Naota/. The verify step stays read-only.
+            cli.naota_mode = "suggest" if for_verify else mode
         elif mode == "full" and not for_verify:
             # TOÀN QUYỀN: không giới hạn allowlist → mọi tool + mọi MCP. Vẫn tôn trọng
             # deny_tools per-server (apply_mcp đặt --disallowedTools) - chặn user đã chủ ý.

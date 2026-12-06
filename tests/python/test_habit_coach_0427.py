@@ -76,8 +76,8 @@ def atomic_write(path, text):
 sent, asked = [], []
 
 
-async def notify(chat_id, text, brain="", dedup="", source="habit"):
-    sent.append((text, dedup))
+async def notify(chat_id, text, brain="", dedup="", source="habit", ngan=""):
+    sent.append((text, dedup, ngan))
     return True, ""
 
 
@@ -109,7 +109,9 @@ feat._coach_tried.clear()
 asyncio.run(feat.tick())
 # the morning list of "Mine" may go out in the same tick; only the habit nudges are looked at here.
 hsent = [x for x in sent if str(x[1]).startswith("habit:")]
-check("the reminder uses Core's nudge with today's numbers", hsent and hsent[0][0] == "Read 30 minutes: chuỗi 0 ngày đang đợi bạn đó nha", sent)
+# The web chat copy carries "mark done" links under the line; the plain line goes out as `ngan`.
+check("the reminder uses Core's nudge with today's numbers", hsent and hsent[0][2] == "Read 30 minutes: chuỗi 0 ngày đang đợi bạn đó nha"
+      and hsent[0][0].startswith(hsent[0][2]), sent)
 check("Core is not asked again the same day (lines already saved)", len(asked) == 1)
 entry = (feat.load_coach("brain")["log"] or [{}])[-1]
 check("the nudge is logged with its style", entry.get("id") == "m_due" and entry.get("style") == "challenge" and not entry.get("done"))
@@ -151,7 +153,7 @@ check("the time window and calendar fill the tool's own argument names",
 ws = {"name": "get_events", "inputSchema": {"properties": {"user_google_email": {}, "time_min": {}, "time_max": {}},
                                             "required": ["user_google_email"]}}
 check("workspace-mcp gets the email from its connection", gcal_read.build_args(ws, "a", "b", {"env": {"USER_GOOGLE_EMAIL": "x@y.z"}})["user_google_email"] == "x@y.z")
-check("a required argument Naota cannot fill: the tool is not called", gcal_read.build_args(ws, "a", "b", {}) is None)
+check("a required argument NAOSO cannot fill: the tool is not called", gcal_read.build_args(ws, "a", "b", {}) is None)
 
 j = json.dumps({"items": [
     {"id": "e1", "summary": "Họp nhà cung cấp", "start": {"dateTime": "2026-10-31T09:00:00+07:00"}, "end": {"dateTime": "2026-10-31T10:00:00+07:00"},

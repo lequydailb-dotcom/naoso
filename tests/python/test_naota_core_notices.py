@@ -147,7 +147,7 @@ try:
         await asyncio.sleep(0.05)
     asyncio.get_event_loop().run_until_complete(go())
     check("hidden preview: the push does not carry the text",
-          seen and seen[-1][0] == "Naota" and "12.500.000" not in seen[-1][1], seen)
+          seen and seen[-1][0] == "NAOSO" and "12.500.000" not in seen[-1][1], seen)
     client.post("/settings", data={"section": "push", "data": '{"preview": "full"}'})
     asyncio.get_event_loop().run_until_complete(go())
     # Two push lines, the result then the next step; a one-line report is all title.

@@ -1,10 +1,10 @@
-"""A Claude workflow step that is not gated gets the Naota hub, at the run's level.
+"""A Claude workflow step that is not gated gets the NAOSO hub, at the run's level.
 
     python tests/run.py workflow_hub_ungated      (no network, spawns nothing)
 
 The bug: `_workflow_agent_helpers._mk` built the Claude engine of an ungated step (a workflow run from chat, or a Kanban
 `wf:` job at `full`, where tools is None) with only `naota_vault` set. In-process plugins worked; every MCP registered
-in Naota did not, so the agent reported "missing tool" and the Kanban job stopped at its acceptance check. The Codex
+in NAOSO did not, so the agent reported "missing tool" and the Kanban job stopped at its acceptance check. The Codex
 branch of the same function already attached the hub (_apply_codex_hub), and route `auto` at `full` did too.
 
 Pinned here:
@@ -35,7 +35,7 @@ saved = {n: getattr(main, n) for n in ("_hub_enabled", "_empty_mcp_file")}
 saved_cfg = main.mcp_hub.claude_config_path
 try:
     main._hub_enabled = lambda: True
-    main.mcp_hub.claude_config_path = lambda mode: f"/hub/claude-{mode}.json"
+    main.mcp_hub.claude_config_path = lambda mode, vault_root=None: f"/hub/claude-{mode}.json"
     main._empty_mcp_file = lambda: "/tmp/empty-mcp.json"
 
     # 1. Kanban wf: at full

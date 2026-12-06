@@ -58,7 +58,7 @@ body.in-console .hud-actions { display: none; }
   padding: 0 6px; color: var(--accent-ink); font-size: 22px;
 }
 /* Quầng sáng cam ở trên ô DẤU ẤN, không ở cả khối. filter của cha ăn xuống toàn bộ cây con,
-   và `filter:none` của con KHÔNG gỡ được nó - để nguyên ở .rail-brand là chữ "NAOTA"
+   và `filter:none` của con KHÔNG gỡ được nó - để nguyên ở .rail-brand là chữ "NAOSO"
    cũng phát sáng cam theo. */
 .rail-brand .brand-mark {
   display: flex; flex: none;
@@ -395,6 +395,9 @@ button.ord-mi:hover, button.ord-mi:focus-visible { background: var(--bg3); }
 .muse-steps li { margin: 2px 0; }
 .muse-gw { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .muse-gw .js-input { font-size: 16px; }
+.prov-doc { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; color: var(--link-ink); text-decoration: none; }
+.prov-doc:hover { text-decoration: underline; }
+.prov-doc .ic { width: 18px; height: 18px; flex: none; }
 .js-input.need:placeholder-shown { border-color: var(--red); box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 20%, transparent); }
 /* Claude sign-in code: the box takes the row, at least 240px before the button wraps under it on a phone;
    16px so iOS does not zoom in, monospace so a mistyped character is easy to spot. */
@@ -924,6 +927,8 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
 /* Trang duy nhất chiếm TRỌN khung: terminal đo chiều cao thật để tính ra số dòng, nên khung
    phải cao cố định và tự cuộn bên trong chứ không để cả trang trôi. console.js gắn/gỡ lớp này. */
 .cview-body.cview-flush { padding: 0; overflow: hidden; }
+/* The Browser page has no page header: its height goes to the web page. */
+.cview.cview-brw .cview-head { display: none; }
 .code-page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .code-panel { flex: 1; min-height: 0; display: flex; }
 .code-empty {
@@ -1462,6 +1467,9 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
 .conn-menu-btn:hover:not(:disabled) { background: var(--surface-3); }
 .conn-menu-btn:disabled { opacity: .4; cursor: default; }
 .conn-menu-btn.danger { color: var(--red); }
+/* API map status of a custom API connection (api-map-menu.js): the line and its (i) on one row. */
+.conn-apimap { display: flex; align-items: flex-start; gap: 6px; padding: 2px 2px 4px; }
+.conn-apimap .mp-note { flex: 1; min-width: 0; line-height: 1.5; overflow-wrap: anywhere; }
 .conn-audit { max-height: 380px; overflow-y: auto; padding: 10px 16px; font-size: 13px; }
 .aud-row { padding: 6px 0; border-bottom: 1px solid var(--surface-2); }
 .aud-row.bad { color: var(--red); }

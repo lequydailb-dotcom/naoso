@@ -210,7 +210,7 @@ def _giong_doc(cu: list, moi: list) -> float:
 
 def _giong_am(cu: list, moi: list) -> float:
     """Độ giống âm giữa cụm máy nghe và cụm bộ não sửa, lấy cách so CAO HƠN trong hai:
-      - theo mặt chữ (nghe_sua.khoa_am) như trước: "Nauta" với "Naota";
+      - theo mặt chữ (nghe_sua.khoa_am) như trước: "Nauta" với "NAOSO";
       - theo cách người Việt ĐỌC từ tiếng Anh (phien_am): "action" viết một đằng đọc một
         nẻo, so mặt chữ "huyết áp Action" với "GitHub Actions" chỉ được 0,6 và bị chặn,
         còn so cách đọc ("ghít hắp ác sừn") thì khớp.
@@ -221,7 +221,7 @@ def _giong_am(cu: list, moi: list) -> float:
         # Chữ cũ là tiếng Việt, chữ mới là tiếng Anh: so MẶT CHỮ là so hai thứ khác loại
         # ("việc" với chính tả "Webhook" được 0,67 và từng lọt, đổi hẳn trang cần mở). Khi đó
         # chỉ tin cách ĐỌC ("việc" với "quép húc" 0,44). Hai bên cùng tiếng Anh ("Nauta" ->
-        # "Naota") hay cùng tiếng Việt thì mặt chữ vẫn có nghĩa, lấy điểm cao hơn.
+        # "NAOSO") hay cùng tiếng Việt thì mặt chữ vẫn có nghĩa, lấy điểm cao hơn.
         anh_moi = all(phien_am.la_tu_tieng_anh(w) for w in moi)
         anh_cu = all(phien_am.la_tu_tieng_anh(w) for w in cu)
         doc = _giong_doc(cu, moi)
@@ -445,7 +445,7 @@ def seed_text(history: List[dict], text: str, with_prompt: bool = True, system: 
     if h:
         parts.append("[MẤY LƯỢT GẦN NHẤT TRONG PHIÊN NÀY]")
         for x in h:
-            ai = "Naota" if x.get("role") == "assistant" else "Người dùng"
+            ai = "NAOSO" if x.get("role") == "assistant" else "Người dùng"
             parts.append(f"{ai}: {str(x.get('content'))[:1500]}")
     parts.append("[NGƯỜI DÙNG VỪA NÓI]\n" + str(text or ""))
     return "\n\n".join(parts)
@@ -779,6 +779,17 @@ class ClaudeVoiceBrain(VoiceBrain):
             _env = claude_auth.env_cho_cli()
             if _env and "env" in fields:
                 kw["env"] = {**os.environ, **_env}
+        except Exception:
+            pass
+        try:
+            # The Claude account that should run now (the card's order), not always account 1.
+            import config as _cfg
+            import plan_accounts
+            if "env" in fields:
+                _base = kw.get("env") or dict(os.environ)
+                _acc = plan_accounts.claude_env(_cfg.read_settings().get("model") or {}, _base)
+                if _acc is not _base:
+                    kw["env"] = _acc
         except Exception:
             pass
         return ClaudeAgentOptions(**kw)

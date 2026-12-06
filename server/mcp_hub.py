@@ -43,6 +43,7 @@ import once_ledger
 import turn_ledger
 import scout
 import agent_recall   # naota_recall: an assistant's memory searched instead of preloaded
+import wiki_recall    # naota_wiki: the brain's wiki/ and sources/ searched instead of read whole
 import code_mode
 import delivery_ledger   # What a tool delivered is not sent again
 import secret_guard
@@ -60,7 +61,7 @@ import tool_result_reuse   # 2026-11-17: compact JSON + per-turn repeat referenc
 import section_select   # 2026-11-18: load the parts of a long menu-style skill a task needs
 import tool_result_tools
 import turn_context
-import zalo_sent_ledger   # A Zalo message a model sends is Naota's, not the owner's hand
+import zalo_sent_ledger   # A Zalo message a model sends is NAOSO's, not the owner's hand
 from config import STATE_DIR
 
 _TOKEN_PATH = STATE_DIR / ".hub_token"
@@ -158,7 +159,7 @@ def hide_hub_token(text):
 
 
 def vault_header_refused(p) -> bool:
-    """True when a client-sent vault path points at Naota's own state instead of a brain (security fix, 2026-11-10).
+    """True when a client-sent vault path points at NAOSO's own state instead of a brain (security fix, 2026-11-10).
 
     The X-Naota-Vault header used to accept any directory that exists. With the state directory (or a folder above it)
     as the "brain", the file tools of the hub read `.sessions.json` and wrote `plugins/<x>/plugin.yaml`, which the
@@ -211,7 +212,7 @@ OWNER_ONLY_TOOLS = frozenset({"naota_reply_policy", "naota_reply_policy_tune", "
                               "naota_core_name",
                               # 2026-11-10: steers which model background jobs run on. Not a customer's call.
                               "naota_tune",
-                              # 2026-11-15: rewrites assistants, skills and memory, attaches Naota's own code, updates
+                              # 2026-11-15: rewrites assistants, skills and memory, attaches NAOSO's own code, updates
                               # and restarts the install. Only the owner asks for that.
                               "naota_improve",
                               # 2026-11-13: rewrites a project's instructions, notes, files and links.
@@ -446,8 +447,8 @@ def _shape_and_log(text, fn, conn, tool, scope):
 SCOUT_HINT = (" naota_scout(task): giao model nền ĐỌC dữ liệu nặng (nhiều nguồn, nhiều trang, kỳ dài) rồi chỉ trả "
               "về kết luận; gọi qua {run}.")
 # Same idea for naota_code (code_mode.py): one line, in English like every new prompt text.
-CODE_MODE_HINT = (" naota_code(code): run a read-only Python script that chains several tool reads and returns only "
-                  "what it prints; call via {run}.")
+CODE_MODE_HINT = (" naota_code(code): a Python script that chains tool reads (writes only via a Full-access custom "
+                  "API) and returns only what it prints; call via {run}.")
 
 
 def _shape_view(result, name, scope):
@@ -548,7 +549,7 @@ def _guard(ent, fn, mode):
 
         async def _send(a):
             # A Zalo message a model sends comes back to the inbox as the account's own. Noting it here
-            # first lets the read loop file it as Naota's work, not the owner typing (zalo_sent_ledger.py).
+            # first lets the read loop file it as NAOSO's work, not the owner typing (zalo_sent_ledger.py).
             if zalo_sent_ledger.is_send_tool(tool):
                 return await zalo_sent_ledger.sending(conn["id"], tool, a, _direct)
             return await _direct(a)
@@ -652,7 +653,7 @@ def _ambient_kind(include_ambient):
     or "".
 
     include_ambient is True for the Claude engine (its historic meaning) or the engine name. 2026-11-23: the CLI
-    engines have their own MCP servers too, outside Naota's hub: `[mcp_servers.*]` in ~/.codex/config.toml or
+    engines have their own MCP servers too, outside NAOSO's hub: `[mcp_servers.*]` in ~/.codex/config.toml or
     ~/.grok/config.toml, `mcpServers` in Antigravity's ~/.gemini/config/mcp_config.json (Composio or Notion added
     straight to the CLI). The CLI calls them natively, but the hub never named them, so naota_search_tools answered
     "no tool" and naota_connections left them out, the same blind spot the Claude account connectors had before."""
@@ -687,7 +688,7 @@ _native_cache = {}
 
 
 def _native_servers(kind):
-    """MCP servers in one CLI engine's own config (not Naota's hub): [{"name", "prefix", "source"}]. Read from disk,
+    """MCP servers in one CLI engine's own config (not NAOSO's hub): [{"name", "prefix", "source"}]. Read from disk,
     cached on each file's mtime; the `naota` entry and disabled ones left out; [] when nothing is readable."""
     files_fn, key, source = _NATIVE_SOURCES[kind]
     try:
@@ -2452,11 +2453,11 @@ async def _discover_all_cached(mode="full", vault_root=None, include_plugins=Tru
         q_entry["full_route"] = query_route      # every route behind the tool search too (job_recipes.replay)
         tools_spec.append(q_spec)
         route[q_spec["fn"]] = q_entry
-        # naota_code: a read-only script that chains several reads and returns only what it prints (code_mode.py).
-        # Same reach as naota_query (declared reads only, through the guarded routes), but it runs code the model
-        # wrote, so never for a customer bot.
+        # naota_code: a script that chains several reads and returns only what it prints (code_mode.py). Same reach
+        # as naota_query (declared reads, through the guarded routes) plus capped writes through a custom API
+        # connection with Full access; it runs code the model wrote, so never for a customer bot.
         if code_mode.enabled() and not for_bot:
-            c_spec, c_entry = code_mode.build(query_route, str(vault_root or ""))
+            c_spec, c_entry = code_mode.build(query_route, str(vault_root or ""), mode)
             tools_spec.append(c_spec)
             route[c_spec["fn"]] = c_entry
     # naota_scout: a read-only run on the background model that returns only its findings (scout.py). Never for a
@@ -2473,6 +2474,13 @@ async def _discover_all_cached(mode="full", vault_root=None, include_plugins=Tru
         r_spec, r_entry = agent_recall.build(vault_root, mode)
         tools_spec.append(r_spec)
         route[r_spec["fn"]] = r_entry
+    # naota_wiki: searches the brain's wiki/ and sources/ (wiki_recall.py) so a question about the wiki
+    # no longer reads wiki/index.md and whole pages. Read-only; never for a customer bot (it reads the owner's brain).
+    # Not a core tool: the query-wiki skill names it, and the tool search finds it.
+    if vault_root and wiki_recall.tool_available() and not for_bot:
+        w_spec, w_entry = wiki_recall.build(vault_root, STATE_DIR)
+        tools_spec.append(w_spec)
+        route[w_spec["fn"]] = w_entry
 
     # PLUGIN: tool do plugin đăng ký (bundled + vault) → mọi engine, tôn trọng min_mode.
     # Trùng tên tool đã có (MCP/builtin) → BỎ QUA (không cho plugin shadow tool lõi).
@@ -2858,7 +2866,7 @@ def _gate_brain_bound(name, ent, spec) -> bool:
 
 def _gate_brain_spec(spec, ent):
     """The tool as the Gate lists it: a brain-bound tool gains the optional `brain` property. A copy, never the cached
-    spec (the same list serves Naota's own engines)."""
+    spec (the same list serves NAOSO's own engines)."""
     if not _gate_brain_bound(spec.get("fn"), ent, spec):
         return spec
     import gate_brain
@@ -2991,7 +2999,7 @@ async def _handle_one(msg, mode, include_plugins=True, include_ambient=False, va
                     tools, route = await discover_all(mode, vault_root=vault_root, **discover_kw)
         with tool_result_shaper.for_model():
             result = str(await mcp_client.call_route(route, name, arguments))
-        # A CLI engine's tool loop is out of Naota's sight: compact JSON and per-turn repeat references happen here.
+        # A CLI engine's tool loop is out of NAOSO's sight: compact JSON and per-turn repeat references happen here.
         result = tool_result_reuse.lean_for_cli(result, name, arguments)
         if gate is not None:
             # The Gate names the brain under every brain-bound result in English (the outside AI reads it), instead of
@@ -3159,8 +3167,9 @@ def claude_config_path(mode="full", vault_root=None, bot=False):
 
     `vault_root` gắn thêm header X-Naota-Vault, tức hub cấp CẢ nhóm tool file
     (naota_read_file/naota_write_file/naota_use_skill) và khoá chúng vào đúng brain đó qua
-    `_safe_path`. Mặc định KHÔNG gắn, và đó là chủ ý: engine Claude bình thường đã có Read/
-    Write native nên thêm nhóm này chỉ tạo hai bộ tool trùng chức năng.
+    `_safe_path`. `_apply_mcp` always passes the run's brain when it knows it: without
+    the header the hub still offered the file tools, but on the brain guessed from the most recent chat, so a
+    scheduled job could read and write in another brain.
 
     Chỗ cần nó là đường Claude bị CHẶN tool native - bot chuyên trách ở mức Được ghi/Toàn
     quyền. Bot không được chạm Read/Write của Claude Code (nó nhận đường dẫn tuyệt đối, trèo

@@ -77,7 +77,7 @@ def atomic_write(path, text):
     Path(path).write_text(text, encoding="utf-8")
 
 
-async def notify(chat_id, text, brain="", dedup="", source="habit"):
+async def notify(chat_id, text, brain="", dedup="", source="habit", ngan=""):
     sent.append((text, dedup))
     return True, ""
 
@@ -111,7 +111,7 @@ before = len(sent)
 asyncio.run(feat.tick())
 check("never twice in a day", len(sent) == before and len(nudges()) == 1)
 check("the day it was reminded is stored", next(t for t in feat.load("brain")["tasks"] if t["id"] == "m_due")["habit"].get("nudged") == today)
-check("Naota reminds: half an hour after the usual time, earlier while frozen",
+check("NAOSO reminds: half an hour after the usual time, earlier while frozen",
       my_tasks.nudge_time({"habit": {"remind": "auto"}, "time": "21:00"}, {"frozen": False}) == "21:30"
       and my_tasks.nudge_time({"habit": {"remind": "auto"}, "time": "21:00"}, {"frozen": True}) == "20:30")
 

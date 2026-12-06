@@ -51,7 +51,7 @@ Gom theo chức năng. Cột "Mặc định" là giá trị dùng khi bạn đ�
 
 | Biến | Ý nghĩa | Mặc định | Khi nào đổi |
 |---|---|---|---|
-| `WORKSPACE_NAME` | Tên workspace hiển thị trên dashboard | `NAOTA` | Muốn đặt tên riêng cho không gian làm việc. Lưu ý: nếu bạn đã đặt tên trong app thì app ưu tiên tên đã lưu, biến này chỉ là dự phòng. |
+| `WORKSPACE_NAME` | Tên workspace hiển thị trên dashboard | `NAOSO` | Muốn đặt tên riêng cho không gian làm việc. Lưu ý: nếu bạn đã đặt tên trong app thì app ưu tiên tên đã lưu, biến này chỉ là dự phòng. |
 | `USER_NAME` | Tên người dùng hiển thị | `Bạn` | Muốn NAOSO xưng hô bằng tên bạn thay vì "Bạn". |
 
 ### Nhóm 2: Mạng (cổng và địa chỉ nghe)
@@ -81,6 +81,12 @@ Chi tiết quan trọng về `NAOTA_HOST`: NAOSO dùng cơ chế "an toàn mặc
 | `NAOTA_TERMINAL_CWD` | Thư mục terminal mở ra | HOME của user chạy NAOSO | Muốn shell mở sẵn ở gốc brain hoặc một thư mục dự án khác. |
 | `NAOTA_AUTO_INSTALL_CLIS` | Bản Docker tự cài Antigravity CLI (`agy`) và Grok Build (`grok`) lúc khởi động nếu chưa có | `1` (bật) | Đặt `0` khi máy chủ không ra được Internet hoặc bạn không muốn có hai CLI này. Cài một lần, giữ qua mọi lần cập nhật; nhật ký cài ở `/data/home/.cli-auto-install/install.log`. |
 | `NAOTA_TERMINAL_REMOTE` | Khai với các CLI trong Terminal rằng người dùng ngồi ở MÁY KHÁC (đặt `SSH_CONNECTION`) | Tự đoán: bật khi máy chủ không có màn hình (VPS, Docker), tắt trên Windows/macOS chạy thẳng và Linux có màn hình | Đăng nhập `agy`, `claude`, `codex`... in link rồi đứng im vì chúng tưởng trình duyệt nằm cùng máy. Bật (`1`) để chúng hỏi chỗ dán mã. Tắt (`0`) nếu máy chủ thật sự mở được trình duyệt cho bạn (X11 forwarding chẳng hạn). Xem [Terminal](27-tab-code-terminal.md). |
+| `NAOTA_BROWSER` | Công tắc trang Trình duyệt. `0` = tắt hẳn trên máy này | Bật | Máy yếu, hoặc không muốn có trình duyệt nào mở được từ dashboard. Xem [Trình duyệt](38-trinh-duyet.md). |
+| `NAOTA_BROWSER_PATH` | Đường dẫn tới Chromium, Chrome hoặc Edge cho trang Trình duyệt | Bản tải ở trang Công cụ, rồi Chrome/Edge có sẵn | Muốn dùng một bản trình duyệt khác bản NAOSO tự tìm. |
+| `NAOTA_BROWSER_IDLE_MIN` | Số phút không ai xem trang Trình duyệt thì tự tắt trình duyệt | `10` | Muốn giữ trình duyệt lâu hơn, hoặc trả RAM sớm hơn. |
+| `NAOTA_BROWSER_MAX_TABS` | Số tab tối đa của trang Trình duyệt | `6` | Máy nhiều RAM muốn mở thêm tab, hoặc máy yếu muốn giới hạn chặt hơn. |
+| `NAOTA_BROWSER_MAX_DOWNLOAD_MB` | Cỡ tối đa một file tải về từ trang Trình duyệt (MB) | `200` | Cần tải file lớn hơn vào brain. |
+| `NAOTA_BROWSER_SEARCH` | Địa chỉ tìm kiếm của ô địa chỉ, `%s` là chỗ điền chữ | Google | Muốn tìm bằng công cụ khác, ví dụ `https://duckduckgo.com/?q=%s`. |
 
 Về tài khoản admin lần đầu: khi chạy public mà chưa có admin, lần đầu mở app chỉ hỏi tên đăng nhập và mật khẩu, nên **ai mở link trước sẽ tạo được admin**. Vì vậy nên đặt sẵn `NAOTA_ADMIN_USER` + `NAOTA_ADMIN_PASSWORD` (`install.sh` đã hỏi sẵn) để server boot lên là có admin, hoặc tạo tài khoản ngay sau khi deploy. Đăng nhập xong thì bật xác thực 2 lớp (2FA). Xem thêm ở [Bảo mật & tài khoản](14-bao-mat-tai-khoan.md).
 
@@ -156,8 +162,10 @@ Lưu ý: hai biến TTS này áp cho giọng Edge TTS miễn phí mặc định.
 | `NAOTA_BG_LEAN_PROMPT` | Việc chạy nền (việc Kanban, việc lặp, nhắc hẹn có làm việc) trên bộ não dùng khóa API mang bộ luật việc nền ngắn thay cho CLAUDE.md. Giữ mọi luật về hành động; gói thuê bao (Claude Code, ChatGPT, Grok, Antigravity) không đổi. `1` bật cho mọi việc, `0` tắt hẳn | khoảng 10% việc chạy nền, tắt khi bạn chọn mức Tắt | Tăng tỉ lệ bằng `context_runtime.background_prompt.allocation_basis_points` (10000 = mọi việc) |
 | `NAOTA_QUERY_MAX_PAGES` | Số trang tối đa `naota_query` tự lật khi gom dữ liệu từ một tool đọc. Kẹp 1 đến 500 | `200` | Nguồn dữ liệu giới hạn tần suất chặt thì giảm |
 | `NAOTA_SCOUT` | Bật tắt trinh sát (`naota_scout`): model chính giao việc đọc dữ liệu nặng cho model việc nền, chỉ nhận lại kết luận. `0` là tắt | bật | Tắt nếu không muốn model nền bị gọi giữa lượt chat. Cũng chỉnh được bằng `mcp.scout` trong `settings.json` |
-| `NAOTA_CODE_MODE` | Bật tắt `naota_code`: model viết đoạn Python chỉ đọc, gọi nối nhiều tool rồi chỉ trả phần in ra. `0` là tắt | bật | Cũng chỉnh được bằng `mcp.code_mode` trong `settings.json` |
+| `NAOTA_CODE_MODE` | Bật tắt `naota_code`: model viết đoạn Python gọi nối nhiều tool rồi chỉ trả phần in ra. Chỉ đọc, trừ lệnh ghi qua thẻ API tuỳ chỉnh có Toàn quyền. `0` là tắt | bật | Cũng chỉnh được bằng `mcp.code_mode` trong `settings.json` |
 | `NAOTA_CODE_MODE_MAX_CALLS` / `NAOTA_CODE_MODE_MAX_WALL_S` / `NAOTA_CODE_MODE_CPU_S` / `NAOTA_CODE_MODE_MEM_MB` | Trần số lần gọi tool, thời gian (giây), giây CPU và bộ nhớ (MB) của một lượt `naota_code` | `40` / `120` / `30` / `1024` | Vượt trần thì lượt đó dừng, model tự gọi tool như cũ |
+| `NAOTA_CODE_MODE_MAX_WRITES` | Trần lời gọi ghi qua thẻ API tuỳ chỉnh trong một lượt `naota_code`. `0` là không cho script ghi | `10` | Cũng chỉnh được bằng `mcp.code_mode_max_writes` trong `settings.json` (0 tới 200) |
+| `NAOTA_CODE_MODE_WRITES_PER_10MIN` | Trần lời gọi ghi từ script cho mỗi kết nối trong 10 phút, tính gộp mọi lượt | `30` | Đủ trần thì script bị từ chối ghi, model vẫn gọi tool trực tiếp được |
 | `NAOTA_SCOUT_MAX_WALL_S` / `NAOTA_SCOUT_MAX_PARALLEL` | Trần thời gian một lượt trinh sát (giây) và số trinh sát chạy cùng lúc trên cả máy | `300` / `2` | Model nền chậm thì tăng thời gian. Hết giờ hoặc hết chỗ thì model chính tự làm như cũ |
 | `NAOTA_RECIPES` | Bật tắt "công thức" của việc định kỳ: sau hai lần chạy giống nhau ở hai ngày khác nhau, NAOSO tự lấy sẵn dữ liệu trước khi model chạy. `0` là tắt | bật | Tắt nếu muốn mọi lần chạy đều do model tự dò từ đầu. Cũng chỉnh được bằng `mcp.recipes`. Xoá một công thức: xoá file trong `<brain>/Naota/recipes/` |
 | `NAOTA_KANBAN_MAX_WORKERS` | Số việc Kanban chạy song song. Bị kẹp trong khoảng 1 đến 8 | `2` | VPS khoẻ và hàng việc dài thì tăng; máy yếu hoặc hay nghẽn thì để `1`. Xem [Việc / Kanban](21-viec-kanban.md). |
@@ -168,6 +176,7 @@ Lưu ý: hai biến TTS này áp cho giọng Edge TTS miễn phí mặc định.
 | `NAOTA_TEAM_JOB_PARALLEL` | Số bước Làm của MỘT việc team chạy cùng lúc (mỗi cộng sự một bước). Kẹp trong khoảng 1 đến 64 | `3` | trưởng nhóm chia việc cho 3 người thì 3 người làm cùng lúc rồi mới tổng hợp. Đặt `1` để làm lần lượt như trước. |
 | `NAOTA_TEAM_TOOL_SLOTS` | Số lượt có công cụ (đọc ghi file, MCP) chạy cùng lúc trong MỘT thư mục làm việc. Team đã ghim thư mục riêng thì tính riêng, chưa ghim thì tính chung cả brain | `3` | Đặt `1` nếu muốn chặt như trước đây: trong một thư mục chỉ một cộng sự ghi file một lúc, không ai ghi đè ai, đổi lại chậm hơn. |
 | `NAOTA_MEMORY_INDEX_MAX` | Trần ký tự của chỉ mục bộ nhớ (`MEMORY.md`) nạp vào mọi lượt chat. Vượt trần thì NAOSO rút gọn dần mô tả chứ không bỏ ký ức | `20000` | Bộ nhớ quá dày làm mỗi lượt chat tốn token; muốn siết thì hạ số này. Xem [Second Brain](13-second-brain-bo-nho-wiki.md). |
+| `NAOTA_WIKI_RECALL` | Công cụ `naota_wiki`: NAOSO tìm trong `wiki/` và `sources/` bằng chỉ mục (file `wiki_recall.db` trong thư mục state) thay vì đọc cả `wiki/index.md` rồi nguyên từng trang. `0` là tắt | bật | Tắt nếu muốn NAOSO đọc Wiki theo cách cũ. Xoá `wiki_recall.db` thì lần hỏi sau tự lập lại. Xem [Second Brain](13-second-brain-bo-nho-wiki.md). |
 | `NAOTA_CLAUDE_ENGINE` | (Lịch sử) Engine Claude luôn chạy qua Agent SDK chính chủ - biến này không còn tác dụng, đặt `cli`/`sdk-loops` sẽ bị bỏ qua kèm một dòng log | `sdk` | Không cần đụng. Engine Claude trục trặc thì báo lỗi kèm log server. |
 | `NAOTA_CODEX_BIN` | Đường dẫn tuyệt đối tới file thực thi `codex` | Tự dò trong PATH và các chỗ cài quen thuộc | Cài Codex CLI ở nơi lạ mà NAOSO không tìm ra. |
 | `CLAUDE_CONFIG_DIR` | Thư mục cấu hình của Claude Code (nơi có `.credentials.json`). Đặt biến này là ĐÈ hẳn, giống hành vi của Claude Code | `~/.claude` | Bạn đã tự đổi thư mục cấu hình Claude Code. |

@@ -734,23 +734,6 @@
     } catch (e) { return []; }
   }
 
-  // Vai trò dài thì <option> tràn ngang khỏi hộp và không xuống dòng được (giới hạn của thẻ
-  // select gốc). Cắt ngắn là cách duy nhất chắc chắn; tên Agent luôn giữ đủ.
-  function optAgent(a, slugDangChon) {
-    var vai = String(a.role || "").trim();
-    if (vai.length > 34) vai = vai.slice(0, 34).trim() + "…";
-    // data-name/data-desc carry the full text for the searchable picker (agent-picker.js), which replaces the
-    // native list on screen; the short text above only shows if that script is missing.
-    return '<option value="' + esc(a.slug) + '"' + (a.slug === slugDangChon ? " selected" : "") +
-           ' data-name="' + esc(a.name || a.slug) + '" data-desc="' + esc(String(a.role || "").trim()) + '"' +
-           '>' + esc(a.name) + (vai ? " - " + esc(vai) : "") + '</option>';
-  }
-
-  function htmlAgent(ds, slugDangChon) {
-    return ds.length ? ds.map(function (a) { return optAgent(a, slugDangChon); }).join("")
-                     : '<option value="">' + esc(window.t("cb.khong_agent")) + '</option>';
-  }
-
   // ===== Thành phần dùng chung của form và thẻ =====================================
   // Form đi theo bốn phần: Bot là ai, Bot trả lời ai, Bot dựa vào đâu để trả lời, Bot được làm gì.
   // Mỗi phần một tiêu đề có icon, mỗi lựa chọn ngắn là một nút bấm chọn một thay cho ô xổ xuống kèm
@@ -977,19 +960,18 @@
 
         // ---------------------------------------------------------------- BƯỚC 2: cài đặt bot
         '<div class="cb-b" id="cbB2">' +
-          '<div class="cb-tom" id="cbTom"></div>' +
+          // Where the bot answers (step 1), with the way back to change it (`veTom`): a section header with Change on
+          // the right and one chip per account.
+          '<div class="cb-sec cb-sec0 cb-tom" id="cbTom"></div>' +
 
-          // 1. Bot là ai
-          '<div class="cb-sec cb-sec0">' + secH("bot", "cb2.s_ai") +
+          // 1. Bot là ai: the bot's own name, then its agent. The agent is picked from a search list (face, name, role),
+          // nothing is pre-picked on a new bot, and the chosen one is a card with Change and Edit (`drawAgPick`).
+          '<div class="cb-sec" id="cbAgSec">' + secH("bot", "cb2.s_ai") +
             '<input id="cbName" value="' + esc(b ? b.name : "") + '" placeholder="' +
               esc(window.t("cb.ph_ten")) + '">' +
-            '<div class="cb-row cb-row-ag">' +
-              '<select id="cbAgent">' + htmlAgent(agents, (b && (b.agent || {}).slug) || "") + '</select>' +
-              '<button class="s-btn-ghost" id="cbNewAgent" type="button">' + ic("plus") + ' ' +
-                esc(window.t("cb.tao_agent")) + '</button>' +
-              '<button class="s-btn-ghost" id="cbEditAgent" type="button">' + ic("pencil") + ' ' +
-                esc(window.t("cb.sua_agent")) + '</button>' +
-            '</div>' +
+            '<input type="hidden" id="cbAgent" value="' + esc((b && (b.agent || {}).slug) || "") + '">' +
+            '<div id="cbAgPick"></div>' +
+            '<div class="cb-ag-need" id="cbAgNeed" hidden>' + esc(window.t("cb2.ag_need")) + '</div>' +
             '<div class="cb-hint">' + esc(window.t("cb2.s_ai_hint", { brain: br })) + '</div>' +
           '</div>' +
 
@@ -1082,10 +1064,30 @@
                 esc(b && b.quiet_wait_s != null ? String(b.quiet_wait_s) : "") + '"></label>' +
             '</div>' +
             infoBody(esc(window.t("cb.hint_quiet_wait"))) +
+            // Random reply time: the bot waits a random number of seconds in this range before it sends, so replies
+            // read like a person and the platform sees no machine rhythm. Blank = 3 to 10, 0 and 0 = at once.
+            '<div class="cb-gio-truc cb-delay-row">' +
+              '<label for="cbDelayMin">' + esc(window.t("cb.reply_delay")) + infoBtn() + '</label>' +
+              '<div class="cb-delay">' +
+                '<input type="number" id="cbDelayMin" min="0" max="60" step="1" inputmode="numeric" placeholder="3" ' +
+                  'aria-label="' + esc(window.t("cb.reply_delay_min")) + '" value="' +
+                  esc(b && b.reply_delay_s ? String(b.reply_delay_s[0]) : "") + '">' +
+                '<span>' + esc(window.t("cb.reply_delay_to")) + '</span>' +
+                '<input type="number" id="cbDelayMax" min="0" max="60" step="1" inputmode="numeric" placeholder="10" ' +
+                  'aria-label="' + esc(window.t("cb.reply_delay_max")) + '" value="' +
+                  esc(b && b.reply_delay_s ? String(b.reply_delay_s[1]) : "") + '">' +
+                '<span>' + esc(window.t("cb.reply_delay_unit")) + '</span>' +
+              '</div>' +
+            '</div>' +
+            infoBody(esc(window.t("cb.hint_reply_delay"))) +
             // Every channel, Messenger and Zalo OA included, can leave a hard private question to the owner.
             '<label class="cb-gio-truc" for="cbEscPrivate"><input type="checkbox" id="cbEscPrivate"' +
               (esc0 ? " checked" : "") + '> ' + esc(window.t("cb.esc_private")) + infoBtn() + '</label>' +
             infoBody(esc(window.t("cb.hint_esc_private"))) +
+            // Out of quota, answer on the next model of the Models order. Off unless ticked.
+            '<label class="cb-gio-truc" for="cbQuotaFallback"><input type="checkbox" id="cbQuotaFallback"' +
+              (b && b.quota_fallback ? " checked" : "") + '> ' + esc(window.t("cb.quota_fallback")) + infoBtn() + '</label>' +
+            infoBody(esc(window.t("cb.hint_quota_fallback"))) +
             // Owner bell gap: minutes between two bells of one chat when the bot leaves hard messages to the
             // owner. Shown when the bot may escalate: "Tự đánh giá" in groups, or the private tick above (`veRw`).
             '<div class="cb-gio-truc" id="cbBellBox" style="display:none">' +
@@ -1152,24 +1154,130 @@
     var dong = function () { if (box.parentNode) box.parentNode.removeChild(box); };
     box.onmousedown = function (e) { if (e.target === box) dong(); };
 
-    // Searchable agent picker instead of the native list of "name - truncated role" lines.
-    if (window.NaotaAgentPicker) {
-      window.NaotaAgentPicker.enhance(box.querySelector("#cbAgent"), { title: window.t("ap.title") });
+    // ---- Agent. The hidden #cbAgent holds the chosen slug; everything else is drawn here from `agents`. Nothing is
+    // chosen on a new bot. "+ Choose an agent" opens a search (name, role or slug, diacritics ignored, the same
+    // matching as agent-picker.js) with one row per agent: face, name, role; one tap picks and closes. The chosen agent
+    // is a card with Change and Edit.
+    var agOpen = false, agQuery = "";
+    function agentOf(slug) { return agents.filter(function (a) { return a.slug === slug; })[0] || null; }
+    function agFace(a, size) {
+      var A = window.NaotaAvatar;
+      if (a && a.slug && A && A.html) {
+        try { return A.html({ slug: a.slug, avatar: a.avatar || undefined }, size, "idle"); } catch (e) { /* letter */ }
+      }
+      return '<span class="cb-nl-av">' + esc((String((a && (a.name || a.slug)) || "?").trim()[0] || "?").toUpperCase()) +
+        '</span>';
     }
-
-    // Sang thẳng trang Cộng sự. Đóng form trước để quay lại không bị hai lớp modal chồng nhau.
-    box.querySelector("#cbNewAgent").onclick = function () {
-      dong();
-      try { window.NaotaNav.go("workspace"); } catch (e) {}
-    };
-    // The same editor as the Assistants page. It sits below this form in the stacking order, so the form steps aside
-    // while the editor is open and comes back as it was, with everything typed still there.
-    var oAgent = box.querySelector("#cbAgent"), nutSuaAgent = box.querySelector("#cbEditAgent");
-    function syncEditBtn() { nutSuaAgent.disabled = !oAgent.value; }
-    oAgent.addEventListener("change", syncEditBtn);
-    syncEditBtn();
-    nutSuaAgent.onclick = function () {
-      var St = window.NaotaStudio, slug = oAgent.value, ed = document.getElementById("studioEditor");
+    function agMatches(q) {
+      var AP = window.NaotaAgentPicker;
+      if (!AP || !AP.filterItems) return agents.slice();
+      var items = agents.map(function (a) { return { value: a.slug, name: a.name || a.slug, desc: a.role || "", a: a }; });
+      return AP.filterItems(items, q).map(function (it) { return it.a; });
+    }
+    function drawAgResults() {
+      var out = box.querySelector("#cbAgRes");
+      if (!out) return;
+      var cur = box.querySelector("#cbAgent").value;
+      var ds = agMatches(agQuery).filter(function (a) { return a.slug !== cur; });
+      var rows = ds.map(function (a) {
+        return '<div role="listitem"><button type="button" class="cb-nl-hit cb-ag-hit" data-slug="' + esc(a.slug) +
+          '" aria-label="' + esc(window.t("cb2.ag_pick_ten", { name: a.name || a.slug })) + '">' +
+          '<span class="cb-ag-face">' + agFace(a, 36) + '</span>' +
+          '<span class="cb-nl-who"><span class="cb-nl-name">' + esc(a.name || a.slug) + '</span>' +
+            (a.role ? '<small>' + esc(a.role) + '</small>' : '') + '</span></button></div>';
+      }).join("");
+      var empty = !agents.length ? window.t("cb2.ag_none")
+        : !ds.length ? (agQuery ? window.t("cb2.ag_none_q", { q: agQuery }) : window.t("cb2.ag_only_one")) : "";
+      // Making an agent is always the last row: the Partners page, the form closes first (no two modals stacked).
+      out.innerHTML = (empty ? '<div class="cb-nl-empty">' + esc(empty) + '</div>' : rows) +
+        '<div role="listitem"><button type="button" class="cb-nl-hit cb-ag-new" id="cbNewAgent">' +
+          '<span class="cb-nl-plus">' + ic("plus") + '</span>' +
+          '<span class="cb-nl-who"><span class="cb-nl-name">' + esc(window.t("cb.tao_agent")) + '</span>' +
+            '<small>' + esc(window.t("cb2.ag_new_sub")) + '</small></span></button></div>';
+      out.querySelectorAll(".cb-ag-hit").forEach(function (h) {
+        h.onclick = function () { pickAgent(h.dataset.slug); };
+      });
+      out.querySelector("#cbNewAgent").onclick = function () {
+        dong();
+        try { window.NaotaNav.go("workspace"); } catch (e) {}
+      };
+    }
+    function drawAgPick() {
+      var host = box.querySelector("#cbAgPick");
+      var slug = box.querySelector("#cbAgent").value;
+      var a = agentOf(slug);
+      var card = slug ? '<div class="cb-ag-card">' +
+          '<span class="cb-ag-face">' + agFace(a || { slug: slug, name: slug }, 44) + '</span>' +
+          '<span class="cb-nl-who"><span class="cb-nl-name">' + esc(a ? (a.name || slug) : slug) + '</span>' +
+            '<small' + (a ? '' : ' class="cb-warn"') + '>' + esc(a ? (a.role || "") : window.t("cb2.ag_missing")) +
+            '</small></span>' +
+          (agOpen ? '' : (a ? '<button type="button" class="s-btn-ghost cb-ag-doi" id="cbEditAgent" title="' +
+              esc(window.t("cb.sua_agent")) + '" aria-label="' + esc(window.t("cb.sua_agent")) + '">' + ic("pencil") +
+              '</button>' : '') +
+            '<button type="button" class="s-btn-ghost cb-ag-doi" id="cbAgDoi">' + esc(window.t("cb.doi")) + '</button>') +
+        '</div>' : '';
+      host.innerHTML = card + (agOpen
+        ? '<div class="cb-nl-find cb-ag-find">' +
+            '<div class="cb-nl-bar">' + ic("search") +
+              '<input type="text" id="cbAgQ" class="cb-nl-q" autocomplete="off" enterkeyhint="search" placeholder="' +
+                esc(window.t("cb2.ag_find_ph")) + '" aria-label="' + esc(window.t("cb2.ag_find_ph")) + '">' +
+              '<button type="button" class="cb-nl-close" id="cbAgClose" title="' + esc(window.t("cb.nl_close")) +
+                '" aria-label="' + esc(window.t("cb.nl_close")) + '">' + ic("x") + '</button>' +
+            '</div>' +
+            '<div class="cb-nl-res" id="cbAgRes" role="list"></div>' +
+          '</div>'
+        : (slug ? '' : '<button type="button" class="s-btn-ghost cb-nl-open" id="cbAgOpen">' + ic("plus") + ' ' +
+            esc(window.t("cb2.ag_choose")) + '</button>'));
+      var open = host.querySelector("#cbAgOpen") || host.querySelector("#cbAgDoi");
+      if (open) open.onclick = function () { openAgSearch(); };
+      var edit = host.querySelector("#cbEditAgent");
+      if (edit) edit.onclick = function () { editAgent(slug); };
+      var q = host.querySelector("#cbAgQ");
+      if (q) {
+        q.value = agQuery;
+        q.oninput = function () { agQuery = this.value.trim(); drawAgResults(); };
+        q.onkeydown = function (ev) {
+          // Esc closes the search, not the whole form; Enter picks the first match and never submits.
+          if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeAgSearch(); }
+          else if (ev.key === "Enter") {
+            ev.preventDefault();
+            var first = box.querySelector("#cbAgRes .cb-ag-hit");
+            if (first) pickAgent(first.dataset.slug);
+          }
+        };
+        host.querySelector("#cbAgClose").onclick = function () { closeAgSearch(); };
+        drawAgResults();
+      }
+      syncCreateReady();
+    }
+    function openAgSearch() {
+      agOpen = true;
+      agQuery = "";
+      drawAgPick();
+      var q = box.querySelector("#cbAgQ");
+      if (q) q.focus();
+    }
+    function closeAgSearch() {
+      agOpen = false;
+      drawAgPick();
+      var back = box.querySelector("#cbAgOpen") || box.querySelector("#cbAgDoi");
+      if (back) back.focus();
+    }
+    function pickAgent(slug) {
+      box.querySelector("#cbAgent").value = slug || "";
+      box.querySelector("#cbAgNeed").hidden = true;
+      agOpen = false;
+      drawAgPick();
+    }
+    // No agent yet: the Create button stays readable but dimmed, and pressing it says why (`luu`), never silent.
+    function syncCreateReady() {
+      var nextButton = box.querySelector("#cbTien");
+      if (nextButton) nextButton.classList.toggle("is-wait", buoc === 2 && !box.querySelector("#cbAgent").value);
+    }
+    // Edit: the same editor as the Assistants page. It sits below this form in the stacking order, so the form steps
+    // aside while the editor is open and comes back as it was, with everything typed still there.
+    function editAgent(slug) {
+      var St = window.NaotaStudio, ed = document.getElementById("studioEditor");
       if (!slug || !St || !St.editAgent || !ed) return;
       var daMo = false;
       var classWatch = new MutationObserver(function () {
@@ -1179,14 +1287,15 @@
       });
       classWatch.observe(ed, { attributes: true, attributeFilter: ["class"] });
       Promise.resolve(St.editAgent({ slug: slug }, { onSaved: function () {
-        // A renamed agent shows its new name in the picker; the choice stays.
+        // A renamed agent shows its new name on the card; the choice stays.
         napAgent(br).then(function (ds) {
           if (!box.parentNode) return;
-          oAgent.innerHTML = htmlAgent(ds, slug);
-          syncEditBtn();
+          agents = ds;
+          drawAgPick();
         });
       } })).catch(function () { if (!daMo) classWatch.disconnect(); });
-    };
+    }
+    drawAgPick();
 
     function giaTri(ten) {
       var n = box.querySelector('input[name="' + ten + '"]:checked');
@@ -1598,14 +1707,18 @@
       var t = box.querySelector("#cbTom");
       if (!t) return;
       var ds = tkDangChon();
-      t.innerHTML = '<span class="cb-tom-l">' + esc(window.t("cb.tra_loi_o")) + '</span> ' +
-        (ds.length ? ds.map(function (a) {
+      // A section like the others (icon, title, count) with Change at the right of its header, then one chip per
+      // account that wraps as a whole, never mid-chip.
+      t.innerHTML = voiInfo(secH("message-circle", "cb.tra_loi_o"),
+          (ds.length > 1 ? '<span class="cb-tom-n">' + ds.length + '</span>' : '') +
+          '<button type="button" class="s-btn-ghost cb-doi-tk">' + esc(window.t("cb.doi")) + '</button>') +
+        '<div class="cb-tom-ds">' + (ds.length ? ds.map(function (a) {
           // Tên KÊNH đi kèm tên tài khoản: Zalo Bot và Zalo cá nhân dùng chung một logo, mà hai kênh
           // khác nhau đúng ở chỗ có nhóm hay không, nên chỉ nhìn logo thì không hiểu vì sao mục nhóm biến mất.
-          return '<span class="cb-kenh-chip">' + logoKenh(a.channel) + " " + esc(a.ten) +
-                 ' <span class="cb-tom-kenh">· ' + esc(kenhCua(a.channel).nhan) + "</span></span>";
-        }).join(" ") : '<span class="cb-warn">' + esc(window.t("cb.chua_chon_tk")) + '</span>') +
-        ' <button type="button" class="cb-doi-tk">' + esc(window.t("cb.doi")) + '</button>';
+          return '<span class="cb-kenh-chip cb-tom-chip">' + logoKenh(a.channel) +
+                 '<span class="cb-tom-ten">' + esc(a.ten) + '</span>' +
+                 '<span class="cb-tom-kenh">' + esc(kenhCua(a.channel).nhan) + "</span></span>";
+        }).join("") : '<span class="cb-warn">' + esc(window.t("cb.chua_chon_tk")) + '</span>') + '</div>';
       var nut = t.querySelector(".cb-doi-tk");
       if (nut) nut.onclick = function () { veBuoc(1); };
     }
@@ -1651,6 +1764,7 @@
       var xong = box.querySelector("#cbTaoXong");
       if (xong) xong.style.display = n === 2 ? "" : "none";
       if (n === 2) veTom();
+      syncCreateReady();
       box.querySelector(".cb-form").scrollTop = 0;
     }
     box.querySelector("#cbTien").onclick = function () { if (buoc === 1) sangBuoc2(); else luu(); };
@@ -1673,7 +1787,14 @@
       var ids = tkDangChon().map(function (a) { return a.id; });
       if (!ids.length) { veBuoc(1); return alert(window.t("cb.chon_tai_khoan")); }
       if (!ten) return alert(window.t("cb.nhap_ten"));
-      if (!ag) return alert(window.t("cb.chon_agent"));
+      if (!ag) {
+        // No agent, no bot: show why right at the agent section and open its search.
+        box.querySelector("#cbAgNeed").hidden = false;
+        var sec = box.querySelector("#cbAgSec");
+        if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: "center" });
+        if (!agOpen) openAgSearch();
+        return;
+      }
       // Hai lớp, cố ý: ô tick ở đây để chủ ĐỌC, và server vẫn tự chặn lần nữa nên gỡ ô này bằng devtools
       // cũng không nâng được quyền hay mở bot ra cho mọi người.
       if (mucCua(muc).can_xac_nhan && !(ack && ack.checked)) {
@@ -1698,6 +1819,12 @@
       if (nhuong !== "" && !(/^\d+$/.test(nhuong) && +nhuong <= 240)) return alert(window.t("cb.nhuong_tay_sai"));
       var quiet = ((box.querySelector("#cbQuietWait") || {}).value || "").trim();
       if (quiet !== "" && !(/^\d+$/.test(quiet) && +quiet <= 60)) return alert(window.t("cb.quiet_wait_sai"));
+      // Both blank = the default (3 to 10); otherwise two whole numbers 0-60, the first not above the second.
+      var dMin = ((box.querySelector("#cbDelayMin") || {}).value || "").trim();
+      var dMax = ((box.querySelector("#cbDelayMax") || {}).value || "").trim();
+      var isSeconds = function (v) { return /^\d+$/.test(v) && +v <= 60; };
+      if ((dMin || dMax) && !(isSeconds(dMin) && isSeconds(dMax) && +dMin <= +dMax)) return alert(window.t("cb.reply_delay_sai"));
+      var delay = dMin || dMax ? dMin + "-" + dMax : "";
       var bell = ((box.querySelector("#cbBellGap") || {}).value || "").trim();
       if (bell !== "" && !(/^\d+$/.test(bell) && +bell <= 240)) return alert(window.t("cb.bell_gap_sai"));
       if (nlDs.some(function (e) { return e.cho_giay != null && !(e.cho_giay >= 0 && e.cho_giay <= 60 && e.cho_giay % 1 === 0); })) {
@@ -1726,7 +1853,9 @@
                     nhan_ket_ban: coZaloCaNhan() && (box.querySelector("#cbNhanKetBan") || {}).checked ? "1" : "0",
                     group_typing: (box.querySelector("#cbGroupTyping") || {}).checked === false ? "0" : "1",
                     escalate_private: (box.querySelector("#cbEscPrivate") || {}).checked ? "1" : "0",
+                    quota_fallback: (box.querySelector("#cbQuotaFallback") || {}).checked ? "1" : "0",
                     quiet_wait_s: quiet,
+                    reply_delay_s: delay,
                     skip_labels: coZaloCaNhan() ? tagLuu() : "[]",
                     // The contact only on an account still ticked; "" clears it.
                     staff_contact: staffCur && staffAccounts().some(function (a) { return a.id === staffCur.account_id; })

@@ -49,7 +49,7 @@
    "guide": "Press Connect, sign in to your Cloudflare account, then choose the permissions to grant NAOSO on Cloudflare's page.\n\nNaota registers itself through the Cloudflare MCP's standard OAuth, so there is no token to create or key to paste. This is the way Cloudflare recommends.\n\nThe permissions you tick at sign-in are the real fence: to only view figures, tick read permissions only. If something is missing later, press Connect again and tick more.\n\nIf your login has several Cloudflare accounts, say in chat which account to work on.\n\nThe Cloudflare Deploy (Wrangler) pack cannot use this connection yet: it needs the Paste API token way."
   },
   "zalo": {
-   "description": "The naota-zalo MCP (Naota's own Zalo CLI): read new messages and history, find chats, see who joined a group and when, approve join requests, read the tags (labels) set on chats, view media and send messages from a personal Zalo account.",
+   "description": "The naota-zalo MCP (NAOSO's own Zalo CLI): read new messages and history, find chats, see who joined a group and when, approve join requests, read the tags (labels) set on chats, view media and send messages from a personal Zalo account.",
    "risk": "This connector defaults to FULL ACCESS, which means the send tool is on. To block sending, lower it to Draft or Read-only.\n\nnaota-zalo uses Zalo's unofficial API through zca-js. The account MAY be restricted or LOCKED; use a secondary account and do not auto-send in bulk.",
    "guide": "Needs Node.js 20+. Press Connect, scan the QR code with the Zalo app, then use the 13 MCP tools of naota-zalo directly. There is no separate NAOSO listener, webhook or Zalo rules file any more."
   },
@@ -201,7 +201,7 @@
    "name": "Custom API (API key)",
    "description": "Connect any service that has a REST API and an API key but no MCP (POS, CRM, shipping, e-invoices...). Paste the base URL and the key and every engine can call that API. The key is encrypted and only the server adds it to calls; the model never sees it.",
    "risk": "Read-only (the default) lets NAOSO call GET only, so it can only look at data.\n\nFull access lets NAOSO call POST, PUT, PATCH and DELETE: create orders, edit, delete and send real messages on that service, which may not be undoable.\nDraft cannot open these methods because NAOSO cannot know how an unknown API writes.\n\nAn API key has every right of the account that created it: create a separate key for NAOSO and limit its rights at the service if the service allows it.",
-   "guide": "1. Open the service's API documentation, find the base URL and create an API key.\n2. Check how the docs say the key is sent. The most common is the header Authorization: Bearer, in which case leave Key format empty.\nA service using another header: write X-API-Key: {key}; a query parameter: write ?api_key={key}.\nA name:password key with Authorization: Basic {key} is encoded by NAOSO.\n3. Paste the docs link and a few notes (endpoints you use often) so NAOSO calls the right thing from the start.\n\nEach service is its own connection. The key is only sent to the base URL's host. An http:// address only works for a machine on your local network.",
+   "guide": "1. Open the service's API documentation, find the base URL and create an API key.\n2. Check how the docs say the key is sent. The most common is the header Authorization: Bearer, in which case leave Key format empty.\nA service using another header: write X-API-Key: {key}; a query parameter: write ?api_key={key}.\nA name:password key with Authorization: Basic {key} is encoded by NAOSO.\n3. Paste the docs link and a few notes (endpoints you use often) so NAOSO calls the right thing from the start.\nWith an OpenAPI, Swagger or Postman file, NAOSO learns every endpoint and how to send the key.\n\nEach service is its own connection. The key is only sent to the base URL's host. An http:// address only works for a machine on your local network.",
    "fields": {
     "base_url": {
      "label": "API base URL",
@@ -220,7 +220,7 @@
      "placeholder": "e.g. X-Shop-Id: 12345"
     },
     "docs_url": {
-     "label": "API docs link (optional, for NAOSO to read)",
+     "label": "API docs or OpenAPI/Postman file link (optional, NAOSO reads it)",
      "placeholder": "e.g. https://docs.example.com/api"
     },
     "notes": {

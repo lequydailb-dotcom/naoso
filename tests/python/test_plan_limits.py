@@ -2,7 +2,7 @@
 
     python tests/run.py plan_limits
 
-Câu hỏi: Naota có lấy được số liệu "Plan usage limits" của Claude (phiên, tuần) không. Claude Code tự phát `rate_limit_event` trong luồng, Codex phát
+Câu hỏi: NAOSO có lấy được số liệu "Plan usage limits" của Claude (phiên, tuần) không. Claude Code tự phát `rate_limit_event` trong luồng, Codex phát
 `account/rateLimits/updated` và ghi `rate_limits` vào file rollout. Test này giữ ba đường đó.
 """
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -82,7 +82,7 @@ x = pl.doc(now=NOW)["codex"]
 check("Codex: 5 giờ 41%", x["five_hour"]["pct"] == 41, x)
 check("Codex: tuần 12%", x["seven_day"]["pct"] == 12, x)
 
-# 6. Codex rollout: snake_case, dòng token_count cuối cùng thắng; dùng Codex ngoài Naota cũng thấy.
+# 6. Codex rollout: snake_case, dòng token_count cuối cùng thắng; dùng Codex ngoài NAOSO cũng thấy.
 day = os.path.join(_TMP, "codex", "2026", "10", "25")
 os.makedirs(day)
 f = os.path.join(day, "rollout-2026-10-25T10-00-00-abc.jsonl")
@@ -134,7 +134,7 @@ check("engine lạ không ghi gì", "gemini-cli" not in json.load(open(os.path.j
 
 # 8b. Issue 1334: a report measured AFTER the refusal that shows the plan usable again lifts the refusal. Before,
 #     nothing ever cleared `het`: the owner reset the plan on the provider's site, later reports said "allowed"
-#     with a low number, and the ring still stayed red at 100% (and Naota's own work paused) until the old reset.
+#     with a low number, and the ring still stayed red at 100% (and NAOSO's own work paused) until the old reset.
 pl.ghi_het("claude-code", NOW + 9000, now=NOW + 100)
 pl.ghi_claude(RAW, now=NOW + 50)
 check("a report measured before the refusal keeps the ring red", "het" in pl.doc(now=NOW + 200)["claude"])
@@ -143,12 +143,12 @@ check("a report in the same second as the refusal keeps it red too", "het" in pl
 pl.ghi_claude(dict(RAW, status="rejected"), now=NOW + 150)
 c = pl.doc(now=NOW + 200)["claude"]
 check("a later report that still says rejected keeps it red", "het" in c and c["muc"] == "bad" and c["max"] == 100, c)
-check("Naota's own work waits while the plan refuses", pl.side_pause("anthropic-cli", now=NOW + 200)["paused"] is True)
+check("NAOSO's own work waits while the plan refuses", pl.side_pause("anthropic-cli", now=NOW + 200)["paused"] is True)
 pl.ghi_claude(RAW, now=NOW + 300)
 c = pl.doc(now=NOW + 400)["claude"]
 check("a later allowed report lifts the refusal: the ring follows the meter again",
       "het" not in c and c["muc"] == "ok" and c["max"] == 23, c)
-check("and Naota's own work runs again",
+check("and NAOSO's own work runs again",
       pl.side_pause("anthropic-cli", now=NOW + 400) == {"paused": False, "pct": 9, "resets_at": NOW + 11000},
       pl.side_pause("anthropic-cli", now=NOW + 400))
 pl.ghi_het("claude-code", NOW + 9000, now=NOW + 500)
@@ -297,12 +297,15 @@ check("Claude chỉ tính là gói khi không chạy bằng API key", '"anthropi
       and not claude_auth.on_plan({"model": {"claude_auth": "api_key", "anthropic_api_key": "sk-ant-api03-x"}}))
 than = src[i:i + 2500]
 check("Grok chạy API key xAI thì không có gói", '"grok-cli": grok_k.get("method") != "xai-api-key"' in than)
-check("tên gói chỉ hỏi khi mở bảng (goi=1)", "if goi:" in than and "claude_auth_status" in than)
+# The Claude name comes from the account that runs now (_claude_plan_name_now), account 1 via its sign-in.
+_ten_cl = src[src.find("def _claude_plan_name_now("):src.find("def _claude_plan_name_now(") + 1600]
+check("tên gói chỉ hỏi khi mở bảng (goi=1)", "if goi:" in than and "_claude_plan_name_now" in than
+      and "claude_auth_status()" in _ten_cl)
 cli = (ROOT / "server" / "claude_cli.py").read_text(encoding="utf-8")
 check("tên gói Claude lấy riêng subscriptionType, không lẫn authMethod",
       'goi = d.get("subscriptionType", "") or ""' in cli and '"goi": goi,' in cli)
 check("thẻ Models và vòng tròn dùng tên Anthropic đặt (goi_ten), không phải bảng tên tự điền",
-      '"goi_ten": _ten_goi_dong(' in cli and 'cl.get("goi_ten") or plan_limits.ten_goi(' in than)
+      '"goi_ten": _ten_goi_dong(' in cli and 'cl.get("goi_ten") or plan_limits.ten_goi(' in _ten_cl)
 check("không còn bảng tên gói điền tay", "_TEN_GOI" not in (ROOT / "server" / "plan_limits.py").read_text(encoding="utf-8"))
 lf = src[src.find("def _limit_frame("):src.find("def _limit_frame(") + 2600]
 check("lượt bị từ chối vì hết hạn mức thì vòng tròn đỏ", "plan_limits.ghi_het(engine_hint" in lf
