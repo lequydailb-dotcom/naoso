@@ -15,7 +15,8 @@ Pinned here:
   4. no cross-host fetch for an http hint, an IP literal, userinfo, a non-443 port, a host resolving to a private,
      loopback, link-local or mixed set of addresses, a failed lookup, or an http MCP url
   5. a same-host hint is unchanged (fetched with the client's own defaults, no address lookup)
-  6. read-only connections ask for read scopes only; other levels, write-only menus and blocked scopes unchanged
+  6. read-only connections ask for read scopes only (write verbs, write side of a read-marked family); other levels,
+     write-only menus and blocked scopes unchanged
   7. start_auth end to end: a read-only connection gets scope=mcp:read and resource=https://mcp.impact.com/mcp,
      a full one keeps both scopes
   8. the 401 must come from the URL the owner typed: a redirect to another host never gets its hint fetched
@@ -238,6 +239,22 @@ check("6. readonly: sign-in scopes alone do not count, write menu kept",
 check("6. readonly: sign-in scopes stay next to the read scope",
       oauth_mcp._pick_scopes({"_prm_scopes": ["openid", "offline_access", "mcp:read", "mcp:write"]}, {}, "readonly")
       == ["openid", "offline_access", "mcp:read"])
+check("6. readonly: Telegram Wallet keeps perps.readonly, drops perps.trade",
+      oauth_mcp._pick_scopes({"scopes_supported": ["perps.trade", "perps.readonly"]}, {}, "readonly")
+      == ["perps.readonly"])
+check("6. full: Telegram Wallet keeps both",
+      oauth_mcp._pick_scopes({"scopes_supported": ["perps.trade", "perps.readonly"]}, {}, "full")
+      == ["perps.trade", "perps.readonly"])
+check("6. readonly: other write verbs dropped",
+      oauth_mcp._pick_scopes({"_prm_scopes": ["mail.read", "mail.send", "orders:manage", "mcp:admin", "pay:transfer"]},
+                             {}, "readonly") == ["mail.read"])
+check("6. readonly: a read-marked scope takes its whole family",
+      oauth_mcp._pick_scopes({"_prm_scopes": ["perps.readonly", "perps.execute", "repo", "rewrite_rules"]},
+                             {}, "readonly") == ["perps.readonly", "repo", "rewrite_rules"])
+check("6. readonly: no read scope, unknown names kept",
+      oauth_mcp._pick_scopes({"_prm_scopes": ["repo", "Mail.ReadWrite"]}, {}, "readonly") == ["repo", "Mail.ReadWrite"])
+check("6. readonly: trade-only menu kept so sign-in still works",
+      oauth_mcp._pick_scopes({"_prm_scopes": ["perps.trade"]}, {}, "readonly") == ["perps.trade"])
 
 # 7. start_auth end to end
 REDIRECT = "https://naota.example.com/connect/oauth/callback"
@@ -263,7 +280,7 @@ check("7. readonly: resource is the MCP url", q.get("resource") == IMPACT, q)
 check("7. readonly: client from registration, PKCE S256",
       q.get("client_id") == "dcr-readonly" and q.get("code_challenge_method") == "S256", q)
 reg = [k.get("json") for m, u, k in sent7 if m == "POST" and u == REG]
-check("7. registration names the Naota callback", reg[:1] and reg[0].get("redirect_uris") == [REDIRECT], reg)
+check("7. registration names the NAOSO callback", reg[:1] and reg[0].get("redirect_uris") == [REDIRECT], reg)
 out_f, q_f, _ = start("full")
 check("7. full: keeps both scopes", out_f.get("ok") is True and q_f.get("scope") == "mcp:read mcp:write", q_f)
 

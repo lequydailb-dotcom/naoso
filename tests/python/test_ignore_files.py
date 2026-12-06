@@ -164,6 +164,14 @@ xau = [f for f in theo_doi.split("\n")
        or f in ("server/mcp_servers.json", ".env")]
 check("không file bí mật nào đang bị git theo dõi" + (f" ({xau})" if xau else ""), not xau)
 
+# A tracked file the server rewrites while running makes every self-update stash it, fail to re-apply it on the new
+# release and warn the user. server/push_policy.json shipped that way from 1.85.0 to 1.93.0.
+live_state = [f for f in theo_doi.splitlines()
+              if f in ("server/push_policy.json", "server/inbox.json", "server/push_subs.json",
+                       "server/update_state.json")]
+check("no live state file is tracked by git" + (f" ({live_state})" if live_state else ""), not live_state)
+check("git ignores server/push_policy.json", git_ignore("server/push_policy.json"))
+
 # ---------------------------------------------------------------- 6. Mã nguồn cần thiết KHÔNG bị loại
 CAN_CO = [
     "server/main.py", "server/fastyaml.py", "dashboard/index.html", "dashboard/console.js",

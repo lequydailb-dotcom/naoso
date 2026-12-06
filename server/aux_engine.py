@@ -465,6 +465,11 @@ class _ApiAuxEngine:
         # Được terminal thật hay không: chỗ dựng engine quyết theo engine Claude nó thay
         # (`cli_cho_bash`), ở đây chỉ còn rào chót là mức `full`.
         self.terminal = bool(terminal) and (mode or "full") == "full"
+        # A gated workflow step on an API model (Ollama) gets only the hub tools its step grants, by name
+        # (mcp_hub.discover_all `tool_allowlist`). None = every tool the level allows, as before.
+        self.tool_allowlist = None
+        # A step that must not run (a grant the list cannot express): the turn reports this instead of running.
+        self.refuse = ""
 
     def is_available(self) -> bool:
         return bool(self.api_key or api_key_for(self.provider))
@@ -476,6 +481,9 @@ class _ApiAuxEngine:
         import engine as eng
         import mcp_hub
 
+        if self.refuse:
+            yield {"type": "error", "content": self.refuse}
+            return
         key = self.api_key or api_key_for(self.provider)
         if not key:
             import localefmt
@@ -512,11 +520,13 @@ class _ApiAuxEngine:
                 if ctx is not None:
                     tools, route = await mcp_hub.discover_all(
                         self.naota_mode or "full", vault_root=self.vault_root,
-                        workspace_root=list(ctx.workspace_roots), coding_ctx_cua_phien=ctx)
+                        workspace_root=list(ctx.workspace_roots), coding_ctx_cua_phien=ctx,
+                        tool_allowlist=self.tool_allowlist)
                     co_terminal = "naota_terminal" in route
                 else:
                     tools, route = await mcp_hub.discover_all(self.naota_mode or "full",
-                                                              vault_root=self.vault_root)
+                                                              vault_root=self.vault_root,
+                                                              tool_allowlist=self.tool_allowlist)
             except Exception as e:
                 print(f"[aux discover] {e}", file=sys.stderr)
 
@@ -759,7 +769,7 @@ _PLAN_CLASS_PROVIDER = {"ClaudeSDK": CLAUDE, "CodexCLI": CODEX, "GrokCLI": GROK_
 
 
 def _note_plan_limit(e, error) -> None:
-    """A plan link was refused for running out of plan quota: the usage ring turns red and Naota's own work waits,
+    """A plan link was refused for running out of plan quota: the usage ring turns red and NAOSO's own work waits,
     exactly as after a refused chat turn (the chat path does this in main._limit_frame). Before, only chat recorded
     it, so background work could run a plan dry while the ring stayed green. Same detector as chat: the plan's own
     sentence, or plain quota words for Grok and Antigravity, which print no fixed sentence. Never raises."""

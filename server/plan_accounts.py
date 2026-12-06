@@ -43,10 +43,10 @@ ENV = {"codex": "CODEX_HOME", "grok": "GROK_HOME", "claude": "CLAUDE_CONFIG_DIR"
 AGY_FILE_STORAGE = "GEMINI_FORCE_FILE_STORAGE"
 _AGY_TOKEN_DIR = (".gemini", "antigravity-cli")
 # Files copied from account 1's folder into an extra account's folder before each run, so the extra account sees
-# the same settings and MCP servers (Codex `config.toml` and Naota's hub profile, Grok `config.toml`, Claude
+# the same settings and MCP servers (Codex `config.toml` and NAOSO's hub profile, Grok `config.toml`, Claude
 # `settings.json`). Logins and history are never copied.
 _SHARED = {"codex": ("*.toml",), "grok": ("config.toml",), "claude": ("settings.json",),
-           # agy reads its MCP servers (Naota's hub) from HOME, so an extra account's HOME gets the same files.
+           # agy reads its MCP servers (NAOSO's hub) from HOME, so an extra account's HOME gets the same files.
            "agy": (".gemini/config/mcp_config.json", ".gemini/antigravity-cli/mcp_config.json")}
 # Claude keeps user-scope MCP servers (added through Claude Code's own MCP, `--scope user`) in `.claude.json` NEXT TO the
 # config folder, together with that login's account data. Only its `mcpServers` list is carried over.
@@ -455,6 +455,24 @@ def apply(engine, provider: str, m: dict):
     aid = current(m, provider)
     use(engine, provider, aid)
     return aid
+
+
+def claude_env(m: dict, base_env: dict) -> dict:
+    """The environment a direct `claude` run (one that builds its own SDK options, such as a voice call) gets for the
+    Claude account that should run now. Account 1: `base_env` as given (it already carries claude_auth.env_cho_cli()).
+    An extra account: its own config folder and long-lived token, never account 1's token (once,
+    with account 1 switched off, a voice call still ran on it)."""
+    aid = current(m or {}, "anthropic-cli")
+    folder = home("anthropic-cli", aid) if aid != MAIN else None
+    if not folder:
+        return base_env
+    env = dict(base_env)
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    env["CLAUDE_CONFIG_DIR"] = str(folder)
+    tok = claude_token(folder)
+    if tok:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = tok
+    return env
 
 
 def use(engine, provider: str, account_id: str):

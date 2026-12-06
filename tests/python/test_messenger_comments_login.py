@@ -6,7 +6,7 @@ No network: Graph is faked. Guarded, in order of what would hurt most if it brok
 
   1. Comments are threads like Pancake shows them: a top-level comment opens conversation
      `cmt:<comment id>`, a reply under it joins that same conversation, the Page's own comments
-     (every reply Naota sends) are skipped, so the bot never answers itself.
+     (every reply NAOSO sends) are skipped, so the bot never answers itself.
   2. Sending to a comment conversation posts a reply under the top-level comment, never a
      Messenger message, and shows no typing indicator.
   3. Modes: "reply" runs a bot turn told the comment is public, "inbox" only records it,
@@ -72,7 +72,7 @@ top = messenger_bot.comment_event(change(TOP, POST)["value"], PAGE)
 rep = messenger_bot.comment_event(change(REPLY, TOP)["value"], PAGE)
 check("a top-level comment is its own thread", top and top["root_id"] == TOP, top)
 check("a reply under it joins that thread", rep and rep["root_id"] == TOP, rep)
-check("the Page's own comment (a reply Naota sent) is skipped",
+check("the Page's own comment (a reply NAOSO sent) is skipped",
       messenger_bot.comment_event(change("555_102", TOP, who=PAGE)["value"], PAGE) is None)
 check("an edited comment is skipped", messenger_bot.comment_event(change(TOP, POST, verb="edited")["value"], PAGE) is None)
 check("a reaction or a post is skipped",
@@ -122,7 +122,12 @@ async def _comment_turn(mode, com):
 
     async def fake_post_card(client, chat, post_id="", permalink=""):
         return {"id": post_id, "url": "https://www.facebook.com/p/1", "text": "Áo thun cotton mùa hè, giảm 20% hôm nay"}
+
+    async def fake_read(client, path, params):
+        # Meta rendered the tag (the app has Page Mentioning), so the reply stays as posted.
+        return {"message": "Chị Lan Dạ 150k ạ", "message_tags": [{"id": "777", "name": "Chị Lan"}]}, ""
     bot._post_json = fake_post
+    bot._graph_read = fake_read
     bot._post_card = fake_post_card
     orig = messenger_bot.comment_mode
     messenger_bot.comment_mode = lambda aid: mode
@@ -148,8 +153,9 @@ check("reply mode: the model is told the reply is public, the inbox title names 
 check("reply mode: the model is told it cannot message the commenter privately, so it never claims it did",
       "cannot send them a private message" in m.get("ghi_chu_dau", "")
       and "never say you have messaged" in m.get("ghi_chu_dau", ""), m.get("ghi_chu_dau"))
-check("reply mode: the answer goes under the top-level comment as plain text, once",
-      calls == [(f"{TOP}/comments", {"message": "Dạ 150k ạ, chị nhắn Page để em tư vấn thêm nhé."})], calls)
+# The public answer names the commenter (@[PSID]); the rest is plain text, sent once.
+check("reply mode: the answer goes under the top-level comment as plain text naming the commenter, once",
+      calls == [(f"{TOP}/comments", {"message": "@[777] Dạ 150k ạ, chị nhắn Page để em tư vấn thêm nhé."})], calls)
 check("reply mode: no seen marker or typing on a comment", not any(c[1].get("sender_action") for c in calls), calls)
 
 calls, seen = run(_comment_turn("inbox", top))
@@ -469,7 +475,7 @@ d = client.get("/messenger/setup").json()
 check("setup lists the saved app with its Pages and never the secret",
       [a["app_id"] for a in d.get("apps", [])] == [APP] and "Shop Áo" in d["apps"][0]["pages"]
       and APP_SECRET not in json.dumps(d), d.get("apps"))
-# A Page or Threads account is one connection of this Naota, not of one brain: the Connections card of EVERY brain lists
+# A Page or Threads account is one connection of this NAOSO, not of one brain: the Connections card of EVERY brain lists
 # it and offers its app.
 other_app = "777888999000"
 oid, _ = channel_accounts.create_account({"channel": "messenger", "external_id": "888999000111", "brain": "brain-a",
@@ -493,7 +499,7 @@ channel_accounts.delete_account(tid)
 
 r = client.get("/messenger/oauth/result", params={"state": "st-ready"}).json()
 conn = {p["id"]: p.get("connected") for p in r.get("pages", [])}
-check("the login result marks the Page this Naota already has",
+check("the login result marks the Page this NAOSO already has",
       conn == {PAGE: True, "222333444555": False}, conn)
 check("marking does not touch the pending login",
       all("connected" not in p for p in messenger_oauth._pending["st-ready"]["pages"]))

@@ -70,9 +70,10 @@ for label, reader in (("empty memory", lambda b, s: ""), ("no rules section", la
 
 # ---- Clock line for lower-level bots
 src = (ROOT / "server" / "main.py").read_text(encoding="utf-8")
+# The clock rides on this turn's message (`clock=_clock`), not in the prompt, so the stored history stays clean.
 check("Reads documents and Can write bots get the clock",
-      "text, sess=sess, sysprompt=_bot_with_clock(_sys_bot, bot), prov=prov" in src)
-check("Read only bots get the clock", "_bot_tra_loi(text, sess=sess, sysprompt=_bot_with_clock(_sys_bot, bot)," in src)
+      "muc_quyen=_muc, images=_anh, clock=_clock)" in src)
+check("Read only bots get the clock", "brain=brain, chat_id=chat_id, images=_anh, clock=_clock)" in src)
 check("rules are wired from the agent memory", "read_agent_memory=_agent_memory," in src)
 
 # ---- Zalo contact cards

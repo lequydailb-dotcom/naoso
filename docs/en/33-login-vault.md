@@ -8,6 +8,10 @@ The vault is optional. With no sign-ins in it, NAOSO works exactly as before.
 
 ## Add a sign-in
 
+**The easiest way:** press **Add cookies**, then **Open the Browser**. The [Browser](38-browser.md) page opens a Chromium that runs on the NAOSO machine itself: sign in as you would in Chrome, press the **Save sign-in** chip and the session lands on the Cookies page. No extension needed, and when NAOSO runs on a VPS the site sees the IP NAOSO will use.
+
+Pasting cookies from your own browser still works:
+
 1. Install the **Cookie-Editor** extension for Chrome or Edge.
 2. Open the site while signed in, click the Cookie-Editor icon, choose **Export** then **JSON**. The cookies are copied to the clipboard.
 3. In NAOSO open the sidebar, group **Connections**, item **Cookies** (the cookie icon). Press **Add cookies**.
@@ -27,9 +31,9 @@ NAOSO also reads a `cookies.txt` file and a `name=value; ...` string (then also 
 | **Valid until / N days left** | From the expiry dates inside the cookies |
 | **Let NAOSO use it** | Off means the AI and page watches no longer use this sign-in; the cookies stay |
 | **Let NAOSO click and fill forms** | On means NAOSO may act for real with this sign-in in the browser. Off keeps NAOSO to reading |
-| **In Naota's browser now** | This session currently sits in the browser NAOSO drives |
+| **In NAOSO's browser now** | This session currently sits in the browser NAOSO drives |
 
-**Check** opens the **test page** with that sign-in. It defaults to the domain's home page; set it in the three-dot menu to a page you can only see when signed in (an orders page, say) for a more accurate answer. **Update** is where you paste fresh cookies when the session expires.
+**Check** opens the **test page** with that sign-in. It defaults to the domain's home page; set it in the three-dot menu to a page you can only see when signed in (an orders page, say) for a more accurate answer. **Update** is where you paste fresh cookies when the session expires. **Sign in again in the Browser** opens the test page on the Browser page with the old cookies removed: sign in again, press the chip, and this sign-in is updated.
 
 ## Where NAOSO uses a sign-in
 
@@ -59,7 +63,7 @@ What NAOSO takes care of:
 ## Safety
 
 - Cookies are **encrypted** on the server. When the machine cannot encrypt (the `cryptography` library is missing) NAOSO refuses to save instead of writing them in the clear.
-- **Naota's tools never hand a cookie value to the AI.** The tool returns the page text and the sign-in's name only, also when the browser reports an error.
+- **NAOSO's tools never hand a cookie value to the AI.** The tool returns the page text and the sign-in's name only, also when the browser reports an error.
 - A cookie only goes to the domain it belongs to, checked again on **every redirect hop**: a page that redirects to another site does not carry the cookies along.
 - The Cookies page needs a **real dashboard sign-in**: an API token can neither read nor add sign-ins.
 - **Customer chatbots never see this tool.** And once the browser has held one of your sign-ins, customer chatbots also **lose that browser connection**, so a stranger cannot browse with your account.
@@ -72,7 +76,7 @@ What NAOSO takes care of:
 - While NAOSO drives the signed-in browser, the AI sees everything in that session, like a person sitting at the screen.
 - A service may ask for verification or lock the account when it sees a session driven automatically, and many services forbid this in their terms.
 - Facebook and Google often ask to verify when a session is used from a different IP than the one you signed in from (for example NAOSO on a VPS). Smaller sites are usually more relaxed.
-- Every session expires at some point. Then sign in again in your browser, export the cookies and press **Update**.
+- Every session expires at some point. Then press **Sign in again in the Browser** on the card, or sign in again in your own browser, export the cookies and press **Update**.
 - If a site has an official API or MCP (Facebook Ads, Gmail, Calendar), prefer that: it is sturdier and safer than cookies.
 
 ## Technical details

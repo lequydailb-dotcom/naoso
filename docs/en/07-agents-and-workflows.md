@@ -9,6 +9,7 @@ This is where you create specialised AI assistants (Agents) and chain them into 
 - **An Agent** is an "AI employee" with a fixed role. Each agent has: a name, a role description, a detailed working instruction (system prompt), a list of skills it may use, a **model to run on**, and its **own memory** that accumulates over time. The model can come from **any provider you connected** on the Models page: Claude (Claude Code), ChatGPT (Codex), Grok Build CLI, Antigravity CLI, OpenRouter, Anthropic API, OpenAI, Google Gemini, Groq. The picker reads straight from your connected providers, so connecting more adds more choices. Every provider can read and write vault files and use MCP; Claude Code and Codex additionally have shell commands and can browse the web. If the chosen provider fails at runtime, NAOSO falls back to another brain rather than leaving the agent silent. (Ollama cannot run agents yet, so it does not appear here.) An agent's model is REALLY applied when the workflow runs.
   - Safety note: when a workflow runs **automatically in the background** (the Kanban dispatcher, restricted file-tool mode), the agent uses Claude Code to keep the safe tool restrictions, even if you picked another provider. Your chosen model applies when you send a message on the **Partners** page.
   - The one exception is an agent set to **ChatGPT**: its restricted background step really runs on ChatGPT (Codex). It can call only the step's own tool list through NAOSO Hub, at the job's permission level; shell commands, web, sub-agents and apps outside the Hub are off, and file writes go through the Hub. If Codex is not installed or the restricted environment cannot be built, that step runs on Claude Code as before.
+  - An agent set to **Ollama** (local or Ollama Cloud) works the same way: its restricted background step runs on Ollama with only the tools the step grants and no shell. If Ollama is not set up or cannot be reached, the step fails with a clear error instead of moving to Claude Code without a word.
 - **A Workflow** is a chain of steps, each handing one task to one agent. The result of a step can flow into the next. You can attach a **verification step**: another agent playing the reviewer, which by default assumes the result is wrong and must be proven otherwise; if it fails, the workflow retries a few times.
 - Every agent and workflow is stored as an **.md file in the vault** (the selected brain), so you can read them, edit them by hand, and NAOSO can create them from chat.
 
@@ -31,7 +32,7 @@ On narrow screens, use the list and details buttons to open the side drawers. Sw
 3. Edit its name, role, instructions, skills or model on the right and click **Save changes** (or Ctrl+S). The save bar stays at the bottom of the form: it says "Unsaved changes" with a yellow dot while something is unsaved, and "Saved" after.
 4. Use the new conversation button to start a separate chat with the same agent. Each agent can have several conversations; reopen recent conversations on the right to continue.
 
-Partner conversations are separate from Naota's main chat history. Returning to a partner resumes its most recent conversation.
+Partner conversations are separate from NAOSO's main chat history. Returning to a partner resumes its most recent conversation.
 
 **NAOSO Core's model**: NAOSO Core follows the main model by default, so changing the main model changes Core too. Picking another model in the model bar of any NAOSO Core chat pins it for **all of NAOSO Core**: every Core chat, new reports included, uses it until you change it. Pick **Follow the main chat's model** in the list to remove the pin.
 
@@ -66,7 +67,7 @@ Tell NAOSO or an assistant "improve yourself", "rework the email skill", "improv
 
 - **Changes in the brain, with a backup.** The assistant's own role, instructions, skills and model (`agents/<slug>.md`), other assistants, skills, workflows, loops, memory and the brain's `CLAUDE.md`. Every change gets an id and a few lines showing what changed.
 - **Undo by saying so.** "Undo #12" puts the file back as it was; a file it created is removed. The undo has an id too, so it can be undone.
-- **Naota's own code too.** Needs the GitHub card connected with a token that can reach `vuongtex/naota`. The assistant attaches the repo to the chat and works on its own branch; after the turn NAOSO checks locally, opens a PR, follows CI and merges on green (see [GitHub in chat](34-github-in-chat.md)). The Release workflow numbers the new version.
+- **NAOSO's own code too.** Needs the GitHub card connected with a token that can reach `vuongtex/naota`. The assistant attaches the repo to the chat and works on its own branch; after the turn NAOSO checks locally, opens a PR, follows CI and merges on green (see [GitHub in chat](34-github-in-chat.md)). The Release workflow numbers the new version.
 - **It updates itself.** Once the new version is released, say "update now": NAOSO waits for the chat turn to end, then runs exactly what the Update button runs, and rolls back by itself if the new version does not come up.
 
 Only **you** can order it: your own chat, or a Kanban job or reminder you set up. Auto's own wake-ups and customer-facing bots never change themselves; they only suggest. Plugins keep their own path (`naota_plugin`, always off until you turn them on).
@@ -141,7 +142,7 @@ Besides the `.md` file, each agent has two more things inside the brain's `memor
 
 Both are ordinary text files: open, read and edit them through [File manager](05-file-manager.md). To teach an agent something, write it straight into `memory/agents/<slug>/MEMORY.md` and it knows on the next run.
 
-To be clear: this memory belongs to **one agent**; Naota's shared memory about you and the business lives in `memory/MEMORY.md` and `memory/facts/`, see [Second Brain: memory, Wiki, INGEST](13-second-brain.md).
+To be clear: this memory belongs to **one agent**; NAOSO's shared memory about you and the business lives in `memory/MEMORY.md` and `memory/facts/`, see [Second Brain: memory, Wiki, INGEST](13-second-brain.md).
 
 ### Editing or deleting an agent
 
@@ -202,7 +203,7 @@ Select a workflow in the left column. The right column has **Edit**, **Export** 
 4. If approval is required, read the request and use the approval button on the right to continue. Errors and waiting states also appear in chat.
 5. The final result arrives in chat. The next message in the same conversation includes the previous result, so you can request a revision, such as "Keep the main points but make it shorter".
 
-**Run history** on the right lists recent runs. Select a run to inspect its details and reopen its conversation when it has a chat session. Recently run workflows move to the top of the list. In Naota's main chat you can also ask "How did the latest workflow run go?" to query saved runs from Partners and Kanban.
+**Run history** on the right lists recent runs. Select a run to inspect its details and reopen its conversation when it has a chat session. Recently run workflows move to the top of the list. In NAOSO's main chat you can also ask "How did the latest workflow run go?" to query saved runs from Partners and Kanban.
 
 Each step still writes its agent log under `memory/agents/<slug>/runs/`. After a connection loss, check run history before sending the request again to avoid duplicate runs.
 
@@ -338,5 +339,5 @@ Only the owner (or background work the owner scheduled) can give a Team a job. C
 - [Plugins](20-plugins.md) - an item in the Capabilities group, for tools that run real code.
 - [Models & engines](10-models-and-engines.md) - picking the main model, the auxiliary model and the providers.
 - [Work / Kanban](21-kanban-work.md) - where workflows run automatically in the background per task.
-- [Second Brain: memory, Wiki, INGEST](13-second-brain.md) - telling an agent's private memory apart from Naota's shared memory.
+- [Second Brain: memory, Wiki, INGEST](13-second-brain.md) - telling an agent's private memory apart from NAOSO's shared memory.
 - [File manager](05-file-manager.md) - opening and hand-editing agent, workflow and memory files.

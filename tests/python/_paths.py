@@ -47,8 +47,11 @@ _os.environ["NAOTA_NO_REAL_TEAM_ENGINE"] = "1"
 _os.environ["NAOTA_SKIP_BROWSER"] = "1"
 # No test asks Groq, OpenAI or Google for their model lists (server/stt_models.py).
 _os.environ["NAOTA_NO_STT_MODEL_DISCOVERY"] = "1"
+# A live bot waits a random few seconds before it sends (chatbot_runtime._reply_sleep, 2026-12-04). Tests drive the live
+# transports and look for the reply a moment later, so they skip that wait; test_bot_reply_delay checks the wait itself.
+_os.environ["NAOTA_NO_REPLY_DELAY"] = "1"
 
-# A test started inside a live Naota container must not see its state folder, brains or admin password (owner incident
+# A test started inside a live NAOSO container must not see its state folder, brains or admin password (owner incident
 # 2026-11-22, see _live_env.py). Before the temp folder below moves, so a folder a test made earlier in the system temp
 # folder still counts as a temp one.
 sys.path.insert(0, str(Path(__file__).resolve().parent)) if str(Path(__file__).resolve().parent) not in sys.path else None

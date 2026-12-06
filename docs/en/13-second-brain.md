@@ -2,7 +2,7 @@
 
 *[Tiếng Việt](../13-second-brain-bo-nho-wiki.md) · **English***
 
-The Second Brain is Naota's "external brain": a folder of Markdown notes that NAOSO reads, accumulates and remembers long term. Because of it, NAOSO does not just answer questions during a chat but remembers you, remembers your business, and understands you better over time.
+The Second Brain is NAOSO's "external brain": a folder of Markdown notes that NAOSO reads, accumulates and remembers long term. Because of it, NAOSO does not just answer questions during a chat but remembers you, remembers your business, and understands you better over time.
 
 This page covers: what the Second Brain contains, how to create and switch between several "brains", how to make NAOSO remember (long-term memory), and how to "digest" documents (INGEST) so raw files become reusable knowledge.
 
@@ -103,7 +103,7 @@ Deleting a brain is **not permanent loss**. NAOSO moves the whole folder to a lo
 3. The dialog that appears states clearly: the brain will be moved to the TRASH (kept 30 days, then deleted for good), and the deletion will SYNC to every other machine. It requires you to **type the brain name EXACTLY** to confirm.
 4. Type it correctly and the brain goes to the trash, NAOSO returns to Brain Default, and a notice says the brain was deleted (moved to the 30-day trash, deletion synced to other machines). Type it wrong and you get "the name does not match, deletion cancelled".
 
-The trash is the `brain-trash` folder inside Naota's state folder (`NAOTA_STATE_DIR`; the local install uses the `server/` folder, Docker uses the state volume). Each deletion creates a subfolder shaped like `Brain name__20260729-153012`. Clearing trash older than 30 days runs alongside each brain sync to GitHub.
+The trash is the `brain-trash` folder inside NAOSO's state folder (`NAOTA_STATE_DIR`; the local install uses the `server/` folder, Docker uses the state volume). Each deletion creates a subfolder shaped like `Brain name__20260729-153012`. Clearing trash older than 30 days runs alongside each brain sync to GitHub.
 
 **Brain Default** cannot be deleted; clicking 🗑 while it is selected reports that the default brain (the starting brain) cannot be removed.
 
@@ -221,6 +221,22 @@ If you have piled up unprocessed sources, you can hand NAOSO a **loop** running 
 
 Details of each mode, how to enable and disable, reading the log and safety tips: [Recurring jobs and reminders](08-recurring-jobs.md).
 
+## Asking the Wiki: search first, read after
+
+When you ask about something already in the brain ("what does the wiki say about pricing", "compare these two frameworks"), NAOSO no longer reads the whole `wiki/index.md` and then every page in full. It uses the `naota_wiki` tool to fetch just the passages it needs, so each question costs far fewer tokens once the Wiki is thick.
+
+There is nothing to switch on. On the first question NAOSO indexes every note in `wiki/` and `sources/`; after that it only rereads files that changed.
+
+The tool does three things:
+
+- **Search** (`op=search`): returns the best matching passages, Wiki pages ranked ahead of sources, plus the pages linked to them by `[[link]]`. Typing without Vietnamese accents still finds accented words.
+- **Read** (`op=read`): one passage with the text around it, or just one section of a page (as in `[[Page#Section]]`). For a long page with no section named, NAOSO gets its outline to choose from instead of the whole page.
+- **Map** (`op=map`): an overview of about 1,500 characters with page counts, the most linked pages, folders, orphan pages and broken links.
+
+Each answer from the tool has a character ceiling (6,000 by default for search, 8,000 for read). Over the ceiling the best match is always kept, and whatever was cut is named along with how many characters would fetch it all, so NAOSO knows what it is missing.
+
+The index lives in NAOSO's state folder (the file `wiki_recall.db`), not in the brain. Delete that file and NAOSO rebuilds it on the next question. To turn it off entirely, set `NAOTA_WIKI_RECALL=0` in `.env` and restart; NAOSO goes back to reading `wiki/index.md` as before. Customer-facing bots do not see this tool.
+
 ## Wiki linting (LINT)
 
 Once the Wiki is thick, you should audit it periodically. LINT only **reads and lists problems**, it never fixes anything, so it is very safe.
@@ -231,7 +247,7 @@ The standalone "LINT Wiki" button of old is gone. LINT now runs inside the **Cur
 2. Click **🧹 Curator now** to run one pass immediately. The button changes to "Cleaning...".
 3. Or click the status button under **Curator (periodic maintenance)** to flip it from "○ Off" to "● On", then click **💾 Save configuration** so NAOSO runs it on a cycle (the Curator is off by default, and the cycle when on is 24 hours).
 
-The result changes nothing, it only pours into the **Learning log** block as "Wiki LINT (suggestions, nothing changed)". It looks for: duplicate pages, pages nobody links to (orphans), broken `[[...]]` links, unresolved contradictions, and thin areas of knowledge (gaps). Read the list and decide yourself what to fix, do not let NAOSO fix everything at once.
+The result changes nothing, it only pours into the **Learning log** block as "Wiki LINT (suggestions, nothing changed)". It looks for: duplicate pages, pages nobody links to (orphans), broken `[[...]]` links, unresolved contradictions, and thin areas of knowledge (gaps). Read the list and decide yourself what to fix, do not let NAOSO fix everything at once. For a quick look at orphan pages and broken links without a full pass, ask NAOSO for the "wiki map" (the `naota_wiki` tool, op=map).
 
 ## Quick reference of buttons and states
 
@@ -266,7 +282,7 @@ The result changes nothing, it only pours into the **Learning log** block as "Wi
 - **The memory count is still 0 after a lot of chatting.** A memory is only written when durable, memorable information appears, or when you say "remember this", or after a learning pass runs. Small talk creates no memories. Also check on the Self-learning page whether self-learning is on and whether the write mode is **Write automatically**.
 - **A dropped file never appears in Sources.** That is by design: reading only is the default. You have to include "save to source" or "ingest" in the message for NAOSO to create the `.md` in `sources/`.
 - **Old images in a conversation turn into a grey "Image expired" box.** By design: `attachments/` is a cache and images over 30 days are cleared. Content already extracted into an `.md` in `sources/` at ingest time is still there.
-- **You deleted the wrong brain.** It is not lost right away: the folder is in `brain-trash` inside Naota's state folder, named like `Brain name__20260729-153012`, kept 30 days. The safe way to recover: click ➕ and recreate the brain with **exactly the old name** (this removes the tombstone so the brain is not deleted again on sync), then copy the contents from the trash into that folder.
+- **You deleted the wrong brain.** It is not lost right away: the folder is in `brain-trash` inside NAOSO's state folder, named like `Brain name__20260729-153012`, kept 30 days. The safe way to recover: click ➕ and recreate the brain with **exactly the old name** (this removes the tombstone so the brain is not deleted again on sync), then copy the contents from the trash into that folder.
 - **A brain reports a non-standard structure.** Go to Settings, the Interface and Brain group, the Brain structure item, and click **Normalise the selected brain** so NAOSO collapses the folders.
 - **Memories did not follow to a new machine.** Check that you pointed at the right brain folder, the one containing `memory/`. Memory lives in the folder, not in the account. To keep two machines matched automatically, turn on GitHub sync, see [Backing the brain up to GitHub](18-github-backup.md).
 - **After a GitHub backup, conversation logs and images are missing.** By design: `memory/conversations/`, `attachments/` and `inbox/` are all outside the brain's git. The backup only keeps distilled knowledge.

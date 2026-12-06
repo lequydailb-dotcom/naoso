@@ -258,7 +258,14 @@
       "unplug",
       "plug-zap",
       "archive",
-      "archive-restore"
+      "archive-restore",
+      "bold",
+      "italic",
+      "heading-1",
+      "heading-2",
+      "list-ordered",
+      "power",
+      "keyboard"
     ],
     "dieu-huong": [
       "chevron-down",
@@ -273,7 +280,8 @@
       "maximize",
       "menu",
       "house",
-      "panel-left"
+      "panel-left",
+      "arrow-right"
     ],
     "trang-thai": [
       "check",
@@ -317,7 +325,8 @@
       "package",
       "paperclip",
       "table-2",
-      "list-todo"
+      "list-todo",
+      "file-spreadsheet"
     ],
     "he-thong": [
       "brain",
@@ -364,7 +373,10 @@
       "send",
       "palette",
       "type",
-      "pin"
+      "pin",
+      "monitor",
+      "smartphone",
+      "monitor-smartphone"
     ]
   }
 }

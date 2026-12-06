@@ -519,6 +519,23 @@ def nudge_text(task: dict, state: dict) -> str:
                          f"Habit reminder: {title}. Do it today to start the streak.")
 
 
+# The task card under a reminder of "Mine": the same row as on the Tasks page (tick box, name, open
+# button), so the owner ticks it or opens it from the reminder itself. One markdown link "[name](#mt=<h|t|a>:<id>@<day>
+# @<brain>)" that the dashboard draws as that row (chat-render.js); the web chat and the bell get it, the outside
+# channels (Telegram, Zalo) get the plain line, where an in-app link means nothing. h = habit, t = task, a = appointment
+# (no tick box: an appointment is not ticked done).
+def chat_card(task: dict, day: str, brain_ui: str = "brain", kind: str = "task") -> str:
+    from urllib.parse import quote
+    tid = str(task.get("id") or "")
+    if not re.fullmatch(r"[\w.-]{1,80}", tid) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(day or "")):
+        return ""
+    k = {"habit": "h", "appt": "a"}.get(kind, "t")
+    # The name is the link text: brackets and line breaks would end the link early.
+    name = re.sub(r"\s+", " ", re.sub(r"[\[\]]", "", str(task.get("title") or ""))).strip()[:120] or tid
+    b = quote(str(brain_ui or "brain"), safe="")
+    return f"[{name}](#mt={k}:{tid}@{day}@{b})"
+
+
 # ---- habit coach ----
 COACH = "habit-coach.json"
 STYLES = ("cheer", "sulk", "challenge", "why")
@@ -1021,10 +1038,19 @@ class MyTasks:
                                                              "sent": _now(), "done": 0})
                             self.save_coach(brain, c2)
                     kind = "habit" if st is not None else "appt" if t.get("kind") == "appt" else "task"
+                    ui = "brain"
+                    if self.deps.brain_ui:
+                        try:
+                            ui = self.deps.brain_ui(brain) or "brain"
+                        except Exception:
+                            ui = "brain"
+                    card = chat_card(t, today, ui, kind)
+                    full = (text + "\n\n" + card) if card else text
                     if st is None:
-                        await self.deps.notify("", text, brain=brain, dedup=f"{kind}:{t.get('id')}:{today}", source="mytask")
+                        await self.deps.notify("", full, brain=brain, dedup=f"{kind}:{t.get('id')}:{today}", source="mytask",
+                                               ngan=text)
                     else:
-                        await self.deps.notify("", text, brain=brain, dedup=f"{kind}:{t.get('id')}:{today}")
+                        await self.deps.notify("", full, brain=brain, dedup=f"{kind}:{t.get('id')}:{today}", ngan=text)
                     sent += 1
                 except Exception as e:
                     print(f"[my-tasks] habit reminder not sent: {type(e).__name__}: {e}")

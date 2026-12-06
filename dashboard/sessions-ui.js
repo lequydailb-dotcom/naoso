@@ -139,11 +139,12 @@
   var projects = [];      // [{id,name,icon,session_count}] của brain đang xem
   var projBar = null;
   var ungroupedUnread = 0; // unread chats in no project (/projects ungrouped_unread), the dot on "Chưa xếp nhóm"
+  var autoProject = false; // Chats go into the project they clearly belong to (/projects auto_project)
   var projectRefreshTimer = null, projectRequest = 0;
   var projectsChannel = "";   // the column whose counts `projects` holds (unread_count, session_count)
 
   // Each history column keeps its own pick. The Chat page's list and the history of each assistant (Partners page)
-  // are different lists, so picking a project for one assistant must not filter Naota's own chats, nor another
+  // are different lists, so picking a project for one assistant must not filter NAOSO's own chats, nor another
   // assistant's. The Chat page keeps the key it always had.
   function projKeyFor(channel) { return PROJ_KEY + "." + brain() + (channel ? "|" + channel : ""); }
   function projKey() { return projKeyFor(kenhLoc); }
@@ -151,7 +152,7 @@
     try { return localStorage.getItem(projKey()) || ""; } catch (e) { return ""; }
   }
   // The Chat page's pick, whichever column is mounted. A chat whose id the dashboard mints itself is always one of
-  // Naota's own chats (an assistant's chat is made by the server first), so claim() and the chip read this one.
+  // NAOSO's own chats (an assistant's chat is made by the server first), so claim() and the chip read this one.
   function mainProject() {
     try { return localStorage.getItem(projKeyFor("")) || ""; } catch (e) { return ""; }
   }
@@ -247,6 +248,7 @@
       projects = d.projects || [];
       projectsChannel = requestedChannel;
       ungroupedUnread = Number(d.ungrouped_unread) || 0;
+      autoProject = d.auto_project === true;
     } catch (e) { return; }
     // Project đang mở vừa bị xoá (ở tab khác, hoặc brain khác) → về "Tất cả". Không có nhát
     // này thì danh sách rỗng trơn mà người dùng không hiểu vì sao.
@@ -333,11 +335,31 @@
     });
     rows.push({ sep: true });
     rows.push({ label: window.t("sess.proj_new"), run: function () { newProject(); } });
-    // Drag the projects into the owner's own order (reorder-dialog.js), like the brain picker.
+    // A chat in no project goes into the project it clearly belongs to (a line with Undo), or gets one
+    // "may belong to" line. Off unless ticked here.
+    if (projects.length) {
+      rows.push({ label: window.t("sess.auto_project"), icon: autoProject ? "circle-check" : "circle", on: autoProject,
+                  run: function () { toggleAutoProject(); } });
+    }
+    // drag the projects into the owner's own order (reorder-dialog.js), like the brain picker.
     if (projects.length > 1 && window.NaotaReorder) {
       rows.push({ label: window.t("reorder.menu_projects"), icon: "arrow-up-down", run: function () { reorderProjects(); } });
     }
     openMenu(anchor, rows);
+  }
+
+  function toggleAutoProject() {
+    var want = !autoProject, fd = new FormData();
+    fd.append("section", "chat");
+    fd.append("data", JSON.stringify({ auto_project: want }));
+    fetch("/settings", { method: "POST", body: fd, credentials: "same-origin" }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d || d.ok === false) throw new Error("save");
+        autoProject = want;
+        if (window.NaotaToast) window.NaotaToast(window.t(want ? "sess.auto_project_on" : "sess.auto_project_off"));
+      }).catch(function () {
+        if (window.NaotaToast) window.NaotaToast(window.t("sess.auto_project_fail"));
+      });
   }
 
   function reorderProjects() {
@@ -440,7 +462,7 @@
   async function delProject(p) {
     // Nói THẲNG hội thoại không mất. Người dùng gom nhóm để đỡ rối, không ai muốn một cú bấm
     // nhầm cuốn theo cả tháng trò chuyện - và cũng không có đường hoàn tác nào.
-    // Every chat of the project, on every page (Naota's own and each assistant's), archived ones too: deleting the
+    // Every chat of the project, on every page (NAOSO's own and each assistant's), archived ones too: deleting the
     // project unlinks all of them, while `session_count` counts only the column on screen.
     var n = p.total_count != null ? Number(p.total_count) || 0 : (p.session_count || 0);
     if (!confirm(window.t("sess.proj_del_q", { ten: p.name || "" }) + "\n\n" +
@@ -484,7 +506,7 @@
   /** Project ĐANG CÓ HIỆU LỰC cho lượt chat hiện tại. */
   async function duAnCuaLuot() {
     var sid = currentId();
-    // An unsaved chat is one of Naota's own (an assistant's chat exists on the server before its first message), so
+    // An unsaved chat is one of NAOSO's own (an assistant's chat exists on the server before its first message), so
     // the Chat page's pick is the one its first message is claimed into. The exception is the Partners page between
     // "New conversation" and the server's answer: that chat will be born in the assistant column's pick.
     var loc = partnersPageOnScreen() ? curProject() : mainProject();

@@ -105,12 +105,12 @@ check("the edit box has a one-line mode for a name: one row, Enter saves",
 
 // View profile, Block, Delete, by what the platform allows.
 const tail = (c) => acts({ ...base, ...c }).slice(5);
-check("Messenger chat: profile, block, delete (in Naota only)",
+check("Messenger chat: profile, block, delete (in NAOSO only)",
   JSON.stringify(tail({ channel: "messenger", external_chat_id: "123" })) === JSON.stringify(["profile", "block", "delete"]) &&
   F.rowMenuItems({ ...base, channel: "messenger", external_chat_id: "123" }).find((x) => x.act === "delete").sub === "ht.rm_delete_sub_local");
 check("a blocked Messenger chat offers Unblock instead of Block",
   JSON.stringify(tail({ channel: "messenger", external_chat_id: "123", metadata: { blocked: true } })) === JSON.stringify(["profile", "unblock", "delete"]));
-check("Instagram chat: profile, block in Naota only (no API), delete",
+check("Instagram chat: profile, block in NAOSO only (no API), delete",
   JSON.stringify(tail({ channel: "messenger", external_chat_id: "ig:9" })) === JSON.stringify(["profile", "block", "delete"]) &&
   F.rowMenuItems({ ...base, channel: "messenger", external_chat_id: "ig:9" }).find((x) => x.act === "block").sub === "ht.rm_block_sub_local");
 // 2026-11-20, owner: "chặn thì ở các kênh luôn chứ ko chỉ ở zalo".
@@ -119,7 +119,7 @@ check("Block on every channel; the second line says where it blocks",
   F.rowMenuItems({ ...base, channel: "messenger", external_chat_id: "123" }).find((x) => x.act === "block").sub === "ht.rm_block_sub_fb" &&
   F.rowMenuItems({ ...base, channel: "zalo_personal", external_chat_id: "55" }).find((x) => x.act === "block").sub === "ht.rm_block_sub_zalo" &&
   F.rowMenuItems({ ...base, channel: "telegram", external_chat_id: "7" }).find((x) => x.act === "block").sub === "ht.rm_block_sub_local");
-check("comment threads: block in Naota, delete which deletes the comment online",
+check("comment threads: block in NAOSO, delete which deletes the comment online",
   ["cmt:1", "igc:1"].every((id) => JSON.stringify(tail({ channel: "messenger", external_chat_id: id })) === JSON.stringify(["block", "delete"]) &&
     F.rowMenuItems({ ...base, channel: "messenger", external_chat_id: id }).find((x) => x.act === "delete").sub === "ht.rm_delete_sub_cmt"));
 check("Zalo personal: profile, block, delete (on Zalo too); a group: block, leave, delete",
@@ -219,13 +219,13 @@ check("a Block / Unblock / Leave reaches the open chat, which redraws its header
   (CV.match(/syncOpen\(id, c\);/g) || []).length === 3 && /function syncOpen\(id, c\)/.test(CV) &&
   /!!\(c\.metadata && c\.metadata\.blocked\), !!\(c\.metadata && c\.metadata\.left\)/.test(CV));
 
-// Leaving a group deletes its chat from Naota too, and a deleted chat leaves the screen.
+// Leaving a group deletes its chat from NAOSO too, and a deleted chat leaves the screen.
 const DC = CV.slice(CV.indexOf("  function dropConv(id) {"), CV.indexOf("  async function menuToggleTag("));
 check("Delete and Leave both drop the chat: list, open chat, cache, and a list answer already on its way",
   /_gone\[id\] = true;/.test(DC) && /_items = _items\.filter\(function \(it\) \{ return it\.id !== id; \}\);/.test(DC) &&
   /if \(_chon === id\) dongThread\(\);/.test(DC) && /boCache\(id\);/.test(DC) && (DC.match(/dropConv\(id\);/g) || []).length === 2 &&
   /\(d\.items \|\| \[\]\)\.filter\(function \(it\) \{ return !_gone\[it\.id\]; \}\)/.test(CV));
-check("Leave says before it happens that the chat is deleted from Naota; both end with a toast, not a second dialog",
+check("Leave says before it happens that the chat is deleted from NAOSO; both end with a toast, not a second dialog",
   /NAOSO/.test(VI["ht.leave_q"]) && /xoá/.test(VI["ht.leave_q"]) && /delete/.test(EN["ht.leave_q"]) &&
   /toast\(window\.t\("ht\.left", \{ ten: ten \}\)\)/.test(DC) && /toast\(window\.t\("ht\.deleted", \{ ten: ten \}\)\)/.test(DC) &&
   !!VI["ht.deleted"] && !!EN["ht.deleted"] && !/alert\(window\.t\("ht\.left"/.test(CV));
@@ -234,7 +234,7 @@ check("Leave says before it happens that the chat is deleted from Naota; both en
   check("icon '" + n + "' is in the bundle", ICONS.indexOf('"' + n + '"') > 0);
 });
 check("cache-busters bumped", /conversations\.js\?v=(1[5-9]|[2-9]\d)/.test(HTML) && /conversations-filters\.js\?v=(?:[4-9]|[1-9]\d)/.test(HTML) &&
-  /lucide-icons\.js\?v=(1[2-9]|[2-9]\d)/.test(HTML));
+  /lucide-icons\.js\?v=(1[2-9]|[2-9]\d|\d{3,})\b/.test(HTML));
 const keys = new Set();
 [MOD, CV].forEach((t) => [...t.matchAll(/"(ht\.(?:rm_[a-z_]+|f_st_hidden))"/g)].forEach((m) => keys.add(m[1])));
 const missing = [...keys].filter((k) => !VI[k] || !EN[k]);

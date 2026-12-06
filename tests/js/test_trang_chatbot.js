@@ -158,7 +158,7 @@ check("cảnh báo nói thẳng người điều khiển là người nhắn cho
   noi("cb.intro_6", "người điều khiển bot là người nhắn cho nó")
   || noi("cb.mq_full", "Người điều khiển là người nhắn cho nó"));
 // CANARY - chữ trên trang phải tả theo LOẠI THAO TÁC, không kể tên việc của một ngành.
-// Bản đầu viết "tạo đơn, tiêu tiền quảng cáo, đăng bài": người dùng Naota để quản lý dự án hay
+// Bản đầu viết "tạo đơn, tiêu tiền quảng cáo, đăng bài": người dùng NAOSO để quản lý dự án hay
 // dạy học đọc xong tưởng cảnh báo không áp cho mình.
 ["đơn hàng", "tạo đơn", "tiêu tiền", "quảng cáo", "đăng bài", "cửa hàng", "bán hàng", "bảng giá"]
   .forEach((n) => {
@@ -210,16 +210,23 @@ check("thẻ bot không nhắc lại brain", !/ic\("brain"\) \+ ' ' \+ esc\(b\.b
 // Trang "Agents" riêng đã gộp vào trang Cộng sự, nên nút này phải dẫn tới "workspace": dẫn
 // sang một id trang không còn tồn tại thì rail không sáng mục nào và khung giữa trắng trơn.
 check("có nút sang trang Cộng sự để tạo trợ lý", /id="cbNewAgent"/.test(CB) && /NaotaNav\.go\("workspace"\)/.test(CB));
-// Vai trò dài làm <option> tràn ngang khỏi hộp, mà <option> thì không tạo kiểu được.
-check("vai trò Agent bị cắt ngắn trước khi vào option", /vai\.slice\(0, 34\)/.test(CB));
+// The agent is chosen from a search list (face, full name, role on two lines), no native <option> any more.
+check("the agent is picked from a search list, no <option> that cuts the role short",
+  !/function optAgent\(/.test(CB) && /function drawAgResults\(/.test(CB) && /cb-ag-hit/.test(CB) &&
+  /\.cb-ag-hit \.cb-nl-who small[^{]*\{[^}]*-webkit-line-clamp: 2/.test(CSS));
+// NAOSO keeps the bot's own name box and the Edit Agent button on the chosen agent's card.
+check("the bot keeps its own name box and an Edit Agent button",
+  /id="cbName"/.test(CB) && /id="cbEditAgent"/.test(CB) && /function editAgent\(slug\)/.test(CB) &&
+  /St\.editAgent\(\{ slug: slug \}/.test(CB));
+check("no agent is preselected; without one the bot cannot be created and the section says why",
+  /<input type="hidden" id="cbAgent" value="/.test(CB) &&
+  /if \(!ag\) \{[\s\S]{0,200}#cbAgNeed"\)\.hidden = false/.test(CB) && noi("cb2.ag_need", "Chọn một Agent"));
 check("CSS chặn select nở rộng ra khỏi form", /\.cb-form select \{[^}]*text-overflow: ellipsis/.test(CSS));
 // Kiểm Ý NGHĨA (có cửa `go` cho module ngoài gọi), không khoá cứng hình dạng: bản cũ đổi
 // `{ go: navigateTo }` thành object có thêm openGroup/setCollapsed và `go` đi qua store Alpine
 // để bung luôn nhóm chứa trang. Khoá cứng nguyên văn thì mỗi lần thêm cửa là test đỏ oan.
 check("console phơi cửa chuyển trang cho module ngoài",
   /window\.NaotaNav = \{/.test(CON) && /\bgo\((id)?\)/.test(CON));
-// Vai trò dài làm <option> tràn ngang khỏi hộp, mà <option> thì không tạo kiểu được.
-check("vai trò Agent bị cắt ngắn trước khi vào option", /vai\.slice\(0, 34\)/.test(CB));
 check("CSS chặn select nở rộng ra khỏi form", /\.cb-form select \{[^}]*text-overflow: ellipsis/.test(CSS));
 
 // ============================================================
@@ -287,7 +294,7 @@ check("gợi ý chế độ riêng tư chỉ hiện khi có tài khoản Telegra
       /class="cb-hint cb-chi-tg" id="cbRwTg"/.test(CB) && /a\.channel === "telegram"[\s\S]{0,160}cbRwTg/.test(CB));
 check("lựa chọn 'được gọi tên' KHÔNG được chọn sẵn khi bot đang ở Tự đánh giá",
       /var rw0 = \(b && \(b\.reply_when === "auto" \|\| b\.reply_when === "always"\)\) \? b\.reply_when : "mention"/.test(CB));
-// Chế độ riêng tư của Telegram chặn Ở PHÍA TELEGRAM, trước khi Naota nhìn thấy tin nào. Đây là
+// Chế độ riêng tư của Telegram chặn Ở PHÍA TELEGRAM, trước khi NAOSO nhìn thấy tin nào. Đây là
 // nguyên nhân số một của "nhắn riêng thì được, trong nhóm tag tên thì im re", nên cảnh báo phải
 // hiện cho MỌI bot có dùng nhóm - không riêng bot đặt "trả lời mọi tin" như bản trước.
 check("cảnh báo chế độ riêng tư cho mọi bot có dùng nhóm",
@@ -398,7 +405,7 @@ check("chưa chọn tài khoản thì không sang được bước 2",
 // Sang bước 2 là mất dấu lựa chọn vừa làm nếu không tóm tắt lại, và người dùng phải lùi lại
 // chỉ để nhìn cho chắc.
 check("bước 2 tóm tắt lại bot sẽ trả lời ở đâu, kèm lối quay lại đổi",
-  /function veTom\(\)/.test(CB) && /class="cb-doi-tk"/.test(CB) &&
+  /function veTom\(\)/.test(CB) && /class="s-btn-ghost cb-doi-tk"/.test(CB) &&
   noi("cb.tra_loi_o", "Trả lời ở") && noi("cb.doi", "Đổi"));
 check("sửa bot thì vào thẳng bước 2 (tài khoản đã chọn rồi), trừ khi được chỉ mở ở bước chọn kênh (chip Thêm kênh)",
   /var buoc = \(truoc && truoc\.buoc\) \|\| \(sua \? 2 : 1\);/.test(CB));
@@ -478,7 +485,7 @@ check("CANARY: mức quyền KHÔNG bị gấp vào khối nào",
   CB.indexOf('htmlMuc(muc0)') > -1 && !/class="cb-nangcao"/.test(CB));
 check("CSS của form hai bước đã có",
   /\.cb-wizard \.cb-form-acts/.test(CSS) && /\.cb-buoc \{/.test(CSS) &&
-  /\.cb-tom \{/.test(CSS) &&
+  /\.cb-tom-ds \{/.test(CSS) && /\.cb-tom-chip \{/.test(CSS) &&
   /\.cb-rc \{|\.cb-form label\.cb-rc \{/.test(CSS) && /\.cb-seg \{/.test(CSS) && /\.cb-pk \{/.test(CSS) &&
   /\.cb-mn \{/.test(CSS));
 // Gõ lại đúng cái tên vừa đọc ở bước trước là việc thừa.

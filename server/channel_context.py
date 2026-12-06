@@ -128,7 +128,7 @@ def build_channel_block(source: str, meta: dict = None, telegram_running: bool =
         "result to. If something is missing, SAY exactly what and ask whether the user wants to connect "
         "it first or create it anyway; NEVER create it just to be done and then stay silent while it "
         "fails every day without the user knowing.",
-        "- Call `naota_schedule` ONLY on a clear command to read/create/edit/delete Naota's own automatic "
+        "- Call `naota_schedule` ONLY on a clear command to read/create/edit/delete NAOSO's own automatic "
         "schedules. If the user merely mentions \"scheduling\", a booking, a one-to-one consultation or an "
         "appointment, or is asking for an opinion on a product, UX or marketing, that is an ordinary "
         "conversation: answer the question, NO `op=list`, NO listing of crons or reminders and NO "
@@ -159,7 +159,7 @@ def build_channel_block(source: str, meta: dict = None, telegram_running: bool =
         "that and tell the user to turn on \"AI self-driving\" (\"AI tự vận hành\" in Vietnamese) on the "
         "Tasks page; NEVER shorten it to \"the job is running, the result will come back on its own\".",
         "- ADDING AN MCP / connecting a new source: you MUST use tool `naota_add_mcp` (op=find to look in "
-        "the Connection store first, op=add to connect). Only this path puts the new source in Naota's "
+        "the Connection store first, op=add to connect). Only this path puts the new source in NAOSO's "
         "store, SHOWS it in the 'Connected' section of the Connections page (Kết nối) for the user to "
         "see, and lets every brain share it. NEVER add one with `claude mcp add` / `codex mcp add` and "
         "never hand-edit an MCP config file: that way only one CLI sees it, and the user looks at the "
@@ -783,6 +783,9 @@ def strip_control_blocks(text: str) -> str:
 
     NAOTA_ASK -> thay bằng câu hỏi + danh sách đánh số. Khối khác -> bỏ hẳn.
     Khối sai cú pháp cũng bị bỏ: một khối hỏng KHÔNG được phép nuốt mất câu trả lời.
+
+    Also removes glitch tokens (Chinese gambling and porn spam a model can emit at random, see glitch_tokens.py): every
+    answer passes here before it reaches a channel or the stored conversation, so this is the one gate that covers all.
     """
     def _sub(m):
         if m.group(1) == "ASK":
@@ -795,5 +798,6 @@ def strip_control_blocks(text: str) -> str:
             return ("\n\n" + t) if t else ""
         return ""
 
-    out = _CTRL_RE.sub(_sub, text or "")
+    import glitch_tokens
+    out = glitch_tokens.strip(_CTRL_RE.sub(_sub, text or ""))
     return re.sub(r"\n{3,}", "\n\n", out).strip()

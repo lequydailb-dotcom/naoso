@@ -137,7 +137,7 @@ check("A1 private_history keeps the staff's opening messages as a user note",
 record("s2", "customer", "Shop còn áo size L không?", mid="s2-a")
 sess2 = {"last": None, "sent": set()}
 turn(sess2, "s2", "Shop còn áo size L không?", "s2-a")
-record("s2", "human", "Em gửi chị mã giảm 10% nhé: GIAM10")        # typed in the OA app / Page inbox / Naota inbox
+record("s2", "human", "Em gửi chị mã giảm 10% nhé: GIAM10")        # typed in the OA app / Page inbox / NAOSO inbox
 record("s2", "customer", "Mã đó dùng thế nào?", mid="s2-b")
 turn(sess2, "s2", "Mã đó dùng thế nào?", "s2-b")
 texts = sent_texts()
@@ -229,12 +229,27 @@ q = chatbot_runtime.full_turn_catch_up(fsess, BOT, meta("f1", "f1-a"), "Mua 2 c�
 check("A6 the first full turn hears the staff message after the bot's last reply", "LEN20" in q, q)
 check("A6 ...but not what its thread already holds", "Có áo len không?" not in q and "200k" not in q, q)
 check("A6 the question stays last", q.endswith("Mua 2 cái"), q)
+record("f1", "ai", "Dạ em lên đơn 2 áo ạ.")
 record("f1", "human", "Ship trong 2 giờ")
 record("f1", "customer", "Ok", mid="f1-b")
 q = chatbot_runtime.full_turn_catch_up(fsess, BOT, meta("f1", "f1-b"), "Ok", 30)
 check("A6 the next full turn hears only what is new", "Ship trong 2 giờ" in q and "LEN20" not in q, q)
+record("f1", "ai", "Dạ vâng ạ.")
 q = chatbot_runtime.full_turn_catch_up(fsess, BOT, meta("f1", "f1-x"), "Hỏi tiếp", 30)
 check("A6 nothing new: the question as it is", q == "Hỏi tiếp", q)
+# A full turn that sent nothing (it failed) does not lose the staff message it was shown.
+record("f1", "ai", "Dạ.")
+record("f1", "human", "Pin chưa về trạm, nhờ khách liên hệ nhà hàng")
+record("f1", "customer", "Sao rồi em?", mid="f1-c")
+q = chatbot_runtime.full_turn_catch_up(fsess, BOT, meta("f1", "f1-c"), "Sao rồi em?", 30)
+check("#2073 the turn hears the staff message", "Pin chưa về trạm" in q, q)
+record("f1", "customer", "Em ơi?", mid="f1-d")       # that turn failed: no reply reached the inbox
+q = chatbot_runtime.full_turn_catch_up(fsess, BOT, meta("f1", "f1-d"), "Em ơi?", 30)
+check("#2073 after a failed turn the staff message is shown again", "Pin chưa về trạm" in q and "Sao rồi em?" in q, q)
+record("f1", "ai", "Dạ pin chưa về trạm ạ.")
+record("f1", "customer", "Cảm ơn", mid="f1-e")
+q = chatbot_runtime.full_turn_catch_up(fsess, BOT, meta("f1", "f1-e"), "Cảm ơn", 30)
+check("#2073 once a reply went out, nothing is repeated", q == "Cảm ơn", q)
 check("A6 the stored question still counts as this turn's question in the engine bootstrap",
       main._is_turn_question("Mua 2 cái", "[Said in this private chat ...]\nMua 2 cái")
       and not main._is_turn_question("", "x"))
@@ -270,7 +285,7 @@ delivery_ledger.note_call({"to": "T1", "message": "**Dạ** áo đỏ còn size 
 check("B1 the same text, Markdown and spaces aside, counts as sent",
       delivery_ledger.trim_reply("T1", t0, "Dạ  áo đỏ còn size L ạ", [])[0])
 check("B1 a different text is sent", not delivery_ledger.trim_reply("T1", t0, "Dạ áo đỏ hết size L rồi ạ", [])[0])
-check("B1 the chat id with Naota's prefix matches the raw id a tool names",
+check("B1 the chat id with NAOSO's prefix matches the raw id a tool names",
       delivery_ledger.trim_reply("zalo:T1", t0, "dạ áo đỏ còn size l ạ", [])[0])
 
 # ============================================================

@@ -30,6 +30,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import os
+import random
 import secrets
 import sys
 
@@ -239,6 +241,55 @@ _TU_MO_CHAT = " Đã tìm kỹ mà vẫn không có thì nói bạn chưa có th
 _CAU_ENGINE_RE = re.compile(
     r"^\s*(API Error\b|Credit balance is too low|Invalid API key|API key not found|Please run /login|Not logged in"
     r"|Prompt is too long|Execution error\b)", re.IGNORECASE)
+
+
+def customer_label() -> str:
+    """The line in front of a customer's message in a narrow bot turn."""
+    return localefmt.chu("[Tin nhắn của khách]", "[Customer message]")
+
+
+_LEAK_EDGE_BEFORE = r"(?<![\w./:\\-])"
+_LEAK_EDGE_AFTER = r"(?![\w-])"
+
+
+def _private_roots(cfg: dict = None) -> list:
+    """This server's own folders, as a customer must never see them: the install, NAOSO's state, the home folder and
+    the bot's brain. Both slash styles, lower case."""
+    import config as _cfg
+    out = []
+    cands = [Path(__file__).resolve().parent.parent, Path(_cfg.STATE_DIR), Path.home()]
+    b = str((cfg or {}).get("brain") or "").strip()
+    if b and os.path.isabs(b):
+        cands.append(Path(b))
+    for p in cands:
+        try:
+            s = str(p.resolve())
+        except (OSError, RuntimeError):
+            s = str(p)
+        s = s.rstrip("/\\")
+        if len(s) < 6:
+            continue      # "/app", "/data", "/root": every Docker install has them; a support bot may name them
+        for v in {s, s.replace("\\", "/"), s.replace("/", "\\")}:
+            out.append(v.lower())
+    return sorted(set(out), key=len, reverse=True)
+
+
+def leak_notice(text: str, cfg: dict = None) -> str:
+    """An answer that names one of this server's own folders (`_private_roots`) is held back as a failed
+    turn: the customer gets nothing, the owner is told why. Only this server's folders count, so a support bot can
+    still tell a customer about C:\\Users or %APPDATA% on THEIR computer. "" when the answer is clean."""
+    t = str(text or "")
+    if not t.strip():
+        return ""
+    low = t.lower()
+    for root in _private_roots(cfg):
+        m = re.search(_LEAK_EDGE_BEFORE + re.escape(root) + _LEAK_EDGE_AFTER, low)
+        if m:
+            where = t[m.start():m.start() + len(root)]
+            return localefmt.chu(
+                f"Câu trả lời của bot có đường dẫn thư mục trên máy chủ ({where}). NAOSO đã giữ lại, không gửi cho khách.",
+                f"The bot's answer named a folder on the server ({where}). NAOSO held it back; the customer got nothing.")
+    return ""
 
 
 def engine_notice(text: str) -> str:
@@ -1081,6 +1132,8 @@ _HISTORY_WHO = {"customer": "Customer", "ai": "You", "human": "Staff"}
 # `FULL_MARK` is the same for a bot at full access, whose history lives in the owner's engine thread instead.
 HISTORY_MARK = "bot_mark"
 FULL_MARK = "bot_full_mark"
+# The mark the last full-access turn started from, used again when that turn sent nothing.
+FULL_MARK_PREV = "bot_full_mark_prev"
 # A stored message counts as one the bot already holds, or as part of the message being answered, when this share of
 # its words is in the other text: the same words arrive in two shapes (a burst of messages joined into one turn, the
 # bot's reply before its markers and images came off).
@@ -1323,7 +1376,12 @@ def full_turn_catch_up(sess: dict, cfg: dict, meta: dict, question: str, limit: 
         aid, kenh = _tai_khoan_cua(cfg or {}, m)
         rows, newest = conversations.history_window(kenh, aid, str(m["chat_id"]), n + 1)
         mark = sess.get(FULL_MARK)
-        sess[FULL_MARK] = int(newest or 0)
+        if mark is not None and not any(x.get("sender_type") == "ai" and int(x.get("id") or 0) > int(mark)
+                                        for x in rows):
+            # The previous turn sent nothing (it failed, or the bot chose silence), so its note may never
+            # have reached the engine thread: show what it was shown again rather than lose a staff message.
+            mark = sess.get(FULL_MARK_PREV, mark)
+        sess[FULL_MARK_PREV], sess[FULL_MARK] = mark, int(newest or 0)
         if mark is None:
             last_reply = max((i for i, x in enumerate(rows) if x.get("sender_type") == "ai"), default=-1)
             rows = rows[last_reply + 1:]
@@ -1951,7 +2009,14 @@ def _rp_add_alias(bot_id: str, alias: str) -> None:
 
 def _rp_schedule_profile(cfg: dict) -> None:
     """Soạn (hoặc soạn lại) hồ sơ vai ở nền khi Agent hay mục lục tài liệu đổi. Kiểm nhiều nhất mỗi 5
-    phút mỗi bot; lượt đầu chưa có hồ sơ thì bộ phán xử dùng vai thô của Agent, không phải chờ."""
+    phút mỗi bot; lượt đầu chưa có hồ sơ thì bộ phán xử dùng vai thô của Agent, không phải chờ.
+
+    The role profile, its bootstrap cases and the "has documents" flag are stored per BOT and used in every chat, so
+    they are always built from the bot's own partner, never from one picked for a single chat (`with_partner`)."""
+    if isinstance(cfg.get("_bot_agent"), dict):
+        own = {k: v for k, v in cfg.items() if k not in ("_bot_agent", "_partner_name")}
+        own["agent"] = cfg["_bot_agent"]
+        cfg = own
     bot_id = str(cfg.get("id") or "")
     now = time.time()
     if now - _RP_CHECKED.get(bot_id, 0.0) < _RP_CHECK_EVERY_S:
@@ -2536,7 +2601,7 @@ def record_bot_message(cfg: dict, meta: dict, text: str, error: str = "", files=
             # Which agent wrote it, as the inbox draws it: the bot's own icon next to its name.
             md["bot_icon"] = str(cfg.get("icon"))[:40]
         result = conversations.ghi_su_kien(_bot_event(
-            cfg, meta, sender_type="ai", sender_name=cfg.get("name") or "",
+            cfg, meta, sender_type="ai", sender_name=cfg.get("_partner_name") or cfg.get("name") or "",
             message_type="text", text=text, metadata=md))
         return int((result or {}).get("message_id") or 0)
     except Exception as e:
@@ -2624,8 +2689,9 @@ def agent_doc_rel(agent_root: Path, root: Path, stored: str) -> str:
     return rel
 
 
-def bot_doc_files_by_id(bot_id: str) -> tuple:
-    """`bot_doc_files` for the bot of a turn (turn_context `bot_id`). Unknown bot: no document."""
+def bot_doc_files_by_id(bot_id: str, partner: str = "") -> tuple:
+    """`bot_doc_files` for the bot of a turn (turn_context `bot_id`). Unknown bot: no document. `partner`: the partner
+    the turn speaks as (turn_context `bot_partner`) when the owner picked one for that chat."""
     if not bot_id:
         return ()
     try:
@@ -2633,6 +2699,8 @@ def bot_doc_files_by_id(bot_id: str) -> tuple:
         cfg = next((b for b in chatbot_store._load().get("bots") or [] if str(b.get("id")) == str(bot_id)), None)
     except Exception:   # noqa: BLE001
         cfg = None
+    if cfg and partner:
+        cfg = with_partner(cfg, partner)
     return bot_doc_files(cfg) if cfg else ()
 
 
@@ -2766,9 +2834,108 @@ def drop_engine_files(out):
     return out
 
 
-def _make_answer_fn(bot_id: str):
+# Random reply time (2026-12-04, `chatbot_store.reply_delay_of`): a live bot waits a random few seconds before it sends,
+# so its replies do not all land the same instant after the customer's message. Module hooks so tests need not wait;
+# the test suite sets NAOTA_NO_REPLY_DELAY (tests/python/_paths.py) so tests that drive a live bot do not sit it out.
+
+
+async def _no_reply_sleep(seconds: float) -> None:
+    return None
+
+
+_reply_sleep = _no_reply_sleep if os.environ.get("NAOTA_NO_REPLY_DELAY") == "1" else asyncio.sleep
+_reply_pick = random.uniform
+
+
+def reply_wait_seconds(cfg: dict, channel: str, elapsed: float) -> float:
+    """Seconds still to wait before sending: a random target in the bot's range, minus what composing already took."""
+    lo, hi = chatbot_store.reply_delay_of(cfg, channel)
+    if hi <= 0:
+        return 0.0
+    return max(0.0, float(_reply_pick(lo, hi)) - max(0.0, float(elapsed)))
+
+
+async def _pace_reply(cfg: dict, channel: str, aid: str, chat_id: str, started: float) -> bool:
+    """Wait out the bot's random reply time for this turn (`started` = time.monotonic() when it began). True when it
+    waited at all. A draft goes to the owner, not the customer, so it never waits."""
+    if conversations.che_do(channel, aid, chat_id) == "draft":
+        return False
+    wait = reply_wait_seconds(cfg, channel, time.monotonic() - started)
+    if wait <= 0:
+        return False
+    await _reply_sleep(wait)
+    return True
+
+
+def _person_took_over(cfg: dict, meta: dict, channel: str, aid: str, chat_id: str, since: float = 0.0) -> bool:
+    """A person has the chat now: the owner pressed Take over, or a staff member answered from the channel's app.
+    On personal Zalo the bot speaks from the owner's own account, and the owner answering from the Zalo app is noted
+    there (`zalo_personal_channel.owner_typed_after`), not as staff: a private chat the owner answered by hand after
+    `since` (time.time() when the turn began) is theirs. Groups keep their own rule: the owner talking to someone else
+    in a group does not silence the bot."""
+    if conversations.che_do(channel, aid, chat_id) == "human" or staff_yielding(cfg, meta or {}):
+        return True
+    if channel == "zalo_personal" and since and (meta or {}).get("chat_type") != "group":
+        try:
+            import zalo_personal_channel as zc
+            return zc.owner_typed_after(aid, chat_id, since)
+        except Exception:      # noqa: BLE001 - the channel module missing never blocks a reply
+            return False
+    return False
+
+
+def chat_partner_slug(cfg: dict, conv: Optional[dict] = None, meta: Optional[dict] = None) -> str:
+    """The partner the owner picked in the inbox for ONE chat of this bot, "" when the chat follows the
+    bot's own partner. Read from the conversation row `conv` when the caller has it, else by the turn's channel key.
+    A pick made under another bot (the chat's account moved to a different bot since) does not apply."""
+    if conv is not None:
+        p = conversations.chat_partner(conv)
+    else:
+        try:
+            aid, kenh = _tai_khoan_cua(cfg, meta or {})
+            p = conversations.chat_partner_of_chat(kenh, aid, str((meta or {}).get("chat_id") or ""))
+        except Exception:      # noqa: BLE001 - no pick readable: the bot's own partner answers
+            p = {}
+    if not p or str(p.get("bot_id") or "") != str((cfg or {}).get("id") or ""):
+        return ""
+    return str(p.get("slug") or "").strip()
+
+
+def with_partner(cfg: dict, slug: str) -> dict:
+    """A COPY of the bot record speaking as partner `slug` (same brain as the bot's own partner), with `_bot_agent` (the
+    bot's own partner) and `_partner_name` set; `cfg` itself when `slug` is empty, is the bot's own, or names a partner
+    whose file is gone (then the bot's own partner answers rather than nobody)."""
+    a = dict((cfg or {}).get("agent") or {})
+    slug = str(slug or "").strip()
+    if not slug or slug == str(a.get("slug") or "") or isinstance((cfg or {}).get("_bot_agent"), dict):
+        return cfg
+    if not chatbot_store._agent_slug_ok(slug):
+        return cfg      # never joined into a path: the route checks it too, this guards a hand-edited store
+    reader = _deps.get("read_agent")
+    try:
+        meta, body = reader(a.get("brain") or cfg.get("brain") or "brain", slug) if reader else ({}, "")
+    except Exception:      # noqa: BLE001
+        meta, body = {}, ""
+    if not meta and not str(body or "").strip():
+        print(f"[chatbot {cfg.get('id')}] partner {slug} picked for a chat is gone: the bot's own partner answers",
+              file=sys.stderr)
+        return cfg
+    return dict(cfg, agent=dict(a, slug=slug), _bot_agent=a, _partner_name=str((meta or {}).get("name") or slug))
+
+
+def apply_chat_partner(cfg: dict, meta: Optional[dict] = None, conv: Optional[dict] = None) -> dict:
+    """`with_partner` for the partner picked for this chat, if any. Every place that runs or teaches a turn for one
+    customer goes through this: the live turn, the inbox "Reply for me" / "Suggest a reply" and learning from the
+    owner's reply, so all of them speak as the same partner."""
+    return with_partner(cfg, chat_partner_slug(cfg, conv, meta))
+
+
+def _make_answer_fn(bot_id: str, reply_delay: bool = False):
+    """The answer function of one bot. `reply_delay`: wait the bot's random reply time before a reply is sent. Only
+    the live transports (`start_bot`) ask for it; tests and other callers answer at once."""
     async def _answer(text, meta=None, progress=None):
         turn_started = time.time()      # what a tool delivers to this chat from now on is not sent again (delivery_ledger)
+        turn_clock = time.monotonic()   # the random reply time counts from here, composing included
         # The channel's "compose started" hook rides in meta (`_on_compose`, personal Zalo groups). Taken out first:
         # a callable must never reach the engine, the inbox or a log.
         meta = dict(meta or {})
@@ -2779,6 +2946,9 @@ def _make_answer_fn(bot_id: str):
         # Per-chat exception: this private chat may run at its own level. Applied FIRST, so every later
         # read of `muc_quyen` in this turn (the tool route in `main`, the log, the prompt) sees the same level.
         cfg = chatbot_store.ap_ngoai_le(cfg, meta)
+        # The partner the owner picked in the inbox for this one chat: applied as early, so the prompt,
+        # model, documents, taught rules and the name on the bot's replies all follow that partner for the whole turn.
+        cfg = apply_chat_partner(cfg, meta)
         tran = channel_ceiling(cfg, meta)
         if tran:
             # Above the channel's ceiling (internal API): no turn at all, not even the inbox write.
@@ -2933,6 +3103,9 @@ def _make_answer_fn(bot_id: str):
         if isinstance(out, dict) and engine_notice(out.get("text")):
             # A plan-limit or engine notice dressed as the answer: a failed turn, never a reply to send.
             out = engine_notice(out.get("text"))
+        if isinstance(out, dict) and leak_notice(out.get("text"), cfg):
+            # An answer naming one of this server's folders is held back the same way.
+            out = leak_notice(out.get("text"), cfg)
         if isinstance(out, str):
             loi_ky_thuat = out.strip()
             print(f"[chatbot {bot_id}] lượt hỏng: {loi_ky_thuat[:300]}", file=sys.stderr)
@@ -3032,6 +3205,24 @@ def _make_answer_fn(bot_id: str):
                 "muc_quyen": cfg.get("muc_quyen") or "suggest",
             })
             return {"text": "", "files": [], "im_lang": True, "reaction": reaction}
+        # Random reply time: wait BEFORE the stale-turn check below, so a personal Zalo customer who writes
+        # again during the wait gets one answer to everything. A person who takes the chat meanwhile (Take over, or a
+        # staff member answering from the channel app) gets it without the bot speaking over them.
+        if reply_delay and not loi_ky_thuat and dap.strip() and await _pace_reply(
+                cfg, kenh_luot, aid_luot, chat_id, turn_clock) and _person_took_over(
+                cfg, meta or {}, kenh_luot, aid_luot, chat_id, since=turn_started):
+            _rp_retract(rp_dec, "taken_over")
+            chatbot_log.ghi(bot_id, {
+                "chat_id": chat_id, "chat_type": (meta or {}).get("chat_type"),
+                "user_name": (meta or {}).get("user_name"), "hoi": text,
+                "dap": localefmt.chu("(bỏ câu trả lời: người trực nhận cuộc chat trong lúc bot chờ gửi)",
+                                     "(reply dropped: a person took the chat while the bot waited to send)"),
+                "loi": "", "bo_qua": "taken_over_while_waiting",
+                "co_tai_lieu": bool(tl.get("co")), "nguon": tl.get("nguon"),
+                "chuyen_nguoi": False, "bi": False,
+                "muc_quyen": cfg.get("muc_quyen") or "suggest",
+            })
+            return {"text": "", "files": [], "im_lang": True}
         # Zalo chat riêng: khách đã nhắn thêm chữ trong lúc bot soạn thì câu này là CŨ. Không gửi, không vào
         # Hộp thư như lời bot nói; lượt kế tiếp đọc cả tin mới lẫn tin của lượt này và trả lời một lần.
         if not loi_ky_thuat and dap and _luot_cu(meta):
@@ -3356,6 +3547,7 @@ async def manual_answer(conv: dict, msgs: list, draft: bool = False, instruction
     # Per-chat exception: the owner's "Reply for me" / "Suggest a reply" runs this chat at the
     # SAME level as the live bot would, never at the bot-wide one. A chat lowered out of distrust stays lowered here too.
     cfg = chatbot_store.ap_ngoai_le(cfg, meta)
+    cfg = apply_chat_partner(cfg, meta)     # the same partner the live bot speaks as in this chat
     key = f"bot:{bot_id}:{meta['chat_id']}"
     probe, undo = _deps.get("session_probe"), _deps.get("session_undo")
     sid, keep = "", 0
@@ -3475,6 +3667,8 @@ def learn_from_owner(conv: dict, msgs: list, sent: str, instruction: str = "", d
     if not should_learn(sent, instruction, draft):
         return dict(out, reason="nothing_new")
     cfg = chatbot_store.get_bot(str((conv or {}).get("bot_id") or ""))
+    if cfg:
+        cfg = apply_chat_partner(cfg, conv=conv)     # the lesson goes to the partner caring for this chat
     a = (cfg or {}).get("agent") or {}
     if not cfg or not a.get("slug") or not _deps.get("brain_root"):
         return dict(out, reason="no_agent")
@@ -3537,6 +3731,7 @@ def manual_done(conv: dict, msgs: list, text: str, meta: dict) -> dict:
     out = {"taught": False}
     if not cfg:
         return out
+    cfg = apply_chat_partner(cfg, meta, conv=conv)     # the reply was written as this chat's partner: name it so
     record_bot_message(cfg, meta, text)
     note_open_question(cfg, meta, text)
     try:
@@ -3972,7 +4167,7 @@ def start_bot(bot_id: str) -> tuple[bool, str]:
         tb = Lop(
             token,
             "",                       # KHÔNG whitelist: bot khách hàng vốn để người lạ nhắn.
-            _gan_tai_khoan(_make_answer_fn(bot_id), aid, 1),
+            _gan_tai_khoan(_make_answer_fn(bot_id, reply_delay=True), aid, 1),
             _gan_tai_khoan(_make_command_fn(cfg), aid, 3),
             **chung,
         )

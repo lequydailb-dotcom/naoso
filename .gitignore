@@ -142,6 +142,9 @@ server/chatbots.json
 server/inbox.json
 server/vapid.json
 server/push_subs.json
+# push_policy.json: the notification policy's live state (digest queue, daily count). It was committed by
+# mistake, so every update stashed it and then warned that local changes could not be restored.
+server/push_policy.json
 server/chatbot-logs/
 # Video làm bằng HyperFrames (rất nặng, không thuộc mã nguồn)
 videos/
