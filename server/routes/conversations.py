@@ -61,6 +61,11 @@ class ConversationsDeps:
     # `order_draft_ask(prompt) -> text` (12/12/2026): one text-only turn of the background model, no tool, to fill a
     # draft order from a chat (order_draft.py). Missing: the "draft order" button answers 503.
     order_draft_ask: Callable = None
+    # `pos_specs(brain) -> [spec]` and `pos_call(brain, tool, args) -> text` (13/12/2026): the hub's tools of a brain at
+    # the owner's level, and one direct call of one of them, so an approved draft order goes to the POS (order_push.py).
+    # Missing: "Đẩy sang POS" says the POS is not connected.
+    pos_specs: Callable = None
+    pos_call: Callable = None
 
 
 # Ảnh và file khách gửi chỉ được phát từ hai thư mục mà các kênh tự tải về: `inbox/` (Telegram, Zalo Bot, Slack, WhatsApp,
@@ -1285,15 +1290,73 @@ def register(app, deps: ConversationsDeps):
             return _404()
         return {"ok": True, "conversation": _detail_with_state(conv_id)}
 
+    def _chat_brain(c: dict) -> str:
+        """The brain whose connections serve this chat: the bot's, else the channel account's, else the default."""
+        bot = chatbot_store.get_bot(str(c.get("bot_id") or "")) if c.get("bot_id") else None
+        if bot and bot.get("brain"):
+            return str(bot["brain"])
+        for key in (str(c.get("channel_account_id") or ""), _tk_goc(c)):
+            try:
+                a = channel_accounts.get_account(key) if key else None
+            except Exception:      # noqa: BLE001
+                a = None
+            if a and a.get("brain"):
+                return str(a["brain"])
+        return ""
+
+    _POS_ERR = {
+        "no_draft": ("Không còn đơn nháp", "There is no draft order"),
+        "not_approved": ("Duyệt đơn trước rồi mới đẩy sang POS", "Approve the order before sending it to the POS"),
+        "already": ("Đơn này đã có trên POS", "This order is already in the POS"),
+        "no_pos": ("Chưa có kết nối POS nào cho tạo đơn", "No connected POS lets Naota create orders"),
+        "no_tool": ("Không thấy công cụ tạo đơn đã chọn", "The chosen order tool was not found"),
+        "missing": ("POS cần thêm thông tin mà đơn nháp không có", "The POS needs details the draft does not have"),
+        "busy": ("Đơn này đang được gửi", "This order is being sent"),
+        "refused": ("POS từ chối đơn", "The POS refused the order"),
+        "unsure": ("POS không xác nhận rõ. Kiểm trong POS trước khi gửi lại",
+                   "The POS did not clearly confirm. Check the POS before sending again"),
+    }
+
+    async def _order_pos(conv_id: int, c: dict, action: str, tool: str):
+        import order_push
+        if not (_DEPS.pos_specs and _DEPS.pos_call):
+            return JSONResponse({"ok": False, "code": "no_pos", "error": localefmt.chu(*_POS_ERR["no_pos"])},
+                                status_code=400)
+        brain = _chat_brain(c)
+        try:
+            specs = await _DEPS.pos_specs(brain)
+        except Exception as e:      # noqa: BLE001
+            print(f"[order push] tools of brain {brain!r}: {type(e).__name__}: {e}", file=sys.stderr)
+            specs = []
+        if action == "pos_preview":
+            r = order_push.preview(conv_id, specs, tool)
+        else:
+            r = await order_push.push(conv_id, specs, lambda name, args: _DEPS.pos_call(brain, name, args), tool)
+        if not r.get("ok"):
+            code = str(r.get("code") or "")
+            body = {"ok": False, "code": code, "error": localefmt.chu(*_POS_ERR.get(code, _POS_ERR["refused"]))}
+            for k in ("missing", "detail"):
+                if r.get(k):
+                    body[k] = r[k]
+            body["conversation"] = _detail_with_state(conv_id)
+            return JSONResponse(body, status_code=404 if code == "not_found" else 400)
+        r["conversation"] = _detail_with_state(conv_id)
+        return r
+
     @router.post("/conversations/{conv_id}/order-draft")
-    async def conversations_order_draft(conv_id: int, action: str = Form(...), fields: str = Form("")):
+    async def conversations_order_draft(conv_id: int, action: str = Form(...), fields: str = Form(""),
+                                        tool: str = Form("")):
         """Draft order from this private chat (Info panel). `action=make` asks the background model to fill one from
         the last messages (each value tied to the words it came from); `action=approve` keeps the owner's fixes
-        (`fields`, JSON) and marks it approved; `action=discard` deletes it. Nothing is sent to the customer or a POS."""
+        (`fields`, JSON) and marks it approved; `action=discard` deletes it. `action=pos_preview` shows what the POS
+        would get (`tool`: which order tool, the first one when empty) and the fields it still needs; `action=pos_push`
+        sends the approved draft to that POS tool (order_push.py). Nothing is ever sent to the customer."""
         import order_draft
         c = conversations.chi_tiet(conv_id)
         if not c:
             return _404()
+        if action in ("pos_preview", "pos_push"):
+            return await _order_pos(conv_id, c, action, str(tool or "").strip()[:128])
         if action == "discard":
             order_draft.discard(conv_id)
             return {"ok": True, "conversation": _detail_with_state(conv_id)}
@@ -1313,8 +1376,9 @@ def register(app, deps: ConversationsDeps):
                     status_code=400)
             return {"ok": True, "conversation": _detail_with_state(conv_id)}
         if action != "make":
-            return JSONResponse({"ok": False, "error": localefmt.chu("action phải là make, approve hoặc discard",
-                                                                     "action must be make, approve or discard")},
+            return JSONResponse({"ok": False, "error": localefmt.chu(
+                "action phải là make, approve, discard, pos_preview hoặc pos_push",
+                "action must be make, approve, discard, pos_preview or pos_push")},
                                 status_code=400)
         if not _DEPS.order_draft_ask:
             return JSONResponse({"ok": False, "code": "no_engine", "error": localefmt.chu(

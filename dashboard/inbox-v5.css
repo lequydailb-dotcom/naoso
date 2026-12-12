@@ -730,3 +730,10 @@
 .od-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .od-ok { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; color: var(--accent); font-weight: 600; }
 .od-ok svg { width: 16px; height: 16px; }
+/* Part B: what the POS will get, before the owner sends it. */
+.od-pos-box { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg3); }
+.od-pos-box select { width: 100%; box-sizing: border-box; border: 1px solid var(--border); border-radius: 10px;
+  padding: 8px 10px; background: var(--bg3); color: var(--text); font: inherit; font-size: 16px; }
+.od-pos-rows { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.od-pos-k { color: var(--muted, var(--text)); opacity: .75; }
+.od-warn { margin: 6px 0 0; color: var(--danger-ink); overflow-wrap: anywhere; }

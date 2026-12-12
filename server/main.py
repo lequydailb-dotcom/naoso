@@ -18025,6 +18025,18 @@ async def _order_draft_ask(prompt: str) -> str:
     return final
 
 
+async def _order_pos_specs(brain):
+    """The tools of the chat's brain at the owner's level (full): the owner taps "Gửi sang POS" for one approved draft
+    order (order_push.py picks the order-creating ones). Same list a webhook's direct tool sees."""
+    return await _webhook_list_tools(brain, "full")
+
+
+async def _order_pos_call(brain, name, args):
+    """One direct call of the POS's order tool for the owner's approved draft: through the hub dispatcher, with its
+    permission guard, connection limits and audit, no model."""
+    return await _webhook_call_tool(brain, "full", name, args)
+
+
 watch_feature = web_watch.register(app, web_watch.WebWatchDeps(
     state_dir=lambda: cfgmod.STATE_DIR,
     brain_root=lambda b: str(Path(_brain_root(b)).resolve()),
@@ -34025,6 +34037,8 @@ conversations_routes.register(app, conversations_routes.ConversationsDeps(
     manual_meta=chatbot_runtime.manual_meta,
     learn_owner=chatbot_runtime.learn_from_owner,
     order_draft_ask=_order_draft_ask,
+    pos_specs=_order_pos_specs,
+    pos_call=_order_pos_call,
 ))
 
 

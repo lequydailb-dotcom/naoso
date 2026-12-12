@@ -2370,7 +2370,7 @@
   // Nothing goes to the customer or a POS. Only a private chat with one customer has it.
   var OD_FIELDS = ["name", "phone", "address", "note"];
   var OD_LABEL = { name: "ib.od_f_name", phone: "ib.od_f_phone", address: "ib.od_f_address", note: "ib.od_f_note" };
-  var _odEdit = null, _odBusy = 0;
+  var _odEdit = null, _odBusy = 0, _odPos = null;
   function orderDraftOf(c) { var d = ((c && c.metadata) || {}).order_draft; return d && d.items && d.items.length ? d : null; }
   function odView(c) {
     var d = orderDraftOf(c);
@@ -2400,7 +2400,7 @@
       return '<div class="ib-sec ib-od">' + head + '<button type="button" class="s-btn od-make"' + (busy ? " disabled" : "") + '>' +
         (busy ? spin() : ic("sparkles")) + ' ' + esc(t(busy ? "ib.od_making" : "ib.od_make")) + '</button></div>';
     }
-    var v = odView(c), ok = d.status === "approved";
+    var v = odView(c), ok = d.status === "approved" || d.status === "pushed";
     var rows = OD_FIELDS.map(function (k) {
       var src = (d.fields || {})[k];
       var big = k === "address" || k === "note";
@@ -2418,7 +2418,7 @@
     }).join("");
     return '<div class="ib-sec ib-od">' + head +
       (ok ? '<p class="od-ok">' + ic("check") + ' ' + esc(t("ib.od_approved", { time: gio(d.approved_at) })) + '</p>'
-          : '<p class="ib-hint">' + esc(t("ib.od_made", { time: gio(d.made_at) })) + '</p>') +
+          : '<p class="ib-hint">' + esc(t("ib.od_made", { time: gio(d.made_at) })) + '</p>') + odPosHtml(c, d, busy) +
       rows + '<div class="ib-fld"><label>' + esc(t("ib.od_items")) + '</label><ul class="od-items">' + items + '</ul>' +
       '<button type="button" class="ib-link od-add">' + ic("plus") + ' ' + esc(t("ib.od_item_add")) + '</button></div>' +
       '<div class="od-acts">' +
@@ -2428,6 +2428,33 @@
           esc(t("ib.od_remake")) + '</button>' +
         '<button type="button" class="s-btn-ghost od-drop" title="' + esc(t("ib.od_drop")) + '" aria-label="' + esc(t("ib.od_drop")) + '">' +
           ic("trash-2") + '</button></div></div>';
+  }
+  // Part B: an approved draft goes to the POS when a connection can create orders. Preview first, then one tap sends.
+  function odPosHtml(c, d, busy) {
+    var t = window.t, pos = d.pos || {}, tr = d.pos_try || {};
+    if (pos.order_id) return '<p class="od-ok">' + ic("check") + ' ' + esc(t("ib.od_pos_done", { id: pos.order_id })) + '</p>';
+    if (d.status !== "approved") return "";
+    var warn = tr.result === "unsure" ? '<p class="od-warn">' + esc(t("ib.od_pos_unsure")) + '</p>'
+      : tr.result === "refused" ? '<p class="od-warn">' + esc(t("ib.od_pos_refused", { detail: tr.detail || "" })) + '</p>' : "";
+    var pv = _odPos && _odPos.id === c.id ? _odPos : null;
+    if (!pv) {
+      return warn + '<div class="od-acts"><button type="button" class="s-btn od-pos"' + (busy ? " disabled" : "") + '>' +
+        (busy ? spin() : ic("send")) + ' ' + esc(t("ib.od_pos")) + '</button></div>';
+    }
+    var pick = pv.tools.length > 1 ? '<div class="ib-fld"><label for="od-pos-tool">' + esc(t("ib.od_pos_tool")) + '</label>' +
+      '<select id="od-pos-tool" class="od-pos-tool">' + pv.tools.map(function (n) {
+        return '<option value="' + esc(n) + '"' + (n === pv.tool ? " selected" : "") + '>' + esc(n) + '</option>';
+      }).join("") + '</select></div>' : "";
+    var rows = pv.rows.map(function (r) {
+      return '<li><span class="od-pos-k">' + esc(r.key) + '</span> ' + esc(r.value) + '</li>';
+    }).join("");
+    var miss = pv.missing.length ? '<p class="od-warn">' + esc(t("ib.od_pos_missing", { fields: pv.missing.join(", ") })) + '</p>' : "";
+    return warn + '<div class="od-pos-box">' + pick +
+      '<p class="ib-hint">' + esc(t("ib.od_pos_head", { tool: pv.tool })) + '</p><ul class="od-pos-rows">' + rows + '</ul>' + miss +
+      '<div class="od-acts">' +
+        (pv.missing.length ? "" : '<button type="button" class="s-btn od-pos-send"' + (busy ? " disabled" : "") + '>' +
+          (busy ? spin() : ic("send")) + ' ' + esc(t("ib.od_pos_send")) + '</button>') +
+        '<button type="button" class="s-btn-ghost od-pos-cancel">' + esc(t("ib.od_pos_cancel")) + '</button></div></div>';
   }
   function odText(v) {
     var t = window.t, out = [];
@@ -2466,13 +2493,45 @@
     if (ap) ap.onclick = function () { approveOrder(c.id, v); };
     var dr = box.querySelector(".od-drop");
     if (dr) dr.onclick = function () { dropOrder(c.id); };
+    var pb = box.querySelector(".od-pos");
+    if (pb) pb.onclick = function () { previewPos(c.id, ""); };
+    var ps = box.querySelector(".od-pos-tool");
+    if (ps) ps.onchange = function () { previewPos(c.id, ps.value); };
+    var pg = box.querySelector(".od-pos-send");
+    if (pg) pg.onclick = function () { pushPos(c.id, _odPos && _odPos.tool); };
+    var pc = box.querySelector(".od-pos-cancel");
+    if (pc) pc.onclick = function () { _odPos = null; paintInfo(); };
+  }
+  async function previewPos(id, tool) {
+    if (_odBusy) return;
+    _odBusy = id; paintInfo();
+    try {
+      var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "pos_preview", tool: tool || "" }) });
+      _odPos = { id: id, tool: d.tool, tools: d.tools || [], rows: d.rows || [], missing: d.missing || [] };
+    } catch (e) { _odPos = null; toast(e.message); }
+    _odBusy = 0; paintInfo();
+  }
+  async function pushPos(id, tool) {
+    if (_odBusy || !tool) return;
+    _odBusy = id; paintInfo();
+    try {
+      var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "pos_push", tool: tool }) });
+      _odPos = null;
+      if (_conv && _conv.id === id && d.conversation) _conv.metadata = d.conversation.metadata;
+      toast(window.t("ib.od_t_pushed", { id: d.order_id }));
+    } catch (e) {
+      _odPos = null;
+      toast(e.message);
+      refreshChat();
+    }
+    _odBusy = 0; paintInfo();
   }
   async function makeOrder(id) {
     if (_odBusy) return;
     _odBusy = id; paintInfo();
     try {
       var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "make" }) });
-      _odEdit = null;
+      _odEdit = null; _odPos = null;
       if (_conv && _conv.id === id && d.conversation) _conv.metadata = d.conversation.metadata;
       toast(window.t(d.dropped ? "ib.od_t_made_drop" : "ib.od_t_made", { n: d.dropped || 0 }));
     } catch (e) { toast(e.message); }
@@ -2493,7 +2552,7 @@
   async function dropOrder(id) {
     try {
       var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "discard" }) });
-      _odEdit = null;
+      _odEdit = null; _odPos = null;
       if (_conv && _conv.id === id && d.conversation) _conv.metadata = d.conversation.metadata;
       toast(window.t("ib.od_t_dropped"));
     } catch (e) { toast(e.message); }
