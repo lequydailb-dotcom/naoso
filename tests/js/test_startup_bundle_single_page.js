@@ -99,6 +99,7 @@ check("the partners group is first in the background load", /UU_TIEN = \["congvi
 //    a lazy group (the block <script id="naota-lazy"> in index.html).
 // NAOTA: 3270 after the chat-into-project and bot quota switches came in (3,261 KB measured 2026-12-04, over by 1 KB).
 // NAOTA: 3280 after the reminder task card came in (3,271 KB measured 2026-12-05, over by 1 KB).
+// NAOTA: Reconnect on a Zalo card opens the QR sign-in of that connection; the OAuth paste box loads lazily ("oauthpaste").
 const CEILING = 3280 * 1024;
 const size = eager.reduce((sum, f) => sum + fs.statSync(path.join(ROOT, "dashboard", f)).size, 0);
 check("start-up JS stays under " + Math.round(CEILING / 1024) + " KB (3,572 KB before the lazy split, 3,208 KB after)", size <= CEILING,

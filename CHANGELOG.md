@@ -6,6 +6,12 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.138.0] - 2026-12-15
+### Sửa lỗi
+- **Zalo bị đăng xuất giờ đăng nhập lại ngay trên thẻ.** Thẻ báo rõ Zalo đã đăng xuất, nút Kết nối lại mở mã QR. Quét bằng đúng nick đó là xong: bộ não, bot và lịch sử tin nhắn giữ nguyên.
+- **Đăng nhập Webcake Landing chạy được trên VPS.** Đăng nhập xong, tab hiện một trang không tải được: chép địa chỉ trang đó dán vào ô Naota mở sẵn là kết nối xong.
+- **Thông báo lỗi đăng nhập không còn nhắc nhầm Meta Ads.** Máy chủ từ chối thì Naota nói đúng lý do, kèm tên thẻ khác của cùng dịch vụ (ví dụ thẻ Webcake Landing chạy trên máy với JWT).
+
 ## [1.137.0] - 2026-12-13
 ### Thêm mới
 - **Đơn nháp đẩy thẳng sang POS.** Đơn nháp đã duyệt có nút **Đẩy sang POS** khi bạn đã nối một POS cho tạo đơn. Bạn xem trước POS sẽ nhận gì, bấm **Gửi ngay** mới ghi vào POS.

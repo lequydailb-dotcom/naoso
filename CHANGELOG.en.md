@@ -4,6 +4,12 @@
 
 NAOTA release history. Newest first.
 
+## [1.138.0] - 2026-12-15
+### Fixed
+- **A signed-out Zalo account signs in again right from its card.** The card used to say "Check the key/URL", Reconnect opened a form with no field, and scanning the same account again was turned away as "already connected". The card now says Zalo signed the session out, Reconnect opens the QR code, and the scan renews the session of that same connection: its brains, bots and message history stay. A message the bot is sending at that moment finishes before the connection restarts, also when another connection is edited on the Connections page.
+- **The Webcake Landing web sign-in works on a VPS.** Its sign-in server does not accept Naota's https address, so Naota registers the address on the machine itself (127.0.0.1) instead. After signing in, the tab shows a page that does not load: paste that page's address into the box Naota opens and the connection is done.
+- **Sign-in errors no longer blame Meta Ads by mistake.** When a server refuses, Naota gives the real reason and names the other card of the same service (for example the Webcake Landing card that runs on the machine with a JWT).
+
 ## [1.137.0] - 2026-12-13
 ### Added
 - **Draft orders go straight to the POS.** An approved draft order has **Send to POS** when a connected POS can create orders. You see what the POS will get first, and only **Send now** writes it to the POS.
