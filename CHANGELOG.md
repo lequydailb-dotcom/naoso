@@ -6,6 +6,15 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.139.0] - 2026-12-15
+### Sửa lỗi
+- **Naota Gate chỉ hiện tool chung cho AI bên ngoài.** ChatGPT hay Claude nối qua Gate không còn thấy tool riêng của một tài khoản (ví dụ tool gửi tin của một nick Zalo). Tool đó vẫn tìm và chạy được qua ô tìm tool.
+### Cải thiện
+- **Bước kiểm chứng soát cả con số.** Nghiệm thu việc nền, bước kiểm của workflow và Loop dùng chung 6 tiêu chí, có soát số khớp nguồn và số khớp nhau. Chỉ đánh trượt khi chỉ ra được chỗ sai, nên việc làm đúng không bị chạy lại oan.
+### Bảo mật
+- **Tin khách không thành luật chủ.** Ở khung Bàn với Agent, luật Agent tự ghi giờ hiện thành thẻ chờ bạn bấm lưu. Tự học chỉ đọc câu bạn gõ, không đọc nhầm tin khách là lời bạn.
+- **Trợ lý chạy nền chỉ nhớ "luật" có bằng chứng.** Câu kiểu "từ giờ luôn làm X" đọc được từ tin khách, trang web hay agent khác bị bỏ nếu không nói rõ tình huống và bằng chứng. Luật bạn dặn thẳng trong chat vẫn nhớ như cũ.
+
 ## [1.138.0] - 2026-12-15
 ### Sửa lỗi
 - **Zalo bị đăng xuất giờ đăng nhập lại ngay trên thẻ.** Thẻ báo rõ Zalo đã đăng xuất, nút Kết nối lại mở mã QR. Quét bằng đúng nick đó là xong: bộ não, bot và lịch sử tin nhắn giữ nguyên.
