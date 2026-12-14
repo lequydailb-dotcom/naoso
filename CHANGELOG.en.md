@@ -4,6 +4,11 @@
 
 NAOTA release history. Newest first.
 
+## [1.142.0] - 2026-12-15
+### Added
+- **A customer settles, a draft order waits for you.** Switch it on in the bot's settings on the Chatbot page: "Customer settles an order: draft it automatically". When a customer sends a phone number or says they settle or where to deliver, then stops typing for a few minutes, the AI fills a draft order in the chat's Info panel and tells you in the bell.
+- You still check, fix and tap Approve as before. Nothing is sent to the customer, nothing goes to the POS, and a draft you made or approved is never replaced. Off by default, since each draft costs one background model turn.
+
 ## [1.141.0] - 2026-12-15
 ### Fixed
 - **Long skills no longer lose their middle.** On brains that run on an API key (OpenRouter, Anthropic API, Gemini, DeepSeek...), a skill longer than about 8,000 characters reached the model as its beginning and end only, so the templates in between (such as naota-builder's Loop and Plugin templates) were missing. The model now gets the whole skill, as it does on Claude Code.

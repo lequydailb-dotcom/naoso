@@ -1088,6 +1088,10 @@
             '<label class="cb-gio-truc" for="cbQuotaFallback"><input type="checkbox" id="cbQuotaFallback"' +
               (b && b.quota_fallback ? " checked" : "") + '> ' + esc(window.t("cb.quota_fallback")) + infoBtn() + '</label>' +
             infoBody(esc(window.t("cb.hint_quota_fallback"))) +
+            // A customer settles in a private chat: fill a draft order by itself. Off unless ticked (model calls).
+            '<label class="cb-gio-truc" for="cbAutoOrderDraft"><input type="checkbox" id="cbAutoOrderDraft"' +
+              (b && b.auto_order_draft ? " checked" : "") + '> ' + esc(window.t("cb.auto_order_draft")) + infoBtn() + '</label>' +
+            infoBody(esc(window.t("cb.hint_auto_order_draft"))) +
             // Owner bell gap: minutes between two bells of one chat when the bot leaves hard messages to the
             // owner. Shown when the bot may escalate: "Tự đánh giá" in groups, or the private tick above (`veRw`).
             '<div class="cb-gio-truc" id="cbBellBox" style="display:none">' +
@@ -1854,6 +1858,7 @@
                     group_typing: (box.querySelector("#cbGroupTyping") || {}).checked === false ? "0" : "1",
                     escalate_private: (box.querySelector("#cbEscPrivate") || {}).checked ? "1" : "0",
                     quota_fallback: (box.querySelector("#cbQuotaFallback") || {}).checked ? "1" : "0",
+                    auto_order_draft: (box.querySelector("#cbAutoOrderDraft") || {}).checked ? "1" : "0",
                     quiet_wait_s: quiet,
                     reply_delay_s: delay,
                     skip_labels: coZaloCaNhan() ? tagLuu() : "[]",

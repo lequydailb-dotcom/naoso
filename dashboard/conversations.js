@@ -2418,7 +2418,7 @@
     }).join("");
     return '<div class="ib-sec ib-od">' + head +
       (ok ? '<p class="od-ok">' + ic("check") + ' ' + esc(t("ib.od_approved", { time: gio(d.approved_at) })) + '</p>'
-          : '<p class="ib-hint">' + esc(t("ib.od_made", { time: gio(d.made_at) })) + '</p>') + odPosHtml(c, d, busy) +
+          : '<p class="ib-hint">' + esc(t(d.auto ? "ib.od_made_auto" : "ib.od_made", { time: gio(d.made_at) })) + '</p>') + odPosHtml(c, d, busy) +
       rows + '<div class="ib-fld"><label>' + esc(t("ib.od_items")) + '</label><ul class="od-items">' + items + '</ul>' +
       '<button type="button" class="ib-link od-add">' + ic("plus") + ' ' + esc(t("ib.od_item_add")) + '</button></div>' +
       '<div class="od-acts">' +

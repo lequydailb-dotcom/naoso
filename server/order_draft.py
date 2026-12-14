@@ -12,7 +12,8 @@ it from. A field whose words are not in the chat is dropped, not shown: a value 
 owner looking like something the customer said. A phone number must also have its digits in those words.
 
 What it never does:
-  - It never runs by itself: one model call per tap of the owner (no switch needed, nothing is spent unasked).
+  - It never runs by itself unless the owner switched it on for a bot (part C, 15/12/2026, below): otherwise one
+    model call per tap of the owner, nothing is spent unasked.
   - It never sends anything to the customer and never writes to a POS. Pushing an approved draft to a POS that
     allows it is part B.
   - It never reads a group or a public comment thread: several people write there, a draft would mix them up.
@@ -24,7 +25,11 @@ serve the sale, the owner can see and delete it).
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
+import os
+import sys
 import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -212,7 +217,8 @@ def draft_of(conv: dict) -> Optional[dict]:
     return d if isinstance(d, dict) and d.get("items") else None
 
 
-async def make(conversation_id: int, ask: Callable[[str], Awaitable[str]], now: Optional[float] = None) -> dict:
+async def make(conversation_id: int, ask: Callable[[str], Awaitable[str]], now: Optional[float] = None,
+               auto: bool = False) -> dict:
     """Read the chat tail, ask the background model, keep the grounded draft on the chat. Returns
     `{"ok": True, "draft": {...}}` or `{"ok": False, "code": "not_found" | "not_private" | "busy" | "empty" |
     "no_order" | "failed"}`."""
@@ -241,6 +247,10 @@ async def make(conversation_id: int, ask: Callable[[str], Awaitable[str]], now: 
             draft["fields"]["phone"] = {"value": contact_phone(conv), "quote": "", "from_contact": True}
         draft.update({"status": "draft", "made_at": now if now is not None else time.time(),
                       "upto": int(msgs[-1].get("id") or 0) if msgs else 0})
+        if auto:
+            if not replaceable(draft_of(conversations.chi_tiet(cid))):
+                return {"ok": False, "code": "kept"}    # the owner took the old draft in hand meanwhile
+            draft["auto"] = True
         conversations.set_order_draft(cid, draft)
         return {"ok": True, "draft": draft}
     finally:
@@ -292,3 +302,159 @@ def approve(conversation_id: int, edited: Any, now: Optional[float] = None) -> d
 
 def discard(conversation_id: int) -> bool:
     return conversations.set_order_draft(int(conversation_id), None)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Part C (15/12/2026): the draft fills itself when a customer settles. OFF unless the owner ticks it on a bot
+# (`auto_order_draft` on the bot record, form of the Chatbot page): every draft is one background model call.
+#
+# How it stays cheap: ONE sweep every few minutes (like the customer profile), no per-chat timer. A chat is due only
+# when its bot has the switch on, it has been quiet for `AUTO_IDLE_SECONDS` (the customer finished typing), and a
+# customer message the sweep has not read yet carries a settling cue: a phone number, or words like "chốt", "lên
+# đơn", "giao về". Plain questions about price or size never cost a call. The row id read up to is kept on the chat
+# (`metadata.order_draft_auto`), so the same messages are never sent twice, whatever the model answered.
+#
+# What it never does: replace a draft the owner made, approved or is working on (only its own unapproved draft or
+# one already pushed to the POS); send anything to the customer; write to a POS. The owner gets one note in the
+# bell for each new draft, and approves in the Info panel as in part A.
+# ---------------------------------------------------------------------------------------------------------------
+
+AUTO_KEY = "auto_order_draft"
+AUTO_IDLE_SECONDS = 3 * 60
+AUTO_RECENT_SECONDS = 24 * 3600      # chats older than this are left alone: no backfill on the first run
+AUTO_SWEEP_SECONDS = 2 * 60
+AUTO_FIRST_SWEEP_SECONDS = 150
+AUTO_MAX_PER_SWEEP = 3
+AUTO_RETRY_SECONDS = 1800
+
+_JOIN_DIGITS = re.compile(r"(?<=\d)[\s.\-]+(?=\d)")
+_PHONE_CUE = re.compile(r"(?<!\d)(?:\+?84|0)\d{8,10}(?!\d)")
+_WORD_CUE = re.compile(r"\b(?:chốt|chot|lên đơn|len don|đặt hàng|dat hang|đặt đơn|dat don|ship cho|ship về|ship ve|"
+                       r"giao cho|giao về|giao ve|giao tới|giao đến|gửi về|gui ve|gửi cho|địa chỉ|dia chi|"
+                       r"lấy cho|lay cho|order)\b", re.I)
+
+_auto: Dict[str, Any] = {"ask": None, "get_bot": None, "list_bots": None, "notify": None, "task": None}
+_auto_failed_at: Dict[int, float] = {}
+
+
+def auto_wire(*, ask: Callable[[str], Awaitable[str]], list_bots: Callable[[], List[dict]],
+              notify: Optional[Callable[..., Any]] = None) -> None:
+    """main.py hands over the background model (`ask`), the bot list (`list_bots`, to read the switch) and
+    `notify(text, conversation_id)` that leaves one note in the owner's bell (may be async)."""
+    _auto.update(ask=ask, list_bots=list_bots, notify=notify)
+
+
+def auto_allowed() -> bool:
+    """The operator can turn the automatic draft off for every bot: NAOTA_AUTO_ORDER_DRAFT=0."""
+    return os.environ.get("NAOTA_AUTO_ORDER_DRAFT", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def auto_on(bot: Optional[dict]) -> bool:
+    """Whether the owner switched the automatic draft order on for this bot. Off when never set."""
+    return bool((bot or {}).get(AUTO_KEY))
+
+
+def settling_cue(text: Any) -> bool:
+    """A customer message that looks like closing an order: a phone number, or a settling word."""
+    t = clean(text, 4000)
+    if not t:
+        return False
+    return bool(_PHONE_CUE.search(_JOIN_DIGITS.sub("", t)) or _WORD_CUE.search(t))
+
+
+def replaceable(draft: Optional[dict]) -> bool:
+    """The automatic draft may take the place of: nothing, its own unapproved draft, or a draft already pushed to the
+    POS (that order is done, a new one can start). Never a draft the owner made by hand or approved."""
+    if not draft:
+        return True
+    if draft.get("status") == "pushed" or (draft.get("pos") or {}).get("order_id"):
+        return True
+    return bool(draft.get("auto")) and draft.get("status") == "draft"
+
+
+def auto_due(now: Optional[float] = None) -> List[dict]:
+    """Chats whose automatic draft should run now: `[{conversation_id, last_id}]`, longest waiting first."""
+    now = time.time() if now is None else now
+    if not auto_allowed() or not _auto.get("list_bots"):
+        return []
+    bot_ids = [str(b.get("id") or "") for b in (_auto["list_bots"]() or []) if auto_on(b)]
+    if not bot_ids:
+        return []
+    out = []
+    for c in conversations.order_auto_candidates(now - AUTO_RECENT_SECONDS, bot_ids):
+        cid = c["conversation_id"]
+        if cid in _busy or now - _auto_failed_at.get(cid, 0) < AUTO_RETRY_SECONDS:
+            continue
+        if now - c["last_message_at"] < AUTO_IDLE_SECONDS or not replaceable(c.get("draft")):
+            continue
+        read_upto = max(c["mark"], int((c.get("draft") or {}).get("upto") or 0))
+        if c["last_id"] <= read_upto:
+            continue
+        fresh = conversations.tin_nhan(cid, MAX_MESSAGES, after_id=read_upto)
+        if any(m.get("sender_type") == "customer" and settling_cue(m.get("text")) for m in fresh):
+            out.append({"conversation_id": cid, "last_id": c["last_id"]})
+        else:
+            conversations.set_order_auto_mark(cid, c["last_id"], now)   # nothing settling: never look at these again
+    return out
+
+
+def notice_text(conv: dict, draft: dict) -> str:
+    """The bell note for a new automatic draft (the owner's interface language)."""
+    import localefmt
+    who = clean((conv or {}).get("customer_name") or (conv or {}).get("title") or "", 60) or "?"
+    n = sum(int(i.get("qty") or 1) for i in (draft.get("items") or []))
+    return localefmt.chu(f"Đơn nháp mới từ chat với {who}: {n} món. Mở Hội thoại, bảng Thông tin để soát và duyệt.",
+                         f"New draft order from the chat with {who}: {n} item(s). Open Conversations, Info panel, "
+                         f"to check and approve it.")
+
+
+async def auto_sweep(now: Optional[float] = None) -> Dict[str, int]:
+    """One pass: fill up to `AUTO_MAX_PER_SWEEP` drafts, one at a time. Stops at the first model failure (nearly always
+    the background engine itself). Returns a count per outcome."""
+    counts: Dict[str, int] = {}
+    ask = _auto.get("ask")
+    if not ask:
+        return counts
+    now = time.time() if now is None else now
+    for c in (await asyncio.to_thread(auto_due, now))[:AUTO_MAX_PER_SWEEP]:
+        cid = c["conversation_id"]
+        r = await make(cid, ask, now=now, auto=True)
+        code = "made" if r.get("ok") else str(r.get("code") or "failed")
+        counts[code] = counts.get(code, 0) + 1
+        if code == "busy":
+            continue
+        if code == "failed":
+            _auto_failed_at[cid] = now
+            break
+        conversations.set_order_auto_mark(cid, c["last_id"], now)
+        if r.get("ok") and _auto.get("notify"):
+            try:
+                res = _auto["notify"](notice_text(conversations.chi_tiet(cid), r["draft"]), cid)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:      # noqa: BLE001 - the draft is kept; the bell is extra
+                pass
+    return counts
+
+
+async def _auto_loop() -> None:
+    await asyncio.sleep(AUTO_FIRST_SWEEP_SECONDS)
+    while True:
+        try:
+            counts = await auto_sweep()
+            if counts:
+                print(f"[order draft] auto sweep: {counts}", file=sys.stderr)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:      # noqa: BLE001 - the loop must outlive one bad pass
+            print(f"[order draft] auto sweep: {type(e).__name__}: {e}", file=sys.stderr)
+        await asyncio.sleep(AUTO_SWEEP_SECONDS)
+
+
+def auto_start() -> None:
+    """Start the sweep loop on the running event loop (once). Called at server startup; with no bot switched on, a
+    pass is one look at the bot list."""
+    t = _auto.get("task")
+    if (t is not None and not t.done()) or not auto_allowed():
+        return
+    _auto["task"] = asyncio.get_running_loop().create_task(_auto_loop())

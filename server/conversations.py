@@ -2279,6 +2279,41 @@ def _set_meta_key(conversation_id: int, key: str, value) -> bool:
     return True
 
 
+def set_order_auto_mark(conversation_id: int, upto: int, at: float) -> bool:
+    """How far the automatic draft order has read this chat (`metadata.order_draft_auto`, see order_draft.py part C):
+    the last message row id it looked at, so the same messages never cost a second background model call."""
+    return _set_meta_key(conversation_id, "order_draft_auto", {"upto": int(upto or 0), "at": float(at or 0)})
+
+
+def order_auto_candidates(since: float, bot_ids, limit: int = 500) -> List[dict]:
+    """Private chats (no group, no comment thread) of the bots in `bot_ids` with a message since `since`, where a bot
+    has answered: `[{conversation_id, bot_id, last_message_at, last_id, mark, draft}]`, least recently active first.
+    `mark` is the row id the automatic draft order has read up to, `draft` the draft kept on the chat (or None)."""
+    ids = [str(b) for b in (bot_ids or []) if str(b or "").strip()]
+    if not ids:
+        return []
+    n = max(1, min(int(limit or 500), 5000))
+    marks = ",".join("?" * len(ids))
+    with _lock:
+        rows = _conn().execute(
+            "SELECT c.id, c.bot_id, c.last_message_at, c.metadata_json,"
+            " (SELECT MAX(m.id) FROM messages m WHERE m.conversation_id=c.id) AS last_id"
+            f" FROM conversations c WHERE {_PROFILE_CHAT_SQL} AND c.bot_id IN ({marks})"
+            " AND c.last_message_at >= ?"
+            " AND EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=c.id AND a.sender_type='ai')"
+            " ORDER BY c.last_message_at ASC LIMIT ?", (*ids, float(since or 0), n)).fetchall()
+    out = []
+    for r in rows:
+        meta = _loads(r["metadata_json"], {})
+        meta = meta if isinstance(meta, dict) else {}
+        mark = meta.get("order_draft_auto") if isinstance(meta.get("order_draft_auto"), dict) else {}
+        draft = meta.get("order_draft") if isinstance(meta.get("order_draft"), dict) else None
+        out.append({"conversation_id": int(r["id"]), "bot_id": str(r["bot_id"] or ""),
+                    "last_message_at": float(r["last_message_at"] or 0), "last_id": int(r["last_id"] or 0),
+                    "mark": int(mark.get("upto") or 0), "draft": draft})
+    return out
+
+
 def set_post_card(conversation_id: int, card: dict) -> bool:
     """Keep the post a comment thread sits under (`metadata.post`). An empty card leaves what is there."""
     if not isinstance(card, dict) or not card:

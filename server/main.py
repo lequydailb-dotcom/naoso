@@ -19858,6 +19858,14 @@ async def _start_scheduler():
         customer_profile.wire(ask=_customer_profile_ask, get_bot=chatbot_store.get_bot,
                               is_notice=chatbot_runtime.engine_notice)
         customer_profile.start()
+        # 2026-12-15: a bot whose owner ticked "auto draft order" fills a draft order once a customer settles in a
+        # private chat (order_draft.py part C), and leaves one note in the bell.
+        import order_draft
+        order_draft.auto_wire(ask=_order_draft_ask, list_bots=chatbot_store.list_bots,
+                              notify=lambda text, cid: _bo_vao_hom_thu("", text, kind="system", source="chatbot",
+                                                                       label=localefmt.chu("Đơn nháp", "Draft order"),
+                                                                       dedup=f"order-draft-{cid}"))
+        order_draft.auto_start()
         # A brain that can see looks once at a customer's profile picture (the borrowed-eyes brains), and
         # the inbox's "View profile" lookup finds the picture of a chat whose channel did not give it.
         customer_avatar.wire(look=_customer_avatar_look, profile=_customer_avatar_profile,
@@ -34019,7 +34027,7 @@ async def chatbots_create(name: str = Form(...), agent_slug: str = Form(...),
                           group_typing: str = Form(""), bell_gap_min: str = Form(""),
                           staff_contact: str = Form(""), escalate_private: str = Form(""),
                           quiet_wait_s: str = Form(""), quota_fallback: str = Form(""),
-                          reply_delay_s: str = Form("")):
+                          reply_delay_s: str = Form(""), auto_order_draft: str = Form("")):
     # Bot sống TRONG một brain: Agent nó dùng và tài liệu nó đọc là cùng một chỗ. Nhận cả hai
     # tên tham số và tự bù cho nhau, nên người gọi chỉ cần gửi một cái.
     br = (brain or agent_brain or "").strip()
@@ -34073,6 +34081,8 @@ async def chatbots_create(name: str = Form(...), agent_slug: str = Form(...),
         "reply_delay_s": reply_delay_s,
         # Out of quota: answer on the next model of the Models order: "1" / "0", blank = off.
         "quota_fallback": quota_fallback,
+        # A customer settles: fill a draft order by itself: "1" / "0", blank = off.
+        "auto_order_draft": auto_order_draft,
     })
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
