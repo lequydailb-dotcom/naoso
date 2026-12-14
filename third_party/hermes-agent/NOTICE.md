@@ -13,3 +13,4 @@ Files in NAOTA with code adapted from Hermes Agent (and the Hermes source each o
 - `server/bot_gateway.py` (`_batch_of_sender`): `gateway/platforms/event.py` (messages queued while the bot is busy are batched per sender, so one turn never carries two senders)
 - `server/secret_redact.py` (`_ASSIGN_RE`, `_QUERY_SECRET_RE`): `hermes_cli/debug_redaction.py`, `agent/redact.py` (any-case secret-named key=value with a quoted value running to its own closing quote; credential query parameters)
 - `server/ip_safety.py`: `utils/url_safety.py` (`_embedded_ipv4`, `_rfc6052_ipv4`, `_floor_ipv4_readings`: IPv6 addresses that carry an IPv4 are judged by that IPv4)
+- `server/engine.py` (`WHOLE_RESULT`, `_clip_name`): `tools/results.py` (a loaded skill reaches the model whole instead of a head+tail cut)

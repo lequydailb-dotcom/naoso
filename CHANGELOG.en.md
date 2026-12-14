@@ -4,6 +4,10 @@
 
 NAOTA release history. Newest first.
 
+## [1.141.0] - 2026-12-15
+### Fixed
+- **Long skills no longer lose their middle.** On brains that run on an API key (OpenRouter, Anthropic API, Gemini, DeepSeek...), a skill longer than about 8,000 characters reached the model as its beginning and end only, so the templates in between (such as naota-builder's Loop and Plugin templates) were missing. The model now gets the whole skill, as it does on Claude Code.
+
 ## [1.140.0] - 2026-12-15
 ### Added
 - **The ChatGPT card has an Update Codex button.** A card that said "0 model, Codex is too old" now updates Codex in one press and reads the model list again, no command to type.

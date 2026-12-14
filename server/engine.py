@@ -2011,7 +2011,10 @@ def _clip_tool_result(result, max_chars: int = 0, head_ratio: float = 0.6, ten: 
     chúng ở 8.000 là cắt mất đúng chỗ cần sửa hay đúng đoạn bài cần đọc, trong khi kết quả MCP
     (báo cáo POS, danh sách đơn) vẫn giữ trần cũ để lượt chat thường không phình theo."""
     if not max_chars:
-        max_chars = CAT_KET_QUA_CODING if ten in CAT_RONG else 8000
+        if ten in WHOLE_RESULT:
+            max_chars = WHOLE_RESULT_MAX
+        else:
+            max_chars = CAT_KET_QUA_CODING if ten in CAT_RONG else 8000
     text = str(result)
     if len(text) <= max_chars:
         return text
@@ -2040,11 +2043,21 @@ def _note_question(messages) -> None:
         return
 
 
+def _clip_name(fn, args) -> str:
+    """The tool whose cut applies: the inner tool of a `naota_run_tool` call, so a skill loaded through the lazy
+    route keeps the same whole-result rule as a direct `naota_use_skill` call."""
+    if fn == "naota_run_tool" and isinstance(args, dict):
+        inner = str(args.get("name") or "").strip()
+        if inner:
+            return inner
+    return fn or ""
+
+
 def _result_text_for_model(result, fn, args, reuse) -> str:
     """The text a model gets for one tool result in the tool loop: compact JSON first (so the cut below keeps more),
     then the usual cut, then a reference instead of a byte-identical repeat (tool_result_reuse)."""
     fn = fn or ""
-    text = _clip_tool_result(tool_result_reuse.compact_json(str(result), fn), ten=fn)
+    text = _clip_tool_result(tool_result_reuse.compact_json(str(result), fn), ten=_clip_name(fn, args))
     return reuse.text_for(fn, args, text) if reuse is not None else text
 
 
@@ -2791,6 +2804,13 @@ CAT_RONG = frozenset({"naota_read_file", "naota_terminal", "naota_process", "nao
                       "naota_query",
                       # cuts its own answer to `max_chars` and says what it left out (wiki_recall)
                       "naota_wiki"})
+# Adapted from Hermes Agent (MIT, Nous Research): tools/results.py (skill_view is never spilled to a preview).
+# A loaded skill reaches the model whole: the middle of a long skill is where its templates and rules sit, and a
+# head+tail cut reads as "I have the skill" while those are missing (naota-builder is ~17,000 characters, its Loop
+# and Plugin templates sat in the dropped middle). The hub already caps a skill at 60,000 characters plus its base
+# line; WHOLE_RESULT_MAX is only a safety net for a section load, which the hub does not cap.
+WHOLE_RESULT = frozenset({"naota_use_skill"})
+WHOLE_RESULT_MAX = 100_000
 # Còn ngần này vòng thì nhắc model chốt việc, để lượt kết thúc bằng một bản tóm tắt chứ không bị
 # cắt ngang giữa chừng.
 NHAC_KHI_CON = 10

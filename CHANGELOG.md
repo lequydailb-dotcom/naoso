@@ -6,6 +6,10 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.141.0] - 2026-12-15
+### Sửa lỗi
+- **Skill dài không còn bị cắt mất đoạn giữa.** Với bộ não chạy bằng khoá API (OpenRouter, Anthropic API, Gemini, DeepSeek...), skill dài hơn khoảng 8.000 ký tự trước đây chỉ tới model phần đầu và phần cuối, nên các mẫu file nằm giữa (ví dụ mẫu Loop, mẫu Plugin của naota-builder) bị mất. Giờ model nhận cả skill như khi chạy bằng Claude Code.
+
 ## [1.140.0] - 2026-12-15
 ### Thêm mới
 - **Cập nhật Claude Code và Codex ngay trên thẻ.** Mở trang Models là Naota xem có bản mới chưa; có thì thẻ hiện nút Cập nhật. Bật Tự cập nhật thì Naota tự lên bản mới.
