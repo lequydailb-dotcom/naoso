@@ -4,6 +4,17 @@
 
 NAOTA release history. Newest first.
 
+## [1.140.0] - 2026-12-15
+### Added
+- **The ChatGPT card has an Update Codex button.** A card that said "0 model, Codex is too old" now updates Codex in one press and reads the model list again, no command to type.
+- **Opening the Models page checks Claude Code and Codex for a newer version.** The card says "Version X is out" with an Update to X button; with the Update automatically switch on, Naota updates right away and the new models show by themselves.
+### Fixed
+- **A new file with a name already in use no longer wipes the old file.** "New file" followed by the name of an existing file used to empty that file without asking. Naota now says the name is taken, right in the name box, and leaves the old file alone.
+- **Renaming onto another file's name no longer destroys that file.** Naota refuses and asks for another name, on the Files page and in the notes tree.
+- **New folder, new file and rename now say what went wrong.** The name box is Naota's own dialog instead of the browser prompt; an error shows in place and keeps what was typed.
+### Improved
+- **Codex updates even without write access to the shared npm folder** (Linux, macOS with Node installed as root, the Docker build): Naota installs the new version in the user's own folder and runs the newest one it finds. Codex is also checked once a day, like Claude Code.
+
 ## [1.139.0] - 2026-12-15
 ### Fixed
 - **Naota Gate no longer shows an outside AI the tools of a single account.** ChatGPT or Claude connected through the Gate used to see the tools Naota calls most, such as the send tool of one Zalo account. The Gate now lists only Naota's shared tools; every source's tools are still found and run through the tool search.

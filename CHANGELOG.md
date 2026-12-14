@@ -6,6 +6,14 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.140.0] - 2026-12-15
+### Thêm mới
+- **Cập nhật Claude Code và Codex ngay trên thẻ.** Mở trang Models là Naota xem có bản mới chưa; có thì thẻ hiện nút Cập nhật. Bật Tự cập nhật thì Naota tự lên bản mới.
+### Sửa lỗi
+- **Tạo tệp hay đổi tên trùng tên không còn làm mất tệp cũ.** Naota báo tên đã có ngay trong ô đặt tên và giữ nguyên tệp cũ, cả ở trang Tệp lẫn cây ghi chú.
+### Cải thiện
+- **Codex vẫn cập nhật được khi máy không cho ghi thư mục npm chung** (VPS, Docker): Naota cài bản mới vào thư mục của người dùng.
+
 ## [1.139.0] - 2026-12-15
 ### Sửa lỗi
 - **Naota Gate chỉ hiện tool chung cho AI bên ngoài.** ChatGPT hay Claude nối qua Gate không còn thấy tool riêng của một tài khoản (ví dụ tool gửi tin của một nick Zalo). Tool đó vẫn tìm và chạy được qua ô tìm tool.

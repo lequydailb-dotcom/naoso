@@ -691,6 +691,37 @@
     }, 120);
   });
 
+  // ---- Naming a new file or folder, renaming one ----
+  // "New file" used to send an empty save: a name already taken lost its whole content. Creating now goes through
+  // create=1, which the server refuses for a taken name, and the refusal shows under the box with the typed name kept.
+  // POST one file operation: "" when the server did it, else the sentence to show.
+  async function _fileOpError(url, fd) {
+    try {
+      const r = await fetch(url, { method: "POST", body: fd });
+      const d = await r.json().catch(() => ({}));
+      return (r.ok && !d.error) ? "" : (d.error || window.t("app.err_net"));
+    } catch (e) { return window.t("app.err_net"); }
+  }
+  // One box for the name (text-edit-dialog.js). `send(name)` resolves to "" or to the error; resolves true once done.
+  // Without that box (it failed to load) the browser prompt stands in, and an error is still said out loud.
+  async function _askFileName(o, send) {
+    const TE = window.NaotaTextEdit;
+    if (TE && TE.open) {
+      return TE.open({ title: o.title, value: o.value || "", placeholder: o.placeholder || "", saveLabel: o.saveLabel,
+                       singleLine: true, max: 200, save: (name) => send(name) });
+    }
+    const typed = (prompt(o.title, o.value || "") || "").trim();
+    if (!typed || typed === (o.value || "")) return false;
+    const error = await send(typed);
+    if (error) { alert(error); return false; }
+    return true;
+  }
+  function _newFileForm(path) {
+    const fd = new FormData();
+    fd.append("brain", fbrain()); fd.append("path", path); fd.append("content", ""); fd.append("create", "1");
+    return fd;
+  }
+
   async function renderPage(id) {
     let el = body();
     if (!el) return;
@@ -1969,9 +2000,11 @@
       openNote(rel, { name: ten, ext: duoi, type: "file" });
     }
     async function doRename(rel, oldname) {
-      const nn = prompt(window.t("cs.fm_new_name"), oldname); if (!nn || nn === oldname) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
-      await fetch("/files/rename", { method: "POST", body: fd }); load(cur);
+      const done = await _askFileName({ title: window.t("cs.fm_rename_title"), value: oldname, saveLabel: window.t("cs.fm_rename_do") }, (nn) => {
+        const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
+        return _fileOpError("/files/rename", fd);
+      });
+      if (done) load(cur);
     }
     async function doDelete(rel, name) {
       if (!confirm(window.t("cs.fm_del_confirm", { ten: name }))) return;
@@ -2000,14 +2033,17 @@
       finally { b.textContent = old; b.disabled = false; }
     };
     el.querySelector("#fmNewDir").onclick = async () => {
-      const n = prompt(window.t("cs.fm_ask_dir")); if (!n) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", cur); fd.append("name", n);
-      await fetch("/files/mkdir", { method: "POST", body: fd }); load(cur);
+      const done = await _askFileName({ title: window.t("cs.fm_new_dir_title"), saveLabel: window.t("cs.fm_create_do") }, (n) => {
+        const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", cur); fd.append("name", n);
+        return _fileOpError("/files/mkdir", fd);
+      });
+      if (done) load(cur);
     };
     el.querySelector("#fmNewFile").onclick = async () => {
-      const n = prompt(window.t("cs.fm_ask_file")); if (!n) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", (cur ? cur + "/" : "") + n); fd.append("content", "");
-      await fetch("/files/write", { method: "POST", body: fd }); load(cur);
+      const done = await _askFileName(
+        { title: window.t("cs.fm_new_file_title"), placeholder: window.t("cs.fm_new_file_ph"), saveLabel: window.t("cs.fm_create_do") },
+        (n) => _fileOpError("/files/write", _newFileForm((cur ? cur + "/" : "") + n)));
+      if (done) load(cur);
     };
     el.querySelector("#fmUpload").onchange = async (e) => {
       for (const f of e.target.files) {
@@ -4065,6 +4101,7 @@
         return `${cardOpen(p, ord)}
           ${provHead(p, on, "Device code", st, false, ord)}
           ${cliWarn("codex")}
+          ${p.cli_found === false ? "" : `<div class="prov-note" id="codexUpd" style="display:none"></div>`}
           ${on ? planAccts(p, ord) : ""}
           ${ordActs(p, ord, { add: on && ord && multiPlan.indexOf(p.id) >= 0 ? "plan" : "" })}
           <div class="prov-action" style="flex-wrap:wrap">
@@ -4597,6 +4634,7 @@
     };
     refreshClaudeCard(el);   // nạp trạng thái đăng nhập Claude Code (bất đồng bộ)
     hoiModelConNo(el, provList);   // thẻ "0 model" của provider đã kết nối: hỏi danh sách thật
+    NaotaNapCham.goi("models", () => NaotaCliUpdates.load(el, true, () => { _daHoiModel.delete("openai-oauth"); renderModelsCloudTab(el); }));
   }
 
   // Provider nào ĐÃ kết nối mà thẻ vẫn hiện "0 model" thì đi hỏi danh sách thật ngay tại đây.
@@ -5521,25 +5559,22 @@
     box("gate");
   }
 
-  // Dòng "Claude Code bản nào + nút Cập nhật". Danh sách model của gói Claude đọc từ chính
-  // binary `claude`, nên CLI cũ là model mới (Sonnet 5.5) không hiện - Claude Code không tự
-  // cập nhật khi chỉ được Naota gọi chạy ngầm. Server tự chạy `claude update` mỗi ngày; nút
-  // này là để khỏi phải chờ.
+  // Version, daily-update switch, Update button: an old `claude` lists no new models (claude_update.py).
   function veCapNhatClaude(el, d) {
     const box = el.querySelector("#cliUpd");
     if (!box) return;
-    // No CLI on this machine: a version line and an update button would describe a program
-    // that is not there (the record of the last update outlives an uninstall).
+    el._ccDraw = () => veCapNhatClaude(el, d);
+    // No CLI here: nothing to version or update (the last update's record outlives an uninstall).
     box.style.display = d.cli_missing ? "none" : "";
     if (d.cli_missing) { box.innerHTML = ""; return; }
     // Docker: the explanation folds into (i) next to the product name.
     if (d.cap_nhat_docker) { box.innerHTML = `<div>Claude Code${infoBtn()}</div>${infoBody(esc(t("models.cc_upd_docker")))}`; return; }
     const cn = d.cap_nhat || {};
-    // Daily auto-update switch (code 18). The env var
-    // NAOTA_CLAUDE_AUTO_UPDATE=0 forces it off on the server, so the switch then shows off and locked.
+    // NAOTA_CLAUDE_AUTO_UPDATE=0 on the server: the switch shows off and locked.
     const envOff = !!d.auto_update_env_off, autoOn = d.auto_update !== false && !envOff;
     const parts = [];
-    if (cn.sau) parts.push(t("models.cc_upd_ver", { v: cn.sau }));
+    const ver = ((el._cliUpd || {}).claude || {}).installed || cn.sau;
+    if (ver) parts.push(t("models.cc_upd_ver", { v: ver }));
     if (cn.ts) parts.push(t("models.cc_upd_last", { luc: new Date(cn.ts * 1000).toLocaleString(LOC(), { dateStyle: "short", timeStyle: "short" }) }));
     // The Claude Agent SDK package follows the same switch (server/sdk_update.py). The running server keeps the
     // version it started with, so a newer one on disk is announced as waiting for a restart.
@@ -5558,6 +5593,7 @@
         <button class="gcard-btn ghost" id="cliUpdBtn">${esc(t("models.cc_upd_btn"))}</button>
       </div>
       <div id="cliUpdMsg" class="prov-msg"></div>`;
+    if (globalThis.NaotaCliUpdates) NaotaCliUpdates.claude(el, box, cn);
     const btn = box.querySelector("#cliUpdBtn"), msg = box.querySelector("#cliUpdMsg");
     const sw = box.querySelector("#cliAutoUpd");
     if (sw) sw.onchange = async () => {
@@ -10557,36 +10593,38 @@
 
   async function _vtAddFolder(rel, isDir) {
     const dir = isDir ? rel : (rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "");
-    const name = (prompt(window.t("cs.vt_new_dir")) || "").trim();
-    if (!name) return;
-    const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", dir); fd.append("name", name);
-    try {
-      const response = await fetch("/files/mkdir", { method: "POST", body: fd });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok || result.error) throw new Error(result.error || window.t("app.err_net"));
-      await _vtRevealInTree(dir ? dir + "/" + name : name, true);
-    } catch (error) { alert(error.message || window.t("app.err_net")); }
+    let name = "";
+    const done = await _askFileName({ title: window.t("cs.fm_new_dir_title"), saveLabel: window.t("cs.fm_create_do") }, (typed) => {
+      name = typed;
+      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", dir); fd.append("name", name);
+      return _fileOpError("/files/mkdir", fd);
+    });
+    if (done) await _vtRevealInTree(dir ? dir + "/" + name : name, true);
   }
 
   async function _vtAddFile(rel, isDir) {
     // Bấm ở thư mục → tạo file BÊN TRONG; bấm ở file → tạo CÙNG thư mục (thư mục cha của file).
     const dir = isDir ? rel : (rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "");
-    let n = prompt(window.t("cs.vt_new_file"));
-    if (!n) return;
-    if (!/\.[a-z0-9]+$/i.test(n)) n += ".md";   // mặc định file markdown
-    const path = dir ? dir + "/" + n : n;
-    const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", path); fd.append("content", "");
-    try { await fetch("/files/write", { method: "POST", body: fd }); } catch (e) {}
+    let n = "", path = "";
+    const done = await _askFileName(
+      { title: window.t("cs.fm_new_file_title"), placeholder: window.t("cs.vt_new_file_ph"), saveLabel: window.t("cs.fm_create_do") },
+      (typed) => {
+        n = /\.[a-z0-9]+$/i.test(typed) ? typed : typed + ".md";   // mặc định file markdown
+        path = dir ? dir + "/" + n : n;
+        return _fileOpError("/files/write", _newFileForm(path));
+      });
+    if (!done) return;   // closed, or the name is taken: nothing was written and no other file is opened
     await _vtRebuildReExpand(dir);               // giữ thư mục đang mở + bung tới thư mục vừa tạo
     const ext = "." + n.split(".").pop().toLowerCase();
     openNote(path, { name: n, ext: ext, type: "file" });
   }
 
   async function _vtRename(rel, oldname) {
-    const nn = prompt(window.t("cs.fm_new_name"), oldname);
-    if (!nn || nn === oldname) return;
-    const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
-    try { await fetch("/files/rename", { method: "POST", body: fd }); } catch (e) {}
+    const done = await _askFileName({ title: window.t("cs.fm_rename_title"), value: oldname, saveLabel: window.t("cs.fm_rename_do") }, (nn) => {
+      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
+      return _fileOpError("/files/rename", fd);
+    });
+    if (!done) return;
     await _vtReloadPins();
     await _vtRebuildReExpand(null);   // giữ nguyên các thư mục đang mở
   }
@@ -10819,8 +10857,9 @@
       if (!exists) {
         const fd = new FormData();
         fd.append("brain", fbrain()); fd.append("path", rel); fd.append("content", _vtDailyTemplate(date));
+        fd.append("create", "1");   // another tab made the note meanwhile: the server keeps it (409) and it opens below
         let ok = false;
-        try { const w = await fetch("/files/write", { method: "POST", body: fd }); ok = w.ok; } catch (e) {}
+        try { const w = await fetch("/files/write", { method: "POST", body: fd }); ok = w.ok || w.status === 409; } catch (e) {}
         if (!ok) { alert(window.t("cs.vt_daily_fail")); return; }
         _vtCache.clear(); _vtIndex = null;
         try { await _vtRebuildReExpand((_vtHome ? _vtHome + "/" : "") + folder); } catch (e) {}
@@ -10874,9 +10913,11 @@
     if (rf) rf.onclick = () => { _vtCache.clear(); _vtIndex = null; renderVaultTree(); };
     if (nf) nf.onclick = () => _vtCreateMenu(nf, _vtHome || "", true);
     if (nd) nd.onclick = async () => {
-      const n = prompt(window.t("cs.vt_new_dir")); if (!n) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", _vtHome || ""); fd.append("name", n);
-      await fetch("/files/mkdir", { method: "POST", body: fd }); _vtCache.clear(); renderVaultTree();
+      const done = await _askFileName({ title: window.t("cs.fm_new_dir_title"), saveLabel: window.t("cs.fm_create_do") }, (n) => {
+        const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", _vtHome || ""); fd.append("name", n);
+        return _fileOpError("/files/mkdir", fd);
+      });
+      if (done) { _vtCache.clear(); renderVaultTree(); }
     };
     // Thu gọn panel Vault như sidebar : thu → cột trái chỉ còn một nút
     // mở lại; nhớ lựa chọn qua localStorage (boot() áp lại lúc tải trang). Trạng thái chỉ
@@ -11013,7 +11054,10 @@
     if (!nn || nn === oldname) return;
     if (_neSaveFn) { try { await _neSaveFn(); } catch (e) {} }
     const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
-    try { await fetch("/files/rename", { method: "POST", body: fd }); } catch (e) {}
+    // A refused rename (the name belongs to another file) stops here: going on would open that other file as if it
+    // were this one. The old name is still on the title bar, and the reason is said.
+    const renameError = await _fileOpError("/files/rename", fd);
+    if (renameError) { if (window.NaotaToast) window.NaotaToast(renameError); else alert(renameError); return; }
     await _vtRebuildReExpand(null);
     const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
     const newRel = dir ? dir + "/" + nn : nn;
