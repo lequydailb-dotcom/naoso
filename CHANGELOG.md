@@ -6,6 +6,15 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.143.0] - 2026-12-16
+### Thêm mới
+- **Chọn cỡ chữ cho cả app: Nhỏ, Vừa, Lớn, Rất lớn.** Ở đầu tab Chung trong Cài đặt. Bấm là đổi ngay, mỗi máy nhớ riêng. Trên máy tính, mục này chỉ cách phóng to bằng Ctrl và dấu +.
+### Sửa lỗi
+- **Hòm thư Chatbot lúc trống không còn lệch:** biểu tượng (i) và biểu tượng trong nút không còn bị vẽ to và mờ.
+- **Dải báo "Chưa kết nối Model AI" hiện đúng câu ngay** khi vừa mở app, không còn hiện mã kỹ thuật.
+### Cải thiện
+- **Chuyển trang nhanh hơn hẳn, nhất là trên điện thoại:** bỏ hiệu ứng mờ dần, trang mới hiện ngay. Nền sao nghỉ hẳn khi bạn đang ở trang khác.
+
 ## [1.142.0] - 2026-12-15
 ### Thêm mới
 - **Khách chốt đơn là có đơn nháp chờ bạn duyệt.** Bật ở trang Chatbot, phần cài đặt của bot: "Khách chốt đơn: tự tạo đơn nháp". Khách gửi số điện thoại hoặc nói chốt, giao về... rồi ngưng nhắn vài phút thì A.I. tự điền đơn nháp trong bảng Thông tin của cuộc chat và báo bạn ở chuông.

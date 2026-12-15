@@ -4,6 +4,15 @@
 
 NAOTA release history. Newest first.
 
+## [1.143.0] - 2026-12-16
+### Added
+- **Pick a text size for the whole app: Small, Medium, Large, Extra large.** At the top of the General tab in Settings. It applies at once and each device keeps its own choice. On a computer the same spot explains zooming with Ctrl and +.
+### Fixed
+- **The empty Chatbot inbox lines up again:** the (i) icon and the button icon are no longer drawn large and faded.
+- **The "No AI model connected" banner shows its sentence at once** right after opening the app, not a technical key.
+### Improved
+- **Changing page is much faster, most of all on a phone:** the cross-fade is gone and the new page shows at once. The starfield rests while you are on another page.
+
 ## [1.142.0] - 2026-12-15
 ### Added
 - **A customer settles, a draft order waits for you.** Switch it on in the bot's settings on the Chatbot page: "Customer settles an order: draft it automatically". When a customer sends a phone number or says they settle or where to deliver, then stops typing for a few minutes, the AI fills a draft order in the chat's Info panel and tells you in the bell.
