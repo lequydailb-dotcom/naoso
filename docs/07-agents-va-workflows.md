@@ -8,7 +8,7 @@
 
 - **Agent** là một "nhân viên AI" có vai trò cố định. Mỗi agent gồm: một cái tên, một mô tả vai trò, một hướng dẫn làm việc chi tiết (system prompt), danh sách kỹ năng (skill) được phép dùng, một **model chạy**, và một **bộ nhớ riêng** tích luỹ theo thời gian. Model chọn được từ **mọi nhà cung cấp bạn đã kết nối** ở trang Models: Claude (Claude Code), ChatGPT (Codex), Grok Build CLI, Antigravity CLI, OpenRouter, Anthropic API, OpenAI, Google Gemini, Groq. Danh sách trong ô chọn lấy thẳng từ các nhà đã kết nối, nên kết nối thêm là có thêm lựa chọn. Nhà nào cũng đọc/ghi được file trong vault và dùng được MCP; riêng Claude Code và Codex có thêm lệnh máy cùng khả năng tự mở web. Nhà đã chọn trục trặc lúc chạy thì NAOSO tự lùi sang bộ não khác thay vì để agent chết lặng. (Ollama chưa chạy được agent nên không xuất hiện ở đây.) Model của agent được áp THẬT khi workflow chạy.
   - Lưu ý an toàn: khi workflow chạy **nền tự động** (dispatcher Kanban, chế độ giới hạn công cụ file), agent dùng Claude Code để giữ giới hạn công cụ an toàn, kể cả khi bạn chọn nhà khác. Model bạn chọn áp khi bạn gửi tin ở trang **Cộng sự**.
-  - Riêng agent chọn **ChatGPT** thì bước nền giới hạn đó chạy đúng bằng ChatGPT (Codex): chỉ được gọi đúng danh sách công cụ của bước qua NAOSO Hub, giữ mức quyền của việc, còn lệnh máy, web, tác tử con và ứng dụng ngoài Hub đều tắt; ghi file đi qua Hub. Máy chưa có Codex hoặc không dựng được môi trường giới hạn thì bước đó chạy bằng Claude Code như trước.
+  - Riêng agent chọn **ChatGPT** thì bước nền giới hạn đó chạy đúng bằng ChatGPT (Codex): chỉ được gọi đúng danh sách công cụ của bước qua Naota Hub, giữ mức quyền của việc, còn lệnh máy, web, tác tử con và ứng dụng ngoài Hub đều tắt; ghi file đi qua Hub. Máy chưa có Codex hoặc không dựng được môi trường giới hạn thì bước đó chạy bằng Claude Code như trước.
   - Agent chọn **Ollama** (trên máy hoặc Ollama Cloud) cũng vậy: bước nền giới hạn chạy đúng bằng Ollama, chỉ thấy đúng các công cụ bước đó được cấp, không có lệnh máy. Ollama chưa cài hoặc không kết nối được thì bước đó báo lỗi rõ, không âm thầm chuyển sang Claude Code.
 - **Workflow** là một chuỗi nhiều bước, mỗi bước giao cho một agent làm một nhiệm vụ. Kết quả bước trước có thể chảy sang bước sau. Bạn có thể gắn thêm một **bước kiểm chứng**: một agent khác đóng vai người soi lỗi, mặc định giả định kết quả đang sai và phải tự chứng minh; nếu chưa đạt, workflow tự sửa lại vài lần.
 - Mọi agent và workflow được lưu thành **file .md trong vault** (bộ não đang chọn), nên bạn xem được, sửa tay được, và NAOSO cũng tạo được bằng lời qua chat.
@@ -105,6 +105,20 @@ Chọn tab cần dùng rồi bấm nút tạo trợ lý hoặc quy trình ở cu
 5. Thẻ agent mới hiện trong danh sách, có biểu tượng 🤖, kèm tên model và các nhãn skill đã gán. Nếu chưa gán skill nào, thẻ ghi "chưa gán skill".
 
 Ghi chú về ô Skills: danh sách skill lấy từ thư mục skill của vault. Nếu vault chưa có skill nào, khung sẽ báo "Vault chưa có skill trong skills/ - vẫn tạo agent được, gán skill sau." Bạn vẫn tạo agent bình thường và quay lại gán sau. Cách tạo skill xem trang [Skills](06-skills.md).
+
+### Ảnh đại diện của trợ lý
+
+Đầu khung soạn thảo là ảnh đại diện. Mặc định là một hình Naota, đổi hình dáng, màu và mắt ở **Đổi hình đại diện**. Muốn dùng ảnh của bạn:
+
+1. Bấm **Tải ảnh lên** rồi chọn ảnh (PNG, JPG, WEBP hoặc GIF).
+2. Khung **Chọn khung ảnh đại diện** hiện ra. Kéo ảnh để dời. Phóng to, thu nhỏ bằng thanh trượt, nút **-** và **+**, con lăn chuột, hoặc chụm hai ngón trên điện thoại. Phần nằm trong vòng tròn là ảnh đại diện.
+3. Bấm **Dùng ảnh này** (bấm **Huỷ** thì giữ ảnh cũ), rồi bấm **Lưu thay đổi**.
+
+**Xem ảnh gốc:** bấm vào ảnh đại diện để mở cả tấm ảnh, không bị cắt, phóng to và tải về được như ảnh trong khung chat. Naota giữ bản lớn tối đa 2048px ở cạnh dài và bỏ thông tin vị trí chụp.
+
+Ảnh tải lên trước khi có tính năng này chỉ còn bản nhỏ 256px, nên mở ra sẽ nhỏ kèm một dòng nhắc. Tải lại ảnh đó một lần là xem được ảnh gốc.
+
+Ảnh của Team (phần cài đặt nhóm) dùng chung cách này: chọn khung khi tải lên, bấm vào ảnh để xem ảnh gốc. Ảnh riêng của linh vật cũng qua khung chọn khi tải lên.
 
 ### Ô Model có gì
 

@@ -8,7 +8,7 @@ Kho này là tuỳ chọn. Không thêm đăng nhập nào thì NAOSO chạy y n
 
 ## Thêm một đăng nhập
 
-**Cách dễ nhất:** bấm **Thêm cookie** rồi **Mở Trình duyệt**. Trang [Trình duyệt](38-trinh-duyet.md) mở một Chromium chạy ngay trên máy cài NAOSO: đăng nhập như trên Chrome, bấm chip **Lưu đăng nhập** là phiên vào trang Cookies. Không cần cài tiện ích, và NAOSO chạy trên VPS thì trang web thấy đúng IP mà NAOSO sẽ dùng.
+**Cách dễ nhất:** bấm **Thêm cookie** rồi **Mở Trình duyệt**. Trang [Trình duyệt](38-trinh-duyet.md) mở một Chromium chạy ngay trên máy cài Naota: đăng nhập như trên Chrome, bấm chip **Lưu đăng nhập** là phiên vào trang Cookies. Không cần cài tiện ích, và Naota chạy trên VPS thì trang web thấy đúng IP mà Naota sẽ dùng.
 
 Cách dán cookie từ trình duyệt của bạn vẫn dùng được:
 
@@ -75,7 +75,7 @@ Vài điều NAOSO tự lo:
 - Một trang web có thể chứa chữ cố ý xúi AI làm việc ngoài ý bạn. NAOSO coi nội dung trang là dữ liệu chứ không phải lệnh, nhưng không có lớp chặn nào tuyệt đối.
 - Khi NAOSO lái trình duyệt đã đăng nhập, AI thấy mọi thứ trong phiên đó như một người ngồi trước máy.
 - Dịch vụ có thể bắt xác minh hoặc khoá tài khoản khi thấy phiên bị điều khiển tự động, và nhiều dịch vụ cấm việc này trong điều khoản.
-- Facebook và Google hay bắt xác minh khi phiên được dùng từ IP khác với lúc đăng nhập (ví dụ NAOSO chạy trên VPS). Các trang nhỏ hơn thường dễ tính hơn.
+- Facebook và Google hay bắt xác minh khi phiên được dùng từ IP khác với lúc đăng nhập (ví dụ Naota chạy trên VPS). Các trang nhỏ hơn thường dễ tính hơn.
 - Phiên nào cũng có lúc hết hạn. Khi đó bấm **Đăng nhập lại trong Trình duyệt** ở thẻ, hoặc đăng nhập lại trên trình duyệt của bạn, xuất cookie và bấm **Cập nhật**.
 - Trang nào có API hoặc MCP chính thức (Facebook Ads, Gmail, Lịch) thì nên dùng đường đó, bền và an toàn hơn cookie.
 

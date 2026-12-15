@@ -49,7 +49,7 @@ BO_QUA = {"inbox", "attachments", "naota", ".git", ".obsidian", ".trash", "node_
           # else is hidden from everyone instead of shared with everyone.
           "rieng-theo-nhom"}
 
-# Naota's own operating folders AT THE BRAIN ROOT: `agents/` holds the bot's own role file and its
+# NAOSO's own operating folders AT THE BRAIN ROOT: `agents/` holds the bot's own role file and its
 # colleagues', `workflows/` the step chains. Searched as documents, the bot quoted its internal rules (and a
 # colleague's) to customers as "our documents", the same leak as CLAUDE.md below. Root only: a user folder
 # such as "products/agents" is still the user's.
@@ -67,6 +67,7 @@ BO_QUA_FILE = {"claude.md", "agents.md", "readme.md", "index.md", "log.md",
 
 MAX_FILE = 400          # trần số file quét, tránh brain khổng lồ làm chậm từng tin nhắn
 MAX_BYTES = 120_000     # trần đọc mỗi file
+LINKED_MAX = 500_000    # characters indexed per linked Google file (bot_linked_docs.MAX_TEXT)
 CHUNK_MAX = 1_400       # cỡ một mảnh tài liệu đưa vào prompt
 NGAN_SACH = 5_000       # tổng chữ tài liệu tối đa nhét vào một prompt
 
@@ -466,7 +467,7 @@ def _dung_chi_muc(root: Path, extra: Optional[List[dict]] = None, files: Optiona
     # bot knows, not against two separate piles.
     for d in extra or []:
         ten = str(d.get("title") or d.get("path") or "")
-        for m in _cat_manh(str(d.get("text") or "")[:MAX_BYTES], ten):
+        for m in _cat_manh(str(d.get("text") or "")[:LINKED_MAX], ten):
             m["path"] = str(d.get("path") or ten)
             m["cap"] = _tach_cap(m["ten"] + " " + ten + " " + m["text"])
             manh.append(m)

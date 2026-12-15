@@ -223,19 +223,19 @@ Details of each mode, how to enable and disable, reading the log and safety tips
 
 ## Asking the Wiki: search first, read after
 
-When you ask about something already in the brain ("what does the wiki say about pricing", "compare these two frameworks"), NAOSO no longer reads the whole `wiki/index.md` and then every page in full. It uses the `naota_wiki` tool to fetch just the passages it needs, so each question costs far fewer tokens once the Wiki is thick.
+When you ask about something already in the brain ("what does the wiki say about pricing", "compare these two frameworks"), Naota no longer reads the whole `wiki/index.md` and then every page in full. It uses the `naota_wiki` tool to fetch just the passages it needs, so each question costs far fewer tokens once the Wiki is thick.
 
-There is nothing to switch on. On the first question NAOSO indexes every note in `wiki/` and `sources/`; after that it only rereads files that changed.
+There is nothing to switch on. On the first question Naota indexes every note in `wiki/` and `sources/`; after that it only rereads files that changed.
 
 The tool does three things:
 
 - **Search** (`op=search`): returns the best matching passages, Wiki pages ranked ahead of sources, plus the pages linked to them by `[[link]]`. Typing without Vietnamese accents still finds accented words.
-- **Read** (`op=read`): one passage with the text around it, or just one section of a page (as in `[[Page#Section]]`). For a long page with no section named, NAOSO gets its outline to choose from instead of the whole page.
+- **Read** (`op=read`): one passage with the text around it, or just one section of a page (as in `[[Page#Section]]`). For a long page with no section named, Naota gets its outline to choose from instead of the whole page.
 - **Map** (`op=map`): an overview of about 1,500 characters with page counts, the most linked pages, folders, orphan pages and broken links.
 
-Each answer from the tool has a character ceiling (6,000 by default for search, 8,000 for read). Over the ceiling the best match is always kept, and whatever was cut is named along with how many characters would fetch it all, so NAOSO knows what it is missing.
+Each answer from the tool has a character ceiling (6,000 by default for search, 8,000 for read). Over the ceiling the best match is always kept, and whatever was cut is named along with how many characters would fetch it all, so Naota knows what it is missing.
 
-The index lives in NAOSO's state folder (the file `wiki_recall.db`), not in the brain. Delete that file and NAOSO rebuilds it on the next question. To turn it off entirely, set `NAOTA_WIKI_RECALL=0` in `.env` and restart; NAOSO goes back to reading `wiki/index.md` as before. Customer-facing bots do not see this tool.
+The index lives in Naota's state folder (the file `wiki_recall.db`), not in the brain. Delete that file and Naota rebuilds it on the next question. To turn it off entirely, set `NAOTA_WIKI_RECALL=0` in `.env` and restart; Naota goes back to reading `wiki/index.md` as before. Customer-facing bots do not see this tool.
 
 ## Wiki linting (LINT)
 
@@ -247,7 +247,7 @@ The standalone "LINT Wiki" button of old is gone. LINT now runs inside the **Cur
 2. Click **🧹 Curator now** to run one pass immediately. The button changes to "Cleaning...".
 3. Or click the status button under **Curator (periodic maintenance)** to flip it from "○ Off" to "● On", then click **💾 Save configuration** so NAOSO runs it on a cycle (the Curator is off by default, and the cycle when on is 24 hours).
 
-The result changes nothing, it only pours into the **Learning log** block as "Wiki LINT (suggestions, nothing changed)". It looks for: duplicate pages, pages nobody links to (orphans), broken `[[...]]` links, unresolved contradictions, and thin areas of knowledge (gaps). Read the list and decide yourself what to fix, do not let NAOSO fix everything at once. For a quick look at orphan pages and broken links without a full pass, ask NAOSO for the "wiki map" (the `naota_wiki` tool, op=map).
+The result changes nothing, it only pours into the **Learning log** block as "Wiki LINT (suggestions, nothing changed)". It looks for: duplicate pages, pages nobody links to (orphans), broken `[[...]]` links, unresolved contradictions, and thin areas of knowledge (gaps). Read the list and decide yourself what to fix, do not let Naota fix everything at once. For a quick look at orphan pages and broken links without a full pass, ask Naota for the "wiki map" (the `naota_wiki` tool, op=map).
 
 ## Quick reference of buttons and states
 

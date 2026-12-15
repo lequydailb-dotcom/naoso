@@ -421,6 +421,12 @@ def agent_slug(value) -> str:
     return v if _AGENT_SLUG.fullmatch(v) and ".." not in v else ""
 
 
+# update(agent=AGENT_CLEAR) takes a job off its assistant, so it runs as NAOSO again. An empty form field cannot say this:
+# FastAPI turns "" into the field's default (None = keep). "-" can never be a slug (agent_slug needs a letter or digit
+# first), so an assistant cannot be shadowed by it.
+AGENT_CLEAR = "-"
+
+
 @dataclass
 class RemindersDeps:
     brain_root: Callable[[str], str]
@@ -648,10 +654,13 @@ class RemindersFeature:
 
     def update(self, brain: str, rid: str, *, text=None, label=None, mode=None, chat_id=None,
                cron=None, at=None, delay_min=None, due_at=None, muc_quyen=None,
-               remember_last=None, speak=None, call=None) -> dict:
+               remember_last=None, speak=None, call=None, agent=None) -> dict:
         """Sửa 1 nhắc/lịch ĐANG CHỜ: nội dung, tên, kiểu, và thời điểm. Trả {"ok", "error",
         "reminder"}. Chỉ nhận tham số được truyền (None = giữ nguyên) nên gọi sửa một phần
-        được. Đổi lịch thì tính lại due_at ngay để người dùng thấy lần chạy kế tiếp mới."""
+        được. Đổi lịch thì tính lại due_at ngay để người dùng thấy lần chạy kế tiếp mới.
+
+        `agent` hands the job to another Partners-page assistant (a slug from agents/<slug>.md); AGENT_CLEAR gives it
+        back to NAOSO itself. Whether the assistant file exists is checked by the caller, which knows the brain layout."""
         data = self._load(brain)
         cur = next((r for r in data.get("reminders", []) if r.get("id") == rid), None)
         if cur is None:
@@ -685,6 +694,16 @@ class RemindersFeature:
             if mq not in VALID_MUC_QUYEN:
                 return {"ok": False, "error": localefmt.chu(f"mức quyền không hợp lệ: {muc_quyen}", f"invalid permission level: {muc_quyen}")}
             cur["muc_quyen"] = mq
+        if agent not in (None, ""):
+            raw = str(agent).strip()
+            if raw == AGENT_CLEAR:
+                cur.pop("agent", None)
+            else:
+                ag = agent_slug(raw)
+                if not ag:
+                    return {"ok": False, "error": localefmt.chu(f"tên trợ lý không hợp lệ: {raw}",
+                                                                f"invalid assistant slug: {raw}")}
+                cur["agent"] = ag
         if remember_last is not None:
             cur["remember_last"] = _truthy(remember_last)
         if speak is not None:
@@ -1132,6 +1151,10 @@ class RemindersFeature:
                     kw["dedup"] = f"rem:{rem.get('id', '')}:{slot}" + (f":r{attempt}" if attempt else "")
                 if notice and _nhan_kw(self.deps.send_telegram, "notice"):
                     kw["notice"] = notice
+                # A NAOTA_ASK / NAOTA_CARD buttons block becomes tap buttons on the owner's Telegram.
+                btns = channel_context.reply_buttons(msg)
+                if btns and _nhan_kw(self.deps.send_telegram, "buttons"):
+                    kw["buttons"] = btns
                 ok, send_err = await self.deps.send_telegram(
                     rem.get("chat_id", ""), channel_context.strip_control_blocks(msg), **kw)
             except Exception as e:
@@ -1601,13 +1624,15 @@ class RemindersFeature:
                                    cron: str = Form(None), at: str = Form(None),
                                    delay_min: str = Form(None), due_at: str = Form(None),
                                    muc_quyen: str = Form(None), remember_last: str = Form(None),
-                                   speak: str = Form(None), call: str = Form(None)):
+                                   speak: str = Form(None), call: str = Form(None),
+                                   agent: str = Form(None)):
             """Sửa nhắc/lịch đang chờ (trang Việc định kỳ: nút Sửa). Bỏ trống trường nào thì giữ
             nguyên trường đó; truyền cron HOẶC at/delay_min/due_at để đổi thời điểm."""
             async with self._io:
                 return self.update(brain, id, text=text, label=label, mode=mode, chat_id=chat_id,
                                    cron=cron, at=at, delay_min=delay_min, due_at=due_at,
-                                   muc_quyen=muc_quyen, remember_last=remember_last, speak=speak, call=call)
+                                   muc_quyen=muc_quyen, remember_last=remember_last, speak=speak, call=call,
+                                   agent=agent)
 
         @router.post("/reminders/pause")
         async def reminders_pause(id: str = Form(...), brain: str = Form("brain"), paused: str = Form("1")):

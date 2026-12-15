@@ -29,6 +29,16 @@ _state: dict = {}         # conn_id -> {ok, kind, message, checked_at, tools}
 _task = None
 _main_loop = None       # the event loop `start()` ran on; a worker thread hands the owner notice to it (`_send`)
 
+# naota-zalo starts by signing in with the session saved in its folder, and when Zalo turns that session down it says
+# nothing about why: the server only stops with "Not logged in. Run: naota-zalo login". NAOSO can still tell whether a
+# session was saved at all, and both cases have one fix, a new QR scan from the card's Reconnect (zalo_login renews the
+# connection in place).
+ZALO_SIGNED_OUT = ("Zalo đã đăng xuất phiên của tài khoản này (phiên hết hạn, đăng xuất trên điện thoại, hoặc vừa đăng "
+                   "nhập Zalo Web/PC ở nơi khác). Bấm Kết nối lại rồi quét mã QR bằng đúng nick này: kết nối và các bot "
+                   "đang gắn được giữ nguyên. Máy chạy NAOSO vừa mất mạng thì bấm Kiểm tra trước.")
+ZALO_NO_SESSION = ("Kết nối Zalo này chưa có phiên đăng nhập trên máy chạy NAOSO (thư mục phiên trống). Bấm Kết nối lại "
+                   "rồi quét mã QR: kết nối và các bot đang gắn được giữ nguyên.")
+
 # Bản tiếng Anh của các câu cố định bên dưới. `_state` và `_engines` vẫn GIỮ câu tiếng Việt
 # (`naota_connections` của bộ não đọc chúng), chỉ lúc trả ra màn hình (`snapshot`,
 # `engines_snapshot`, `check_by_id`) mới chọn theo ngôn ngữ giao diện. Câu có phần động
@@ -65,6 +75,17 @@ _EN = {
     "để NAOSO dọn bản hỏng và cài lại.":
         "The connector's installed package is missing files (an interrupted install). Wait about "
         "two minutes, then click Check and NAOSO removes the broken copy and installs it again.",
+    "Bộ nhớ đệm npm của trình kết nối còn danh sách phiên bản cũ. Bấm Kiểm tra để NAOSO tải "
+    "lại danh sách mới.":
+        "The connector's npm cache holds an old list of package versions. Click Check and NAOSO "
+        "fetches a fresh one.",
+    ZALO_SIGNED_OUT:
+        "Zalo signed this account's session out (it ran out, the phone signed it out, or Zalo Web/PC was just signed "
+        "in somewhere else). Click Reconnect and scan the QR code with this same account: the connection and the bots "
+        "on it stay as they are. If the machine running NAOSO just lost its network, click Check first.",
+    ZALO_NO_SESSION:
+        "This Zalo connection has no saved sign-in on the machine running NAOSO (its session folder is empty). Click "
+        "Reconnect and scan the QR code: the connection and the bots on it stay as they are.",
     "Composio từ chối consumer key mà NAOSO đang dùng. Vào Composio "
     "For You → Connect my agent, lấy key ck_*, nhập vào thẻ Composio "
     "trong NAOSO rồi bấm Kết nối hoặc Kết nối lại. Kết nối lại riêng "
@@ -79,6 +100,7 @@ _EN = {
 def _hien(rec: dict) -> dict:
     """Bản ghi cho MÀN HÌNH: `message` theo ngôn ngữ giao diện, bỏ trường phụ `message_en`."""
     d = dict(rec)
+    d.pop("key_failed", None)          # internal: which key a failed key check was made with
     en = d.pop("message_en", "")
     vi = d.get("message") or ""
     if vi:
@@ -102,6 +124,21 @@ _NET_HINTS = ("timeout", "timed out", "getaddrinfo", "connection refused",
               "connecterror", "connectionerror", "ssl", "network", "unreachable",
               "connection closed", "server disconnected")
 _NET_STATUS = ("502", "503", "504")
+
+
+def shown(vi: str) -> str:
+    """One of the fixed sentences below in the interface language."""
+    import localefmt
+    return localefmt.chu(vi, _EN.get(vi) or vi)
+
+
+def zalo_signed_out(err: str, conn=None) -> str:
+    """The sentence for a personal Zalo connection whose naota-zalo stopped because it is not signed in, else ""."""
+    c = conn or {}
+    if c.get("connector_id") != "zalo" or "not logged in" not in (err or "").lower():
+        return ""
+    import zalo_login
+    return ZALO_SIGNED_OUT if zalo_login.account_ids(zalo_login.conn_home(c)) else ZALO_NO_SESSION
 
 
 def _has_status(low: str, *codes: str) -> bool:
@@ -136,6 +173,9 @@ def classify_error(err: str, conn=None) -> tuple[str, str]:
                    "trong NAOSO rồi bấm Kết nối hoặc Kết nối lại. Kết nối lại riêng "
                    "Calendar không thay đổi key này.")
         return "auth", message
+    zalo = zalo_signed_out(err, conn)
+    if zalo:
+        return "auth", zalo
     if _has_status(low, "401") or any(s in low for s in _AUTH_HINTS):
         return "auth", "Hết phiên đăng nhập - bấm Kết nối lại để đăng nhập lại."
     # Node cannot load a module of the connector's own package: an install that was cut short
@@ -146,6 +186,13 @@ def classify_error(err: str, conn=None) -> tuple[str, str]:
         # alone (it may still be mid-install), so a Check right away would repair nothing.
         return "install", ("Gói cài đặt của trình kết nối bị thiếu file (cài dở). Chờ khoảng hai "
                            "phút rồi bấm Kiểm tra để NAOSO dọn bản hỏng và cài lại.")
+    # npm trusted an old cached package list (`--prefer-offline`) and found no version for a range the package now
+    # asks for. The failed start already made the next one fetch fresh metadata (npx_cache.want_online).
+    import npx_cache
+    # Only a connection started with `--prefer-offline` gets the fresh start; elsewhere ETARGET means the version is gone.
+    if npx_cache.stale_metadata(low) and _is_npx(conn) and "--prefer-offline" in ((conn or {}).get("args") or []):
+        return "install", ("Bộ nhớ đệm npm của trình kết nối còn danh sách phiên bản cũ. Bấm Kiểm tra để NAOSO tải "
+                           "lại danh sách mới.")
     if any(s in low for s in _SPAWN_HINTS):
         return "spawn", "Không khởi động được trình kết nối trên máy chạy NAOSO."
     if _has_status(low, *_NET_STATUS) or any(s in low for s in _NET_HINTS):
@@ -223,6 +270,12 @@ async def check_one(conn, pool=None) -> dict:
             rec.update(ok=False, kind="empty",
                        message="Nối được nhưng máy chủ không đưa ra công cụ nào - phiên có "
                                "thể vừa bị máy chủ xoá. Bấm Kiểm tra để nối lại.")
+        # A real call already turned this key down (see `note_key_check`): listing tools proves nothing about the key on
+        # a server that lists them to anyone (Google Maps), so the sweep keeps the red until the key changes or a person
+        # runs Test again and it passes.
+        prev = _state.get(conn["id"]) or {}
+        if rec.get("ok") and prev.get("key_failed") and prev["key_failed"] == _key_sig(conn):
+            rec = dict(prev, checked_at=rec["checked_at"])
     except Exception as e:
         # Quá hạn TRONG LÚC phiên đang chạy dở một tool call thật (lên đơn POS, gửi tin): ping
         # chỉ đang xếp hàng chờ khoá chứ nguồn không hề hỏng. Báo đỏ ở đây là trang Kết nối nói
@@ -282,6 +335,39 @@ def snapshot() -> dict:
 def forget(conn_id) -> None:
     """Xoá trạng thái khi connection bị xoá (khỏi hiện ma)."""
     _state.pop(conn_id, None)
+
+
+def _key_sig(conn) -> str:
+    """What a key check vouches for: the connection's own address and credentials. Not an OAuth bearer, which is renewed
+    every hour; a changed key or address gives a new signature, so an old failure never sticks to a new key."""
+    import hashlib
+    raw = json.dumps([conn.get("url") or "", conn.get("command") or "", list(conn.get("args") or []),
+                      sorted((conn.get("headers") or {}).items()), sorted((conn.get("env") or {}).items()),
+                      sorted((conn.get("secrets") or {}).items())], default=str, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+async def note_key_check(conn_id, res) -> dict | None:
+    """Record what a real call of the connector's `validate` tool said (`mcp_hub.validate_connection`, run by Test and
+    by a manual check). Some servers list their tools to anyone (Google Maps answers tools/list with no key), so the
+    ping alone stays green on a wrong key. A failure of that call is kept as the connection's state, flagged with the
+    key it was made with, and returned for display. A pass clears an earlier failure. Any other outcome (the server
+    could not be reached at all) is left to `check_one`, which tells a network fault from a sign-in one."""
+    conn_id = (conn_id or "").strip()
+    conn = next((c for c in await asyncio.to_thread(mcp_store.resolved, False) if c["id"] == conn_id), None)
+    if not conn:
+        return None
+    if (res or {}).get("ok"):
+        if (_state.get(conn_id) or {}).get("key_failed"):
+            _state.pop(conn_id, None)
+        return None
+    if (res or {}).get("stage") != "validate":
+        return None
+    msg = str(res.get("error") or "")
+    rec = {"ok": False, "kind": "auth", "message": msg, "message_en": msg, "checked_at": time.time(),
+           "tools": int(res.get("tools") or 0), "key_failed": _key_sig(conn)}
+    _state[conn_id] = rec
+    return _hien(rec)
 
 
 # ─────────────── Đèn báo não (engine health) ───────────────

@@ -238,6 +238,7 @@
   // yên thì cũng không tốn gì, nên điện thoại chạy như máy tính; chỉ công tắc Đồ thị trong Cài đặt tắt được nó.
   const liteMode = () => !graphEnabled;
 
+  const SECRET_ATTRS = 'type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false"';
   const esc = (s) => (s || "").toString().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   // After an automatic rollback the updater keeps the failed start's error line (updater.record_startup_failure), so the
   // screen says why instead of only "the new version failed".
@@ -689,6 +690,37 @@
       Promise.resolve(renderPage(id)).then(() => { const b = body(); if (b && top) b.scrollTop = top; }).catch(() => {});
     }, 120);
   });
+
+  // ---- Naming a new file or folder, renaming one ----
+  // "New file" used to send an empty save: a name already taken lost its whole content. Creating now goes through
+  // create=1, which the server refuses for a taken name, and the refusal shows under the box with the typed name kept.
+  // POST one file operation: "" when the server did it, else the sentence to show.
+  async function _fileOpError(url, fd) {
+    try {
+      const r = await fetch(url, { method: "POST", body: fd });
+      const d = await r.json().catch(() => ({}));
+      return (r.ok && !d.error) ? "" : (d.error || window.t("app.err_net"));
+    } catch (e) { return window.t("app.err_net"); }
+  }
+  // One box for the name (text-edit-dialog.js). `send(name)` resolves to "" or to the error; resolves true once done.
+  // Without that box (it failed to load) the browser prompt stands in, and an error is still said out loud.
+  async function _askFileName(o, send) {
+    const TE = window.NaotaTextEdit;
+    if (TE && TE.open) {
+      return TE.open({ title: o.title, value: o.value || "", placeholder: o.placeholder || "", saveLabel: o.saveLabel,
+                       singleLine: true, max: 200, save: (name) => send(name) });
+    }
+    const typed = (prompt(o.title, o.value || "") || "").trim();
+    if (!typed || typed === (o.value || "")) return false;
+    const error = await send(typed);
+    if (error) { alert(error); return false; }
+    return true;
+  }
+  function _newFileForm(path) {
+    const fd = new FormData();
+    fd.append("brain", fbrain()); fd.append("path", path); fd.append("content", ""); fd.append("create", "1");
+    return fd;
+  }
 
   async function renderPage(id) {
     let el = body();
@@ -1964,9 +1996,11 @@
       openNote(rel, { name: ten, ext: duoi, type: "file" });
     }
     async function doRename(rel, oldname) {
-      const nn = prompt(window.t("cs.fm_new_name"), oldname); if (!nn || nn === oldname) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
-      await fetch("/files/rename", { method: "POST", body: fd }); load(cur);
+      const done = await _askFileName({ title: window.t("cs.fm_rename_title"), value: oldname, saveLabel: window.t("cs.fm_rename_do") }, (nn) => {
+        const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
+        return _fileOpError("/files/rename", fd);
+      });
+      if (done) load(cur);
     }
     async function doDelete(rel, name) {
       if (!confirm(window.t("cs.fm_del_confirm", { ten: name }))) return;
@@ -1995,14 +2029,17 @@
       finally { b.textContent = old; b.disabled = false; }
     };
     el.querySelector("#fmNewDir").onclick = async () => {
-      const n = prompt(window.t("cs.fm_ask_dir")); if (!n) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", cur); fd.append("name", n);
-      await fetch("/files/mkdir", { method: "POST", body: fd }); load(cur);
+      const done = await _askFileName({ title: window.t("cs.fm_new_dir_title"), saveLabel: window.t("cs.fm_create_do") }, (n) => {
+        const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", cur); fd.append("name", n);
+        return _fileOpError("/files/mkdir", fd);
+      });
+      if (done) load(cur);
     };
     el.querySelector("#fmNewFile").onclick = async () => {
-      const n = prompt(window.t("cs.fm_ask_file")); if (!n) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", (cur ? cur + "/" : "") + n); fd.append("content", "");
-      await fetch("/files/write", { method: "POST", body: fd }); load(cur);
+      const done = await _askFileName(
+        { title: window.t("cs.fm_new_file_title"), placeholder: window.t("cs.fm_new_file_ph"), saveLabel: window.t("cs.fm_create_do") },
+        (n) => _fileOpError("/files/write", _newFileForm((cur ? cur + "/" : "") + n)));
+      if (done) load(cur);
     };
     el.querySelector("#fmUpload").onchange = async (e) => {
       for (const f of e.target.files) {
@@ -2743,7 +2780,7 @@
         <div class="si-grid" id="bkManual" hidden>
           <div class="si-field"><label for="bkRepo">${esc(window.t("cs.bk_repo_label"))}</label><input id="bkRepo" placeholder="${esc(window.t("cs.bk_repo_ph"))}">
             <div class="dim" id="bkWarn" style="font-size:16px;margin-top:6px;color:var(--warn-ink)">${WARN_ICON} ${esc(window.t("cs.bk_warn"))}</div></div>
-          <div class="si-field"><label>${esc(window.t("cs.bk_token_label"))}</label><input id="bkToken" type="password" placeholder="${esc(window.t("cs.bk_token_ph"))}"></div>
+          <div class="si-field"><label>${esc(window.t("cs.bk_token_label"))}</label><input id="bkToken" ${SECRET_ATTRS} placeholder="${esc(window.t("cs.bk_token_ph"))}"></div>
           <div class="si-field"><label>${esc(window.t("cs.bk_branch"))}</label><input id="bkBranch" value="main" style="max-width:120px"></div>
           <div class="si-actions">
             <button class="s-btn" id="bkSave">${SAVE_ICON} ${esc(window.t("cs.ln_save_cfg"))}</button>
@@ -3900,10 +3937,10 @@
             : t("models.tok_until", { ngay: new Date(a.token_expires_at * 1000).toLocaleDateString(LOC(), { dateStyle: "medium" }),
                                       n: Math.max(0, a.token_days_left || 0) }))
           : "";
-        const st = (!a.enabled ? t("models.acct_off") : !a.signed_in ? t("models.pacct_out") : a.resting_until > nowS
+        const st = (!a.enabled ? t("models.acct_off") : a.locked ? t("models.pacct_lock") : !a.signed_in ? t("models.pacct_out") : a.resting_until > nowS
           ? t("models.acct_rest", { gio: new Date(a.resting_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) })
           : t("models.pacct_ok")) + tokEnd;
-        const cls = !a.enabled ? "off" : !a.signed_in ? "off" : a.resting_until > nowS ? "rest" : "ready";
+        const cls = !a.enabled || a.locked || !a.signed_in ? "off" : a.resting_until > nowS ? "rest" : "ready";
         const pills = (isCur && useChat ? `<span class="ord-pill chat">${esc(t("models.acct_chat"))}</span>` : "")
           + (isCur && useBg ? `<span class="ord-pill bg">${esc(t("models.acct_bg"))}</span>` : "");
         return `<li class="ord-acct${a.enabled ? "" : " off"}${isCur && useChat ? " inuse" : isCur && useBg ? " inuse-bg" : ""}" data-dnd="pacct:${esc(p.id)}" data-id="${esc(a.id)}">
@@ -3917,7 +3954,7 @@
       }).join("");
       // Adding an account happens in a pull-up sheet (bindOrderCards); the card lists the accounts once there are two.
       return n > 1 ? `<div class="ord-pacct" data-p="${esc(p.id)}">
-          <div class="prov-auth-title">${esc(t("models.pacct_h"))}${infoBtn()}</div>${infoBody(esc(t("models.pacct_note")))}
+          <div class="prov-auth-title">${esc(t("models.pacct_h"))}${infoBtn()}</div>${infoBody(esc(t(p.id === "antigravity-cli" ? "models.agy_pacct_note" : "models.pacct_note")))}
           <ol class="ord-accts">${rows}</ol>
         </div>` : "";
     };
@@ -4006,7 +4043,7 @@
         <details class="prov-help"${mu.ok === false ? " open" : ""}><summary>${esc(t("models.muse_gw_q"))}</summary>
           <div class="muse-gw">
             <input class="js-input" data-muse-f="base" inputmode="url" autocomplete="off" spellcheck="false" placeholder="${esc(t("models.muse_base_ph"))}" value="${esc(p.muse_base || "")}">
-            <input class="js-input" data-muse-f="key" type="password" autocomplete="off" placeholder="${esc(t(mu.key_from === "page" ? "models.muse_key_keep" : "models.muse_key_ph"))}">
+            <input class="js-input" data-muse-f="key" ${SECRET_ATTRS} placeholder="${esc(t(mu.key_from === "page" ? "models.muse_key_keep" : "models.muse_key_ph"))}">
             <div class="gcard-meta">${esc(t("models.muse_gw_note"))}</div>
           </div></details>`;
     const museCard = (p, ord) => {
@@ -4060,6 +4097,7 @@
         return `${cardOpen(p, ord)}
           ${provHead(p, on, "Device code", st, false, ord)}
           ${cliWarn("codex")}
+          ${p.cli_found === false ? "" : `<div class="prov-note" id="codexUpd" style="display:none"></div>`}
           ${on ? planAccts(p, ord) : ""}
           ${ordActs(p, ord, { add: on && ord && multiPlan.indexOf(p.id) >= 0 ? "plan" : "" })}
           <div class="prov-action" style="flex-wrap:wrap">
@@ -4211,7 +4249,7 @@
             <input class="js-input" id="ocLabel" spellcheck="false" style="flex:1 1 100%" placeholder="${esc(t("models.adv_label_ph"))}">
             <input class="js-input" id="ocBase" inputmode="url" spellcheck="false" style="flex:1 1 100%" value="${esc(m.openai_compat_base || "")}" placeholder="${esc(t("models.oc_base_ph"))}">
             <input class="js-input" id="ocModels" spellcheck="false" autocomplete="off" style="flex:1 1 100%;display:none" placeholder="${esc(t("models.adv_models_ph"))}">
-            <input class="js-input" id="ocKey" type="password" style="flex:1" placeholder="${on && masked ? esc(t("models.key_change_ph", { duoi: masked })) : esc(t("models.oc_key_ph"))}">
+            <input class="js-input" id="ocKey" ${SECRET_ATTRS} style="flex:1" placeholder="${on && masked ? esc(t("models.key_change_ph", { duoi: masked })) : esc(t("models.oc_key_ph"))}">
             <button class="gcard-btn" id="ocSave">${on ? esc(t("common.save")) : esc(t("models.connect"))}</button>
             ${on ? `<button class="gcard-btn ghost" data-disc="${p.id}">${esc(t("models.disconnect"))}</button>` : ""}
             <span id="ocMsg" class="gcard-meta" style="flex:1 1 100%"></span>
@@ -4230,7 +4268,7 @@
             <input class="js-input" id="acBase" inputmode="url" spellcheck="false" style="flex:1 1 100%" value="${esc(m.anthropic_compat_base || "")}" placeholder="${esc(t("models.ac_base_ph"))}">
             <input class="js-input" id="acModels" list="acModelSug" spellcheck="false" autocomplete="off" style="flex:1 1 100%${typed ? "" : ";display:none"}" value="${esc(typed)}" placeholder="${esc(t("models.ac_models_ph"))}">
             <datalist id="acModelSug"></datalist>
-            <input class="js-input" id="acKey" type="password" style="flex:1" placeholder="${on && masked ? esc(t("models.key_change_ph", { duoi: masked })) : esc(t("models.ac_key_ph"))}">
+            <input class="js-input" id="acKey" ${SECRET_ATTRS} style="flex:1" placeholder="${on && masked ? esc(t("models.key_change_ph", { duoi: masked })) : esc(t("models.ac_key_ph"))}">
             <button class="gcard-btn" id="acSave">${on ? esc(t("common.save")) : esc(t("models.connect"))}</button>
             ${on ? `<button class="gcard-btn ghost" data-disc="${p.id}">${esc(t("models.disconnect"))}</button>` : ""}
             <span id="acMsg" class="gcard-meta" style="flex:1 1 100%"></span>
@@ -4240,7 +4278,7 @@
       return `${cardOpen(p, ord)}
         ${provHead(p, on, p.kind === "cli" ? "MCP/skill" : "MCP NAOSO", (on ? t("models.st_connected") : t("models.st_not_connected")) + " · " + p.models.length + " model", false, ord)}
         ${ord && multiKey.indexOf(p.id) >= 0 ? acctList(p) : p.needs_key
-          ? `<div class="prov-action">${!on && multiKey.indexOf(p.id) >= 0 ? acctNameField(p.id) : ""}<input class="js-input" id="pk-${p.id}" type="password" placeholder="${on ? esc(t("models.key_change_ph", { duoi: masked })) : esc(t("models.key_ph"))}"><button class="gcard-btn" data-pk="${p.id}">${on ? esc(t("models.key_change")) : esc(t("models.connect"))}</button>${on && !ord ? `<button class="gcard-btn ghost" data-disc="${p.id}">${esc(t("models.disconnect"))}</button>` : ""}</div>`
+          ? `<div class="prov-action">${!on && multiKey.indexOf(p.id) >= 0 ? acctNameField(p.id) : ""}<input class="js-input" id="pk-${p.id}" ${SECRET_ATTRS} placeholder="${on ? esc(t("models.key_change_ph", { duoi: masked })) : esc(t("models.key_ph"))}"><button class="gcard-btn" data-pk="${p.id}">${on ? esc(t("models.key_change")) : esc(t("models.connect"))}</button>${on && !ord ? `<button class="gcard-btn ghost" data-disc="${p.id}">${esc(t("models.disconnect"))}</button>` : ""}</div>`
           : `<div class="prov-note">${esc(t("models.no_key_note"))}</div>`}
         ${ordActs(p, ord, { add: ord && multiKey.indexOf(p.id) >= 0 ? "key" : "" })}
       </div>`;
@@ -4592,6 +4630,7 @@
     };
     refreshClaudeCard(el);   // nạp trạng thái đăng nhập Claude Code (bất đồng bộ)
     hoiModelConNo(el, provList);   // thẻ "0 model" của provider đã kết nối: hỏi danh sách thật
+    NaotaNapCham.goi("models", () => NaotaCliUpdates.load(el, true, () => { _daHoiModel.delete("openai-oauth"); renderModelsCloudTab(el); }));
   }
 
   // Provider nào ĐÃ kết nối mà thẻ vẫn hiện "0 model" thì đi hỏi danh sách thật ngay tại đây.
@@ -4791,14 +4830,14 @@
       };
       opened(btn, sh);
     };
-    // A small form in a sheet. `fields`: [{ f, ph, type, mode, value }]. `onSave(val)` returns nothing when done (the
+    // A small form in a sheet. `fields`: [{ f, ph, secret, mode, value }]. `onSave(val)` returns nothing when done (the
     // sheet closes), an error text to show, or true to stay open quietly (it focused the box that needs filling).
     const formSheet = (btn, title, sub, fields, okLabel, onSave, note) => {
       closePop();
       const sh = shell(null, "ord-msheet", title, sub);
       sh.pop.setAttribute("role", "dialog");
       sh.pop.setAttribute("aria-label", title);
-      sh.body.innerHTML = `<div class="ord-sform">${fields.map(x => `<input class="js-input" data-f="${x.f}"${x.type ? ` type="${x.type}" autocomplete="off"` : ""}${x.mode ? ` inputmode="${x.mode}" spellcheck="false"` : ""} placeholder="${esc(x.ph)}" value="${esc(x.value || "")}">`).join("")}
+      sh.body.innerHTML = `<div class="ord-sform">${fields.map(x => `<input class="js-input" data-f="${x.f}"${x.secret ? " " + SECRET_ATTRS : ""}${x.mode ? ` inputmode="${x.mode}" spellcheck="false"` : ""} placeholder="${esc(x.ph)}" value="${esc(x.value || "")}">`).join("")}
         ${note ? `<div class="ord-offnote">${ic("info")}<span>${esc(note)}</span></div>` : ""}
         <div class="ord-sfmsg gcard-meta"></div>
         <div class="ord-btns"><button type="button" class="ord-btn" data-sf="cancel">${esc(t("common.cancel"))}</button>
@@ -4827,7 +4866,7 @@
     // ---- the keys of an API card ----
     const addKeySheet = (btn, pid) => formSheet(btn, t("models.acct_add"), cardOf(pid).label, [
       { f: "label", ph: t("models.acct_label_ph") },
-      { f: "key", ph: t("models.acct_key_ph"), type: "password" },
+      { f: "key", ph: t("models.acct_key_ph"), secret: 1 },
     ], t("common.save"), (v, box) => {
       if (!v("key")) return need(box, "key");
       const l = items(pid);
@@ -4842,7 +4881,7 @@
     const musePost = (url, body) => postJson(url, body, 180000);
     const museAddSheet = (btn) => formSheet(btn, t("models.pacct_add"), "Muse", [
       { f: "label", ph: t("models.acname_ph") },
-      { f: "cookie", ph: t("models.muse_cookie_ph"), type: "password" },
+      { f: "cookie", ph: t("models.muse_cookie_ph"), secret: 1 },
     ], t("models.muse_connect_short"), async (v, box) => {
       if (!v("cookie")) return need(box, "cookie");
       const r = await musePost("/provider/muse/account", { op: "add", label: v("label"), cookie: v("cookie") });
@@ -4852,7 +4891,7 @@
     }, t("models.muse_add_note"));
     const museGwSheet = (btn) => formSheet(btn, t("models.muse_gw_t"), museInfo().base || "", [
       { f: "base", ph: t("models.muse_base_ph"), mode: "url", value: cardOf("muse").muse_base || "" },
-      { f: "key", ph: t(museInfo().key_from === "page" ? "models.muse_key_keep" : "models.muse_key_ph"), type: "password" },
+      { f: "key", ph: t(museInfo().key_from === "page" ? "models.muse_key_keep" : "models.muse_key_ph"), secret: 1 },
       { f: "models", ph: t("models.muse_models_ph"), value: (cardOf("muse").muse_models || []).join(", ") },
     ], t("common.save"), async (v) => {
       const r = await musePost("/provider/muse/gateway", { base: v("base"), key: v("key"), models: v("models") });
@@ -4862,7 +4901,7 @@
       setTimeout(c.again, 0);
     }, t("models.muse_gw_note"));
     const museCookieSheet = (btn, a) => formSheet(btn, t("models.muse_recookie"), a.label || "Muse", [
-      { f: "cookie", ph: t("models.muse_cookie_ph"), type: "password" },
+      { f: "cookie", ph: t("models.muse_cookie_ph"), secret: 1 },
     ], t("common.save"), async (v, box) => {
       if (!v("cookie")) return need(box, "cookie");
       const r = await musePost("/provider/muse/account", { op: "cookie", id: a.id, cookie: v("cookie") });
@@ -4897,7 +4936,7 @@
     const advSheet = (btn, g, ADV) => formSheet(btn, t(g ? "models.adv_edit" : "models.acct_add"), g ? g.label : cardOf(ADV).label, [
       { f: "label", ph: t("models.adv_label_ph"), value: g ? g.label : "" },
       { f: "base", ph: t(GW_TEXT[ADV].base), mode: "url", value: g ? g.base : "" },
-      { f: "key", ph: g && g.key ? t("models.key_change_ph", { duoi: g.key.slice(-4) }) : t(GW_TEXT[ADV].key), type: "password" },
+      { f: "key", ph: g && g.key ? t("models.key_change_ph", { duoi: g.key.slice(-4) }) : t(GW_TEXT[ADV].key), secret: 1 },
       { f: "models", ph: t("models.adv_models_ph"), value: g ? (g.models || []).join(", ") : "" },
     ], t(g ? "common.save" : "models.connect"), async (v, box) => {
       if (!/^https?:\/\//i.test(v("base"))) { box("base").focus(); return t("models.oc_need_base"); }
@@ -4961,7 +5000,7 @@
               saveAcc(pid, l);
             }) },
           { ic: "key-round", label: t("models.acct_rekey"), sub: t("models.acct_rekey_d"), run: () => formSheet(btn,
-            t("models.acct_rekey"), name, [{ f: "key", ph: t("models.acct_key_ph"), type: "password" }], t("common.save"), (v, box) => {
+            t("models.acct_rekey"), name, [{ f: "key", ph: t("models.acct_key_ph"), secret: 1 }], t("common.save"), (v, box) => {
               if (!v("key")) return need(box, "key");
               const l = items(pid);
               l[idx()].key = v("key");
@@ -5088,8 +5127,7 @@
       if (reId) planLogin(pid, box);
     };
     // An extra Google account for Antigravity (Linux only, plan_accounts). agy signs in on a keyboard screen, so the
-    // sheet copies a sign-in command made for this account and opens NAOSO's Terminal page (same user as NAOSO);
-    // the page then waits for the account's token file and adds the account.
+    // sheet copies this account's sign-in command for NAOSO's Terminal page, then waits for its token file.
     const agySheet = (btn, reId, reLabel) => {
       const pid = "antigravity-cli";
       closePop();
@@ -5097,6 +5135,7 @@
       sh.pop.setAttribute("role", "dialog");
       sh.body.innerHTML = `<div class="ord-addbox ord-sform" data-pacct-box="${pid}">
           <input class="js-input" data-f="label" placeholder="${esc(t("models.agy_acc_label_ph"))}" value="${esc(reLabel || "")}">
+          <div class="ord-offnote">${ic("triangle-alert")}<span>${esc(t("models.agy_acc_warn"))}</span></div>
           <div class="ord-mgrp ord-steps">
             <div class="ord-mi"><span class="ord-mic">${ic("terminal")}</span><span class="ord-mt">${esc(t("models.agy_step1"))}<span class="ord-ms">${esc(t("models.agy_step1_d"))}</span></span></div>
             <div class="ord-mi"><span class="ord-mic">${ic("log-in")}</span><span class="ord-mt">${esc(t("models.agy_step2"))}<span class="ord-ms">${esc(t("models.agy_step2_d"))}</span></span></div>
@@ -5128,7 +5167,6 @@
         try { await navigator.clipboard.writeText(r.terminal); copied = true; } catch (e) {}
         step.innerHTML = `<div>${esc(t(copied ? "models.agy_copied" : "models.agy_copy_this"))}</div><code class="ord-cmd">${esc(r.terminal)}</code>`;
         go.hidden = true;
-        // Wait for the account's token file for up to 15 minutes; the sheet stays open meanwhile.
         // Wait for the account's token file for up to 15 minutes, also while the owner is on the Terminal page.
         const job = { live: true };
         const han = Date.now() + 15 * 60 * 1000;
@@ -5517,25 +5555,22 @@
     box("gate");
   }
 
-  // Dòng "Claude Code bản nào + nút Cập nhật". Danh sách model của gói Claude đọc từ chính
-  // binary `claude`, nên CLI cũ là model mới (Sonnet 5.5) không hiện - Claude Code không tự
-  // cập nhật khi chỉ được NAOSO gọi chạy ngầm. Server tự chạy `claude update` mỗi ngày; nút
-  // này là để khỏi phải chờ.
+  // Version, daily-update switch, Update button: an old `claude` lists no new models (claude_update.py).
   function veCapNhatClaude(el, d) {
     const box = el.querySelector("#cliUpd");
     if (!box) return;
-    // No CLI on this machine: a version line and an update button would describe a program
-    // that is not there (the record of the last update outlives an uninstall).
+    el._ccDraw = () => veCapNhatClaude(el, d);
+    // No CLI here: nothing to version or update (the last update's record outlives an uninstall).
     box.style.display = d.cli_missing ? "none" : "";
     if (d.cli_missing) { box.innerHTML = ""; return; }
     // Docker: the explanation folds into (i) next to the product name.
     if (d.cap_nhat_docker) { box.innerHTML = `<div>Claude Code${infoBtn()}</div>${infoBody(esc(t("models.cc_upd_docker")))}`; return; }
     const cn = d.cap_nhat || {};
-    // Daily auto-update switch (code 18). The env var
-    // NAOTA_CLAUDE_AUTO_UPDATE=0 forces it off on the server, so the switch then shows off and locked.
+    // NAOTA_CLAUDE_AUTO_UPDATE=0 on the server: the switch shows off and locked.
     const envOff = !!d.auto_update_env_off, autoOn = d.auto_update !== false && !envOff;
     const parts = [];
-    if (cn.sau) parts.push(t("models.cc_upd_ver", { v: cn.sau }));
+    const ver = ((el._cliUpd || {}).claude || {}).installed || cn.sau;
+    if (ver) parts.push(t("models.cc_upd_ver", { v: ver }));
     if (cn.ts) parts.push(t("models.cc_upd_last", { luc: new Date(cn.ts * 1000).toLocaleString(LOC(), { dateStyle: "short", timeStyle: "short" }) }));
     // The Claude Agent SDK package follows the same switch (server/sdk_update.py). The running server keeps the
     // version it started with, so a newer one on disk is announced as waiting for a restart.
@@ -5554,6 +5589,7 @@
         <button class="gcard-btn ghost" id="cliUpdBtn">${esc(t("models.cc_upd_btn"))}</button>
       </div>
       <div id="cliUpdMsg" class="prov-msg"></div>`;
+    if (globalThis.NaotaCliUpdates) NaotaCliUpdates.claude(el, box, cn);
     const btn = box.querySelector("#cliUpdBtn"), msg = box.querySelector("#cliUpdMsg");
     const sw = box.querySelector("#cliAutoUpd");
     if (sw) sw.onchange = async () => {
@@ -5603,7 +5639,7 @@
       <div class="prov-cmd"><code>claude setup-token</code></div>
       <div>${esc(t("models.tok_info_plan"))}</div>`);
     const paste = `<div class="prov-action prov-code" id="cliTokPaste" hidden>
-        <input class="js-input" id="cliTokIn" type="password" placeholder="${esc(t("models.tok_ph"))}"
+        <input class="js-input" id="cliTokIn" ${SECRET_ATTRS} placeholder="${esc(t("models.tok_ph"))}"
           autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done">
         <button class="gcard-btn ghost" type="button" data-tok-save="1">${esc(t("models.tok_save"))}</button>
       </div>`;
@@ -6079,6 +6115,12 @@
   function mHead(title) {
     return '<div class="mp-head"><div class="mp-title">' + title + '</div><button class="mp-x" data-act="close">' + X_ICON + '</button></div>';
   }
+  // #2289: the provider returns to http://127.0.0.1 only (`r.paste`); the box for that page's address loads on demand.
+  function openOauthPaste(el, r) {
+    if (!r || !r.paste) return false;
+    window.NaotaNapCham.goi("oauthpaste", () => window.NaotaOauthPaste.open(() => { if (el) renderConnect(el); }));
+    return true;
+  }
   // Shared from the start, not only once the Connections page has been opened: the brain backup box on the
   // Self-learning page (backup-link.js) opens the GitHub sign-in and its repo picker in this same dialog.
   window.NaotaConnModal = { open: connModal, head: mHead, close: closeConnModal };
@@ -6173,7 +6215,7 @@
     } catch (e) { r = null; }
     if (r && r.ok && r.url) {
       if (w) w.location = r.url; else window.open(r.url, "_blank");
-      window.addEventListener("focus", () => renderConnect(el), { once: true });
+      if (!openOauthPaste(el, r)) window.addEventListener("focus", () => renderConnect(el), { once: true });
       return;
     }
     if (w) w.close();
@@ -6188,11 +6230,14 @@
     // Kết nối TỰ THÊM không có ô key khai trong catalog để "thay key", nên kết nối lại chính là
     // mở lại form của nó ở chế độ Sửa (đổi URL, header, lệnh, env).
     if ((c.connector_id || "custom") === "custom" && c.auth !== "oauth") { closeConnModal(); return openMcpForm(el, c); }
+    // Zalo: no key to change; a new QR scan renews this connection in place (zalo_login).
+    if (con && con.auth_type === "qr" && !con.qr_login) { closeConnModal(); return openQrFlow(el, con, false, c); }
     if (ctx && con && con.auth_type === "oauth" && hasClientFields(con)) return openOauthReKey(el, c, con, ctx);
     if ((c.auth || "") === "oauth" || (con && con.auth_type === "oauth")) {
       postJson("/connect/oauth/start", { id: c.id }).then(r => {
         if (!r || r.ok === false) { alert(window.t("cs.cn_signin_fail") + " " + ((r && r.error) || window.t("cs.cn_error_low"))); return; }
         window.open(r.url, "_blank");
+        if (openOauthPaste(el, r)) return;
         // Đăng nhập xong quay lại tab này: vẽ lại để đèn và nút "Kết nối lại" cập nhật ngay.
         window.addEventListener("focus", () => renderConnect(el), { once: true });
       });
@@ -6209,7 +6254,7 @@
     const rows = flds.map(f =>
       '<label class="mcp-lb">' + esc(f.label || f.key)
       + '<input class="js-input" data-rk="' + esc(f.key) + '" placeholder="' + esc(window.t("cs.cn_keep_old_ph")) + '"'
-      + ((/secret|password|token|key/i.test(f.key)) ? ' type="password"' : "") + '></label>').join("");
+      + ((/secret|password|token|key/i.test(f.key)) ? " " + SECRET_ATTRS : "") + '></label>').join("");
     const m = connModal(mHead(esc(window.t("cs.cn_rekey_head")) + " " + esc(c.label || ""))
       + '<div class="conn-form">' + (con ? reuseHtml(reuseDonors(con, otherAccounts(ctx, c)), con) : "")
       + '<div class="mp-note">' + esc(window.t("cs.cn_rekey_note")) + '</div>'
@@ -6239,7 +6284,7 @@
     const rows = flds.map(f =>
       '<label class="mcp-lb">' + esc(f.label || f.key)
       + '<input class="js-input" data-f="' + esc(f.key) + '" placeholder="' + esc(window.t("cs.cn_keep_old_ph")) + '"'
-      + (f.key === "client_secret" ? ' type="password"' : "") + '></label>').join("");
+      + (f.key === "client_secret" ? " " + SECRET_ATTRS : "") + '></label>').join("");
     const m = connModal(mHead(esc(window.t("cs.cn_rekey_head")) + " " + esc(c.label || ""))
       + '<div class="conn-form">' + reuseHtml(reuseDonors(con, otherAccounts(ctx, c)), con)
       + '<div class="mp-note">' + esc(window.t("cs.cn_rekey_note")) + '</div>'
@@ -6258,6 +6303,7 @@
       go.disabled = false;
       if (!r || r.ok === false) { err.textContent = (r && r.error) || window.t("app.err_cap"); return; }
       window.open(r.url, "_blank");
+      if (openOauthPaste(el, r)) return;
       err.textContent = window.t("cs.cn_oauth_after");
       window.addEventListener("focus", () => renderConnect(el), { once: true });
     };
@@ -6471,9 +6517,11 @@
   // QR sign-in. Zalo keeps its own endpoints. A connector that declares its own sign-in command (`qr_login`,
   // e.g. the WhatsApp Store pack) goes through /connect/qr/*: its `warnings` sit behind (i) next to the short risk
   // line, and the QR button stays off until the owner ticks that they read them.
-  function openQrFlow(el, con, isFirst) {
+  // `again`: a saved Zalo connection whose session the scan renews (Reconnect).
+  function openQrFlow(el, con, isFirst, again) {
     const generic = !!con.qr_login;
     const base = generic ? "/connect/qr" : "/connect/zalo";
+    if (generic) again = null;
     const warns = generic && Array.isArray(con.warnings) ? con.warnings.filter(Boolean) : [];
     const warnList = warns.length ? '<ol class="conn-warn-list">' + warns.map(w => "<li>" + esc(w) + "</li>").join("") + "</ol>" : "";
     const warnInfo = warnList && window.NaotaInfo ? window.NaotaInfo.pair(warnList, window.t("cs.cn_qr_warnings")) : warnList;
@@ -6487,9 +6535,11 @@
       : "";
     const ack = warns.length
       ? '<label class="conn-ack"><input type="checkbox" id="qAck"> ' + esc(window.t("cs.cn_qr_ack")) + "</label>" : "";
-    const m = connModal(mHead(esc(window.t("cs.cn_connect_head")) + " " + esc((con.name || "").toUpperCase()))
+    const m = connModal(mHead(again ? esc(window.t("cs.cn_qr_relogin_head")) + " " + esc(again.label || con.name || "")
+        : esc(window.t("cs.cn_connect_head")) + " " + esc((con.name || "").toUpperCase()))
       + '<div class="conn-form">' + risk + guide
-      + '<label class="mcp-lb">' + esc(window.t("cs.cn_label_short")) + '<input class="js-input" id="qLabel"></label>'
+      + (again ? '<div class="mp-note">' + esc(window.t("cs.cn_qr_relogin_note")) + '</div>'
+        : '<label class="mcp-lb">' + esc(window.t("cs.cn_label_short")) + '<input class="js-input" id="qLabel"></label>')
       + ack
       + '<button class="mp-btn primary" id="qGo"' + (warns.length ? " disabled" : "") + '>' + esc(window.t(con.risk ? "cs.cn_qr_risk" : "cs.cn_qr_show")) + '</button>'
       + '<div id="qrZone"></div></div>'
@@ -6499,10 +6549,11 @@
     m.querySelector("#qGo").onclick = async () => {
       const err = m.querySelector("#qErr");
       err.textContent = "";
-      const label = m.querySelector("#qLabel").value.trim();
-      const r = await postJson(base + "/start", generic ? { connector_id: con.id, label } : { label });
+      const label = again ? "" : m.querySelector("#qLabel").value.trim();
+      const r = await postJson(base + "/start", generic ? { connector_id: con.id, label }
+        : (again ? { conn_id: again.id } : { label }));
       if (!r.ok) { err.textContent = r.error || window.t("app.err_cap"); return; }
-      if (generic) _qrCancel = () => postJson(base + "/cancel", { sid: r.sid });
+      _qrCancel = () => postJson(base + "/cancel", { sid: r.sid });
       m.querySelector("#qGo").style.display = "none";
       const zone = m.querySelector("#qrZone");
       zone.innerHTML = '<div class="mp-note" style="margin-top:8px">' + esc(window.t("cs.cn_qr_booting")) + '</div>';
@@ -6516,14 +6567,14 @@
           zone.innerHTML = '<div class="mp-note" style="margin-top:8px">' + esc(window.t("cs.cn_qr_scanned")) + '</div>';
         } else if (st.state === "done") {
           clearInterval(_connPoll); _connPoll = null; _qrCancel = null;
-          zone.innerHTML = '<div class="conn-ok">' + CHECK_ICON + ' ' + esc(window.t("cs.cn_signed_in")) + ' <b>' + esc(st.label || con.name || "") + '</b>'
-            + (isFirst ? '<div class="conn-hint">' + esc(generic ? window.t("cs.cn_hint_qr", { name: con.name || "" }) : window.t("cs.cn_hint_zalo")) + '</div>' : "") + '</div>';
+          zone.innerHTML = '<div class="conn-ok">' + CHECK_ICON + ' ' + esc(window.t(st.renewed ? "cs.cn_renewed" : "cs.cn_signed_in")) + ' <b>' + esc(st.label || con.name || "") + '</b>'
+            + (isFirst && !st.renewed ? '<div class="conn-hint">' + esc(generic ? window.t("cs.cn_hint_qr", { name: con.name || "" }) : window.t("cs.cn_hint_zalo")) + '</div>' : "") + '</div>';
           setTimeout(() => {
             closeConnModal(); renderConnect(el);
             // the extra tools of this service (Zalo: send images, tag people, read group images)
             // live in a store pack. Offer it right away, through the pack's own consent screen, with
             // "run now" pre-set: the user just connected this very service on purpose.
-            moiGoiDiKem(el, con.companion_pack);
+            if (!st.renewed) moiGoiDiKem(el, con.companion_pack);
           }, 1800);
         } else if (st.state === "error") {
           clearInterval(_connPoll); _connPoll = null; _qrCancel = null;
@@ -6732,6 +6783,7 @@
       go.disabled = false;
       if (!r.ok) { err.textContent = r.error || window.t("app.err_cap"); return; }
       window.open(r.url, "_blank");
+      if (openOauthPaste(el, r)) return;
       err.textContent = window.t("cs.cn_oauth_after");
     };
   }
@@ -7355,7 +7407,7 @@
       const phV = daLuu ? window.t("cs.mf_saved_ph") : window.t("cs.mf_key_val_ph");
       return '<div class="mcpf-dong">'
       + '<input class="js-input mcpf-k" list="mcpfGoiY" autocomplete="off" spellcheck="false" value="' + esc(ten || "") + '" placeholder="' + esc(window.t("cs.mf_key_name_ph")) + '">'
-      + '<span class="mcpf-gt"><input class="js-input mcpf-v" type="password" autocomplete="new-password" spellcheck="false" data-daluu="' + (daLuu ? "1" : "") + '" placeholder="' + esc(phV) + '">' + eyeBtn + '</span>'
+      + '<span class="mcpf-gt"><input class="js-input mcpf-v" ' + SECRET_ATTRS + ' data-daluu="' + (daLuu ? "1" : "") + '" placeholder="' + esc(phV) + '">' + eyeBtn + '</span>'
       + '<button type="button" class="mcpf-xoa" data-xoa title="' + esc(window.t("cs.mf_remove_row")) + '">' + ic("x") + '</button>'
       + '<div class="mcpf-nhac" hidden></div></div>';
     };
@@ -7372,7 +7424,7 @@
         + '<textarea class="js-input" id="mfDan" rows="3" spellcheck="false" placeholder="' + esc(window.t("cs.mf_paste_ph")) + '"></textarea>'
         + '<div class="mcpf-dan-kq" id="mfDanKq">' + esc(window.t("cs.mf_paste_hint")) + '</div></div>'
         + '<div id="mfKeyKhoi" hidden><label class="mcpf-nhan" for="mfApiKey">' + esc(window.t("cs.mf_api_key")) + '</label>'
-        + '<span class="mcpf-gt"><input class="js-input mcpf-v" id="mfApiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="' + esc(window.t("cs.mf_key_val_ph")) + '">' + eyeBtn + '</span></div>')
+        + '<span class="mcpf-gt"><input class="js-input mcpf-v" id="mfApiKey" ' + SECRET_ATTRS + ' placeholder="' + esc(window.t("cs.mf_key_val_ph")) + '">' + eyeBtn + '</span></div>')
       + '<label class="mcpf-nhan" for="mfTen">' + esc(window.t("cs.mf_name")) + '</label>'
       + '<input class="js-input" id="mfTen" placeholder="' + esc(window.t("cs.mf_name_ph")) + '">'
       + (server ? "" : '<details class="mcpf-nc mcpf-nc-all" id="mfNangCao"><summary>' + esc(window.t("cs.mf_adv")) + '</summary>')
@@ -7408,7 +7460,7 @@
       box.querySelectorAll(".mcpf-dong").forEach(d => {
         d.querySelector("[data-xoa]").onclick = () => { d.remove(); capNhatGoiY(); };
         d.querySelector("[data-eye]").onclick = () => {
-          const v = d.querySelector(".mcpf-v"); v.type = v.type === "password" ? "text" : "password";
+          const v = d.querySelector(".mcpf-v"); v.dataset.secret = v.dataset.secret === "shown" ? "" : "shown";
         };
         const k = d.querySelector(".mcpf-k"), v = d.querySelector(".mcpf-v"), n = d.querySelector(".mcpf-nhac");
         const soat = () => {
@@ -7519,7 +7571,7 @@
         if (do_.kind === "key") $("#mfApiKey").focus();
       };
       m.querySelector("#mfKeyKhoi [data-eye]").onclick = () => {
-        const v = $("#mfApiKey"); v.type = v.type === "password" ? "text" : "password";
+        const v = $("#mfApiKey"); v.dataset.secret = v.dataset.secret === "shown" ? "" : "shown";
       };
       dan.oninput = () => { clearTimeout(dan._t); dan._t = setTimeout(thuDoc, 250); };
     }
@@ -7557,6 +7609,7 @@
           return;
         }
         if (w) w.location = r.url; else window.open(r.url, "_blank");
+        if (openOauthPaste(el, r)) return;
         baoKq("tin", window.t("cs.cn_oauth_after"), "");
         // Quay lại tab này sau khi đăng nhập xong thì tự kiểm tra lại, khỏi bắt bấm Lưu lần nữa.
         window.addEventListener("focus", async () => {
@@ -7865,7 +7918,7 @@
       const val = secret ? "" : esc(c[f] || "");
       const pholder = esc(isSet ? window.t("ach.secret_keep") : ph);
       return `<label class="js-lbl" for="${id(f)}">${esc(lbl(f))}${isSet ? ' <span class="ach-saved">' + ic("check") + " " + tr("ach.saved_badge") + "</span>" : ""}</label>
-        <input class="js-input" id="${id(f)}" type="${secret ? "password" : "text"}" value="${val}" placeholder="${pholder}" autocomplete="off" spellcheck="false">`;
+        <input class="js-input" id="${id(f)}" ${secret ? SECRET_ATTRS : 'type="text" autocomplete="off" spellcheck="false"'} value="${val}" placeholder="${pholder}">`;
     }).join("");
     const guideLink = DOC_GUIDE[def.guide]
       ? ` <a href="${docGuideUrl(def.guide)}" target="_blank" rel="noopener">${tr("cs.oc_guide_link")} ↗</a>` : "";
@@ -8112,10 +8165,12 @@
         <h3>${esc(window.t("cs.ac_login_head"))}</h3>
         <div class="gcard" style="max-width:560px">
           <div class="gcard-meta" id="acAuthMeta">${auth.has_password ? ic("lock") + " " + esc(window.t("cs.ac_pw_set")) + " <b>" + esc(auth.username || "admin") + "</b>" : esc(window.t("cs.ac_pw_none"))}</div>
-          <label class="js-lbl">${esc(window.t("common.account"))}</label><input class="js-input" id="acUser" value="${esc(auth.username || "")}" placeholder="${esc(window.t("cs.ac_user_ph"))}">
+          <form class="cred-form" onsubmit="return false">
+          <label class="js-lbl">${esc(window.t("common.account"))}</label><input class="js-input" id="acUser" value="${esc(auth.username || "")}" placeholder="${esc(window.t("cs.ac_user_ph"))}" autocomplete="username">
           ${auth.has_password ? '<label class="js-lbl">' + esc(window.t("cs.ac_cur_pw")) + '</label><input class="js-input" id="acCur" type="password" placeholder="' + esc(window.t("cs.ac_cur_pw_ph")) + '" autocomplete="current-password">' : ""}
           <label class="js-lbl">${esc(window.t(auth.has_password ? "cs.ac_new_pw" : "cs.ac_pw"))}</label><input class="js-input" id="acPass" type="password" autocomplete="new-password" placeholder="${esc(window.t(auth.has_password ? "cs.ac_new_pw_ph" : "cs.ac_pw_ph"))}">
           <label class="js-lbl">${esc(window.t(auth.has_password ? "cs.ac_new_pw2" : "cs.ac_pw2"))}</label><input class="js-input" id="acPass2" type="password" autocomplete="new-password" placeholder="${esc(window.t("cs.ac_pw2_ph"))}">
+          </form>
           <div class="js-actions">
             <button class="gcard-btn" id="acSave">${esc(window.t(auth.has_password ? "cs.ac_change_pw" : "cs.ac_set_pw"))}</button>
             ${auth.has_password ? '<button class="gcard-btn ghost" id="acLogout">' + esc(window.t("cs.ac_logout")) + '</button><button class="gcard-btn ghost" id="acDisable">' + esc(window.t("cs.ac_disable")) + '</button>' : ""}
@@ -8418,9 +8473,11 @@
         + (con <= 2 ? ' <span class="tfa-warn">' + esc(window.t("cs.tfa_rec_low")) + '</span>' : "");
       body.innerHTML = `
         <label class="js-lbl">${esc(window.t("cs.tfa_pw_lbl"))}</label>
+        <form class="cred-form" onsubmit="return false">
         <input class="js-input" id="tfaPw" type="password" placeholder="${esc(window.t("cs.ac_cur_pw_ph"))}">
         <label class="js-lbl">${esc(window.t("cs.tfa_code_lbl"))}</label>
         <input class="js-input" id="tfaCode" inputmode="numeric" placeholder="${esc(window.t("cs.tfa_code_ph"))}">
+        </form>
         <div class="js-actions">
           <button class="gcard-btn" id="tfaRegen">${esc(window.t("cs.tfa_regen"))}</button>
           <button class="gcard-btn ghost" id="tfaOff">${esc(window.t("cs.tfa_off"))}</button>
@@ -8720,7 +8777,7 @@
   };
   const CHATGPT_DETAIL = {
     no_cli: "settings.vc_detail_no_cli", no_login: "settings.vc_detail_no_login", old_cli: "settings.vc_detail_old_cli",
-    quota: "settings.vc_detail_quota",
+    quota: "settings.vc_detail_quota", locked: "settings.vc_detail_locked",
   };
 
   async function renderVoiceCard() {
@@ -10532,36 +10589,38 @@
 
   async function _vtAddFolder(rel, isDir) {
     const dir = isDir ? rel : (rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "");
-    const name = (prompt(window.t("cs.vt_new_dir")) || "").trim();
-    if (!name) return;
-    const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", dir); fd.append("name", name);
-    try {
-      const response = await fetch("/files/mkdir", { method: "POST", body: fd });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok || result.error) throw new Error(result.error || window.t("app.err_net"));
-      await _vtRevealInTree(dir ? dir + "/" + name : name, true);
-    } catch (error) { alert(error.message || window.t("app.err_net")); }
+    let name = "";
+    const done = await _askFileName({ title: window.t("cs.fm_new_dir_title"), saveLabel: window.t("cs.fm_create_do") }, (typed) => {
+      name = typed;
+      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", dir); fd.append("name", name);
+      return _fileOpError("/files/mkdir", fd);
+    });
+    if (done) await _vtRevealInTree(dir ? dir + "/" + name : name, true);
   }
 
   async function _vtAddFile(rel, isDir) {
     // Bấm ở thư mục → tạo file BÊN TRONG; bấm ở file → tạo CÙNG thư mục (thư mục cha của file).
     const dir = isDir ? rel : (rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "");
-    let n = prompt(window.t("cs.vt_new_file"));
-    if (!n) return;
-    if (!/\.[a-z0-9]+$/i.test(n)) n += ".md";   // mặc định file markdown
-    const path = dir ? dir + "/" + n : n;
-    const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", path); fd.append("content", "");
-    try { await fetch("/files/write", { method: "POST", body: fd }); } catch (e) {}
+    let n = "", path = "";
+    const done = await _askFileName(
+      { title: window.t("cs.fm_new_file_title"), placeholder: window.t("cs.vt_new_file_ph"), saveLabel: window.t("cs.fm_create_do") },
+      (typed) => {
+        n = /\.[a-z0-9]+$/i.test(typed) ? typed : typed + ".md";   // mặc định file markdown
+        path = dir ? dir + "/" + n : n;
+        return _fileOpError("/files/write", _newFileForm(path));
+      });
+    if (!done) return;   // closed, or the name is taken: nothing was written and no other file is opened
     await _vtRebuildReExpand(dir);               // giữ thư mục đang mở + bung tới thư mục vừa tạo
     const ext = "." + n.split(".").pop().toLowerCase();
     openNote(path, { name: n, ext: ext, type: "file" });
   }
 
   async function _vtRename(rel, oldname) {
-    const nn = prompt(window.t("cs.fm_new_name"), oldname);
-    if (!nn || nn === oldname) return;
-    const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
-    try { await fetch("/files/rename", { method: "POST", body: fd }); } catch (e) {}
+    const done = await _askFileName({ title: window.t("cs.fm_rename_title"), value: oldname, saveLabel: window.t("cs.fm_rename_do") }, (nn) => {
+      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
+      return _fileOpError("/files/rename", fd);
+    });
+    if (!done) return;
     await _vtReloadPins();
     await _vtRebuildReExpand(null);   // giữ nguyên các thư mục đang mở
   }
@@ -10794,8 +10853,9 @@
       if (!exists) {
         const fd = new FormData();
         fd.append("brain", fbrain()); fd.append("path", rel); fd.append("content", _vtDailyTemplate(date));
+        fd.append("create", "1");   // another tab made the note meanwhile: the server keeps it (409) and it opens below
         let ok = false;
-        try { const w = await fetch("/files/write", { method: "POST", body: fd }); ok = w.ok; } catch (e) {}
+        try { const w = await fetch("/files/write", { method: "POST", body: fd }); ok = w.ok || w.status === 409; } catch (e) {}
         if (!ok) { alert(window.t("cs.vt_daily_fail")); return; }
         _vtCache.clear(); _vtIndex = null;
         try { await _vtRebuildReExpand((_vtHome ? _vtHome + "/" : "") + folder); } catch (e) {}
@@ -10849,9 +10909,11 @@
     if (rf) rf.onclick = () => { _vtCache.clear(); _vtIndex = null; renderVaultTree(); };
     if (nf) nf.onclick = () => _vtCreateMenu(nf, _vtHome || "", true);
     if (nd) nd.onclick = async () => {
-      const n = prompt(window.t("cs.vt_new_dir")); if (!n) return;
-      const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", _vtHome || ""); fd.append("name", n);
-      await fetch("/files/mkdir", { method: "POST", body: fd }); _vtCache.clear(); renderVaultTree();
+      const done = await _askFileName({ title: window.t("cs.fm_new_dir_title"), saveLabel: window.t("cs.fm_create_do") }, (n) => {
+        const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", _vtHome || ""); fd.append("name", n);
+        return _fileOpError("/files/mkdir", fd);
+      });
+      if (done) { _vtCache.clear(); renderVaultTree(); }
     };
     // Thu gọn panel Vault như sidebar : thu → cột trái chỉ còn một nút
     // mở lại; nhớ lựa chọn qua localStorage (boot() áp lại lúc tải trang). Trạng thái chỉ
@@ -10988,7 +11050,10 @@
     if (!nn || nn === oldname) return;
     if (_neSaveFn) { try { await _neSaveFn(); } catch (e) {} }
     const fd = new FormData(); fd.append("brain", fbrain()); fd.append("path", rel); fd.append("newname", nn);
-    try { await fetch("/files/rename", { method: "POST", body: fd }); } catch (e) {}
+    // A refused rename (the name belongs to another file) stops here: going on would open that other file as if it
+    // were this one. The old name is still on the title bar, and the reason is said.
+    const renameError = await _fileOpError("/files/rename", fd);
+    if (renameError) { if (window.NaotaToast) window.NaotaToast(renameError); else alert(renameError); return; }
     await _vtRebuildReExpand(null);
     const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
     const newRel = dir ? dir + "/" + nn : nn;
@@ -11700,9 +11765,9 @@
       // theo: /version mà trượt (máy chủ đang khởi động) thì vẫn đúng số, không phải con số dự phòng cũ như từng thấy.
       let verTam = APP_VERSION;
       try { verTam = JSON.parse(document.getElementById("naota-fresh").textContent).version || APP_VERSION; } catch (e) {}
-      ver.textContent = "v" + verTam;
+      ver.textContent = "NAOSO v" + verTam;
       fetch("/version").then(r => r.json()).then(d => {
-        if (d && d.current) ver.textContent = "v" + d.current;
+        if (d && d.current) ver.textContent = "NAOSO v" + d.current;
         // Có bản mới thì mục Cập nhật trên thanh bên mang chấm "Mới" cho tới khi cập nhật xong.
         Alpine.store("nav").updAvail = !!(d && d.update_available);
       }).catch(() => {});

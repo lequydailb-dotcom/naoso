@@ -181,18 +181,14 @@
   function currentBrainMatches(name) {
     return String(currentBrainBase() || "").toLowerCase() === String(name || "").toLowerCase();
   }
-  // Link file noi bo co the do server tao dung (/files/raw), do AI ghi sai theo duong dan dia
-  // (/brains/<ten brain>/<file>), hoac la URL day du cung origin. Chuan hoa ve {brain,path};
-  // link /brains chi doi khi dung CHINH brain dang chat, tranh mo nham file trung ten o brain khac.
+  // An in-app file link (/files/raw, /brains/<brain>/<file>, a same-origin URL) -> {brain, path}. /brains only for the
+  // chat's own brain, so a same-named file in another brain is never opened.
   function appFileRef(href) {
     href = String(href == null ? "" : href).trim();
     var fu = fileUriPath(href);
     if (fu != null) {
-      // Duong dan dia day du tren MAY CHU (Docker: /brains/<brain>/..., cai tay: /home/x/brains/
-      // <brain>/..., Windows: C:/.../<brain>/...). Tim ten brain dang chat trong duong dan roi
-      // lay phan sau no; khong thay ten brain nao khac thi coi ca chuoi la duong tuong doi
-      // (model hay viet file:///wiki/x.md) - sai thi server 404 va khung "khong thay file" da
-      // co goi y ten gan dung, van hon mot cai link cam.
+      // Full server path (/brains/<brain>/..., /home/x/brains/<brain>/..., C:/.../<brain>/...): keep what follows the
+      // chat's brain name. No brain name: the whole string is brain-relative (file:///wiki/x.md).
       var base = currentBrainBase();
       var idx = base ? fu.toLowerCase().indexOf("/" + base.toLowerCase() + "/") : -1;
       if (idx >= 0) {
@@ -259,9 +255,17 @@
     }
     return { local: p };
   }
-  // Such a link is drawn ONLY where a click can work: a browser on the machine that runs NAOSO. On a VPS, through a
-  // tunnel or a domain, or with NAOSO in Docker, the path stays the text it always was (and can still be copied
-  // whole), instead of a link that could only answer "not on this computer".
+  // NAOSO's own code in Docker (/app/server/engine.py:3126) is not in the Brain: code with a note, not a link.
+  function appCodePath(s) {
+    var p = fileUriPath(s);
+    if (p == null) p = String(s == null ? "" : s).trim();
+    return /^\/app\/\S+$/.test(p) ? p : "";
+  }
+  function appCodeHtml(p, inner) {
+    return '<code class="nt-appcode" title="' + esc(tw("crender.app_code") + "\n" + p) + '">' + inner + "</code>";
+  }
+  // Such a link is drawn ONLY where a click can work: a browser on the machine that runs Naota. On a VPS, a tunnel or
+  // a domain, or in Docker, the path stays text (copied whole), not a link that could only say "not on this computer".
   //   - Not at a loopback address: never, and the server is not even asked.
   //   - At a loopback address: yes, until the server says otherwise (GET /files/open-local: Docker, or a Linux box
   //     with no desktop). It is asked once per page, the first time such a path is drawn. A "no" is remembered for
@@ -328,7 +332,7 @@
   // muon sua mot chu thi phai sua ngoai roi tai len lai. Trinh sua da co san ca hai nut
   // "Mo tab moi" va "Tai ve", nen mo trinh sua la duong ngan hon cho CA hai y dinh.
   var DOWNLOAD_EXT_RE = /\.(?:svg|png|jpe?g|gif|webp|bmp|ico|mp4|webm|mov|avi|mkv|m4v|mp3|wav|m4a|ogg|flac|pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz)$/i;
-  var AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|ogg|oga|opus)$/i;
+  var AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|ogg|oga|opus)$/i, VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)$/i;
   function isDownloadFile(rawpath) {
     var clean = String(rawpath || "").split(/[?#]/)[0].replace(/\/+$/, "");
     return DOWNLOAD_EXT_RE.test(clean);
@@ -897,13 +901,14 @@
     raw = raw.replace(/```([^\n]*)\n([\s\S]*)$/, function (_m, info, code) {
       return "\n" + put(renderFence(info, code, true)) + "\n";
     });
-    // 2) inline code (truoc bang/anh/link va truoc nhan manh). Code chua duong dan file vault
-    //    (vd `Naota/loops/x.md`) -> boc link bam mo khung doc/sua luon.
+    // 2) inline code, before tables/images/links/emphasis. A vault path (`Naota/loops/x.md`) becomes a link to open it.
     raw = raw.replace(/`([^`\n]+)`/g, function (_m, c) {
       var code = "<code>" + esc(c) + "</code>";
-      // Full path outside the brain: show just the name, the whole path sits in the tooltip.
+      var ap = appCodePath(c);
+      if (ap) return put(appCodeHtml(ap, esc(c)));
+      // Full path outside the brain: a link shows the name, the path in the tooltip; where it cannot open, plain code.
       var lt = codeLocalTarget(c);
-      if (lt && lt.local && canOpenLocal()) return put("<a " + localLinkAttrs(lt.local, "nt-fcode") + "><code>" + esc(localName(lt.local)) + "</code></a>");
+      if (lt && lt.local) return put(canOpenLocal() ? "<a " + localLinkAttrs(lt.local, "nt-fcode") + "><code>" + esc(localName(lt.local)) + "</code></a>" : code);
       if (lt && lt.vault) return put("<a " + vaultLink(lt.vault, "nt-fcode") + ">" + code + "</a>");
       var p = codeFilePath(c);
       if (p) return put("<a " + vaultLink(p, "nt-fcode") + ">" + code + "</a>");
@@ -955,27 +960,26 @@
       return esc(t).replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>").replace(/__([^_]+?)__/g, "<strong>$1</strong>")
         .replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, "$1<em>$2</em>");
     }
-    // 4) link []() : URL ngoai -> tab moi; file/thu muc vault -> mo dung vi tri trong Tep tin; con lai giu cu
+    // 4) link [](): outside URL -> new tab; vault file/folder -> opens in the app
     raw = raw.replace(/\[([^\]]+)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g, function (_m, t, href) {
       href = href.replace(/\s+(["']).*\1\s*$/, "").trim();
       if (/^<.*>$/.test(href)) href = href.slice(1, -1).trim();   // [x](</path with spaces/a.html>)
+      // Chat only: the note editor must save the link back as written.
+      var ap = !_choTrinhSua && appCodePath(href);
+      if (ap) return put((t === ap ? "" : chuLink(t) + " ") + appCodeHtml(ap, esc(ap)));
       var lt = localTarget(href);
       if (lt && lt.local && canOpenLocal()) return put('<a ' + localLinkAttrs(lt.local) + ">" + chuLink(t) + "</a>");
+      if (lt && lt.local && !_choTrinhSua) return put(chuLink(t) + " <code>" + esc(lt.local) + "</code>");
       if (lt && lt.vault) return put('<a ' + vaultLink(lt.vault) + ">" + chuLink(t) + "</a>");
       var appRef = appFileRef(href);
       if (appRef) return put('<a ' + vaultLink(appRef.path, "", appRef.brain) + ">" + chuLink(t) + "</a>");
-      // file:// tro sang brain khac / khong suy ra duoc: van la link vault de cu bam ra khung
-      // "khong thay file" (co goi y ten gan dung), thay vi mo tab moi 404 hay khong lam gi ca.
+      // file:// to another brain or unresolved: still a vault link, so a click shows "not found" with near names.
       var fu = fileUriPath(href);
       if (fu != null) return put('<a ' + vaultLink(fu.replace(/^\/+/, "")) + ">" + chuLink(t) + "</a>");
-      // Link tro toi mot cong su: "#cs=<agent|workflow>:<slug>[:<ma phien>]". Server dat link
-      // nay khi mot quy trinh / tro ly chay xong tu khung Tro chuyen, de nguoi doc nhay thang
-      // toi dung cuoc hoi thoai da lam viec do. KHONG phai URL ngoai, khong mo tab moi.
+      // "#cs=<agent|workflow>:<slug>[:<session>]": the server links the partner chat that did the work. Not a new tab.
       if (/^#cs=/.test(href)) {
         var spec = href.slice(4);
-        // decodeURIComponent nem loi voi mot dau % le loi - va nem o day la HONG CA TIN NHAN,
-        // vi chuoi thay the nay dang chay giua .replace(). Giai ma duoc thi dung, khong thi
-        // giu nguyen chuoi tho (slug va ma phien deu la ASCII nen van mo dung).
+        // A stray % throws inside .replace() and would break the whole message: keep the raw (ASCII) string.
         try { spec = decodeURIComponent(spec); } catch (err) {}
         return put('<a class="nt-cs" href="' + esc(href) + '" title="' + esc(href) + '" data-cs="' + esc(spec) + '">' + chuLink(t) + "</a>");
       }
@@ -991,15 +995,14 @@
       var mt = /^#mt=([hta]):([\w.-]{1,80})@(\d{4}-\d{2}-\d{2})@([\w%.~-]{1,400})$/.exec(href);
       if (mt) return put(mineCard(mt[1], mt[2], mt[3], mt[4], t));
       if (/^(https?:|mailto:)/i.test(href)) return put('<a href="' + esc(href) + '" title="' + esc(href) + '" target="_blank" rel="noopener">' + chuLink(t) + "</a>");
-      // URL that thi GIU nguyen ma hoa (do la duong dan mang); chi duong dan trong vault moi go
-      // ra, vi no se di thang toi ten file tren dia. Xem decodeVaultPath.
+      // Only vault paths are decoded (they name a file on disk); real URLs keep their encoding. See decodeVaultPath.
       if (isVaultRel(href)) {
         var vp = decodeVaultPath(href);
         var lk = '<a ' + vaultLink(vp) + ">" + chuLink(t) + "</a>";
-        // a voice note or any audio file in the brain gets a player next to its link (server/voice_note.py).
-        if (AUDIO_EXT_RE.test(vp.split(/[?#]/)[0])) {
-          lk = '<audio class="nt-audio" controls preload="none" src="' + esc(fileUrl(vp.replace(/^\.?\//, ""))) + '"></audio> ' + lk;
-        }
+        // An audio file in the brain (a voice note, server/voice_note.py) gets a player by its link; a video one too.
+        var vf = vp.split(/[?#]/)[0], url = esc(fileUrl(vp.replace(/^\.?\//, "")));
+        if (AUDIO_EXT_RE.test(vf)) lk = '<audio class="nt-audio" controls preload="none" src="' + url + '"></audio> ' + lk;
+        else if (VIDEO_EXT_RE.test(vf)) lk = '<video class="nt-video" controls playsinline preload="metadata" src="' + url + '"></video>' + lk;
         return put(lk);
       }
       var resolved = resolveSrc(href);
@@ -1614,8 +1617,8 @@
   }
 
   // `ds` (optional): every picture of the chat as [{url, ten}], `viTri` the index of this one. Without it the lightbox
-  // shows the one picture, as before (a file opened from the vault tree).
-  function moLightbox(url, ten, ds, viTri) {
+  // shows the one picture, as before (a file opened from the vault tree). `opts.note`: a plain text line under the bar.
+  function moLightbox(url, ten, ds, viTri, opts) {
     _goLopPhu();
     _lbUrl = url; _lbTen = ten || "";
     _lbDs = Array.isArray(ds) && ds.length ? ds : [{ url: url, ten: ten || "" }];
@@ -1633,6 +1636,7 @@
           '<button type="button" data-lb="dong" title="' + esc(tw("crender.close_esc")) + '">' + ic("x") + "</button>" +
         "</span>" +
       "</div>" +
+      (opts && opts.note ? '<div class="nt-lb-note" role="note"></div>' : "") +
       '<div class="nt-lb-khung"><img class="nt-lb-img" alt="" draggable="false"></div>' +
       (nhieu ? '<button type="button" class="nt-lb-di nt-lb-truoc" data-lb="truoc" aria-label="' + esc(tw("crender.lb_prev")) +
         '" title="' + esc(tw("crender.lb_prev")) + '">' + ic("chevron-left") + "</button>" +
@@ -1640,6 +1644,8 @@
         '" title="' + esc(tw("crender.lb_next")) + '">' + ic("chevron-right") + "</button>" : "");
     var img = _lb.querySelector(".nt-lb-img");
     var khung = _lb.querySelector(".nt-lb-khung");
+    var note = _lb.querySelector(".nt-lb-note");
+    if (note) note.textContent = String(opts.note);
     var zoom = { scale: 1, x: 0, y: 0 };
     var lanTruoc = null, keoTruoc = null, vuaKeoLuc = 0, vuot = null;
 
@@ -1809,7 +1815,7 @@
         return dongLightbox();
       }
       if (Date.now() - vuaKeoLuc < 400 && ev.target.closest(".nt-lb-khung")) return;
-      if (!ev.target.closest(".nt-lb-bar")) dongLightbox();   // bam nen den -> dong
+      if (!ev.target.closest(".nt-lb-bar, .nt-lb-note")) dongLightbox();   // bam nen den -> dong
     });
     document.body.appendChild(_lb);
     document.body.classList.add("nt-lb-open");

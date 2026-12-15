@@ -59,7 +59,12 @@ server/connector-home/
 server/connector-files/
 server/connector-cred/
 server/purge-trash/
-# Công cụ NAOSO tự cài ngầm lúc chạy (bản ghim của CLI Zalo naota-zalo, chạy thẳng bằng Node). Sinh ra lúc chạy, có node_modules nặng.
+# Sign-in folders of extra plan accounts (plan_accounts.py): Codex auth.json, Grok and Claude logins, and the Google
+# token file of an extra Antigravity account. install.sh points NAOTA_STATE_DIR at server/, so they sit in the checkout.
+server/accounts/
+# Plan accounts their provider locked (plan_ban.py): runtime state of this machine.
+server/plan_bans.json*
+# Công cụ Naota tự cài ngầm lúc chạy (bản ghim của CLI Zalo naota-zalo, chạy thẳng bằng Node). Sinh ra lúc chạy, có node_modules nặng.
 server/tools/
 # cloudflared that Remote access downloads on first use (remote_tunnel.py): a 40 MB binary per machine.
 server/bin/
@@ -127,6 +132,7 @@ server/turn_ledger.sqlite3*
 server/resonance.sqlite3*
 server/team.sqlite3*
 server/tg_brain.json
+server/telegram_reply_buttons.json*
 server/update_state.json
 server/logs/
 server/brain-trash/

@@ -41,6 +41,7 @@ from typing import Iterable, List, Optional, Tuple
 from urllib.parse import unquote, urljoin, urlsplit
 
 import channel_context
+import ip_safety
 import channels
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
@@ -219,9 +220,7 @@ def _public_ip(host: str, port: int) -> str:
             ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
         except ValueError:
             return ""
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        if not ip.is_global:
+        if not ip_safety.is_public_ip(ip):   # NAT64/6to4 forms are judged by the IPv4 they carry
             return ""
     return str(infos[0][4][0]).split("%", 1)[0]
 

@@ -99,7 +99,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .fit { position: relative; margin: 0 auto; }
 .fit > .scaler { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 
-/* ---------- shared NAOSO bits ---------- */
+/* ---------- shared Naota bits ---------- */
 .ib { width: var(--ctl-h); height: var(--ctl-h); border-radius: 10px; display: inline-flex; align-items: center; justify-content: center;
   color: var(--text2); position: relative; flex: none; }
 .ib:hover { background: var(--btn-fill-hover); color: var(--text); }
@@ -294,7 +294,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .pagedlg .from .ic { width: 15px; height: 15px; }
 .pagedlg .msg { font-size: 16px; margin-bottom: 14px; }
 
-/* ---------- the made-up web page inside the frame (not NAOSO UI: fixed colors on purpose) ---------- */
+/* ---------- the made-up web page inside the frame (not Naota UI: fixed colors on purpose) ---------- */
 .site { position: absolute; inset: 0; background: #ffffff; color: #1f2937; font-family: Arial, sans-serif; font-size: 14px; overflow: hidden; }
 .site * { font-family: inherit; }
 .s-top { height: 52px; background: #1e3a5f; color: #ffffff; display: flex; align-items: center; gap: 12px; padding: 0 18px; }
@@ -404,7 +404,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 
   var STATES = [
     { id: "A", label: "Đang xem trang",
-      d: "Trang web chạy trên máy chạy NAOSO, hình truyền về đây. Anh vừa đăng nhập xong nên chip ghi “Lưu đăng nhập”. Dải tab ở dưới thanh công cụ, nút đóng tab luôn hiện. Chấm cam trên nút tải về là có file mới.",
+      d: "Trang web chạy trên máy chạy Naota, hình truyền về đây. Anh vừa đăng nhập xong nên chip ghi “Lưu đăng nhập”. Dải tab ở dưới thanh công cụ, nút đóng tab luôn hiện. Chấm cam trên nút tải về là có file mới.",
       p: "Điện thoại mặc định mở trang ở chế độ điện thoại nên chữ đọc được. Chìa khoá nằm ngay trong ô địa chỉ, ô vuông số 2 là danh sách tab, nút bàn phím để bật bàn phím khi cần." },
     { id: "J", label: "Chế độ máy tính", only: "p",
       p: "Trang không có bản điện thoại thì đổi sang chế độ máy tính (menu ...). Trang rộng như màn máy tính, thu nhỏ vừa màn hình; dùng hai ngón để phóng to, một ngón để kéo." },
@@ -412,25 +412,25 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
       d: "Menu gom việc ít dùng: đổi giao diện trang, sao chép chữ, mở trang Cookies. Dòng nhỏ cho biết trình duyệt đang tốn bao nhiêu RAM. Tắt trình duyệt đứng cuối, màu đỏ.",
       p: "Trên điện thoại menu là bảng kéo từ dưới lên, có thêm Tiến, Tải lại và Tệp đã tải vì thanh công cụ hẹp." },
     { id: "C", label: "Lưu đăng nhập",
-      d: "Lưu phiên vừa đăng nhập vào kho Cookies. Kho đã có một đăng nhập cho trang này nên NAOSO chọn sẵn “Cập nhật”; bấm “Lưu thành đăng nhập mới” thì hiện ô Tên. Các trang khác có cookie được gập lại, chỉ thêm khi cần. Bấm thử vào hai lựa chọn và dòng gập.",
+      d: "Lưu phiên vừa đăng nhập vào kho Cookies. Kho đã có một đăng nhập cho trang này nên Naota chọn sẵn “Cập nhật”; bấm “Lưu thành đăng nhập mới” thì hiện ô Tên. Các trang khác có cookie được gập lại, chỉ thêm khi cần. Bấm thử vào hai lựa chọn và dòng gập.",
       p: "Trên điện thoại popup lưu là bảng kéo lên, cùng nội dung." },
     { id: "C2", label: "Lưu xong",
       d: "Lưu xong: chip đổi thành tên đăng nhập, có thông báo ngắn kèm nút Xem. Từ lúc này AI dùng được phiên này.",
       p: "Chìa khoá có nền cam và chấm xanh: trang này đã gắn một đăng nhập trong kho." },
     { id: "D", label: "Tệp đã tải",
-      d: "File tải về nằm trong brain, thư mục attachments/browser, và ở đó tới khi anh xoá (máy tự dọn ảnh cũ của NAOSO không đụng tới). Mỗi dòng có nút mở và nút xoá; bấm xoá thì hỏi lại ngay tại dòng đó. File mà ghi chú, dự án hay cuộc trò chuyện đang trỏ tới có nhãn \u201cĐang được dùng\u201d. Cuối bảng là công tắc tự dọn, mặc định tắt.",
+      d: "File tải về nằm trong brain, thư mục attachments/browser, và ở đó tới khi anh xoá (máy tự dọn ảnh cũ của Naota không đụng tới). Mỗi dòng có nút mở và nút xoá; bấm xoá thì hỏi lại ngay tại dòng đó. File mà ghi chú, dự án hay cuộc trò chuyện đang trỏ tới có nhãn \u201cĐang được dùng\u201d. Cuối bảng là công tắc tự dọn, mặc định tắt.",
       p: "Trên điện thoại vào từ menu ..., mục Tệp đã tải." },
     { id: "E", label: "Dọn file cũ",
-      d: "Nút Dọn dẹp: chọn mốc thời gian, NAOSO nói trước sẽ xoá bao nhiêu file và giải phóng bao nhiêu MB. File đang được dùng luôn được giữ lại. Bấm thử các mốc để xem số đổi.",
+      d: "Nút Dọn dẹp: chọn mốc thời gian, Naota nói trước sẽ xoá bao nhiêu file và giải phóng bao nhiêu MB. File đang được dùng luôn được giữ lại. Bấm thử các mốc để xem số đổi.",
       p: "Cùng nội dung, trong bảng kéo lên." },
     { id: "F", label: "Danh sách tab",
-      d: "Tối đa 6 tab để tiết kiệm RAM. Đủ 6 tab thì nút + mờ đi và NAOSO báo một câu, không mở thêm. Tab đang tải có vòng xoay nhỏ.",
+      d: "Tối đa 6 tab để tiết kiệm RAM. Đủ 6 tab thì nút + mờ đi và Naota báo một câu, không mở thêm. Tab đang tải có vòng xoay nhỏ.",
       p: "Bấm ô vuông số tab: danh sách tab kéo lên, mỗi tab có nút đóng, có nút Tab mới, ghi rõ đang dùng mấy trên 6." },
     { id: "G", label: "Hộp thoại của trang",
-      d: "Trang web hỏi xác nhận (hay nhập chữ) thì hiện thành popup của NAOSO, ghi rõ trang nào hỏi. Trả lời xong trang chạy tiếp.",
+      d: "Trang web hỏi xác nhận (hay nhập chữ) thì hiện thành popup của Naota, ghi rõ trang nào hỏi. Trả lời xong trang chạy tiếp.",
       p: "Giống máy tính." },
     { id: "H", label: "Chưa có trình duyệt",
-      d: "Máy chưa tải trình duyệt: một câu ngắn và nút dẫn sang trang Công cụ để tải (một lần, dùng chung cho cả NAOSO).",
+      d: "Máy chưa tải trình duyệt: một câu ngắn và nút dẫn sang trang Công cụ để tải (một lần, dùng chung cho cả Naota).",
       p: "Giống máy tính." },
     { id: "I", label: "Thiết bị khác",
       d: "Mỗi lúc chỉ một thiết bị dùng trình duyệt. Anh mở trên điện thoại thì máy tính hiện màn này; bấm “Dùng ở đây” để lấy lại.",
@@ -517,13 +517,13 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
       (S.newLogin ? '<div class="flabel">Tên</div><input class="field" value="example.com" aria-label="Tên">' : "") +
       '<button class="fold' + (S.sitesOpen ? " open" : "") + '" data-fold="1">' + ic("chevron-right", "chev") + "Các trang khác cũng lưu" +
       '<span class="cnt">2</span></button><div class="more-sites' + (S.sitesOpen ? " show" : "") + '">' + more + "</div>" +
-      '<div class="risk">' + ic("triangle-alert") + "<span>NAOSO vào được tài khoản này như chính bạn và làm việc thật. Rủi ro do bạn tự chịu.</span></div>" +
+      '<div class="risk">' + ic("triangle-alert") + "<span>Naota vào được tài khoản này như chính bạn và làm việc thật. Rủi ro do bạn tự chịu.</span></div>" +
       '<div class="actions"><button class="btn pri" data-go="C2">' + ic("check") + "Lưu</button></div>";
   }
   function saveHead() {
     return '<div class="pop-h"><b>Lưu đăng nhập</b>' + infoI("save") +
       '<span class="sp"></span><button class="ib x" data-go="A" title="Đóng">' + ic("x") + "</button></div>" + infoPop("save",
-      "NAOSO lưu cookie của trang này vào kho Cookies, mã hoá như mọi đăng nhập khác. Từ đó AI đọc và thao tác trang bằng phiên này. " +
+      "Naota lưu cookie của trang này vào kho Cookies, mã hoá như mọi đăng nhập khác. Từ đó AI đọc và thao tác trang bằng phiên này. " +
       "Trình duyệt chỉ giữ phiên trong RAM: phiên chưa lưu sẽ mất khi trình duyệt tắt.");
   }
 
@@ -564,7 +564,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
     });
     html += '<div class="dlfoot"><div class="swrow"><span>Tự dọn file quá 30 ngày</span>' + infoI("auto") +
       '<span class="grow"></span><span class="sw" data-sw="1"></span></div>' +
-      infoPop("auto", "Bật thì mỗi ngày NAOSO xoá file tải về đã quá 30 ngày, trừ file đang được dùng (ghi chú, dự án hay cuộc trò chuyện trỏ tới). Mặc định tắt: file chỉ mất khi anh tự xoá.") +
+      infoPop("auto", "Bật thì mỗi ngày Naota xoá file tải về đã quá 30 ngày, trừ file đang được dùng (ghi chú, dự án hay cuộc trò chuyện trỏ tới). Mặc định tắt: file chỉ mất khi anh tự xoá.") +
       '<div class="pathline">' + ic("folder-tree") + "attachments/browser</div></div>";
     return html;
   }
@@ -599,7 +599,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   }
   function noBrowser() {
     return '<div class="empty"><div class="big">' + ic("globe") + "</div><b>Máy này chưa có trình duyệt</b>" +
-      "<p>Tải bản Chromium khoảng 260 MB một lần. NAOSO dùng chung bản này cho mọi việc cần trình duyệt.</p>" +
+      "<p>Tải bản Chromium khoảng 260 MB một lần. Naota dùng chung bản này cho mọi việc cần trình duyệt.</p>" +
       '<div class="row2"><button class="btn pri">' + ic("download") + "Tải trình duyệt</button></div></div>";
   }
   function otherDevice() {
@@ -610,7 +610,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   // ---------- desktop ----------
   function desktop() {
     var st = S.st, none = st === "H";
-    var rail = '<aside class="rail"><div class="brand">' + ic("sparkles") + "NAOSO</div>" +
+    var rail = '<aside class="rail"><div class="brand">' + ic("sparkles") + "NAOTA</div>" +
       '<div class="ritem">' + ic("message-circle") + "Trò chuyện</div>" +
       '<div class="rgroup">Năng lực</div>' +
       '<div class="ritem">' + ic("users") + "Nhóm</div>" +
@@ -649,7 +649,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
     if (st === "D") over = '<div class="scrim clear" data-go="A"></div><div class="pop" style="right:56px;top:118px;width:420px">' + dlBody(S.delIdx) + "</div>";
     if (st === "E") over = '<div class="scrim"></div><div class="modal">' + cleanBody() + "</div>";
     return '<div class="dk">' + rail + '<section class="main"><div class="cview-head"><span class="t">' + ic("globe") + "Trình duyệt</span>" +
-      '<span class="sub">Lướt web ngay trên máy chạy NAOSO</span></div><div class="brw">' + tb + tabs + frame + "</div>" + over + "</section></div>";
+      '<span class="sub">Lướt web ngay trên máy chạy Naota</span></div><div class="brw">' + tb + tabs + frame + "</div>" + over + "</section></div>";
   }
 
   // ---------- phone ----------

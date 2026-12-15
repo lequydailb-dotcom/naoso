@@ -122,7 +122,7 @@ check("Go before the new tab is here waits for it, never opens in the old tab",
   /if \(S\.homeTab === NEXT\) \{ S\.homeSubmit = !!v; return; \}/.test(bp) && /setTimeout\(submitHome, 0\)/.test(bp));
 check("a box already being typed in keeps its caret and text", /if \(document\.activeElement === S\.homeIn\) return true;/.test(bp));
 const sv = R("server/browser_panel.py");
-check("the server marks the tabs NAOSO opened, in the tab list and in every nav",
+check("the server marks the tabs Naota opened, in the tab list and in every nav",
   /"own": self\.own/.test(sv) && /"own": tab\.own\}/.test(sv) && /tab\.own = True/.test(sv) && /live\.own = True/.test(sv)
   && /own=bool\(self\._opening or self\._waking\) and not info\.get\("openerId"\)/.test(sv));
 check("a blank tab is called New tab, not about:blank", /t\.title !== "about:blank" && t\.title\) \|\| hostOf\(t\.url\) \|\| tw\("brw\.new_tab"\)/.test(bp));

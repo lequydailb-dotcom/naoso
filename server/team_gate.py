@@ -57,10 +57,17 @@ NATIVE_DECLARABLE = NATIVE_WRITE | SHELL_TOOLS | frozenset({"WebFetch"})
 LABEL_COMMAND_MAX = 160
 # Shell programs that only read. Narrower than run_command's `auto` list on purpose: python, node, npm and make run any
 # code, which can reach the network, so in a gated team they are outside actions.
-# Review: rg (--pre runs a program), sort/uniq/tree (write an output file), date (-s), file (-C) are out.
+# Review: rg (--pre runs a program), tree (writes an output file), date (-s), file (-C) are out.
 # cd, echo and nl only move around or print; sed only with a print-only script (sed_readonly).
+# sort and uniq only in their reading forms (sort_readonly, uniq_readonly).
 BASH_READ = frozenset({"ls", "cat", "head", "tail", "wc", "find", "grep", "stat", "du", "diff", "pwd", "which",
                        "basename", "dirname", "realpath", "cut", "jq", "cd", "echo", "nl"})
+# sort long options that write a file or run a program. GNU accepts any unique prefix (`--out=x`), so a prefix counts.
+_SORT_BAD_LONG = ("--output", "--compress-program", "--temporary-directory")
+# sort short options that do the same: -o FILE, -T DIR (also inside a cluster such as -uo).
+_SORT_BAD_SHORT = frozenset("oT")
+# Programs that stay read-only whatever file names a glob turns into options. sed, find, git, sort and uniq are not.
+_GLOB_SAFE = BASH_READ - {"find"}
 _GIT_READ = frozenset({"status", "diff", "log", "show", "ls-files", "rev-parse", "describe", "blame", "shortlog"})
 # git flags that write a file or run a configured program
 _GIT_BAD = ("--output", "--ext-diff", "--textconv", "-o")
@@ -72,6 +79,10 @@ PROTECTED_PARTS = ("plugins", ".claude", ".git", ".grok", ".codex", ".agents", "
 PROTECTED_FILES = (".mcp.json", ".mcp_hub.json", "CLAUDE.md", "AGENTS.md", "GEMINI.md")
 _PROTECTED_PARTS_CF = frozenset(x.casefold() for x in PROTECTED_PARTS)
 _PROTECTED_FILES_CF = frozenset(x.casefold() for x in PROTECTED_FILES)
+# git takes any folder holding HEAD, objects/ and refs/ as a repository and runs commands from its config (fsmonitor,
+# diff drivers), so a planted `x/HEAD` plus `x/config` turned `cd x && git status` into running code. git refuses a
+# folder without HEAD, so a file named HEAD anywhere is protected like .git itself.
+_GIT_DIR_MARKER_CF = "head"
 _FIND_ACT = frozenset({"-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"})
 _SHELL_CHARS = set(">|&;<`$\n")
 # (a user's team): a step that only read three files was stopped for approval, because the command
@@ -79,7 +90,8 @@ _SHELL_CHARS = set(">|&;<`$\n")
 # inside quotes, counted as an outside action. Commands are now split on these separators outside quotes and each part
 # is checked on its own. Anything else that is not a word (>, <, &, parentheses) still means outside.
 _CHAIN = frozenset({";", "&&", "||", "|"})
-_UNSAFE_ANYWHERE = set("`$\n\r")
+# A line break is refused anywhere; `$` and backticks only where the shell would expand them (_expands).
+_LINE_BREAKS = set("\n\r")
 # Output thrown away is still read-only: `2>/dev/null`, `>/dev/null`, `2>&1`.
 _DISCARD = re.compile(r"(?:(?<=\s)|^)(?:[12]?>\s*/dev/null|2>&1)(?=\s|$|;|&|\|)")
 # sed that only prints: `-n 78,95p`, `-n 5p`, `-n '/x/p'`. Anything else (-i, w, e, s///w) can write or run.
@@ -227,10 +239,81 @@ def sed_readonly(args: list) -> bool:
     return bool(script) and not expect and all(_SED_PRINT.match(x.strip()) for x in script)
 
 
+def sort_readonly(args: list) -> bool:
+    """sort without an output file, a temporary folder or a compress program. args: the words after `sort`."""
+    for a in args:
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if len(name) > 2 and any(bad.startswith(name) for bad in _SORT_BAD_LONG):
+                return False
+        elif a.startswith("-") and _SORT_BAD_SHORT & set(a[1:]):
+            return False            # -o, -T, -uo, -oFILE; also -to (separator 'o'): stricter than needed
+        elif a[:1] == "/" and "/" not in a[1:] and a[1:2].lower() in ("o", "t"):
+            return False            # Windows sort.exe /O[UTPUT] and /T[EMPORARY], should a shell reach it first
+    return True
+
+
+def uniq_readonly(args: list) -> bool:
+    """uniq with at most one file: a second one is its output file. args: the words after `uniq`."""
+    files, only_files = 0, False
+    for a in args:
+        if only_files or a == "-" or not a.startswith("-"):
+            files += 1              # a number after -f/-s/-w counts too: stricter than needed
+        elif a == "--":
+            only_files = True
+    return files <= 1
+
+
+def _scan(cmd: str):
+    """Read cmd the way bash quotes it. Return (expands, globs): expands is True for a backtick, a `$` outside single
+    quotes or an unquoted `{` (brace expansion turns one word into options such as `{-o,x}`); globs is True for an
+    unquoted `*`, `?` or `[`. The one `$` accepted outside single quotes is a `$` right before the closing double quote
+    (`grep "^$" f`), which bash keeps as is. A backslash outside single quotes escapes the next character, so `\\'`
+    does not open single quotes (shlex drops quotes, and bash, not shlex, runs the command)."""
+    quote, i, n, globs = "", 0, len(cmd), False
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif ch == "\\":
+            i += 1
+            if i < n and cmd[i] in "$`":
+                return True, globs  # an escaped `$` is literal in bash; refused anyway to keep this simple
+        elif ch == "`":
+            return True, globs
+        elif ch == "$":
+            if not (quote == '"' and cmd[i + 1:i + 2] == '"'):
+                return True, globs
+        elif ch == '"':
+            quote = "" if quote else '"'
+        elif not quote:
+            if ch == "'":
+                quote = "'"
+            elif ch == "{":
+                return True, globs
+            elif ch in "*?[":
+                globs = True
+        i += 1
+    return False, globs
+
+
+def _expands(cmd: str) -> bool:
+    return _scan(cmd)[0]
+
+
 def _one_readonly(argv: list) -> bool:
-    prog = os.path.basename(argv[0]).lower()
+    # The program must be a bare name. `A=/cat touch x` is an assignment then `touch` for bash, and `./cat` or
+    # `x/cat` may be a file the step wrote itself; basename turned both into `cat`.
+    if any(ch in argv[0] for ch in "/\\="):
+        return False
+    prog = argv[0].lower()
     if prog == "sed":
         return sed_readonly(argv[1:])
+    if prog == "sort":
+        return sort_readonly(argv[1:])
+    if prog == "uniq":
+        return uniq_readonly(argv[1:])
     if prog not in BASH_READ and prog != "git":
         return False
     if prog == "git":
@@ -243,12 +326,16 @@ def _one_readonly(argv: list) -> bool:
 
 def bash_readonly(command: str) -> bool:
     cmd = str(command or "").strip()
-    if not cmd or any(ch in _UNSAFE_ANYWHERE for ch in cmd):
+    if not cmd or any(ch in _LINE_BREAKS for ch in cmd):
+        return False
+    expands, globs = _scan(cmd)
+    if expands:
         return False
     cmd = _DISCARD.sub(" ", cmd)
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
+        lex.commenters = ""         # `cat x# ; touch y`: bash runs the part shlex would drop as a comment
         words = list(lex)
     except ValueError:
         return False
@@ -262,6 +349,8 @@ def bash_readonly(command: str) -> bool:
         else:
             cur.append(w)
     parts.append(cur)
+    if globs and not all(p and os.path.basename(p[0]).lower() in _GLOB_SAFE for p in parts):
+        return False                # a file named `-i`, `-delete` or `--output=x` would become an option
     return all(p and _one_readonly(p) for p in parts)
 
 
@@ -273,7 +362,8 @@ def protected_rel(rel: Any) -> bool:
     parts = [x for x in parts if x]
     if not parts:
         return False
-    return parts[0] in _PROTECTED_PARTS_CF or parts[-1] in _PROTECTED_FILES_CF or ".git" in parts
+    return (parts[0] in _PROTECTED_PARTS_CF or parts[-1] in _PROTECTED_FILES_CF or ".git" in parts
+            or parts[-1] == _GIT_DIR_MARKER_CF)
 
 
 def _inside(path: str, roots: list) -> bool:
@@ -496,7 +586,59 @@ def _protected_files(root: Path) -> list:
     for name in PROTECTED_FILES:
         if (root / name).is_file():
             out.append(root / name)
+    out.extend(_git_dirs_below(root, PROTECT_MAX_FILES))
     return out
+
+
+# A step whose writes are not hooked (Codex) can plant a git repository anywhere in its folders: a folder holding HEAD,
+# objects/ and refs/, with a config whose fsmonitor or diff driver runs a command, or a nested `.git`. A later step's
+# read-only `git status` there would run it. The whole tree is walked for those, .git folders included (a git dir can
+# hide inside refs/ or objects/, whose churn is not watched), and nothing is skipped by name, so node_modules/ or
+# Naota/ is no hiding place. A symlinked folder is watched as such: os.walk does not follow it and git does.
+# The walk stops after this many entries, which a brain or a project without its build output stays well under.
+PLANT_SCAN_MAX = 200000
+_GIT_CONTROL = ("head", "config", "commondir", "gitdir")
+
+
+def _git_dirs_below(root: Path, limit: int) -> list:
+    out, seen = [], 0
+
+    def control(here: Path, files_cf: dict, names) -> None:
+        out.extend(here / files_cf[n] for n in names if n in files_cf)
+        for sub in ("hooks", "info"):
+            for sp, _sd, sf in os.walk(here / sub):
+                out.extend(Path(sp) / f for f in sf)
+
+    for dp, dns, fns in os.walk(root):
+        seen += len(dns) + len(fns)
+        here = Path(dp)
+        rel = here.relative_to(root).parts
+        files_cf = {f.casefold(): f for f in fns}
+        dirs_cf = {d.casefold() for d in dns}
+        # A symlinked folder, or a dangling link that may become one. Links to files (node_modules/.bin) are not git's
+        # way in and change with every install.
+        out.extend(here / x for x in dns + fns
+                   if os.path.islink(here / x) and (x in dns or not os.path.exists(here / x)))
+        git_at = next((i for i, x in enumerate(rel) if x.casefold() == ".git"), None)
+        if git_at is None:
+            if "head" in files_cf:
+                # A folder git could take as a repository: watch the files it reads commands from.
+                control(here, files_cf, _GIT_CONTROL)
+            if ".git" in files_cf and here != root:
+                out.append(here / files_cf[".git"])
+        else:
+            below = rel[git_at + 1:]
+            if "head" in files_cf and ("commondir" in files_cf or {"objects", "refs"} <= dirs_cf):
+                # A git dir inside a .git: a submodule's, a worktree's, or one hidden in refs/ or objects/. Its HEAD
+                # moves with every commit, so only the files that run commands are watched.
+                control(here, files_cf, _GIT_CONTROL[1:])
+            in_noise = any(_git_noise_dir(below[:i]) for i in range(1, len(below) + 1))
+            if rel[0] != ".git" and not in_noise:
+                # A nested .git (the root one is watched by _protected_files): everything but commit churn.
+                out.extend(here / f for f in fns if _git_watched(below + (f,)))
+        if len(out) >= limit or seen >= PLANT_SCAN_MAX:
+            break
+    return out[:limit]
 
 
 def protect_snapshot(roots: list) -> dict:
@@ -505,9 +647,12 @@ def protect_snapshot(roots: list) -> dict:
         for p in _protected_files(Path(r)):
             try:
                 st = p.stat()
-                snap[str(p)] = (st.st_size, st.st_mtime_ns)
             except OSError:
-                continue
+                try:
+                    st = p.lstat()       # a symlink whose target is missing still counts as there
+                except OSError:
+                    continue
+            snap[str(p)] = (st.st_size, st.st_mtime_ns)
     return snap
 
 

@@ -74,13 +74,13 @@ def test_real_browser_end_to_end(tmp_path):
         await panel.connect(viewer)
         hello = await _next(viewer, "hello")
         assert hello["max_tabs"] == bp.max_tabs()
-        # The first tab is NAOSO's own, so the dashboard puts its start page on it.
+        # The first tab is Naota's own, so the dashboard puts its start page on it.
         assert [t["own"] for t in hello["tabs"]] == [True]
         pid = panel._run.proc.pid
         proc = panel._run.proc
         profile = panel._run.profile
         if os.name == "nt":
-            # DevTools is a port there, so a crashed NAOSO would leave the browser running without the job.
+            # DevTools is a port there, so a crashed Naota would leave the browser running without the job.
             assert panel._run.job, "the browser runs inside a Windows job object"
         try:
             await panel.handle(viewer, {"type": "resize", "w": 800, "h": 600, "dpr": 1, "mode": "desktop"})
@@ -129,7 +129,7 @@ def test_real_browser_end_to_end(tmp_path):
             err = await _next(viewer, "error")
             assert err["code"] == "bad_url"
 
-            # A blank window the page opens and writes into (a receipt) is not NAOSO's own: no start page covers it.
+            # A blank window the page opens and writes into (a receipt) is not Naota's own: no start page covers it.
             tab = panel._tabs[panel._active]
             await panel._run.conn.call("Runtime.evaluate", {
                 "expression": "window.open('').document.write('<h1>Receipt</h1>')", "userGesture": True},

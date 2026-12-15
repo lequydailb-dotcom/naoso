@@ -92,7 +92,11 @@ import image_vision
 import openai_oauth
 import signin_loss   # a plan card that lost its sign-in moves the turn on, like one out of quota (2026-11-12)
 import glitch_tokens   # junk Chinese spam tokens a model can emit are removed from bot answers
+import turn_lead_in   # a customer bot's reply leaves out the line written before a tool call
 import claude_update   # tự chạy `claude update` hằng ngày để model mới hiện ra
+import codex_update   # the same for Codex CLI, the ChatGPT plan's model list
+import npm_latest   # newest version of an npm package, for the CLI cards
+import cli_updates   # Models page: installed vs newest on npm for both, update on page open
 import sdk_update      # same daily tick: the claude-agent-sdk package moves to newer releases of its series
 import agy_update      # cùng việc đó cho Antigravity CLI: `agy update` hằng ngày
 import claude_models   # model Claude LIVE cho provider anthropic-cli (hỏi bằng API key, nếu có)
@@ -111,6 +115,7 @@ import model_routing   # provider order, per-card model/effort, several accounts
 import agent_model_pick   # A new assistant gets a model that fits, from the cards this machine runs
 import plan_limits     # the plan's 5-hour and weekly meters (side work pauses near the limit)
 import plan_accounts   # several accounts on one subscription plan card (Codex, Grok, Claude Code)
+import plan_ban   # a plan account its provider locked pauses the card instead of rotating on
 import adv_keys   # gateway lists: Advanced API key (OpenAI route) and Claude Compatible (Anthropic route)
 import muse       # Muse (Meta, muse.ai) through Muse Gateway, tools through text
 import mcp_store
@@ -156,6 +161,8 @@ import qr_login       # QR sign-in for connectors with their own sign-in command
 import oauth_mcp
 import system_sync   # tầng năng lực HỆ THỐNG (skill/loop mặc định) - update theo phiên bản app
 import agent_rules   # mục Luật chủ dặn / Bổ sung (tự học) + chốt chặn giữ dòng của chủ
+import lesson_format  # a NAOTA_LESSON is stored only with its situation, action and evidence
+import verify_rubric  # the six criteria every independent check of finished work applies
 import skill_router   # nguồn chân lý khám phá skill (canonical <brain>/skills) dùng chung mọi engine
 import skill_finder   # The skills that fit this turn, found by their whole text (suggestions, learning)
 import skill_usage     # telemetry: đếm skill nào THẬT SỰ được dùng qua naota_use_skill (tín hiệu DƯƠNG một chiều)
@@ -196,6 +203,7 @@ import workflow_graph          # Phase 10: workflow -> capability graph (thuần
 import workflow_runtime        # Phase 10: chạy graph có checkpoint/resume
 import write_path_runtime    # Phase 9: write có xác nhận, idempotency và reconcile
 from telegram_bot import TelegramBot, parse_chat_ids as tg_parse_ids
+import telegram_reply_buttons   # tap buttons under the owner's Telegram messages
 import zalo_bot   # kênh Zalo Bot của chủ (API chính thức) - cùng khế ước với TelegramBot
 import owner_channels   # owner's control channels on Slack and WhatsApp
 import whatsapp_bot     # WhatsApp transport + webhook router
@@ -215,9 +223,11 @@ import push_presence      # which chat the owner is reading on any device: no pu
 import push_policy        # what earns a buzz: learning, daily budget, digest, urgent check
 import turn_done_notice   # a long chat turn that finishes rings the bell (the owner has left the screen)
 import chatbot_log       # nhật ký hội thoại khách + thống kê câu bot trả lời không nổi
+import bot_need_human    # the bot model asks for a person
 import chatbot_runtime   # bộ giám sát Bot chuyên trách (mỗi bot một poller Telegram)
 import agent_avatar
 import avatar_upload   # ảnh đại diện tự tải lên của trợ lý và nhóm
+import chat_delete_files   # the files sent in a chat are deleted with it
 import agent_tags   # tag của agent: nhiều tag, nhóm cũ thành một tag
 import cli_autoinstall   # trạng thái agy/grok do container Docker tự cài
 import agent_assets      # tài liệu & link gắn vào MỘT trợ lý (lưu trong frontmatter agent)
@@ -4198,7 +4208,7 @@ def _plan_main_signed_in(provider: str) -> None:
     _routing_main_fix(signed_in=(provider == "anthropic-cli"))
 
 
-def _clear_pin_limit(provider: str) -> bool:
+def _clear_pin_limit(provider: str, lift_lock: bool = True) -> bool:
     """The owner chose this card on purpose (made it MAIN, pinned a chat to it, or tapped "Use again now"), so its
     out-of-quota mark goes and the next turn tries it. A plan that really is still empty refuses before writing a word
     and the turn moves on to the next card (spec 6.4), so trying costs one quick refusal at most.
@@ -4221,6 +4231,8 @@ def _clear_pin_limit(provider: str) -> bool:
             model_routing.clear_rest(prov, plan_accounts.MAIN)   # one account: its rest IS the card's rest
     except Exception as e:  # noqa: BLE001 - lifting a mark must never fail the owner's click
         print(f"[routing] clear limit {prov}: {type(e).__name__}: {e}", file=sys.stderr)
+    if lift_lock:
+        had = plan_ban.clear(prov) or had   # The owner has seen the lock notice and chose the card again
     return _SIGNED_OUT.pop(prov, None) is not None or had
 
 
@@ -4243,6 +4255,10 @@ def _signed_out_until(provider: str, now: float = None) -> float:
     (`_claude_not_signed_in`), so turns, pinned assistants, workflow steps and team turns skip it before running it."""
     prov = str(provider or "")
     now = time.time() if now is None else now
+    if plan_ban.paused(prov):
+        # An account of the card was locked by its provider. Every path that skips a signed-out card skips
+        # it too, until the owner turns that account off or chooses the card again (plan_ban).
+        return now + signin_loss.RETRY_S
     until = float(_SIGNED_OUT.get(prov, 0) or 0)
     if until <= now:
         _SIGNED_OUT.pop(prov, None)
@@ -4402,12 +4418,24 @@ def _routing_main_fix(ask_claude: bool = False, signed_in: bool = False) -> bool
         return False
 
 
+class _ModelText(str):
+    """A refusal the MODEL printed as its answer, passed on as an error string (`_tg_signin_answer`). Its words may come
+    from a customer, so it never counts as the provider locking the account (plan_ban)."""
+
+
+def _lock_text(text) -> bool:
+    """Whether an engine's own error says its provider locked the plan account (plan_ban)."""
+    return not isinstance(text, _ModelText) and plan_ban.is_ban_error(text)
+
+
 def _signin_lost_text(provider: str, text, answer: bool = False) -> bool:
     """Whether an engine's error (or, with `answer`, its whole answer) says the plan card `provider` lost its sign-in.
     Only the four plan cards have a sign-in to lose; a quota sentence is never one."""
     prov = str(provider or "")
     if prov not in _ROUTING_PLAN_PROVIDERS or not str(text or "").strip():
         return False
+    if not answer and _lock_text(text):
+        return True     # The account was locked; `_note_signin_lost` then pauses the card (plan_ban)
     try:
         if _subscription_limit_event(str(text), _NHA_SANG_ENGINE.get(prov, ""))[0]:
             return False
@@ -4420,6 +4448,12 @@ def _signin_lost_message(provider: str, raw="") -> str:
     """What the owner reads when a plan card lost its sign-in and no other route took the turn."""
     name = _route_name(provider)
     detail = " ".join(str(raw or "").split())[:200]
+    if plan_ban.paused(provider):
+        return localefmt.chu(
+            f"⚠ {name}: tài khoản đang dùng bị nhà cung cấp khoá nên lượt này chưa chạy. NAOSO đã tạm ngắt {name}, "
+            f"không tự chuyển sang tài khoản khác; xem thông báo ở chuông để biết cách làm tiếp. (Chi tiết: {detail})",
+            f"⚠ {name}: the account in use was locked by its provider, so this turn did not run. NAOSO paused {name} "
+            f"and will not move to another account of it; the bell notice says what to do next. (Details: {detail})")
     return localefmt.chu(
         f"⚠ {name} mất đăng nhập nên lượt này chưa chạy. Vào trang Models đăng nhập lại {name}, hoặc chọn model khác."
         + (f" (Chi tiết: {detail})" if detail else ""),
@@ -4462,16 +4496,22 @@ def _claude_login_to_token(account: str = None, now: float = None) -> bool:
     return True
 
 
-def _note_signin_lost(provider: str, account: str = None, now: float = None) -> None:
+def _note_signin_lost(provider: str, account: str = None, now: float = None, text: str = "") -> None:
     """A turn on plan card `provider` was refused for a lost sign-in: turns skip the card for `signin_loss.RETRY_S`.
 
     On a card with several accounts the account that was refused rests, and the card itself is only marked when no
     other account can run (as `_note_pin_limit` does for quota). The owner is told once through the inbox. Never
-    raises: a mark must not turn one failure into two."""
+    raises: a mark must not turn one failure into two.
+
+    When `text`, the refusal, says the provider LOCKED the account, the whole card pauses instead and no
+    other account of it is tried (plan_ban)."""
     prov = str(provider or "")
     if prov not in _ROUTING_PLAN_PROVIDERS:
         return
     now = time.time() if now is None else now
+    if text and _lock_text(text):
+        plan_ban.trip(prov, account or _PLAN_ACCOUNT_LAST.get(prov, plan_accounts.MAIN), text, now=now)
+        return
     if prov == "anthropic-cli" and _claude_login_to_token(account, now):
         return
     until = now + signin_loss.RETRY_S
@@ -4897,8 +4937,11 @@ def _route_view(mcfg, row, run=None, now: float = None) -> dict:
            # Effort of the card running (the Effort chip follows a fallback card too). An assistant's
            # or NAOSO Core's chat thinks at its own level whatever the card; the composer shows that level there.
            "reasoning": _session_reasoning(mcfg or {}, row, prov) if prov else "off"}
-    limited, signed_out = {}, []
+    limited, signed_out, locked = {}, [], []
     for p in _uniq_ids([sel["provider"], *model_routing.order(mcfg or {})]):
+        if plan_ban.paused(p):
+            locked.append(p)         # Paused after a lock (plan_ban); a sign-in would not bring it back
+            continue
         if _signed_out_until(p, now):
             signed_out.append(p)     # 2026-11-12: needs a sign-in, not a wait; never shown as "out of quota until"
             continue
@@ -4907,16 +4950,21 @@ def _route_view(mcfg, row, run=None, now: float = None) -> dict:
             limited[p] = until
     out["limited"] = limited
     out["signed_out"] = signed_out
+    out["locked"] = locked
     if out["fallback"]:
         lost = sel["provider"] in signed_out
-        until = 0 if lost else (limited.get(sel["provider"]) or _pin_limited_until(sel["provider"], now))
-        out["reason"] = "signin" if lost else "quota" if until else "unavailable"
+        paused = sel["provider"] in locked
+        until = 0 if lost or paused else (limited.get(sel["provider"]) or _pin_limited_until(sel["provider"], now))
+        out["reason"] = "locked" if paused else "signin" if lost else "quota" if until else "unavailable"
         out["until"] = float(until or 0)
         if lost and sel["provider"] == "anthropic-cli" and _claude_not_signed_in(mcfg) \
                 and not float(_SIGNED_OUT.get("anthropic-cli", 0) or 0) > now:
             # The CLI says it is not signed in, which may well be never: "lost" would be a guess.
             vi = f"{out['selected_name']} chưa đăng nhập → đang dùng {out['name']}."
             en = f"{out['selected_name']} is not signed in → using {out['name']}."
+        elif paused:
+            vi = f"{out['selected_name']} tạm ngắt vì một tài khoản bị khoá → đang dùng {out['name']}."
+            en = f"{out['selected_name']} is paused because an account was locked → using {out['name']}."
         elif lost:
             vi = f"{out['selected_name']} mất đăng nhập → đang dùng {out['name']}."
             en = f"{out['selected_name']} lost its sign-in → using {out['name']}."
@@ -6679,6 +6727,17 @@ def _cli_fast(cli):
         pass
 
 
+def _cli_chrome(cli, owner=True):
+    """Claude in Chrome tools for an owner chat turn, when the owner turned it on in Claude Code. Customer bots
+    never get them; set every turn because the engine object outlives the turn."""
+    try:
+        import claude_chrome
+        on = bool(owner) and claude_chrome.default_on()
+    except Exception:  # noqa: BLE001 - never break a turn over the browser tools
+        on = False
+    cli.chrome = on
+
+
 def _codex_fast(cli):
     """Fast mode for Codex CLI: `-c service_tier=...`, replacing any earlier tier entry.
 
@@ -6806,10 +6865,7 @@ def _apply_grok_hub(cli, vault_root=None, mode="full"):
         # X-Naota-Engine: the hub then names the MCP servers in the user's own grok config (mcp_hub._ambient_kind).
         headers = {"Authorization": f"Bearer {mcp_hub.hub_token()}", "X-Naota-Mode": mode,
                    "X-Naota-Engine": "grok"}
-        try:
-            headers["X-Naota-Vault"] = str(Path(root).expanduser().resolve())
-        except Exception:
-            headers["X-Naota-Vault"] = str(root)
+        headers["X-Naota-Vault"] = mcp_hub.vault_header_value(root)
         hub = grok_cli.hub_entry(mcp_hub.hub_url(), headers)
     grok_cli.ghi_mcp_settings(root, hub)
     return cli
@@ -6838,10 +6894,7 @@ def _apply_antigravity_hub(cli, vault_root=None, mode="full"):
         # X-Naota-Engine: the hub then names the MCP servers in the user's own antigravity config (mcp_hub._ambient_kind).
         headers = {"Authorization": f"Bearer {mcp_hub.hub_token()}", "X-Naota-Mode": mode,
                    "X-Naota-Engine": "antigravity"}
-        try:
-            headers["X-Naota-Vault"] = str(Path(root).expanduser().resolve())
-        except Exception:
-            headers["X-Naota-Vault"] = str(root)
+        headers["X-Naota-Vault"] = mcp_hub.vault_header_value(root)
         hub = antigravity_cli.hub_entry(mcp_hub.hub_url(), headers)
     antigravity_cli.ghi_mcp_settings(root, hub)
     cli.hub_entry = hub      # agy acp gets it on the session, not from the shared HOME file (agy_acp.mcp_servers)
@@ -7026,13 +7079,13 @@ def claude_status(refresh: bool = False):
     return d
 
 
-async def _cap_nhat_claude(ly_do: str) -> dict:
+async def _cap_nhat_claude(ly_do: str, target: str = "") -> dict:
     """Chạy `claude update` ở worker, rồi báo model nào MỚI hiện ra nhờ bản vừa lên.
 
     Performance: `list_models` regex-scans the whole `claude` binary (about 200 MB) the first time and
     after every update. On the event loop that froze the server for 3 s (measured), so it runs in a worker thread."""
     cu = set(await asyncio.to_thread(claude_cli.list_models) or [])
-    kq = await asyncio.to_thread(claude_update.cap_nhat, ly_do)
+    kq = await asyncio.to_thread(claude_update.cap_nhat, ly_do, target)
     if kq.get("doi"):
         _PROV_MODELS_CACHE.pop("anthropic-cli", None)
         try:
@@ -7047,13 +7100,90 @@ async def _cap_nhat_claude(ly_do: str) -> dict:
     return kq
 
 
+async def _update_codex(reason: str, target: str = "") -> dict:
+    """Update Codex on a worker thread, then read the ChatGPT plan's model list again and name the models that are new.
+
+    The list is Codex's own answer (codex_models), so a Codex that moved can show models the card did not have, or a
+    list where there was none ("0 model")."""
+    before = set((_PROV_MODELS_CACHE.get("openai-oauth") or {}).get("ids") or [])
+    res = await asyncio.to_thread(codex_update.update, reason, target)
+    if res.get("changed") or (res.get("ok") and not before):
+        _PROV_MODELS_CACHE.pop("openai-oauth", None)
+        try:
+            ids = (await provider_models_index("openai-oauth", refresh=True)).get("models") or []
+        except Exception as e:  # noqa: BLE001 - the update itself still counts; the card reads the list again
+            print(f"[codex update] model list after the update: {type(e).__name__}: {e}", file=sys.stderr)
+            ids = []
+        res["new_models"] = [x for x in ids if x not in before] if before else []
+        res["models"] = len(ids)
+    print(f"[codex update] {res.get('from') or '?'} -> {res.get('to') or '?'} ({reason})"
+          + (f": {res.get('error')}" if res.get("error") else ""), file=sys.stderr)
+    return res
+
+
+# The update the Models page started by itself when it opened: one task per CLI, so a page opened twice
+# (two tabs, a refresh) does not start a second `npm install` on top of the first.
+_CLI_UPDATE_TASKS: dict = {}
+
+
+def _cli_update_running(name: str) -> bool:
+    task = _CLI_UPDATE_TASKS.get(name)
+    return bool(task and not task.done())
+
+
+def _start_cli_update(name: str, target: str) -> None:
+    if _cli_update_running(name):
+        return
+    coro = _cap_nhat_claude("page_open", target) if name == "claude" else _update_codex("page_open", target)
+    _CLI_UPDATE_TASKS[name] = asyncio.create_task(coro)
+
+
+@app.get("/cli/updates")
+async def cli_updates_status(auto: bool = Query(False), fresh: bool = Query(False)):
+    """Claude Code and Codex for the Models page: installed version, newest on npm, the switch, the last try.
+
+    `auto=1` (the page opening) also starts the update of a CLI whose switch is on when npm has a newer version
+    (cli_updates.auto_due). The answer then says `running`, and the page asks again every few seconds until it is
+    done. `fresh=1` asks npm again instead of the answer remembered for ten minutes."""
+    infos = {}
+    for name, read in (("claude", cli_updates.claude_info), ("codex", cli_updates.codex_info)):
+        try:
+            info = await asyncio.to_thread(read, fresh)
+        except Exception as e:  # noqa: BLE001 - one CLI that cannot be read does not hide the other
+            print(f"[cli updates] {name}: {type(e).__name__}: {e}", file=sys.stderr)
+            info = {"found": False}
+        if auto and not _cli_update_running(name) and cli_updates.auto_due(info, info.get("last") or {}):
+            _start_cli_update(name, info.get("latest") or "")
+        info["running"] = _cli_update_running(name)
+        infos[name] = info
+    return infos
+
+
+@app.post("/codex/update")
+async def codex_update_now():
+    """The update button on the ChatGPT card: update Codex now and read the model list again."""
+    info = await asyncio.to_thread(cli_updates.codex_info, True)
+    if not info.get("found"):
+        return {"ok": False, "error": localefmt.chu("Chưa thấy Codex CLI trên máy.",
+                                                    "Codex CLI was not found on this machine.")}
+    task = _CLI_UPDATE_TASKS.get("codex")
+    if task and not task.done():
+        return await asyncio.shield(task)   # the page-open update is already on it: its answer is this press's answer
+    return await _update_codex("manual", info.get("latest") or "")
+
+
 @app.post("/claude/update")
 async def claude_update_now():
     """Nút "Cập nhật Claude Code" trên trang Models: chạy ngay, không chờ vòng hằng ngày.
 
     2026-11-10: the same press also looks for a newer Claude Agent SDK (sdk_update.py); its result rides along under
     `sdk` and never changes whether the Claude Code update itself counts as done."""
-    kq = await _cap_nhat_claude("tay")
+    task = _CLI_UPDATE_TASKS.get("claude")
+    if task and not task.done():
+        kq = await asyncio.shield(task)   # the page-open update is already running
+    else:
+        kq = await _cap_nhat_claude("tay", await asyncio.to_thread(
+            npm_latest.latest, claude_update.NPM_PACKAGE))
     kq = dict(kq or {})
     kq["sdk"] = await _update_sdk("manual")
     return kq
@@ -7172,20 +7302,31 @@ async def _tu_cap_nhat_claude():
     # The on/off switch (settings model.claude_auto_update, env override) is read on every pass
     # below, not here: turning it off on the Models page must stop the next run without a restart,
     # and turning it back on must not need one either.
-    if deploy_info.deploy_mode() == "docker":
-        return
+    # Docker: Claude Code and the SDK come with the image, but Codex can update into ~/.local
+    # (codex_update), so the loop runs there too and skips the first two.
+    docker = deploy_info.deploy_mode() == "docker"
 
     async def _vong():
         await asyncio.sleep(120)
         while True:
             try:
-                if claude_update.bat() and claude_update.den_han() and claude_cli.find_claude_cli():
+                if not docker and claude_update.bat() and claude_update.den_han() and claude_cli.find_claude_cli():
                     await _cap_nhat_claude("tu_dong")
             except Exception as e:
                 print(f"[claude update] vòng tự cập nhật lỗi: {type(e).__name__}: {e}",
                       file=sys.stderr)
             try:
-                if sdk_update.enabled() and sdk_update.due():
+                # Codex too, on the same pass: only when npm has a newer version, else just note the look.
+                if codex_update.enabled() and codex_update.due() and claude_cli.find_codex_cli():
+                    info = await asyncio.to_thread(cli_updates.codex_info, True)
+                    if info.get("newer") and not _cli_update_running("codex"):
+                        await _update_codex("auto", info.get("latest") or "")
+                    elif info.get("latest"):
+                        codex_update.mark_checked()   # nothing newer: look again tomorrow, not every hour
+            except Exception as e:  # noqa: BLE001
+                print(f"[codex update] daily pass failed: {type(e).__name__}: {e}", file=sys.stderr)
+            try:
+                if not docker and sdk_update.enabled() and sdk_update.due():
                     await _update_sdk("auto")
             except Exception as e:  # noqa: BLE001
                 print(f"[sdk update] daily pass failed: {type(e).__name__}: {e}", file=sys.stderr)
@@ -8333,10 +8474,14 @@ async def connect_api_map_refresh(request: Request):
 @app.post("/connect/test")
 async def connect_test(request: Request):
     data = await request.json()
-    res = await mcp_hub.validate_connection(data.get("id"))
+    cid = (data.get("id") or "").strip()
+    res = await mcp_hub.validate_connection(cid)
     # Cập nhật luôn đèn sức khoẻ: không thì test xanh mà chip vẫn đỏ tới vòng quét sau (600s).
+    # A key the real call just turned down stays red: pinging again would only list tools, which some servers do for
+    # anyone (Google Maps), and paint the chip green next to the red Test result.
     try:
-        await connect_health.check_by_id((data.get("id") or "").strip())
+        if not await connect_health.note_key_check(cid, res):
+            await connect_health.check_by_id(cid)
     except Exception as e:
         print(f"[connect test] health: {type(e).__name__}: {e}", file=sys.stderr)
     return res
@@ -8353,7 +8498,16 @@ async def connect_health_all():
 async def connect_health_check(request: Request):
     """Ép check ngay một connection (nút test/refresh trên chip tài khoản)."""
     data = await request.json()
-    rec = await connect_health.check_by_id((data.get("id") or "").strip())
+    cid = (data.get("id") or "").strip()
+    # A person asked (Save and check after a new key, a check after editing): when the card declares a real call
+    # (`validate`), make it. The ping alone lists tools, which some servers do with any key (Google Maps), so a wrong
+    # new key would close the dialog as a success. The 600 s sweep stays on the ping and costs nothing.
+    con = mcp_catalog.get((mcp_store.get_connection(cid) or {}).get("connector_id")) or {}
+    if (con.get("validate") or {}).get("tool"):
+        failed = await connect_health.note_key_check(cid, await mcp_hub.validate_connection(cid))
+        if failed:
+            return {**failed, "ok": False}
+    rec = await connect_health.check_by_id(cid)
     return {"ok": rec.get("ok", False), **rec}
 
 
@@ -8521,7 +8675,8 @@ async def connect_result_stats(days: int = Query(7)):
 @app.post("/connect/zalo/start")
 async def connect_zalo_start(request: Request):
     data = await request.json()
-    return zalo_login.start(label=(data.get("label") or "").strip() or None)
+    return zalo_login.start(label=(data.get("label") or "").strip() or None,
+                            conn_id=(data.get("conn_id") or "").strip() or None)
 
 
 @app.get("/connect/zalo/status")
@@ -8645,15 +8800,15 @@ async def _report_sign_in(conn_id, after):
         print(f"[oauth report] {type(e).__name__}: {e}", file=sys.stderr)
 
 
-@app.get("/connect/oauth/callback")
-async def connect_oauth_callback(state: str = Query(""), code: str = Query(""), error: str = Query(""),
-                                 error_description: str = Query("")):
+async def _finish_oauth(state, code, error="", error_description=""):
+    """Turn a provider's answer into a saved sign-in, and everything that follows it (switch on, health light, name,
+    the chat that asked). Shared by the browser callback and the pasted address of a loopback sign-in."""
     # nhà cung cấp báo lỗi ở bước xin quyền (vd invalid_scope của Higgsfield/Clerk) thì không có code; đọc lỗi thật.
     # invalid_scope có cách gỡ: oauth_mcp bỏ phạm vi bị từ chối và trả trang đăng nhập mới, chuyển thẳng sang đó.
     res = await oauth_mcp.handle_callback(state, code, error, error_description)
     mcp_hub.invalidate_cache()
     if res.get("retry_url"):
-        return RedirectResponse(url=res["retry_url"], status_code=302)
+        return res
     after = res.get("after") or {}
     if res.get("ok") and after.get("enable") and res.get("conn_id"):
         # A sign-in link sent in chat (naota_add_mcp) left the connection off until the token arrived: switch it on.
@@ -8686,6 +8841,16 @@ async def connect_oauth_callback(state: str = Query(""), code: str = Query(""), 
             print(f"[oauth label] {e}")
         if after.get("chat"):
             await _report_sign_in(res.get("conn_id"), after)
+    return res
+
+
+@app.get("/connect/oauth/callback")
+async def connect_oauth_callback(state: str = Query(""), code: str = Query(""), error: str = Query(""),
+                                 error_description: str = Query("")):
+    res = await _finish_oauth(state, code, error, error_description)
+    if res.get("retry_url"):
+        return RedirectResponse(url=res["retry_url"], status_code=302)
+    if res.get("ok"):
         html = ("<html><body style='font-family:sans-serif;background:#111;color:#eee;text-align:center;padding-top:80px'>"
                 + localefmt.chu("<h2>✓ Đã kết nối thành công</h2><p>Đóng tab này và quay lại NAOSO, bấm Làm mới ở trang Kết nối.</p>",
                                 "<h2>✓ Connected successfully</h2><p>Close this tab, go back to NAOSO and click Refresh on the Connections page.</p>")
@@ -8696,6 +8861,30 @@ async def connect_oauth_callback(state: str = Query(""), code: str = Query(""), 
                 # Lời báo có thể mang error_description do nhà cung cấp (qua URL) gửi về: escape, không chèn HTML thô.
                 + f"<p>{html_mod.escape(str(res.get('error', '')))}</p></body></html>")
     return HTMLResponse(html)
+
+
+@app.post("/connect/oauth/paste")
+async def connect_oauth_paste(request: Request):
+    """Finish a sign-in whose provider returned to the loopback address (oauth_mcp.loopback_redirect, #2289): the
+    browser shows a page that does not load, and the owner pastes its address here. Only a pending sign-in started
+    from this NAOSO is accepted, matched by its unguessable `state`."""
+    data = await request.json()
+    state, code, error, desc = oauth_mcp.parse_return_address(data.get("url"))
+    if not state or not (code or error):
+        return {"ok": False, "error": localefmt.chu(
+            "Địa chỉ vừa dán không có mã đăng nhập. Sao chép TOÀN BỘ địa chỉ trên thanh địa chỉ của trang bắt đầu bằng "
+            "http://127.0.0.1 (có đoạn code=... và state=...) rồi dán lại.",
+            "The pasted address holds no sign-in code. Copy the WHOLE address from the address bar of the page that "
+            "starts with http://127.0.0.1 (it has code=... and state=...) and paste it again.")}
+    if not oauth_mcp.awaits_paste(state):
+        return {"ok": False, "error": localefmt.chu(
+            "Lượt đăng nhập này không còn chờ (hết hạn sau 10 phút, đã xong, hoặc là của lần bấm khác). Bấm Đăng nhập "
+            "lại để bắt đầu lượt mới.",
+            "This sign-in is no longer waiting (it expires after 10 minutes, already finished, or belongs to another "
+            "try). Press Sign in again to start a new one.")}
+    res = await _finish_oauth(state, code, error, desc)
+    return {"ok": bool(res.get("ok")), "conn_id": res.get("conn_id") or "", "retry_url": res.get("retry_url") or "",
+            "error": str(res.get("error") or "")}
 
 
 @app.get("/settings")  # def thường, xem ghi chú ở list_agents
@@ -9042,6 +9231,8 @@ async def settings_set(section: str = Form(...), data: str = Form("{}")):
         # Daily Claude Code update switch (Models page). Same reason for its own branch as above.
         if claude_update.SETTING_KEY in patch:
             m[claude_update.SETTING_KEY] = patch[claude_update.SETTING_KEY] is True
+        if codex_update.SETTING_KEY in patch:   # the same switch on the ChatGPT card, for Codex
+            m[codex_update.SETTING_KEY] = patch[codex_update.SETTING_KEY] is True
         # Legacy trực tiếp (tương thích ngược)
         for k in ("engine", "claude_model", "openrouter_model"):
             if k in patch:
@@ -9255,7 +9446,8 @@ async def settings_set(section: str = Form(...), data: str = Form("{}")):
         return JSONResponse({"ok": False, "error": localefmt.chu("section không hợp lệ", "invalid section")}, status_code=400)
 
     cfgmod.write_settings(cfg)
-    if section == "model" and set(patch) != {claude_update.SETTING_KEY}:
+    _only_switches = bool(patch) and set(patch) <= {claude_update.SETTING_KEY, codex_update.SETTING_KEY}
+    if section == "model" and not _only_switches:
         # A saved order, a new key or a new auth mode can leave MAIN on a Claude Code that is not signed in.
         # The CLI's cached word only (the Models page asked it while drawing): a save never waits on the CLI.
         await asyncio.to_thread(_routing_main_fix)
@@ -9267,8 +9459,8 @@ async def settings_set(section: str = Form(...), data: str = Form("{}")):
         try:
             if "claude_auth" in patch:
                 connect_health.engine_reconnected("claude")
-            elif set(patch) == {claude_update.SETTING_KEY}:
-                pass   # the update switch changes no engine, so there is nothing to re-probe
+            elif _only_switches:
+                pass   # an update switch changes no engine, so there is nothing to re-probe
             else:
                 connect_health.probe_engines()
         except Exception as e:
@@ -9775,7 +9967,7 @@ async def _fetch_provider_models(provider, m):
     if provider == "antigravity-cli":
         # `agy models` là NGUỒN CHÂN LÝ, không có bảng chép tay nào để rơi về - chạy ở worker
         # vì nó đẻ tiến trình con và có thể mất vài giây.
-        return await asyncio.to_thread(antigravity_cli.list_models)
+        return await asyncio.to_thread(_agy_models, m)
     if provider == "anthropic-cli":
         # HAI nguồn, thử theo thứ tự đầy đủ dần:
         #   1. `anthropic_api_key` nếu máy có - /v1/models là danh sách CHÍNH THỨC.
@@ -9795,6 +9987,12 @@ async def _fetch_provider_models(provider, m):
         # release ships, so a new model reaches a machine whose CLI has not updated yet (Fable 5.2, 2026-11-10).
         return claude_cli.merge_models(ids, (_provider_def(provider) or {}).get("default_models"))
     return None
+
+
+def _agy_models(m: dict):
+    """`agy models` of the Antigravity account a run uses now, not always account 1. Blocking."""
+    env = plan_accounts.run_env(m, "antigravity-cli")[1]
+    return antigravity_cli.list_models(env) if env else antigravity_cli.list_models()
 
 
 def _gop_giu_thu_tu(*ds):
@@ -9864,11 +10062,12 @@ def _why_no_models(provider: str, m: dict, cause: str = "") -> str:
                 "from Codex itself. Install it with `npm i -g @openai/codex` (on macOS you can use "
                 "`brew install codex`), then click again. If it is installed somewhere unusual, point "
                 "to it with the NAOTA_CODEX_BIN environment variable.")
+        # The card now has its own update button (codex_update), so the sentence points at it.
         return localefmt.chu(
-            "Có Codex CLI nhưng nó chưa trả được danh sách model. Thường là bản Codex quá "
-            "cũ (`npm i -g @openai/codex@latest`), hoặc máy chưa chạy `codex login` lần nào.",
-            "Codex CLI is present but has not returned a model list yet. Usually Codex is too "
-            "old (`npm i -g @openai/codex@latest`), or `codex login` has never been run on this machine.")
+            "Có Codex CLI nhưng nó chưa trả được danh sách model. Thường là bản Codex quá cũ: bấm "
+            "Cập nhật Codex ngay trên thẻ này.",
+            "Codex CLI is present but has not returned a model list yet. Usually Codex is too old: press "
+            "Update Codex on this card.")
     if provider == "ollama":
         return localefmt.chu("Không gọi được Ollama. Kiểm tra máy chủ Ollama còn chạy và key còn hạn.",
                              "Could not reach Ollama. Check that the Ollama server is running and the key is still valid.")
@@ -9920,9 +10119,9 @@ async def provider_models_index(provider: str, refresh: bool = False) -> dict:
     fallback = _gop_giu_thu_tu(d.get("default_models", []),
                                cat.get(d.get("catalog_key", "")) or [])
     now = time.time()
-    # ChatGPT's list belongs to one plan account: a list kept while another account ran is not reused
-    # once the owner switches accounts or one rests out of quota. Every other provider keeps "" here.
-    account = plan_accounts.current(m, provider) if provider == "openai-oauth" else ""
+    # ChatGPT's list belongs to one plan account, Antigravity's too: a list kept while another
+    # account ran is not reused once the owner switches accounts or one rests out of quota. Others keep "" here.
+    account = plan_accounts.current(m, provider) if provider in ("openai-oauth", "antigravity-cli") else ""
     c = _PROV_MODELS_CACHE.get(provider)
     if not refresh and c and (now - c["ts"]) < 600 and c.get("ids") and c.get("account", "") == account:
         return {"models": c["ids"], "live": True, "cached": True}
@@ -11595,14 +11794,35 @@ _BAI_HOC_RE = re.compile(r"^[ \t]*NAOTA_LESSON:[ \t]*(.+?)[ \t]*$", re.MULTILINE
 
 def _boc_bai_hoc(out):
     """Tách các dòng NAOTA_LESSON khỏi output agent. Trả (bài học, output đã sạch) -
-    phải bóc khỏi output vì `out` chảy tiếp vào {{prev}} của bước sau và lên UI."""
+    phải bóc khỏi output vì `out` chảy tiếp vào {{prev}} của bước sau và lên UI.
+
+    Every marker line leaves the output, but only a lesson with its situation, action and evidence comes back, in its
+    stored form (lesson_format, after Harness2): a lesson with nothing observed behind it is a guess, and a stored guess
+    misleads every later run."""
     if not out or "NAOTA_LESSON" not in out:
         return [], out
-    lessons = [m.group(1).strip()[:300] for m in _BAI_HOC_RE.finditer(out)][:3]
+    raw = [m.group(1).strip() for m in _BAI_HOC_RE.finditer(out)][:3]
     sach = re.sub(r"\n{3,}", "\n\n", _BAI_HOC_RE.sub("", out)).strip()
-    return [l for l in lessons if l], sach
+    return lesson_format.accept(l for l in raw if l), sach
 
-def _ghi_muc_bo_nho_agent(brain, slug, header, items, cap):
+
+def _rules_without_owner(rules, where):
+    """`NAOTA_RULE` lines from a turn the owner did not speak in (a workflow step, a team turn that does not answer the
+    owner's message, a private chat turn with no owner message), as lessons that may be stored.
+
+    Nothing in such a turn shows the rule came from the owner: what the agent read there can be a customer's message,
+    a web page, an earlier step's output or another agent's reply, so a line in it that reads like a standing order is
+    not one. Such a rule becomes a lesson only through the same evidence check as a `NAOTA_LESSON` line
+    (lesson_format.accept); a one-sentence rule has no situation and no evidence, so it is dropped. A rule the owner
+    gives in their own message is not this path: `_ket_luot_agent` stores it under the owner rules first."""
+    kept = lesson_format.accept(r for r in rules or [] if r)
+    dropped = len([r for r in rules or [] if r]) - len(kept)
+    if dropped:
+        print(f"[agent-memory] {where}: dropped {dropped} NAOTA_RULE line(s) from a turn without the owner "
+              "(no situation and evidence)", file=sys.stderr)
+    return kept
+
+def _ghi_muc_bo_nho_agent(brain, slug, header, items, cap, key=None, refresh=False):
     """Ghi bullet vào MỘT mục của memory/agents/<slug>/MEMORY.md (agent_rules.merge_bullets).
 
     Chốt chặn chung cho mọi lần ghi (sự cố đã gặp, luật Zalo không markdown biến mất): mọi dòng
@@ -11614,7 +11834,7 @@ def _ghi_muc_bo_nho_agent(brain, slug, header, items, cap):
         f = _brain_memory_dir(brain) / "agents" / slug / "MEMORY.md"
         f.parent.mkdir(parents=True, exist_ok=True)
         text = f.read_text(encoding="utf-8") if f.exists() else ""
-        moi = agent_rules.merge_bullets(text, header, items, cap=cap)
+        moi = agent_rules.merge_bullets(text, header, items, cap=cap, key=key, refresh=refresh)
         mat = agent_rules.missing_owner_lines(text, moi, [_BAI_HOC_HEADER])
         if mat:
             print(f"[agent-memory] chặn ghi {header} ({slug}): làm rơi {len(mat)} dòng của chủ",
@@ -11628,8 +11848,12 @@ def _ghi_muc_bo_nho_agent(brain, slug, header, items, cap):
 def _ghi_bai_hoc(brain, slug, lessons):
     """Ghi bài học vào mục tự học của MEMORY.md. Vùng NGOÀI mục là của chủ - giữ nguyên
     từng ký tự. Trong mục: loại trùng (chuẩn hoá bỏ dấu câu/hoa thường) rồi cắt về
-    _BAI_HOC_TRAN dòng mới nhất."""
-    _ghi_muc_bo_nho_agent(brain, slug, _BAI_HOC_HEADER, lessons, _BAI_HOC_TRAN)
+    _BAI_HOC_TRAN dòng mới nhất.
+
+    The same situation and action seen again is one lesson: it moves to the newest place with the new evidence, so a
+    lesson that keeps proving true is not pushed out of the window by newer ones."""
+    _ghi_muc_bo_nho_agent(brain, slug, _BAI_HOC_HEADER, lessons, _BAI_HOC_TRAN,
+                          key=lesson_format.dedup_text, refresh=True)
 
 
 def _ghi_luat_chu(brain, slug, rules):
@@ -12876,13 +13100,38 @@ def files_read(brain: str = Query("brain"), path: str = Query(...)):
             "editable": f.suffix.lower() in _TEXT_EXTS, "ext": f.suffix.lower()}
 
 
+def _name_taken_response():
+    """409 for a create or a rename whose target name already belongs to another file. `code` lets the dashboard tell
+    this apart from any other failure and ask for another name."""
+    return JSONResponse({"ok": False, "code": "exists", "error": localefmt.chu(
+        "Đã có tệp hoặc thư mục tên này. Hãy đặt tên khác.",
+        "A file or folder with this name already exists. Choose another name.")}, status_code=409)
+
+
 @app.post("/files/write")
-async def files_write(brain: str = Form("brain"), path: str = Form(...), content: str = Form("")):
+async def files_write(brain: str = Form("brain"), path: str = Form(...), content: str = Form(""),
+                      create: str = Form("")):
+    """Save a file. With `create=1` the call only ever makes a NEW file: an existing name is refused with 409 and
+    its content is left alone. "New file" in the dashboard used to send an empty save, which replaced the whole
+    content of a file that happened to carry the same name."""
     try:
         f = _safe_path(brain, path)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     f.parent.mkdir(parents=True, exist_ok=True)
+    if create.strip().lower() in ("1", "true", "yes", "on"):
+        # Mode "x" is O_CREAT | O_EXCL: the file system picks one winner, so two requests for the same name at the
+        # same moment cannot both pass a check-then-write.
+        if f.is_dir():   # Windows reports a folder of that name as "permission denied", not as "exists"
+            return _name_taken_response()
+        try:
+            with open(f, "x", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+        except FileExistsError:
+            return _name_taken_response()
+        except OSError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return {"ok": True}
     _atomic_write_text(f, content)
     return {"ok": True}
 
@@ -12926,9 +13175,26 @@ async def files_rename(brain: str = Form("brain"), path: str = Form(...), newnam
         return JSONResponse({"error": str(e)}, status_code=400)
     if not p.exists():
         return JSONResponse({"error": localefmt.chu("Không tìm thấy", "Not found")}, status_code=404)
-    p.rename(dst)
+    # Path.rename replaces an existing file without a word on Linux and macOS, so a rename onto a taken name
+    # destroyed that other file. The same file under a new letter case (a.md -> A.md on a
+    # case-insensitive disk) is still a plain rename.
+    if dst.exists() and not _same_file(p, dst):
+        return _name_taken_response()
+    try:
+        p.rename(dst)
+    except FileExistsError:   # Windows refuses by itself when the name got taken after the check above
+        return _name_taken_response()
+    except OSError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
     await asyncio.to_thread(_tree_prefs_follow, brain, p, dst)
     return {"ok": True}
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _tree_prefs_follow(brain: str, old: Path, new) -> None:
@@ -15168,17 +15434,7 @@ async def _run_workflow_step(node, prompt, mk, agent_sysprompt, sink, router=Non
         v_name, v_body, v_model, v_prov = agent_sysprompt(node.verify_agent, "workflow")
         await sink({"type": "step_verify", "i": index, "node": node.id,
                     "agent": v_name, "attempt": attempt})
-        v_sys = (
-            v_body + "\n\nVAI TRÒ KIỂM CHỨNG: Bạn là người ĐÁNH GIÁ độc lập. "
-            "Mặc định GIẢ ĐỊNH kết quả dưới đây ĐANG SAI và phải tự chứng minh. "
-            "Kiểm tra thực tế (đọc file/chạy thử nếu cần), KHÔNG chỉ đọc lướt. "
-            'CHỈ trả JSON 1 dòng: {"pass":true|false,"reason":"ngắn gọn vì sao","fixes":"cần sửa gì nếu fail"}.'
-        )
-        v_prompt = (
-            f"NHIỆM VỤ GỐC:\n{prompt}\n\n"
-            f"KẾT QUẢ CẦN KIỂM CHỨNG:\n{out}\n\n"
-            "Đánh giá kết quả có ĐẠT nhiệm vụ không. Trả JSON như hướng dẫn."
-        )
+        v_sys, v_prompt = verify_rubric.step_verifier(v_body, prompt, out)   # the six criteria (verify_rubric.py)
         vcli = mk(v_sys, v_model, v_prov, **_step_reasoning_kw(agent_sysprompt, node.verify_agent))
         v_out = ""
         v_err = ""
@@ -15199,11 +15455,7 @@ async def _run_workflow_step(node, prompt, mk, agent_sysprompt, sink, router=Non
             break
         attempt += 1
         await sink({"type": "step_retry", "i": index, "node": node.id, "attempt": attempt})
-        cur_prompt = (
-            f"{prompt}\n\n# KẾT QUẢ LẦN TRƯỚC (bị kiểm chứng đánh giá CHƯA ĐẠT):\n{out[:8000]}\n\n"
-            f"# PHẢN HỒI KIỂM CHỨNG:\n- Vấn đề: {reason}\n- Cần sửa: {fixes}\n"
-            "CẢI THIỆN kết quả lần trước theo phản hồi: giữ phần đã tốt, sửa đúng chỗ bị chê. Làm cho ĐẠT."
-        )
+        cur_prompt = verify_rubric.step_retry(prompt, out, reason, fixes)
     if learn:
         out = learn(node.agent, out)   # bóc NAOTA_LESSON + ghi bộ nhớ TRƯỚC khi out chảy tiếp
     if log_run:
@@ -15420,14 +15672,7 @@ def _workflow_agent_helpers(brain, tools, mode=None):
             + _agent_assets_block(brain, ameta)
             + f"\n# Bộ nhớ của bạn (file: {mem_path}):\n{amem or '(chưa có ký ức nào)'}\n"
             + (_AGENT_RECALL_NOTE.replace("{slug}", aslug) if (_recall is not None and _recall.indexed) else "")
-            + "\n# Tự bồi đắp lúc dùng: nếu cuối nhiệm vụ rút ra được bài học TÁI DÙNG cho vai này "
-              "(cách làm tốt hơn, lỗi cần tránh, ngữ cảnh riêng đã học được), KẾT THÚC câu trả lời "
-              "bằng tối đa 2 dòng riêng, mỗi dòng đúng dạng `NAOTA_LESSON: <bài học một câu>`. "
-              "NAOSO tự ghi vào mục `## Bài học (tự học)` của file bộ nhớ trên (tự loại trùng, giữ "
-              f"{_BAI_HOC_TRAN} dòng mới nhất). KHÔNG tự sửa file bộ nhớ trực tiếp - phần ngoài mục "
-              "đó là của chủ (chủ bảo sửa thì dùng `naota_improve` op=save). "
-              "Lượt chạy không có gì đáng nhớ thì ĐỪNG phát NAOTA_LESSON, và đừng "
-              "lặp lại bài học đã có trong bộ nhớ.\n"
+            + _AGENT_LESSON_RULE.replace("{cap}", str(_BAI_HOC_TRAN))
             + "\n# Luật chủ dặn: khi CHỦ nói rõ một luật lâu dài cho vai này (\"từ giờ\", \"luôn\", "
               "\"đừng bao giờ\", vd \"nhắn Zalo thì không dùng markdown\"), làm theo ngay VÀ kết thúc "
               "câu trả lời bằng một dòng riêng `NAOTA_RULE: <luật một câu, giữ nguyên ý chủ>`. NAOSO ghi "
@@ -15461,18 +15706,41 @@ def _workflow_agent_helpers(brain, tools, mode=None):
         """Bóc NAOTA_LESSON khỏi output, ghi vào bộ nhớ agent, trả output ĐÃ SẠCH
         (marker không được chảy vào {{prev}} của bước sau hay lên UI)."""
         # NAOTA_RULE ở đây (bước workflow, việc nền) KHÔNG có chủ đang nói chuyện trực tiếp nên
-        # không đủ căn cứ là luật chủ dặn: bóc khỏi output và hạ xuống thành bài học. Đường chat
-        # với chủ (_ket_luot_agent) bóc NAOTA_RULE TRƯỚC khi gọi tới đây.
+        # không đủ căn cứ là luật chủ dặn: bóc khỏi output, chỉ giữ làm bài học khi qua cổng bằng chứng
+        # (_rules_without_owner). Đường chat với chủ (_ket_luot_agent) bóc NAOTA_RULE TRƯỚC khi gọi tới đây.
         rules, out = agent_rules.extract_rules(out or "")
         lessons, sach = _boc_bai_hoc(out or "")
-        lessons = lessons + rules
+        lessons = lessons + _rules_without_owner(rules, f"workflow {aslug}")
         if not lessons:
-            return out
+            return sach   # a lesson line the gate dropped leaves the output too, never only the stored ones
         if memory_control.learning_enabled(_brain_memory_dir(brain)):   # off = strip, do not write
             _ghi_bai_hoc(brain, aslug, lessons)
         return sach
 
     return _mk, _agent_sysprompt, _log_run, _learn
+
+
+# How an agent learns while it works (after Harness2, github.com/google-research/harness2): a lesson names the situation
+# it applies to, the operation to perform, and what THIS run showed. `lesson_format` drops a line without evidence, so
+# the rule says so: a guess the model is told will be discarded is a guess it stops writing.
+_AGENT_LESSON_RULE = (
+    "\n# Learning while you work\n"
+    "When this task taught you something REUSABLE for this role (a better way to work, a mistake to avoid, a fact about "
+    "the owner's setup you checked), end your answer with at most 2 separate lines, each exactly:\n"
+    "`NAOTA_LESSON: when: <the kind of situation it applies to> | do: <what to do, concrete enough to apply and check> "
+    "| evidence: <what you saw in THIS run that shows it: a tool result, an error, the owner's correction, a check "
+    "that failed or passed>`\n"
+    "- A line without real evidence from this run is discarded, so never guess. A verified fact beats a procedure "
+    "for finding it again: `when: reading this shop's POS export | do: use column Net, Gross is before discount | "
+    "evidence: Gross minus Net equalled the discount total`.\n"
+    "- Aim between too general (`do: be careful`) and too narrow (`do: the fee is 250 since Jan 1`). Write the "
+    "situation as a pattern that can come back on another task, not as this task's facts.\n"
+    "- NAOSO stores the line in the `## Bài học (tự học)` section of the memory file above: the same situation and "
+    "action count as one lesson, and only the newest {cap} are kept. Nothing reusable learned: write no NAOTA_LESSON, "
+    "and never repeat a lesson already in memory.\n"
+    "- Do NOT edit the memory file yourself: outside that section it is the owner's (when the owner asks for an edit, "
+    "use `naota_improve` op=save).\n"
+)
 
 
 # Khối chèn vào prompt của MỌI agent (chat trực tiếp lẫn bước workflow). Sinh ra từ một cuộc
@@ -15886,8 +16154,10 @@ def _ket_luot_agent(brain, slug, user_message, final_text, conv_sid="", react_ou
     if rules and (user_message or "").strip():
         _ghi_luat_chu(brain, slug, rules)
         rules = []
-    # Không có câu của chủ trong lượt thì NAOTA_RULE không có căn cứ: hạ xuống bài học.
-    lessons, sach = _boc_bai_hoc(text + "".join(f"\nNAOTA_LESSON: {r}" for r in rules))
+    # No owner message in the turn: the NAOTA_RULE has nothing behind it, so it is kept only as a lesson that passes the
+    # evidence check, as on the workflow and team paths (_rules_without_owner).
+    lessons, sach = _boc_bai_hoc(text)
+    lessons = list(lessons) + _rules_without_owner(rules, f"dm {slug}")
     if lessons and not memory_control.learning_enabled(_brain_memory_dir(brain)):
         lessons = []   # learning is off for this brain; the lines are still stripped from the answer
     if lessons:
@@ -16222,17 +16492,7 @@ async def _execute_workflow_raw(brain, slug, input="", tools=None, session_id=""
             # --- KIỂM CHỨNG bằng agent KHÁC (giả định kết quả SAI) ---
             v_name, v_body, v_model, v_prov = _agent_sysprompt(verify_slug, "workflow")
             yield {"type": "step_verify", "i": i, "agent": v_name, "attempt": attempt}
-            v_sys = (
-                v_body + "\n\nVAI TRÒ KIỂM CHỨNG: Bạn là người ĐÁNH GIÁ độc lập. "
-                "Mặc định GIẢ ĐỊNH kết quả dưới đây ĐANG SAI và phải tự chứng minh. "
-                "Kiểm tra thực tế (đọc file/chạy thử nếu cần), KHÔNG chỉ đọc lướt. "
-                'CHỈ trả JSON 1 dòng: {"pass":true|false,"reason":"ngắn gọn vì sao","fixes":"cần sửa gì nếu fail"}.'
-            )
-            v_prompt = (
-                f"NHIỆM VỤ GỐC:\n{task_f}\n\n"
-                f"KẾT QUẢ CẦN KIỂM CHỨNG:\n{out}\n\n"
-                "Đánh giá kết quả có ĐẠT nhiệm vụ không. Trả JSON như hướng dẫn."
-            )
+            v_sys, v_prompt = verify_rubric.step_verifier(v_body, task_f, out)   # same text as the graph path
             vcli = _mk(v_sys, v_model, v_prov,   # agent kiểm chứng cũng dùng model của nó
                        **_step_reasoning_kw(_agent_sysprompt, verify_slug))
             v_out = ""
@@ -16252,11 +16512,7 @@ async def _execute_workflow_raw(brain, slug, input="", tools=None, session_id=""
             yield {"type": "step_retry", "i": i, "attempt": attempt}
             # Evaluator-optimizer (cookbook Anthropic): lượt sau THẤY kết quả cũ + phản hồi
             # để CẢI THIỆN tiếp, không làm lại từ đầu (làm lại mù dễ lặp đúng lỗi cũ).
-            cur_prompt = (
-                f"{task_f}\n\n# KẾT QUẢ LẦN TRƯỚC (bị kiểm chứng đánh giá CHƯA ĐẠT):\n{out[:8000]}\n\n"
-                f"# PHẢN HỒI KIỂM CHỨNG:\n- Vấn đề: {reason}\n- Cần sửa: {fixes}\n"
-                "CẢI THIỆN kết quả lần trước theo phản hồi: giữ phần đã tốt, sửa đúng chỗ bị chê. Làm cho ĐẠT."
-            )
+            cur_prompt = verify_rubric.step_retry(task_f, out, reason, fixes)
 
         # Bước hỏng thì DỪNG CẢ LẦN CHẠY ở đây: không `step_done` (bước hỏng không phải bước
         # xong), không `done` (kết quả hỏng không phải kết quả), và không đẩy `out` sang
@@ -17212,7 +17468,7 @@ def _report_route(owner_chat, brain, kind, quiet=False, filtered=False) -> dict:
 
 async def _notify_owner(owner_chat, text, *, kind="answer", label="", source="",
                         quiet=False, ngan="", viec=None, web="", card="", brain="", dedup="",
-                        level="", group="", title="", summary="", in_chat=True) -> tuple:
+                        level="", group="", title="", summary="", in_chat=True, buttons=None) -> tuple:
     """Báo cáo cho NGƯỜI YÊU CẦU loop/task (mặc định của NAOSO). Quy tắc:
       - owner_chat dạng "web:<sid>" → đẩy thẳng vào ĐÚNG khung chat web đã giao việc.
       - owner_chat dạng "zalo:<id>" → gửi qua bot Zalo cho ĐÚNG người đó.
@@ -17242,6 +17498,9 @@ async def _notify_owner(owner_chat, text, *, kind="answer", label="", source="",
     về nguyên vẹn, không phải một mẩu cụt kèm lời mời đi sang trang khác đọc nốt.
 
     `in_chat=False`: the bell, the push and the outside channels only, no copy in the web chat.
+
+    `buttons`: the tap buttons of the report (`channel_context.reply_buttons` of its raw text). Only an
+    outside channel that can draw them uses them (the owner's Telegram); everywhere else the numbered list stays.
 
     Trả (ok, error). `ok` là ĐÃ TỚI ĐƯỢC NGƯỜI DÙNG, và hòm thư tính là tới: nó nằm ở
     server, còn sau F5, thấy được từ máy khác. Nhờ vậy một cái nhắc hẹn trên máy chưa đấu
@@ -17295,7 +17554,7 @@ async def _notify_owner(owner_chat, text, *, kind="answer", label="", source="",
     ext = route.get("external") or ""
     if ext:
         # Each channel on its own: one that fails does not stop the other or lose the report.
-        ok2, err2 = await _gui_qua_kenh(ext, text, ngan=ngan, viec=viec, web=web, card=card)
+        ok2, err2 = await _gui_qua_kenh(ext, text, ngan=ngan, viec=viec, web=web, card=card, buttons=buttons)
         ok, err = (ok or ok2), (err if ok2 else (err2 or err))
     if ok or not vao_hom:
         return ok, ("" if ok else err)
@@ -17324,7 +17583,7 @@ def _cat_cho_tg(text: str) -> str:
     return t[:_TRAN_TIN_TG].rstrip() + "\n\n… (còn nữa - xem đầy đủ trong hòm thư của NAOSO)"
 
 
-async def _gui_qua_kenh(owner_chat, text, *, ngan="", viec=None, web="", card="") -> tuple:
+async def _gui_qua_kenh(owner_chat, text, *, ngan="", viec=None, web="", card="", buttons=None) -> tuple:
     """Gửi qua ĐÚNG kênh đã giao việc. Tách khỏi `_notify_owner` để chỗ đó chỉ còn lo việc
     ghép hai đường (hòm thư + kênh), không lẫn với chi tiết của từng nhà.
 
@@ -17364,11 +17623,15 @@ async def _gui_qua_kenh(owner_chat, text, *, ngan="", viec=None, web="", card=""
     if not cid or cid not in ids:
         return False, ("Không rõ người nhận Telegram" if not cid else "Chat Telegram này không nằm trong danh sách được phép")
     target = cid
+    payload = {"chat_id": target, "text": _cat_cho_tg(text)}
+    keys = telegram_reply_buttons.keyboard(target, buttons) if buttons else None
+    if keys:
+        # A draft to approve gets tap buttons in place of its numbered list.
+        payload.update(text=_cat_cho_tg(channel_context.drop_button_list(text, buttons)), reply_markup=keys)
     import httpx
     try:
         async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                             json={"chat_id": target, "text": _cat_cho_tg(text)})
+            r = await c.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload)
             d = r.json() if r.content else {}
             if d.get("ok"):
                 return True, ""
@@ -17619,7 +17882,8 @@ def _notify_live_warn() -> str:
         return ""
 
 
-async def _bao_nhac_hen(chat_id, text, viec=None, web="", brain="", dedup="", notice=None, in_chat=True) -> tuple:
+async def _bao_nhac_hen(chat_id, text, viec=None, web="", brain="", dedup="", notice=None, in_chat=True,
+                        buttons=None) -> tuple:
     """Đường BÁO của nhắc hẹn. Cùng chữ ký (chat_id, text) -> (ok, err) như `_tg_send_to` cũ,
     nhưng đi qua `_notify_owner` nên nhắc hẹn được đúng ba thứ mà trước đây nó không có:
     hòm thư ở server, đẩy về khung chat web khi chat_id là "web:<sid>", và thông báo đẩy.
@@ -17631,7 +17895,7 @@ async def _bao_nhac_hen(chat_id, text, viec=None, web="", brain="", dedup="", no
                                viec=viec, web=web, brain=brain, dedup=dedup,
                                level=str(n.get("level") or ""), group=str(n.get("group") or ""),
                                title=str(n.get("title") or ""), summary=str(n.get("summary") or ""),
-                               in_chat=in_chat)
+                               in_chat=in_chat, buttons=buttons)
 
 
 async def _voice_note_rel(brain, text) -> str:
@@ -17812,6 +18076,15 @@ async def _webhook_call_tool(brain, level, name, args):
     return str(await mcp_client.call_route(route, name, args or {}))
 
 
+async def _webhook_list_tools(brain, level):
+    """The tools a webhook may run directly, the hub's full list at the hook's level (no lazy tier)."""
+    if brain and brain != "brain" and not os.path.isdir(brain):
+        return []
+    specs, _ = await mcp_hub.discover_all(level, vault_root=str(_brain_root(brain)), include_plugins=True,
+                                          tool_allowlist=("*",))
+    return specs
+
+
 async def _webhook_send(chat_id, text, viec=None, web="", brain="", dedup=""):
     return await _notify_owner(chat_id, text, kind="report", source="webhook",
                                viec=viec, web=web, brain=brain, dedup=dedup)
@@ -17833,6 +18106,7 @@ webhook_feature = webhook_lazy.register(app, dict(
     plugin_handler=lambda brain, slug, name: plugins_host.find_webhook_handler(
         (str(_brain_root(brain)) if (not brain or brain == "brain" or os.path.isdir(brain)) else None), slug, name),
     call_tool=_webhook_call_tool,
+    list_tools=_webhook_list_tools,
     brain_exists=lambda brain: (not brain or brain == "brain" or os.path.isdir(brain)),
 ))
 
@@ -17891,6 +18165,38 @@ async def _customer_profile_ask(prompt: str) -> str:
         elif ev.get("type") == "error":
             raise RuntimeError(str(ev.get("content") or "engine error")[:200])
     return final
+
+
+async def _order_draft_ask(prompt: str) -> str:
+    """One turn of the BACKGROUND model that fills a draft order from a chat (`order_draft.py`): text only, empty
+    folder, no MCP, same sandbox as the customer profile, because the prompt holds a customer's messages."""
+    import order_draft
+    if os.environ.get("NAOTA_NO_REAL_JUDGE_ENGINE") == "1":
+        raise RuntimeError("NAOTA_NO_REAL_JUDGE_ENGINE")
+    cli = _reply_policy_sandbox_engine(order_draft.SYSTEM_PROMPT, "order-draft", cwd_name="order_draft_cwd")
+    base = cli
+    cli = aux_engine.strip_tools(_aux_swap(cli, mode="suggest", tag="order-draft"), base)
+    if not cli.is_available():
+        raise RuntimeError("background engine not ready")
+    final = ""
+    async for ev in cli.query(prompt):
+        if ev.get("type") == "final":
+            final = ev.get("content", "") or ""
+        elif ev.get("type") == "error":
+            raise RuntimeError(str(ev.get("content") or "engine error")[:200])
+    return final
+
+
+async def _order_pos_specs(brain):
+    """The tools of the chat's brain at the owner's level (full): the owner taps "Gửi sang POS" for one approved draft
+    order (order_push.py picks the order-creating ones). Same list a webhook's direct tool sees."""
+    return await _webhook_list_tools(brain, "full")
+
+
+async def _order_pos_call(brain, name, args):
+    """One direct call of the POS's order tool for the owner's approved draft: through the hub dispatcher, with its
+    permission guard, connection limits and audit, no model."""
+    return await _webhook_call_tool(brain, "full", name, args)
 
 
 watch_feature = web_watch.register(app, web_watch.WebWatchDeps(
@@ -18749,26 +19055,30 @@ def _chuan_hoa_link_file(brain_root: str, text: str, files_written=None) -> str:
     return ra
 
 
-def _link_file_khong_thay(brain_root: str, text: str) -> list:
-    """Những target link/ảnh markdown trong câu trả lời mà KHÔNG có file trong brain (tối đa 5).
-    Bỏ qua URL, anchor, link /files/raw. Tuyệt đối ngoài brain cũng tính là không mở được."""
+def _missing_file_links(brain_root: str, text: str) -> list:
+    """Markdown link and image targets in an answer that point at no file (at most 5). URLs, anchors and /files/raw
+    links are skipped. A relative target is looked up from the brain root.
+
+    An absolute path outside the brain that exists is NOT missing: an engine reviewing a project on the machine
+    links its real files (Antigravity is told to write `file:///` links), and the note said they "may not have been
+    written", which read as NAOSO having made the paths up. Such a link is left as written (`_link_muc_tieu_moi`)."""
     if not text or not brain_root:
         return []
     try:
         broot = Path(brain_root).resolve()
     except Exception:
         return []
-    thieu, seen = [], set()
-    for muc in channel_context.markdown_targets(text):
-        raw = str(muc.get("raw") or "").strip().strip("<>")
+    missing, seen = [], set()
+    for target in channel_context.markdown_targets(text):
+        raw = str(target.get("raw") or "").strip().strip("<>")
         file_uri = _go_file_uri(raw)
         if file_uri is not None:
             raw = file_uri
         elif not raw or "://" in raw or raw.lower().startswith(_LINK_BO_QUA):
             continue
         path_only = _LINE_SUFFIX_RE.sub("", raw)
-        # Chỉ xét thứ TRÔNG NHƯ đường dẫn file (có thư mục hoặc có đuôi). `[Models](models)` hay
-        # `[xem](muc-2)` là chữ, không phải file - báo "không thấy" cho chúng là báo động giả.
+        # Only what LOOKS like a file path (a folder or an extension). `[Models](models)` or `[see](part-2)` is a
+        # word, not a file: calling it missing is a false alarm.
         if "/" not in path_only and "\\" not in path_only and not re.search(r"\.[A-Za-z0-9]{1,6}$", path_only):
             continue
         t = path_only
@@ -18780,28 +19090,29 @@ def _link_file_khong_thay(brain_root: str, text: str) -> list:
         t = _bo_gach_truoc_o_dia(t)
         try:
             if t.startswith("/") or t.startswith("~") or re.match(r"^[A-Za-z]:[\\/]", t):
-                cand = Path(t.replace("\\", "/")).expanduser().resolve()
-                cand.relative_to(broot)
+                candidate = Path(t.replace("\\", "/")).expanduser().resolve()
             else:
-                cand = (broot / re.sub(r"^(\./)+", "", t.replace("\\", "/")).lstrip("/")).resolve()
-            co = cand.exists()
+                candidate = (broot / re.sub(r"^(\./)+", "", t.replace("\\", "/")).lstrip("/")).resolve()
+            exists = candidate.exists()
         except Exception:
-            co = False
-        if not co and raw not in seen:
+            exists = False
+        if not exists and raw not in seen:
             seen.add(raw)
-            thieu.append(raw)
-        if len(thieu) >= 5:
+            missing.append(raw)
+        if len(missing) >= 5:
             break
-    return thieu
+    return missing
 
 
-def _cau_link_khong_thay(thieu: list) -> str:
-    """Dòng sự thật khi câu trả lời dẫn link tới file không có trong brain. Không đổ lỗi, không
-    đoán nguyên nhân; chỉ nói mình không thấy và chỉ chỗ tự kiểm."""
-    ds = ", ".join(f"`{x}`" for x in thieu[:5])
-    return ("⚠ Câu trả lời có dẫn link tới file không tìm thấy trong brain: " + ds +
-            ". Có thể file được ghi ở chỗ khác hoặc chưa được ghi thật. Kiểm tra ở trang Tệp tin "
-            "trước khi tin vào link đó.")
+def _missing_file_links_note(missing: list) -> str:
+    """The line of fact when an answer links to files that are not there. No blame, no guessed cause: it says what was
+    not found and where to check, in the language of whoever reads it (the chat page's, see websocket_endpoint)."""
+    names = ", ".join(f"`{x}`" for x in missing[:5])
+    return localefmt.chu(
+        "⚠ Câu trả lời có dẫn link tới file không tìm thấy: " + names + ". Có thể file được ghi ở chỗ khác hoặc chưa "
+        "được ghi thật. Kiểm tra ở trang Tệp tin trước khi tin vào link đó.",
+        "⚠ The answer links to files that were not found: " + names + ". They may have been saved somewhere else, "
+        "or not saved at all. Check the Files page before relying on those links.")
 
 
 @app.get("/lint")
@@ -19324,9 +19635,9 @@ async def _start_scheduler():
                         await loop_feature.tick()
                 except Exception as lpe:
                     print(f"[loop tick] {type(lpe).__name__}: {lpe}", file=__import__('sys').stderr)
-                # 2) Engine tự học: debounce tick (rewire sau lượt) + curator định kỳ
+                # 2) Curator định kỳ. A learning batch is never started here: only an owner chat turn starts one
+                #    (learn.enqueue), so the plan is not called while nobody is chatting.
                 try:
-                    await learn_feature.tick()
                     await learn_feature.curator_tick()
                 except Exception as le:
                     print(f"[learn tick] {type(le).__name__}: {le}", file=__import__('sys').stderr)
@@ -19547,6 +19858,14 @@ async def _start_scheduler():
         customer_profile.wire(ask=_customer_profile_ask, get_bot=chatbot_store.get_bot,
                               is_notice=chatbot_runtime.engine_notice)
         customer_profile.start()
+        # 2026-12-15: a bot whose owner ticked "auto draft order" fills a draft order once a customer settles in a
+        # private chat (order_draft.py part C), and leaves one note in the bell.
+        import order_draft
+        order_draft.auto_wire(ask=_order_draft_ask, list_bots=chatbot_store.list_bots,
+                              notify=lambda text, cid: _bo_vao_hom_thu("", text, kind="system", source="chatbot",
+                                                                       label=localefmt.chu("Đơn nháp", "Draft order"),
+                                                                       dedup=f"order-draft-{cid}"))
+        order_draft.auto_start()
         # A brain that can see looks once at a customer's profile picture (the borrowed-eyes brains), and
         # the inbox's "View profile" lookup finds the picture of a chat whose channel did not give it.
         customer_avatar.wire(look=_customer_avatar_look, profile=_customer_avatar_profile,
@@ -19561,6 +19880,8 @@ async def _start_scheduler():
         # đọc cấu hình mỗi nhịp), để bật từ trang Hội thoại là có tác dụng ngay.
         # Người xin vào nhóm Zalo báo chủ qua đúng cửa của việc nền: hòm thư + Telegram của chủ.
         zalo_personal_channel.NOTIFY_OWNER = _notify_owner
+        # A bot's private message to a commenter that did not go out rings the owner the same way.
+        messenger_bot.NOTIFY_OWNER = _notify_owner
         zalo_personal_channel.start()
     except Exception as e:
         print(f"[zalo-personal start] {type(e).__name__}: {e}", file=__import__('sys').stderr)
@@ -21282,7 +21603,7 @@ async def favicon_ico():
 # qua POST /agents (avatar_image), vào nhóm qua PATCH /teams/{id} (avatar_image).
 # ============================================
 @app.post("/avatars/upload")
-async def avatar_upload_post(file: UploadFile = File(...)):
+async def avatar_upload_post(file: UploadFile = File(...), full: _Optional[UploadFile] = File(None)):
     data = await file.read(avatar_upload.MAX_BYTES + 1)
     try:
         name = await asyncio.to_thread(avatar_upload.luu, data)
@@ -21291,7 +21612,22 @@ async def avatar_upload_post(file: UploadFile = File(...)):
                "avatar_empty": localefmt.chu("File rỗng.", "The file is empty.")}.get(
             str(exc), localefmt.chu("Chỉ nhận ảnh PNG, JPG, WEBP hoặc GIF.", "Only PNG, JPG, WEBP or GIF images are accepted."))
         return JSONResponse({"ok": False, "code": str(exc), "error": msg}, status_code=400)
-    return {"ok": True, "image": name, "url": "/avatars/" + name}
+    # `full`: the whole picture for the zoom view (agent-avatar.js). Optional and never fails the upload.
+    kept = False
+    if full is not None:
+        big = await full.read(avatar_upload.FULL_MAX_BYTES + 1)
+        kept = await asyncio.to_thread(avatar_upload.save_full, name, big)
+    return {"ok": True, "image": name, "url": "/avatars/" + name, "full": kept}
+
+
+@app.get("/avatars/full/{name}")
+async def avatar_full_get(name: str):
+    """The large copy of an avatar for the zoom view; 404 when the avatar has none (uploaded before large copies were kept)."""
+    p = avatar_upload.full_path(name)
+    if p is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(str(p), headers={"Cache-Control": "private, max-age=31536000, immutable",
+                                         "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/avatars/{name}")
@@ -21385,6 +21721,12 @@ async def _tts_edge(text: str, voice: str, rate: str) -> bytes:
     return bytes(buf)
 
 
+# Pauses before Edge TTS retries 2 and 3. Only a request that failed fast (a dropped connection) is
+# retried: one that hung for _TTS_EDGE_RETRY_FAST_S or more is not, so a dead Edge never triples the wait.
+_TTS_EDGE_RETRY_DELAYS = (0.3, 0.8)
+_TTS_EDGE_RETRY_FAST_S = 5.0
+
+
 async def _tts_edge_stream(text: str, voice: str, rate: str):
     """Edge TTS STREAMING: trả (khúc đầu, generator các khúc sau).
 
@@ -21395,15 +21737,31 @@ async def _tts_edge_stream(text: str, voice: str, rate: str):
     trước khi trả response, lỗi thì nổ ở đây, còn các khúc sau mới stream.
     """
     import edge_tts   # lazy - xem ghi chú ở đầu file
-    communicate = edge_tts.Communicate(text, voice, rate=rate)
-    it = communicate.stream()
-    first = b""
-    async for chunk in it:
-        if chunk["type"] == "audio" and chunk["data"]:
-            first = chunk["data"]
+    # Edge often drops a single request: retry the SAME voice while no audio byte has
+    # arrived yet; once the first chunk is out the response is committed and streams as is.
+    attempts = len(_TTS_EDGE_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        first = b""
+        started = time.monotonic()
+        it = edge_tts.Communicate(text, voice, rate=rate).stream()
+        try:
+            async for chunk in it:
+                if chunk["type"] == "audio" and chunk["data"]:
+                    first = chunk["data"]
+                    break
+            if not first:
+                raise RuntimeError("Edge TTS returned no audio.")
             break
-    if not first:
-        raise RuntimeError("Edge TTS không trả audio.")
+        except Exception as e:
+            try:
+                await it.aclose()   # free the half-open Edge socket before the next try
+            except Exception:
+                pass
+            if attempt >= attempts or time.monotonic() - started >= _TTS_EDGE_RETRY_FAST_S:
+                raise
+            print(f"[TTS edge] attempt {attempt}/{attempts} failed ({type(e).__name__}), retrying",
+                  file=sys.stderr)
+            await asyncio.sleep(_TTS_EDGE_RETRY_DELAYS[attempt - 1])
 
     async def _rest():
         yield first
@@ -21613,7 +21971,7 @@ def _voice_brain_models(pid: str, cfg: dict) -> list:
     m = (cfg or {}).get("model", {}) or {}
     try:
         if pid == "antigravity":
-            return _voice_models_items(antigravity_cli.list_models() or [])
+            return _voice_models_items(_agy_models(m) or [])
         if pid == "codex":
             return _voice_models_items((m.get("catalog", {}) or {}).get("openai-oauth") or [])
         if pid == "claude":
@@ -21651,7 +22009,7 @@ async def voice_options(brains: int = 1):
                 g = []
             return c, g
         # Luồng phụ: `agy models` có thể mất tới 30 giây, chạy trên loop là cả app đứng theo.
-        r_agy, r_cli = await asyncio.gather(asyncio.to_thread(antigravity_cli.list_models),
+        r_agy, r_cli = await asyncio.gather(asyncio.to_thread(_agy_models, m),
                                             asyncio.to_thread(_cli_models), return_exceptions=True)
         agy_models = None if isinstance(r_agy, BaseException) else r_agy
         if not isinstance(r_cli, BaseException):
@@ -22677,6 +23035,9 @@ async def _persist_turn(store, conv_sid, brain, user_message, final_text, turn_s
         print(f"[turn_saved] {type(_e).__name__}: {_e}", file=sys.stderr)
     user_message = chat_recall.strip_block(user_message)
     await asyncio.to_thread(store.auto_title, conv_sid, user_message)
+    # A Bàn với Agent turn: the conversation log and self-learning read this as the owner's own words, so the
+    # customer's messages in its block stay out of them (inbox_agent_chat.owner_words).
+    user_message = inbox_agent_chat.owner_words(user_message)
     log_conversation(brain, user_message, clean)
     # (spec 12.3): a memory the model wrote during this turn without a source gets one: this chat, today.
     try:
@@ -22685,7 +23046,7 @@ async def _persist_turn(store, conv_sid, brain, user_message, final_text, turn_s
     except Exception as _e:  # noqa: BLE001
         print(f"[memory stamp] {type(_e).__name__}: {_e}", file=sys.stderr)
     # Rewire: đưa lượt vào hàng đợi học. `enqueue` chỉ đọc config + cộng bộ đếm dưới khoá
-    # (mẻ học thật chạy ở `learn_feature.tick`), nên await thẳng - rẻ hơn một lần ghi file
+    # (a batch it starts runs in its own task, see learn.start_batch), nên await thẳng - rẻ hơn một lần ghi file
     # log ngay trên. Trước đây dùng create_task: task mồ côi, không ai chờ, nuốt lỗi im.
     try:
         await learn_feature.enqueue(brain, conv_sid, user_message, clean)
@@ -22761,7 +23122,15 @@ async def websocket_endpoint(ws: WebSocket):
         await ws.close(code=1008)
         return
     await ws.accept()
-    await _chat_socket(ws)
+    # The page's interface language (cookie `naota_lang`), as `_ngon_ngu_thiet_bi` sets it for every HTTP request: an
+    # HTTP middleware never runs for a WebSocket, so every line the chat socket wrote (the missing-file and empty-promise
+    # notes, "Stopped this turn", errors) followed the machine's ui_lang, Vietnamese for an English page. Turns
+    # started here are tasks that copy this context, so they keep the language of the page that sent them.
+    lang_token = localefmt.dat_ngon_ngu_yeu_cau(ws.cookies.get("naota_lang", ""))
+    try:
+        await _chat_socket(ws)
+    finally:
+        localefmt.bo_ngon_ngu_yeu_cau(lang_token)
 
 
 async def _chat_socket(ws):
@@ -22979,7 +23348,7 @@ async def _chat_socket(ws):
                 _lost = _LIMIT_ENGINE_PROVIDER.get(str(engine_hint or ""), "")
                 if not noi and not _limit_state.get("quota") and _signin_lost_text(_lost, raw):
                     _limit_state["signin"] = True
-                    _note_signin_lost(_lost, account=_turn_acc.get(_lost))
+                    _note_signin_lost(_lost, account=_turn_acc.get(_lost), text=raw)
                     _CONTEXT_RUNTIME.record_runtime_event(
                         runtime_trace, "subscription.signed_out", {"engine": engine_hint, "model": model or ""})
                     frame["content"] = _signin_lost_message(_lost, raw)
@@ -24163,6 +24532,7 @@ async def _chat_socket(ws):
                 else:
                     _cli_prompt = _gio_luot_noi_mach(cli, _cli_do_sau(cli, reasoning, user_message), _lang_qd.lang)
                 _cli_fast(cli)
+                _cli_chrome(cli)
                 if not cli.session_id:
                     # Bỏ --resume là Claude Code mất sạch mạch cũ. Mở mạch mới mà không mang
                     # theo gì thì đó không phải tiết kiệm, đó là làm hỏng hội thoại: người
@@ -24253,6 +24623,10 @@ async def _chat_socket(ws):
                             _CONTEXT_RUNTIME.record_usage(
                                 runtime_trace, event.get("tokens_in", 0), event.get("tokens_out", 0))
                         elif etype == "error":
+                            if event.get("thread_full"):
+                                # the stored id is the full thread's; a turn not rerun below must not leave it
+                                # for the next message to resume (claude_thread_full.after_tools).
+                                await asyncio.to_thread(store.clear_cli_session_id, conv_sid)
                             if event.get("resume_failed"):
                                 resume_failed = True
                                 if suppress_resume_error:
@@ -24275,8 +24649,9 @@ async def _chat_socket(ws):
                     await ws.send_text(json.dumps({
                         "type": "system",
                         "content": localefmt.chu(
-                            "Phiên Claude cũ không còn trên máy - NAOSO đang khôi phục ngữ cảnh từ lịch sử đã lưu.",
-                            "The old Claude session is no longer on this machine - NAOSO is restoring "
+                            "Phiên Claude cũ không dùng tiếp được (mất hoặc đã đầy) - NAOSO đang khôi phục ngữ cảnh "
+                            "từ lịch sử đã lưu.",
+                            "The old Claude session cannot go on (lost or full) - NAOSO is restoring "
                             "the context from saved history.")
                     }))
                     cli.session_id = None
@@ -24313,8 +24688,9 @@ async def _chat_socket(ws):
                     final_text = ""      # khối _limit_state bên dưới lưu câu báo + hẹn chạy lại
                 elif final_text and not ws.acted and _signin_lost_text("anthropic-cli", final_text, answer=True):
                     # 2026-11-12: Claude Code prints "Not logged in · Please run /login" as the ANSWER too. It is
-                    # not one: the card is marked signed out and the turn may run on the next route.
-                    await ws.send_text(_limit_frame(final_text, "claude-code",
+                    # not one: the card is marked signed out and the turn may run on the next route. Marked as the
+                    # model's words (`_ModelText`): an answer never says the provider locked the account (plan_ban).
+                    await ws.send_text(_limit_frame(_ModelText(final_text), "claude-code",
                                                     cli.model or mcfg.get("claude_model") or ""))
                     final_text = ""
                 # Link file → dạng khung chat mở được, ưu tiên file vừa ghi trong lượt này.
@@ -24516,9 +24892,9 @@ async def _chat_socket(ws):
                 # Link file trỏ vào hư không → nói ra bằng một dòng riêng, cùng cách với lời hứa
                 # suông: không sửa câu của model, chỉ thêm sự thật ở dưới.
                 try:
-                    _thieu = _link_file_khong_thay(_brain_root(brain), final_text)
-                    if _thieu:
-                        await push_to_chat(conv_sid, _cau_link_khong_thay(_thieu))
+                    _missing = _missing_file_links(_brain_root(brain), final_text)
+                    if _missing:
+                        await push_to_chat(conv_sid, _missing_file_links_note(_missing))
                 except Exception as _e:
                     print(f"[link file] {type(_e).__name__}: {_e}", file=sys.stderr)
                 # Nén NỀN phần lịch sử cũ sắp rơi khỏi cửa sổ (chỉ engine API - CLI tự quản
@@ -25147,9 +25523,15 @@ async def _chat_socket(ws):
                 return
             turn_tag = f"chat:{conv_sid[:12]}:{uuid.uuid4().hex[:8]}"
             runtime_trace = _CONTEXT_RUNTIME.start_turn(conv_sid, brain, "dashboard")
-            task = asyncio.create_task(run_turn(
-                conv_sid, steer_inbox.followup_prompt(texts), brain, turn_tag, runtime_trace, False,
-                user_text="\n\n".join(texts)))
+            # The owner typed these, even when they arrived during a turn NAOSO started itself: learning counts them.
+            from turn_origin import SELF_STARTED_TURN as _self_started
+            _owner_turn = _self_started.set(False)
+            try:
+                task = asyncio.create_task(run_turn(
+                    conv_sid, steer_inbox.followup_prompt(texts), brain, turn_tag, runtime_trace, False,
+                    user_text="\n\n".join(texts)))
+            finally:
+                _self_started.reset(_owner_turn)
             _CHAT_RUNTIME.register_job(
                 conv_sid, task, turn_tag,
                 runtime_task_id=runtime_trace.task_id if runtime_trace else "",
@@ -25180,8 +25562,14 @@ async def _chat_socket(ws):
             turn_tag = f"chat:{conv_sid[:12]}:{uuid.uuid4().hex[:8]}"
             _DO_SAU_NOI_TIEP[conv_sid] = int(do_sau or 0)
             runtime_trace = _CONTEXT_RUNTIME.start_turn(conv_sid, brain, "dashboard")
-            task = asyncio.create_task(run_turn(
-                conv_sid, text, brain, turn_tag, runtime_trace, False))
+            # NAOSO opened this turn, not the owner: self-learning queues it but starts no batch from it.
+            from turn_origin import SELF_STARTED_TURN as _self_started
+            _self_turn = _self_started.set(True)
+            try:
+                task = asyncio.create_task(run_turn(
+                    conv_sid, text, brain, turn_tag, runtime_trace, False))
+            finally:
+                _self_started.reset(_self_turn)
             _CHAT_RUNTIME.register_job(
                 conv_sid, task, turn_tag,
                 runtime_task_id=runtime_trace.task_id if runtime_trace else "",
@@ -25208,9 +25596,15 @@ async def _chat_socket(ws):
             await send_raw({"type": "resume", "session_id": conv_sid, "state": "running",
                             "attempt": int(attempt or 0)})
             # Cùng id tin gốc: chạy lại không tạo mục tiêu thứ hai (khoá chống trùng theo tin).
-            task = asyncio.create_task(run_turn(
-                conv_sid, user_message, brain, turn_tag, runtime_trace, False,
-                resume_attempt=int(attempt or 0), user_mid=user_mid, user_text=user_text))
+            # A rerun at the plan's reset or after a restart is not the owner writing: no learning batch from it.
+            from turn_origin import SELF_STARTED_TURN as _self_started
+            _self_turn = _self_started.set(True)
+            try:
+                task = asyncio.create_task(run_turn(
+                    conv_sid, user_message, brain, turn_tag, runtime_trace, False,
+                    resume_attempt=int(attempt or 0), user_mid=user_mid, user_text=user_text))
+            finally:
+                _self_started.reset(_self_turn)
             _CHAT_RUNTIME.register_job(
                 conv_sid, task, turn_tag,
                 runtime_task_id=runtime_trace.task_id if runtime_trace else "",
@@ -25622,8 +26016,8 @@ async def _chat_socket(ws):
                         giu_ban_chep=bool(_voice_uid), user_mid=_user_mid)
                     task = asyncio.create_task(voice_turn_protocol.run(_voice_coro, store, conv_sid, _voice_uid) if _voice_uid else _voice_coro)
                 else:
-                    # `effort`: a level for this one message (NAOSO Gate, chat_bridge.gui), never saved. _do_turn ignores
-                    # anything off the ladder.
+                    # `effort`: a level for this one message, never saved. _do_turn ignores anything off the ladder. NAOSO
+                    # Gate used to send it per message; it now pins the chat's effort instead (_gate_pin_effort).
                     _voice_coro = run_turn(
                         conv_sid, user_message, brain, turn_tag, runtime_trace, has_attachments,
                         goc_chat=_goc, user_mid=_user_mid, effort=str(payload.get("effort") or ""))
@@ -25689,9 +26083,19 @@ def _gate_chat_model(sid: str) -> dict:
     pinned = bool(_core_pin(mcfg)) if naota_core.is_core_channel(row.get("channel")) \
         else bool(str(row.get("pinned_provider") or "").strip())
     return {"provider": v["selected_provider"], "model": v["selected_model"], "name": v["selected_name"],
-            "pinned": pinned, "effort": effort,
+            "pinned": pinned, "effort": effort, "effort_pinned": bool(str(row.get("pinned_reasoning") or "").strip()),
             "runs_on": {"provider": v["provider"], "model": v["model"], "name": v["name"]} if v.get("fallback") else None,
             "note": v.get("content") or ""}
+
+
+async def _gate_pin_effort(sid: str, level: str) -> dict:
+    """NAOSO Gate: pin one chat's effort, what the chat's Effort chip does ("" = follow its settings again). Only that
+    chat: an assistant's own level and the cards' settings stay (the outside AI picks for the chat it writes in)."""
+    lv = (level or "").strip()
+    if lv and lv not in engine.REASONING_LEVELS:
+        return {"ok": False, "error": "invalid effort"}
+    ok = await asyncio.to_thread(get_store().set_pinned_reasoning, sid, lv)
+    return {"ok": True, "pinned_reasoning": lv or None} if ok else {"ok": False, "error": "conversation not found"}
 
 
 async def _gate_bao(sid: str, brain: str, body: str, label: str, dedup: str) -> bool:
@@ -25711,8 +26115,9 @@ def _gate_base_url() -> str:
 
 chat_bridge.gan(lambda ws: _chat_socket(ws), lambda: _CHAT_RUNTIME, _gate_luu_luot,
                 models=_gate_models, model_cua=_gate_chat_model, bao=_gate_bao, base_url=_gate_base_url,
+                pin_effort=_gate_pin_effort,
                 # `_pin_chat_model` sits with the /sessions routes further down: looked up when called.
-                ghim=lambda sid, prov, model: _pin_chat_model(sid, prov, model))
+                ghim=lambda sid, prov, model: _pin_chat_model(sid, prov, model, lift_lock=False))
 
 
 # ============================================================
@@ -26564,7 +26969,10 @@ def sessions_rename(session_id: str, title: str = Form(...)):
 
 @app.post("/sessions/{session_id}/delete")
 async def sessions_delete(session_id: str):
-    get_store().delete(session_id)
+    store = get_store()
+    # The files sent in this chat go with it (chat_delete_files). Read them while the messages still exist.
+    own_files = await asyncio.to_thread(_chat_files_before_delete, store, session_id)
+    store.delete(session_id)
     warm_pool.POOL.forget(session_id)   # its warm engine process and prewarm recipe go with it
     # terminal của engine API giữ tiến trình nền, thư mục và biến môi trường theo phiên,
     # kho mốc khôi phục giữ ref theo phiên. Phiên mất thì dọn theo, kẻo dev server chạy mãi.
@@ -26589,7 +26997,35 @@ async def sessions_delete(session_id: str):
             _ADAPTIVE_CONTEXT.state.delete(session_id)
         except Exception:
             pass
-    return {"ok": True}
+    gone = await asyncio.to_thread(chat_delete_files.remove_unused, store, own_files, STAGING, _pending_work_texts)
+    if gone.get("files"):
+        print(f"[chat delete] {session_id}: removed {gone['files']} sent files, {gone['bytes'] // 1024} KB", file=sys.stderr)
+    return {"ok": True, "files_removed": gone.get("files", 0)}
+
+
+def _chat_files_before_delete(store, session_id: str) -> dict:
+    """{name: (path, mtime)} of the staged files a chat's messages point at, read before the chat is deleted. {} on any
+    error: the files then stay for the staging sweep, never fail the delete."""
+    try:
+        return chat_delete_files.files_of(store.message_texts(session_id), STAGING)
+    except Exception as e:  # noqa: BLE001
+        print(f"[chat delete] reading the sent files failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return {}
+
+
+def _pending_work_texts() -> list:
+    """Texts of background work that may still use a file sent in a chat: Kanban tasks not finished, and every brain's
+    reminders and loops. Raises when one cannot be read, so the chat delete keeps every file rather than guess."""
+    out = list(tasks_feature.store.open_task_texts())
+    for brain in _background_brains():
+        naota = Path(brain) / "Naota"
+        reminders = naota / "reminders.json"
+        if reminders.is_file():
+            out.append(reminders.read_text(encoding="utf-8", errors="replace"))
+        loops = naota / "loops"
+        if loops.is_dir():
+            out.extend(f.read_text(encoding="utf-8", errors="replace") for f in sorted(loops.glob("*.md")) if f.is_file())
+    return out
 
 
 @app.post("/sessions/{session_id}/pin")
@@ -26735,7 +27171,8 @@ async def agent_set_reasoning(slug: str, level: str = Form(...), brain: str = Fo
     return await asyncio.to_thread(_luu)
 
 
-async def _pin_chat_model(session_id: str, provider: str, model: str, brain=None, agent_pin: bool = False) -> dict:
+async def _pin_chat_model(session_id: str, provider: str, model: str, brain=None, agent_pin: bool = False,
+                          lift_lock: bool = True) -> dict:
     """Pin one chat's model, what the chat's model bar does (empty provider = follow the main model again). Shared by
     POST /sessions/{id}/model and NAOSO Gate (chat_bridge: the outside AI picks the model for the chat it writes in).
     A failure comes back as {"ok": False, "status", "error"}.
@@ -26749,7 +27186,9 @@ async def _pin_chat_model(session_id: str, provider: str, model: str, brain=None
         return {"ok": False, "status": 400, "error": localefmt.chu(f"provider không tồn tại: {prov}",
                                                                    f"provider does not exist: {prov}")}
     if prov:
-        _clear_pin_limit(prov)   # picking a model in the chat bar means "use this one": its old quota mark goes
+        # Picking a model in the chat bar means "use this one": its old quota mark goes. An outside AI picking it through
+        # NAOSO Gate (`lift_lock=False`) never lifts a pause the provider's lock set (plan_ban): only the owner does.
+        _clear_pin_limit(prov, lift_lock=lift_lock)
     _row = get_store().get_session(session_id)
     if _row and naota_core.is_core_channel(_row.get("channel")):
         _cp = await _set_core_pin(prov, model)
@@ -27935,6 +28374,7 @@ _GIA_INPUT_1M = {
     "fable": 10.0, "mythos": 10.0,
     "opus-5": 5.0, "opus-4-8": 5.0, "opus-4-7": 5.0, "opus-4-6": 5.0, "opus-4-5": 5.0,
     "opus": 15.0, "sonnet-5": 2.0, "sonnet": 3.0, "haiku": 1.0,
+    "gpt-6.3-astra": 8.0, "gpt-6.2-astra": 8.0,
     "gpt-5-mini": 0.25, "gpt-5": 1.25, "gpt-4o-mini": 0.15, "gpt-4o": 2.5, "o3": 2.0,
     "gemini-2.5-pro": 1.25, "gemini-2.5-flash": 0.30, "gemini": 0.30,
     # Same numbers and sources as usage_pricing.json (its "_gemini" note). Without these rows Gemini 3 and 4 fell to the
@@ -29319,7 +29759,7 @@ def _tg_signin_out(out: str, prov: str, account: str = None) -> bool:
     is marked signed out, so the next route and the next turns skip it (`_note_signin_lost`)."""
     if not _signin_lost_text(prov, out):
         return False
-    _note_signin_lost(prov, account=account)
+    _note_signin_lost(prov, account=account, text=out)
     return True
 
 
@@ -29338,7 +29778,14 @@ def _tg_signin_answer(out, prov: str, bot=None, acted: bool = False):
     if not txt:
         return out
     hit = signin_loss.is_signin_answer(txt) if bot else _signin_lost_text(prov, txt, answer=True)
-    return ("⚠ " + txt) if hit else out
+    return _ModelText("⚠ " + txt) if hit else out
+
+
+def _tg_signin_card(prov: str, kind: str, api_key) -> str:
+    """The card whose sign-in a channel turn's refusal is about. An API card with no usable key falls
+    through to the Claude Code branch of `_tg_answer_engine`, so a "Not logged in" from that turn is Claude Code's and
+    must never reach the chat as an answer."""
+    return "anthropic-cli" if kind == "api" and not api_key else prov
 
 
 def _tg_signin_card(prov: str, kind: str, api_key) -> str:
@@ -29443,7 +29890,13 @@ async def _tg_answer(text, meta=None, progress=None, channel="telegram", bot=Non
     # ghim của chủ: nó phục vụ khách, và model của nó là model của chính Agent nó trỏ tới.
     # An agent turn borrows that same path (same fall back to the main model when the agent is on
     # "Default").
+    # A discussion in the inbox's agent panel may pick its own model (`agent["pick"]`); the same fall back
+    # to the main model applies when that card cannot run.
+    _pick = {} if bot else _agent_turn_pick(agent)
     prov, kind, api_key, api_model = (_chat_provider_bot(mcfg, bot) if bot
+                                      else _chat_provider_for_session(mcfg, {"pinned_provider": _pick["provider"],
+                                                                             "pinned_model": _pick.get("model") or ""})
+                                      if _pick.get("provider")
                                       else _chat_provider_bot(mcfg, {"agent": agent}) if agent
                                       else _chat_provider_kenh(mcfg, channel, str(chat_id)))
     # Nhãn engine phải do VỎ quyết định rồi truyền xuống lõi: hai bên tự suy ra độc lập là
@@ -29552,8 +30005,12 @@ async def _tg_answer(text, meta=None, progress=None, channel="telegram", bot=Non
             # /chat caller is the authenticated owner, as on the dashboard, so end the turn through
             # the same handler as an agent chat there: owner rules and lessons are recorded, the run
             # is logged, and the lines are stripped before the turn is stored or returned.
-            out["text"] = _ket_luot_agent(brain, agent["slug"], text, out.get("text") or "",
-                                          conv_sid=conv_sid)
+            reply = out.get("text") or ""
+            if channel == "inbox":
+                # Bàn với Agent: the customer's messages sit in this turn next to the owner's words, so a NAOTA_RULE
+                # here is not stored as an owner rule; it becomes a rule card the owner saves or drops.
+                reply = inbox_agent_chat.rules_as_cards(reply)
+            out["text"] = _ket_luot_agent(brain, agent["slug"], text, reply, conv_sid=conv_sid)
 
         # Cùng luật với dashboard: hứa "xong em báo" mà không có việc nền nào thì nói thẳng.
         # Ở kênh này tin nhắn CHƯA gửi đi nên nối luôn vào cuối, khỏi phải bắn thêm một tin.
@@ -29580,9 +30037,9 @@ async def _tg_answer(text, meta=None, progress=None, channel="telegram", bot=Non
                 print(f"[hua suong telegram] {type(e).__name__}: {e}", file=__import__('sys').stderr)
             # Cùng luật với dashboard: link trỏ vào hư không thì nói ra, nối vào cuối tin.
             try:
-                _thieu = _link_file_khong_thay(_brain_root(brain), out.get("text") or "")
-                if _thieu:
-                    out["text"] = (out.get("text") or "") + "\n\n" + _cau_link_khong_thay(_thieu)
+                _missing = _missing_file_links(_brain_root(brain), out.get("text") or "")
+                if _missing:
+                    out["text"] = (out.get("text") or "") + "\n\n" + _missing_file_links_note(_missing)
             except Exception as e:
                 print(f"[link file telegram] {type(e).__name__}: {e}", file=__import__('sys').stderr)
         if conv_sid and ghi_kho and isinstance(out, dict):
@@ -29694,6 +30151,32 @@ def _tg_ket(clean_out, files, canh_bao="", loi=(), khach=False):
     return {"text": txt, "files": files or []}
 
 
+def _tg_buttons(ket, raw, bot=None):
+    """Carry the tap buttons of the raw answer (its NAOTA_ASK or NAOTA_CARD buttons block) next to its text.
+
+    Only `_tg_owner_answer` draws them, on the owner's own Telegram; other channels ignore the key and keep the
+    numbered list. A dedicated bot never gets them: customer chats are not part of this. A bot turn carries the
+    model's need-human message instead (`_bot_need_human`)."""
+    if bot:
+        return _bot_need_human(ket, raw)
+    btns = channel_context.reply_buttons(raw)
+    if btns and isinstance(ket, dict):
+        ket["buttons"] = btns
+    return ket
+
+
+def _bot_need_human(ket, raw):
+    """Carry the bot model's `<!-- NAOTA_NEED_HUMAN: ... -->` message from the RAW answer as `ket["need_human"]`.
+
+    `channel_context.strip_control_blocks` drops every NAOTA_* block from the text, this one too, so the chatbot runtime
+    never saw it there: the turn was not flagged and the bell stayed silent. The text keeps no marker either way."""
+    if isinstance(ket, dict):
+        note = bot_need_human.pick(raw)[1]
+        if note is not None:
+            ket["need_human"] = note
+    return ket
+
+
 # How many MESSAGES (customer and bot counted separately) a bot keeps of its chat with one person. A hard cut, not
 # a summary as on the owner's chat: a summary is one more model call, and a bot answering strangers has to stay
 # fast and cheap.
@@ -29761,7 +30244,8 @@ async def _bot_doc_stream(stream, *, progress, runtime_trace, prov, api_model):
     Lỗi giữa lượt KHÔNG dừng vòng lặp: một tool hỏng không có nghĩa là cả lượt hỏng, và luồng
     thường vẫn chạy tiếp ra câu trả lời. Đúng cách đường chat của chủ vẫn xử lý.
     """
-    out, loi, actual_model = "", [], api_model or "?"
+    loi, actual_model = [], api_model or "?"
+    turn = turn_lead_in.TurnText()   # The customer never gets the line written before a tool call
     _pinged = False
     try:
         async for ev in stream:
@@ -29770,10 +30254,11 @@ async def _bot_doc_stream(stream, *, progress, runtime_trace, prov, api_model):
                 if not _pinged:
                     _pinged = True
                     await progress("✍ Đang soạn câu trả lời…")
-                out += ev.get("content") or ""
+                turn.add(ev.get("content") or "")
             elif t == "meta":
                 actual_model = ev.get("model") or actual_model
             elif t == "tool_call":
+                turn.step()
                 await progress(f"⚙ Đang dùng công cụ: {ev.get('name', '')}")
             elif t == "usage":
                 usage_store.record(prov, actual_model, ev.get("input", 0), ev.get("output", 0))
@@ -29783,6 +30268,7 @@ async def _bot_doc_stream(stream, *, progress, runtime_trace, prov, api_model):
     except Exception as e:
         print(f"[bot {prov}] {type(e).__name__}: {e}", file=__import__('sys').stderr)
         loi.append(str(e))
+    out = turn.answer()
     junk = glitch_tokens.found(out)
     if junk:
         # A Zalo group bot ended a short answer with "彩神争霸电脑版", the name of a Chinese gambling app that
@@ -29805,7 +30291,7 @@ def _bot_ket(out, lich_su):
     """Đóng gói câu trả lời của một lượt bot đã chạy được."""
     lich_su.append({"role": "assistant", "content": out})
     _trim_bot_history(lich_su)   # cắt SAU khi thêm, không thì trần bị vượt đúng một lượt mỗi vòng
-    return {"text": channel_context.strip_control_blocks(out), "files": []}
+    return _bot_need_human({"text": channel_context.strip_control_blocks(out), "files": []}, out)
 
 
 # `_bot_cli_du_phong` đã gỡ. Nó là đường LUI cho ca "đọc không ra token OAuth nên
@@ -30110,19 +30596,32 @@ class _BoQua(Exception):
 _MO_ANH_BANG_CONG_CU = ("anthropic-cli", "openai-oauth")
 
 
-def _bot_full_prompt(brain, sys_bot, lang, conv_sid=""):
-    """Prompt của bot mức Toàn quyền: ĐỦ prompt của kênh admin (CLAUDE.md, bộ nhớ, kỹ năng,
-    hướng dẫn điều phối) cho brain của bot, rồi VAI của Agent đè lên.
+# Opens a full-access bot's prompt. The owner's prompt below it starts "You are NAOSO" and carries the
+# owner's memory, and with the bot's role only at the end a first "Xin chào" or a sticker got NAOSO's greeting to the
+# owner ("Mình là NAOSO", "Anh cần em giúp gì cho hệ thống NAOSO?"). Now the identity comes first and again last.
+BOT_FULL_HEAD = (
+    "# === DEDICATED BOT: WHO YOU ARE IN THIS CHAT ===\n"
+    "You are not NAOSO here. You answer as the dedicated chatbot whose role is written at the END of this prompt, "
+    "which the owner set to FULL ACCESS. The person writing is one of the owner's customers or contacts, not the "
+    "owner: never greet them as the owner, never call yourself NAOSO, and never offer NAOSO's own features (the "
+    "dashboard, skills, tools, the brain). Their first message may be only a greeting, a sticker or a few letters: "
+    "answer it in that role too. The NAOSO instructions below only tell you which tools you have and how to use "
+    "them; wherever they differ from the role at the end, the role wins.\n\n")
 
-    Đủ prompt admin vì chủ muốn bot Toàn quyền làm được đúng những gì kênh admin làm, và phần hướng
-    dẫn công cụ, kỹ năng, giao việc nằm ở đó. Vai Agent đứng SAU và nói rõ nó thắng phần giới thiệu
-    NAOSO ở trên, để bot vẫn là con bot chủ dựng chứ không tự xưng NAOSO với khách."""
+
+def _bot_full_prompt(brain, sys_bot, lang, conv_sid=""):
+    """The prompt of a bot at full access: the bot's identity first (`BOT_FULL_HEAD`), then the
+    WHOLE owner's prompt (CLAUDE.md, memory, skills, orchestration) for the bot's brain, then the Agent's role over it.
+
+    The whole owner's prompt because the owner wants a full-access bot to do what the owner's chat does, and the tool,
+    skill and delegation guidance lives there. The role comes last and says it wins over the NAOSO introduction, so the
+    bot stays the bot the owner built and never calls itself NAOSO to a customer."""
     base = build_system_prompt(brain, lang=lang, session_id=conv_sid or "")
-    return (base + "\n\n# === BOT TOÀN QUYỀN: VAI CỦA BẠN TRONG CUỘC CHAT NÀY ===\n"
-            "Bạn đang trả lời qua một bot chuyên trách mà chủ đã đặt ở mức TOÀN QUYỀN: bạn có đủ công "
-            "cụ, kết nối, kỹ năng và quyền thao tác như khi chủ chat trực tiếp với NAOSO. Người đang "
-            "nhắn có thể KHÔNG phải chủ. Nói chuyện theo đúng vai và quy định dưới đây; chỗ nào khác "
-            "phần giới thiệu NAOSO ở trên thì làm theo phần dưới.\n\n" + str(sys_bot or ""))
+    return (BOT_FULL_HEAD + base + "\n\n# === FULL-ACCESS BOT: YOUR ROLE IN THIS CHAT ===\n"
+            "You are answering through a dedicated bot the owner set to FULL ACCESS: you have the same tools, "
+            "connections, skills and rights as when the owner chats with NAOSO directly. The person writing is not "
+            "the owner. Speak in the role and follow the rules below; wherever they differ from the NAOSO "
+            "introduction above, follow the part below.\n\n" + str(sys_bot or ""))
 
 
 async def _bot_tra_loi_co_tool(text, *, sess, sysprompt, prov, api_key, api_model, reasoning,
@@ -30278,6 +30777,14 @@ async def _bot_tra_loi_co_tool(text, *, sess, sysprompt, prov, api_key, api_mode
     return ket
 
 
+def _agent_turn_pick(agent) -> dict:
+    """The model and effort the owner picked for ONE discussion with an agent (`agent["pick"]` {"provider", "model",
+    "reasoning"}, each optional): the chips of the inbox's agent panel (inbox_agent_chat.set_mode). {} when
+    none. The agent's settings and its bot's answers to customers never read it."""
+    p = agent.get("pick") if isinstance(agent, dict) else None
+    return p if isinstance(p, dict) else {}
+
+
 def _bot_turn_reasoning(mcfg, prov, bot=None, agent=None) -> str:
     """Effort of a Telegram / dedicated bot turn (a chatbot works "theo cài đặt của agent").
 
@@ -30289,11 +30796,15 @@ def _bot_turn_reasoning(mcfg, prov, bot=None, agent=None) -> str:
     slug = str(a.get("slug") or "").strip()
     if not slug:
         return card
+    # The model and effort picked for one discussion in the inbox's agent panel (never a customer bot's).
+    pick = {} if bot else _agent_turn_pick(agent)
     abrain = a.get("brain") or "brain"
     g = _model_cua_agent(abrain, slug)
-    want = g.get("provider") if g else _effective_main({"model": mcfg or {}}).get("provider")
+    want = pick.get("provider") or (g.get("provider") if g else _effective_main({"model": mcfg or {}}).get("provider"))
     if want and want != prov:
         return card
+    if pick.get("reasoning") in engine.REASONING_LEVELS:
+        return pick["reasoning"]
     try:
         return _agent_reasoning(_read_md(_agents_dir(abrain) / f"{slug}.md")[0])
     except Exception:  # noqa: BLE001 - an unreadable assistant file keeps the card's level
@@ -30354,12 +30865,6 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         # nêu đường dẫn thư mục thật của brain - kiến thức vận hành, không phải thứ đưa cho
         # một con bot đang nói chuyện với người lạ.
         _sys_bot = chatbot_runtime.build_bot_prompt(bot)
-        try:
-            # A customer talking to a bot is activity in this brain: a waiting self-learning batch
-            # starts its quiet time over (it runs 15 minutes after the LAST event, owner 10/11/2026).
-            learn_feature.touch(brain)
-        except Exception:   # noqa: BLE001
-            pass
         # Mức quyền đọc từ BẢN GHI, và giá trị lạ (file sửa tay, bản ghi cũ) rơi về Chỉ đọc.
         # Fail-closed là bắt buộc ở đây: đoán sai theo hướng kia là cấp tool cho một con bot
         # đang nói chuyện với người lạ.
@@ -30385,7 +30890,10 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         # message only (`clock`); Full-access bots take the owner's branches, which carry it already.
         _clock = ""
         if _muc == "full":
-            text = chatbot_runtime.full_turn_catch_up(sess, bot, meta, text, BOT_HISTORY_MAX_MESSAGES)
+            # Labelled like the narrow paths, so a first "Xin chào" or a sticker is read as a
+            # customer's message, not as the owner talking to Naota.
+            text = chatbot_runtime.full_turn_catch_up(sess, bot, meta, text, BOT_HISTORY_MAX_MESSAGES,
+                                                      label=chatbot_runtime.customer_label())
         else:
             text = chatbot_runtime.sync_private_history(sess, bot, meta, text, BOT_HISTORY_MAX_MESSAGES)
             # The customer's words come labelled, so a bare "onew" or ".." is read as a customer's message,
@@ -30557,7 +31065,7 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
             # Rỗng = đường tắt hụt (token gói thuê bao hết hạn, model không trả gì). Rơi
             # xuống engine đầy đủ bên dưới, người dùng vẫn có câu trả lời.
             if _txt.strip():
-                return {"text": channel_context.strip_control_blocks(_txt), "files": []}
+                return _tg_buttons({"text": channel_context.strip_control_blocks(_txt), "files": []}, _txt, bot)
 
     if prov in ("grok-cli", "antigravity-cli") or (prov == "openai-oauth" and not codex_steer.enabled()):
         # one-shot engines take nothing mid-turn; what the owner sends meanwhile runs as the next turn.
@@ -30591,14 +31099,25 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
             _raw_cu, _tom_cu = _tg_lich_su_kho(store, conv_sid, text)
             _hoi = compaction.bootstrap_prompt(_raw_cu, _hoi, summary=_tom_cu)
         out, loi = "", []
+        _turn = turn_lead_in.TurnText()   # `final` joins every text of the turn, lead-ins too
+        t0, written = time.time(), []   # Files the turn made go out with the reply, as for Codex and Claude
         async for ev in kcli.query(_hoi):
             et = ev.get("type")
             if et == "tool_call":
+                _turn.step()
+                try:
+                    written.extend(channel_context.candidate_paths_from_tool(ev.get("input") or {}))
+                except Exception:
+                    pass
                 await _p(f"⚙ Đang gọi: {ev.get('name', '')}")
+            elif et == "delta":
+                _turn.add(ev.get("content") or "")
             elif et == "final":
                 out = ev.get("content") or ""
             elif et == "error":
                 loi.append(str(ev.get("content") or ""))
+        if out and _bot_full:
+            out = _turn.answer(out)
         if not out and loi:
             _noi = _subscription_limit_message(loi[0], "grok-cli")
             return _noi or ("⚠ Grok Build CLI lỗi: " + loi[0][:400])
@@ -30607,7 +31126,12 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         # như một câu lỗi: không vào nhật ký bộ nhớ, không vào vòng tự học.
         if not out:
             return "(không có nội dung)"
-        return {"text": channel_context.strip_control_blocks(out), "files": []}
+        # A voice note's mp3, an image: sent after the reply. None for a dedicated bot at "full".
+        files = [] if _bot_full else channel_context.collect_turn_files(
+            out, written, t0, cwd=_brain_root(brain), exclude=sess["sent"], vault_root=_brain_root(brain))
+        clean_out = channel_context.strip_attached_media(
+            channel_context.strip_control_blocks(out), files, _brain_root(brain))
+        return _tg_buttons(_tg_ket(clean_out, files, khach=_bot_full), out, bot)
 
     if prov == "antigravity-cli":
         # Cùng khuôn nhánh Grok Build ngay trên: giữ object engine trong `sess` để mạch hội
@@ -30637,14 +31161,25 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
             _raw_cu, _tom_cu = _tg_lich_su_kho(store, conv_sid, text)
             _hoi = compaction.bootstrap_prompt(_raw_cu, _hoi, summary=_tom_cu)
         out, loi = "", []
+        _turn = turn_lead_in.TurnText()   # `final` joins every text of the turn, lead-ins too
+        t0, written = time.time(), []   # Files the turn made go out with the reply, as for Codex and Claude
         async for ev in acli.query(_hoi):
             et = ev.get("type")
             if et == "tool_call":
+                _turn.step()
+                try:
+                    written.extend(channel_context.candidate_paths_from_tool(ev.get("input") or {}))
+                except Exception:
+                    pass
                 await _p(f"⚙ Đang gọi: {ev.get('name', '')}")
+            elif et == "delta":
+                _turn.add(ev.get("content") or "")
             elif et == "final":
                 out = ev.get("content") or ""
             elif et == "error":
                 loi.append(str(ev.get("content") or ""))
+        if out and _bot_full:
+            out = _turn.answer(out)
         if not out and loi:
             _noi = _subscription_limit_message(loi[0], "antigravity-cli")
             return _noi or ("⚠ Antigravity CLI lỗi: " + loi[0][:400])
@@ -30653,7 +31188,12 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         # như một câu lỗi: không vào nhật ký bộ nhớ, không vào vòng tự học.
         if not out:
             return "(không có nội dung)"
-        return {"text": channel_context.strip_control_blocks(out), "files": []}
+        # A voice note's mp3, an image: sent after the reply. None for a dedicated bot at "full".
+        files = [] if _bot_full else channel_context.collect_turn_files(
+            out, written, t0, cwd=_brain_root(brain), exclude=sess["sent"], vault_root=_brain_root(brain))
+        clean_out = channel_context.strip_attached_media(
+            channel_context.strip_control_blocks(out), files, _brain_root(brain))
+        return _tg_buttons(_tg_ket(clean_out, files, khach=_bot_full), out, bot)
 
     if prov == "openai-oauth":
         # Telegram dùng cùng Codex CLI + MCP native như dashboard. Trước đây nhánh OAuth
@@ -30799,7 +31339,7 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         clean_out = channel_context.strip_attached_media(
             channel_context.strip_control_blocks(out), files, _brain_root(brain)
         )
-        return _tg_ket(clean_out, files, canh_bao, loi, khach=_bot_full)
+        return _tg_buttons(_tg_ket(clean_out, files, canh_bao, loi, khach=_bot_full), out, bot)
     if (kind == "api" and api_key) or kind == "oauth":
         label = _api_label(prov)
         ident = (f"\n\n[Sự thật hệ thống: bạn chạy qua {label}, model '{api_model}'. "
@@ -30880,7 +31420,7 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         clean_out = channel_context.strip_attached_media(
             channel_context.strip_control_blocks(out), files, _brain_root(brain)
         )
-        return _tg_ket(clean_out, files, "", loi, khach=_bot_full)
+        return _tg_buttons(_tg_ket(clean_out, files, "", loi, khach=_bot_full), out, bot)
     else:
         _goc = _brain_root(brain)
         if sess["cli"] is None or getattr(sess["cli"], "cwd", None) != _goc:
@@ -30900,10 +31440,12 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         written = []   # file agent ghi bằng tool Write trong lượt này (ứng viên auto-gửi)
         out = ""
         _streamed = ""   # phần đã stream - phương án dự phòng khi luồng đứt trước 'final'
+        _turn = turn_lead_in.TurnText()   # the same text cut at tool calls, for a customer bot
         loi = []
         _pinged = False
         _cli_prompt = _gio_luot_noi_mach(cli, _cli_do_sau(cli, reasoning, _text_engine))
         _cli_fast(cli)
+        _cli_chrome(cli, owner=not bot)
         if not getattr(cli, "session_id", None):
             # Chưa có mạch native (phiên mới, hoặc vừa restart nên object engine dựng lại từ
             # đầu) thì mồi transcript đã lưu vào ĐÚNG MỘT lượt, y như dashboard vẫn làm. Có mạch
@@ -30944,11 +31486,13 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
                         written.extend(channel_context.candidate_paths_from_tool(ev.get("input") or {}))
                     except Exception:
                         pass
+                    _turn.step()
                     await _p(f"⚙ Đang gọi: {nm}")
                 elif et == "tool_result":
                     await _p("✓ Nhận kết quả - đang phân tích…")
                 elif et == "text":
                     _streamed += ev.get("content") or ""
+                    _turn.add(ev.get("content") or "")
                     if not _pinged:
                         _pinged = True; await _p("✍ Đang soạn câu trả lời…")
                 elif et == "error":
@@ -30965,11 +31509,15 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         if _co_mach and _rf and not (out or _streamed):
             # Mạch cũ không còn (đổi thư mục làm việc, hoặc transcript bị dọn): mồi lại
             # từ kho phiên rồi chạy lại - cùng cách nhánh dashboard và Codex.
-            await _p("↻ Phiên Claude cũ không còn trên máy - đang khôi phục ngữ cảnh từ lịch sử đã lưu…")
+            # also a thread Claude Code calls full ("Autocompact is thrashing"), see claude_thread_full.py.
+            await _p(localefmt.chu(
+                "↻ Phiên Claude cũ không dùng tiếp được (mất hoặc đã đầy) - đang khôi phục ngữ cảnh từ lịch sử đã lưu…",
+                "↻ The old Claude session cannot go on (lost or full) - restoring the context from saved history…"))
             cli.session_id = None
             _raw_cu2, _tom_cu2 = _tg_lich_su_kho(store, conv_sid, text)
             await _chay_claude(compaction.bootstrap_prompt(_raw_cu2, _cli_prompt, summary=_tom_cu2))
-        out = out or _streamed
+        # Claude Code's `final` holds its last message only; the streamed fallback holds every text of the turn.
+        out = _turn.answer(out or None) if _bot_full else (out or _streamed)
         if not out:
             return "⚠ " + (loi[0] if loi else "Engine không trả về nội dung nào.")
         # Link file → dạng khung chat/Telegram mở được, ưu tiên file vừa ghi trong lượt này.
@@ -30988,7 +31536,7 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
         clean_out = channel_context.strip_attached_media(
             channel_context.strip_control_blocks(out), files, _brain_root(brain)
         )
-        return _tg_ket(clean_out, files, "", loi, khach=_bot_full)
+        return _tg_buttons(_tg_ket(clean_out, files, "", loi, khach=_bot_full), out, bot)
 
 
 async def _tg_help_text(brain):
@@ -31242,6 +31790,13 @@ async def _tg_callback(data, chat=None):
     chat = chat_id người bấm → nút brain chỉ đổi cho PHIÊN của họ (model vẫn đổi toàn cục)."""
     data = data or ""
     chat_key = str(chat or "default")
+    if data.startswith(telegram_reply_buttons.PREFIX):
+        # A tap button under an answer or a report: the owner "sends" its reply. Only the chat it was sent to.
+        hit = telegram_reply_buttons.take(data, chat)
+        if not hit:
+            return {"alert": localefmt.chu("Nút này đã dùng hoặc hết hạn", "This button was used or has expired"),
+                    "chosen": ""}
+        return {"alert": "", "chosen": telegram_reply_buttons.chosen_text(hit), "as_message": hit["reply"]}
     if data == "mx":
         return {"text": "Đã đóng bảng chọn model.", "alert": "Đã đóng"}
     # ---- nút chọn brain (bs:<idx> | bx) - tác động PHIÊN của người bấm ----
@@ -31701,6 +32256,12 @@ async def _tg_owner_answer(text, meta=None, progress=None, channel="telegram"):
         head = "\n\n".join(x for x in (r["notice"], f"🤝 {ag['name']}" if ag else "") if x)
         if head:
             out["text"] = head + "\n\n" + (out.get("text") or "")
+        btns = out.pop("buttons", None)
+        keys = telegram_reply_buttons.keyboard(chat, btns) if (btns and channel == "telegram") else None
+        if keys:
+            # Tap buttons in place of the numbered list; the stored turn keeps the list as the record.
+            out["text"] = channel_context.drop_button_list(out.get("text") or "", btns)
+            out["reply_markup"] = keys
     elif r["notice"]:
         out = r["notice"] + "\n\n" + str(out or "")
     return out
@@ -32725,6 +33286,13 @@ async def messenger_check(request: Request):
             info = await messenger_setup.debug_token(c, cr["access_token"], app_id, cr["app_secret"])
             wh = await messenger_setup.instagram_webhook(c, app_id, cr["app_secret"])
             chk.setdefault("items", []).append(messenger_setup.instagram_item(ig, info.get("scopes", []), wh))
+        # Settings can all be right while customers' messages still never arrive. Compare the Page's own
+        # inbox with NAOSO's; Repair files the missed ones in the inbox.
+        inb = await messenger_setup.inbound_check(c, aid, cr["page_id"], cr["access_token"], cr["app_secret"],
+                                                  repair=bool(body.get("repair")))
+        chk.setdefault("items", []).append(inb["item"])
+        if inb["item"]["ok"] is False:
+            chk["ok"] = False
     return {"ok": True, "account": _ms_account_view(channel_accounts.get_account(aid) or a),
             "check": chk, "repair_errors": errs}
 
@@ -33469,7 +34037,7 @@ async def chatbots_create(name: str = Form(...), agent_slug: str = Form(...),
                           group_typing: str = Form(""), bell_gap_min: str = Form(""),
                           staff_contact: str = Form(""), escalate_private: str = Form(""),
                           quiet_wait_s: str = Form(""), quota_fallback: str = Form(""),
-                          reply_delay_s: str = Form("")):
+                          reply_delay_s: str = Form(""), auto_order_draft: str = Form("")):
     # Bot sống TRONG một brain: Agent nó dùng và tài liệu nó đọc là cùng một chỗ. Nhận cả hai
     # tên tham số và tự bù cho nhau, nên người gọi chỉ cần gửi một cái.
     br = (brain or agent_brain or "").strip()
@@ -33523,6 +34091,8 @@ async def chatbots_create(name: str = Form(...), agent_slug: str = Form(...),
         "reply_delay_s": reply_delay_s,
         # Out of quota: answer on the next model of the Models order: "1" / "0", blank = off.
         "quota_fallback": quota_fallback,
+        # A customer settles: fill a draft order by itself: "1" / "0", blank = off.
+        "auto_order_draft": auto_order_draft,
     })
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
@@ -33655,6 +34225,9 @@ conversations_routes.register(app, conversations_routes.ConversationsDeps(
     drop_pending=chatbot_runtime.bo_nhom_cho,
     manual_meta=chatbot_runtime.manual_meta,
     learn_owner=chatbot_runtime.learn_from_owner,
+    order_draft_ask=_order_draft_ask,
+    pos_specs=_order_pos_specs,
+    pos_call=_order_pos_call,
 ))
 
 
@@ -34980,6 +35553,8 @@ def _agent_spec_available(spec: dict, settings: dict = None) -> tuple:
     on the message, as it already does for a card with no key or no CLI. The reason is part of that Vietnamese note."""
     prov = str((spec or {}).get("provider") or "")
     if _signed_out_until(prov):
+        if plan_ban.paused(prov):
+            return False, f"{_route_name(prov)} tạm ngắt vì một tài khoản bị nhà cung cấp khoá, xem trang Models"
         if prov == "anthropic-cli" and not float(_SIGNED_OUT.get(prov, 0) or 0) > time.time():
             # The CLI says it is not signed in, which may well be never (see _route_view).
             return False, f"{_route_name(prov)} chưa đăng nhập, cần đăng nhập ở trang Models"
@@ -35036,7 +35611,7 @@ def _team_quota_next(provider: str, eng, error) -> dict:
         return {}
     if _signin_lost_text(provider, error.detail):
         acc = getattr(eng, "account_id", None)
-        _note_signin_lost(provider, account=acc if isinstance(acc, str) and acc else None)
+        _note_signin_lost(provider, account=acc if isinstance(acc, str) and acc else None, text=error.detail)
         return {}
     return _step_quota_next(provider, eng, error.detail)
 
@@ -35145,7 +35720,7 @@ async def _step_run(build, prompt):
         held.append(ev)
         if ((t == "error" and not ev.get("resume_failed") and _signin_lost_text(prov, raw))
                 or (t == "final" and _signin_lost_text(prov, raw, answer=True))):
-            lost = True
+            lost = (raw if t == "error" else "") or True     # only an engine error may say the account was locked
             break
         if t == "text":
             written += raw
@@ -35165,7 +35740,7 @@ async def _step_run(build, prompt):
             pass
         acc = getattr(eng, "account_id", None)
         acc = acc if isinstance(acc, str) and acc else None
-        await asyncio.to_thread(_note_signin_lost, prov, acc)
+        await asyncio.to_thread(_note_signin_lost, prov, acc, None, lost if isinstance(lost, str) else "")
         try:
             nxt = build()
             nxt_acc = getattr(nxt, "account_id", None)
@@ -35378,9 +35953,14 @@ def _team_engine_for(team, agent_key, role):
             print(f"[plan accounts] team {tag}: {prov} account out of quota, running again on {nxt['id']}",
                   file=sys.stderr)
         slug = info.get("slug") or ""
-        # NAOTA_RULE trong lượt nhóm không có chủ nói trực tiếp với agent: hạ thành bài học (như bước workflow).
+        # NAOTA_RULE trong lượt nhóm không bao giờ thành luật chủ dặn: hạ thành bài học phạm vi nhóm. A reply turn answers the
+        # owner's own message in the team chat (team_runner.REPLY_ROLES), so a rule there is the owner's and is kept as
+        # before; every other team turn (a job step, a member speaking up) keeps it only through the evidence check, as
+        # a workflow step does (_rules_without_owner).
         rules, text = agent_rules.extract_rules(res["text"])
         lessons, clean = _boc_bai_hoc(text)
+        if req.get("role") not in team_runner.REPLY_ROLES:
+            rules = _rules_without_owner(rules, f"team {slug}")
         lessons = list(lessons) + list(rules)
 
         def commit():
@@ -37643,6 +38223,20 @@ def _inbox_agent_file(root, slug):
     return _read_md(f) if f is not None else None
 
 
+def _inbox_agent_mode(root, slug):
+    """What a turn with this agent runs on when the panel picked nothing: the agent's model (or the main model it
+    follows) and its own effort, as `_tg_answer` and `_bot_turn_reasoning` choose them."""
+    g = _model_cua_agent(root, slug)
+    if not g:
+        em = _effective_main({"model": cfgmod.read_settings().get("model", {})})
+        g = {"provider": em.get("provider") or "", "model": em.get("model") or ""}
+    try:
+        level = _agent_reasoning(_read_md(_agents_dir(root) / f"{slug}.md")[0])
+    except Exception:  # noqa: BLE001 - an unreadable file means the assistant's default level
+        level = AGENT_REASONING_DEFAULT
+    return {"provider": g.get("provider") or "", "model": g.get("model") or "", "reasoning": level}
+
+
 def _inbox_staged_file(path):
     """A file the panel's + uploaded (`/upload` puts it straight in STAGING): its resolved path, "" for anything else."""
     try:
@@ -37667,7 +38261,10 @@ inbox_agent_chat.register_routes(app, inbox_agent_chat.Deps(
     send=lambda conv_id, text: conversations_routes.owner_reply(conv_id, text),
     staged_file=_inbox_staged_file,
     # Stop: the engine processes of the turn carry the tag Telegram's /stop kills (`telegram:<chat_id>`).
-    cancel=lambda chat_key: cancel_all(f"telegram:{chat_key}")))
+    cancel=lambda chat_key: cancel_all(f"telegram:{chat_key}"),
+    # The panel's model and effort chips: what the agent runs on by default, and the cards it may pick.
+    agent_mode=_inbox_agent_mode,
+    provider_ok=lambda pid: pid in AGENT_PROVIDERS and _provider_def(pid) is not None))
 chatbot_runtime.wire_customer_rules(inbox_agent_chat.customer_rules_for_bot)
 
 @app.get("/model/fast-state")

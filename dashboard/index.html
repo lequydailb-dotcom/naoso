@@ -40,9 +40,9 @@
   <!-- Biến --ic-* cho icon dùng trong content: của CSS. Phải đứng TRƯỚC style.css
        vì style.css tham chiếu các biến này. -->
   <link rel="stylesheet" href="/static/vendor/lucide-icons.css?v=1">
-  <link rel="stylesheet" href="/static/style.css?v=211">
+  <link rel="stylesheet" href="/static/style.css?v=215">
   <link rel="stylesheet" href="/static/pin-bar.css?v=1">
-  <link rel="stylesheet" href="/static/console.css?v=194">
+  <link rel="stylesheet" href="/static/console.css?v=198">
   <!-- Áp tông đã lưu TRƯỚC khi vẽ để không nháy tối rồi mới đổi sang sáng.
        Giá trị cũ "dim" (tông tối-nhạt, gỡ) quy về tối; theme.js sẽ ghi đè lại.
        Chưa chọn gì thì SÁNG (NAOSO 1.0.0). Chế độ "auto" (chỉ khi người dùng tự chọn) tính theo khung giờ "HH:MM-HH:MM", cùng quy tắc với
@@ -444,7 +444,7 @@
                 <div class="qs-field">
                   <label class="qs-lbl" for="vcElKey"><span>ElevenLabs API key</span> <button type="button" class="info-i" aria-expanded="false" aria-label="Xem giải thích" title="Xem giải thích" data-i18n-aria="info.more" data-i18n-title="info.more"><i data-ic="info"></i></button> <span class="dim" id="vcElKeySet" data-i18n="settings.key_set" hidden>(đã có - để trống nếu không đổi)</span></label>
                   <div class="info-body" hidden data-i18n="settings.vc_el_info">Lấy key ở elevenlabs.io, mục Developers, API Keys. Giọng bạn tự nhân bản trên ElevenLabs cũng có trong danh sách. Model Multilingual v2 không đọc được tiếng Việt, nên câu tiếng Việt tự dùng Flash v2.5.</div>
-                  <input class="js-input" id="vcElKey" type="password" autocomplete="off" data-i18n-ph="settings.eleven_ph" placeholder="Dán API key ElevenLabs">
+                  <input class="js-input" id="vcElKey" type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false" data-i18n-ph="settings.eleven_ph" placeholder="Dán API key ElevenLabs">
                 </div>
                 <div class="qs-field">
                   <label class="qs-lbl" for="vcElVoiceSel" data-i18n="settings.vc_el_voice">Giọng ElevenLabs</label>
@@ -791,14 +791,13 @@
     </div>
     <div class="rf-meta">
       <div class="rf-ver-row">
-        <span class="rf-ver" id="railVersion">v0.0.0</span>
+        <span class="rf-ver" id="railVersion">NAOSO v0.0.0</span>
         <button type="button" class="rf-upd" :class="{ on: $store.nav.updAvail }" @click="$store.nav.go('logs')"
                 :title="($store.nav.i18nTick, t('page.logs.label'))">
           <i data-ic="rocket"></i>
           <span x-text="($store.nav.i18nTick, $store.nav.updAvail ? t('rail.upd_avail') : t('page.logs.label'))"></span>
         </button>
       </div>
-      <a class="rf-author" href="https://lequydai.com" target="_blank" rel="noopener" data-i18n="rail.author">by ĐẠI LÊ AI</a>
     </div>
     <!-- ĐÁY cố định: nút thu/mở -->
     <div class="rail-foot">
@@ -891,6 +890,7 @@
         <div class="set-sec">
           <h4><span data-i18n="wz.s2">2. Tài khoản admin</span> <span class="dim" data-i18n="wz.s2_rec">(khuyến nghị)</span></h4>
           <div class="set-note" data-i18n="wz.pass_note">Đặt mật khẩu để chặn người lạ - quan trọng nếu đưa lên VPS. Bỏ trống nếu chỉ chạy máy cá nhân.</div>
+          <form class="cred-form" onsubmit="return false">
           <label for="wzUser" data-i18n="common.account">Tài khoản</label><input id="wzUser" placeholder="Ví dụ: admin" data-i18n-ph="wz.user_ph" autocomplete="username">
           <!-- 2026-11-11 (owner): the password is typed twice and each box has an eye to read it back, so a typo on a
                phone keyboard cannot lock the owner out of a fresh install. Same eye as the sign-in box (.auth-pw). -->
@@ -906,6 +906,7 @@
             <button type="button" class="auth-pw-eye wz-pw-eye" aria-pressed="false"
                     title="Hiện/ẩn mật khẩu" data-i18n-title="auth.show_pw" aria-label="Hiện/ẩn mật khẩu" data-i18n-aria="auth.show_pw"><i data-ic="eye"></i></button>
           </div>
+          </form>
         </div>
         <div class="set-sec">
           <h4 data-i18n="wz.s3">3. Nhà cung cấp AI (bộ não)</h4>
@@ -950,6 +951,9 @@
     <div class="folder-modal auth-modal">
       <div class="fm-head"><img src="/brand-logo" alt="" style="width:24px;height:24px;border-radius:6px;vertical-align:middle;margin-right:6px;object-fit:cover"><span id="authTitle" data-i18n="auth.title">Đăng nhập NAOSO</span></div>
       <div class="auth-body">
+        <!-- NAOSO's own sign-in fields sit in a form of their own. Outside one, a password manager treats every box on the page
+             as one form and offers the saved password on a search box. display: contents keeps the layout as it was. -->
+        <form class="cred-form" onsubmit="return false">
         <input id="authUser" placeholder="Tài khoản" data-i18n-ph="common.account" autocomplete="username">
         <div class="auth-pw">
           <input id="authPass" type="password" placeholder="Mật khẩu" data-i18n-ph="common.password" autocomplete="current-password">
@@ -965,6 +969,7 @@
           <div class="auth-hint" data-i18n="auth.code_hint">Mở app Authenticator và nhập mã đang hiện. Mất điện thoại thì
             nhập một mã khôi phục đã lưu lúc bật.</div>
         </div>
+        </form>
         <!-- "Keep me signed in": unticked on a borrowed device, the session ends when the browser closes. -->
         <div class="auth-remember-row">
           <label class="auth-remember"><input type="checkbox" id="authRemember" checked>
@@ -1010,7 +1015,7 @@
             <option value="" data-i18n="common.default">Mặc định</option>
           </select>
           <label>OpenRouter API key <span class="dim" id="setKeyHint"></span></label>
-          <input id="setOrKey" type="password" placeholder="Ví dụ: sk-or-... (để trống nếu không đổi)" data-i18n-ph="setm.or_key_ph">
+          <input id="setOrKey" type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Ví dụ: sk-or-... (để trống nếu không đổi)" data-i18n-ph="setm.or_key_ph">
           <label>OpenRouter model <button type="button" class="set-mini" id="loadModelsBtn" data-i18n="setm.load_models">↻ Tải danh sách</button></label>
           <select id="setOrModelSel"><option value="__custom__" data-i18n="setm.custom_model">Nhập tên model khác (custom)…</option></select>
           <input id="setOrModel" placeholder="Ví dụ: openai/gpt-4o-mini" data-i18n-ph="setm.or_model_ph" style="display:none">
@@ -1022,7 +1027,7 @@
           <label class="loop-row" style="padding:0"><span data-i18n="setm.tg_on">Bật bot Telegram</span>
             <label class="toggle"><input type="checkbox" id="setTgEnabled"><span></span></label></label>
           <label>Bot token <span class="dim" id="setTgHint"></span></label>
-          <input id="setTgToken" type="password" placeholder="Ví dụ: 123456:ABC... (để trống nếu không đổi)" data-i18n-ph="setm.tg_token_ph">
+          <input id="setTgToken" type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Ví dụ: 123456:ABC... (để trống nếu không đổi)" data-i18n-ph="setm.tg_token_ph">
           <label><span data-i18n="setm.tg_chat">Chat ID được phép dùng</span> <span class="dim" data-i18n="setm.tg_chat_dim">(nhiều ID cách nhau dấu phẩy)</span></label>
           <input id="setTgChat" placeholder="Ví dụ: 123456789, 987654321" data-i18n-ph="setm.tg_chat_ph">
           <div class="set-note" id="setTgStatus">-</div>
@@ -1035,7 +1040,8 @@
           <h4><span data-i18n="setm.auth">Tài khoản đăng nhập</span> <button type="button" class="info-i" aria-expanded="false" aria-label="Xem giải thích" title="Xem giải thích" data-i18n-aria="info.more" data-i18n-title="info.more"><i data-ic="info"></i></button></h4>
           <div class="info-body" hidden data-i18n="setm.auth_note">Đặt mật khẩu để chặn người lạ khi đưa NAOSO lên VPS. Lưu ý: trên VPS nên chạy sau HTTPS (reverse proxy).</div>
           <div class="set-note" id="setAuthState"></div>
-          <label data-i18n="common.account">Tài khoản</label><input id="setAuthUser" placeholder="Ví dụ: admin" data-i18n-ph="wz.user_ph">
+          <form class="cred-form" onsubmit="return false">
+          <label data-i18n="common.account">Tài khoản</label><input id="setAuthUser" placeholder="Ví dụ: admin" data-i18n-ph="wz.user_ph" autocomplete="username">
           <!-- Mật khẩu hiện tại: chỉ hiện khi ĐÃ có tài khoản (app.js refreshAuthRow bật lên).
                Server đòi nó để một phiên bị mượn không đổi được mật khẩu rồi khoá chính chủ. -->
           <label id="setAuthCurLbl" hidden data-i18n="setm.cur_pass">Mật khẩu hiện tại</label>
@@ -1043,6 +1049,7 @@
           <label data-i18n="common.password">Mật khẩu</label><input id="setAuthPass" type="password" autocomplete="new-password" placeholder="Đặt mật khẩu (để trống nếu không đổi)" data-i18n-ph="setm.pass_ph">
           <!-- the new password is typed twice; app.js refuses to save when they differ. -->
           <label data-i18n="setm.pass2">Nhập lại mật khẩu</label><input id="setAuthPass2" type="password" autocomplete="new-password" placeholder="Gõ lại đúng mật khẩu ở trên" data-i18n-ph="setm.pass2_ph">
+          </form>
           <div class="set-actions">
             <button class="s-btn" id="savePassword" data-i18n="setm.save_auth">Lưu tài khoản</button>
             <button class="s-btn-ghost" id="logoutBtn" data-i18n="setm.logout">Đăng xuất</button>
@@ -1084,6 +1091,12 @@
  "bellpanel": [
   "/static/bell-panel.js?v=1"
  ],
+ "chatjump": [
+  "/static/chat-search-jump.js?v=1"
+ ],
+ "oauthpaste": [
+  "/static/oauth-paste.js?v=1"
+ ],
  "theviec": [
   "/static/mine-cards.js?v=1"
  ],
@@ -1092,27 +1105,27 @@
  ],
  "congviec": [
   "/static/improvement-candidates.css?v=3",
-  "/static/agent-jobs.js?v=10",
+  "/static/agent-jobs.js?v=11",
   "/static/agent-pulse.js?v=5",
   "/static/agent-lessons-ui.js?v=4",
   "/static/agent-judge-ui.js?v=3",
   "/static/improvement-experiments.js?v=1",
   "/static/improvement-candidates.js?v=3",
-  "/static/studio.js?v=54",
+  "/static/studio.js?v=55",
   "/static/workspace.js?v=54"
  ],
  "teams": [
   "/static/team-github.js?v=5",
-  "/static/teams.js?v=43"
+  "/static/teams.js?v=44"
  ],
  "packs": [
-  "/static/messenger-connect.js?v=8",
+  "/static/messenger-connect.js?v=9",
   "/static/api-map-menu.js?v=1",
   "/static/gate-brain.js?v=1",
   "/static/packs.js?v=12"
  ],
  "hoithoai": [
-  "/static/inbox-v5.css?v=24",
+  "/static/inbox-v5.css?v=26",
   "/static/inbox-compact.css?v=17",
   "/static/date-range.css?v=1",
   "/static/chatbots-reply-policy.js?v=1",
@@ -1123,24 +1136,30 @@
   "/static/inbox-v5.js?v=8",
   "/static/inbox-channels.js?v=5",
   "/static/inbox-stats.js?v=4",
-  "/static/inbox-agent-chat.js?v=4",
-  "/static/conversations.js?v=51"
+  "/static/inbox-agent-chat.js?v=6",
+  "/static/conversations.js?v=55"
  ],
  "usage": [
   "/static/usage.js?v=5"
  ],
  "webhooks": [
-  "/static/webhooks.css?v=1",
-  "/static/webhooks.js?v=10"
+  "/static/webhooks.css?v=2",
+  "/static/webhooks.js?v=11"
  ],
  "vanphong": [
   "/static/office.css?v=7",
   "/static/office3d.js?v=8",
   "/static/office.js?v=9"
  ],
+ "models": [
+  "/static/cli-updates.js?v=1"
+ ],
  "browser": [
   "/static/browser-panel.css?v=2",
   "/static/browser-panel.js?v=2"
+ ],
+ "avatarupload": [
+  "/static/avatar-upload.js?v=1"
  ],
  "nhiemvu": [
   "/static/date-range.css?v=1",
@@ -1179,7 +1198,7 @@
   <script src="/static/voice.js?v=33"></script>
   <script src="/static/graph.js?v=18"></script>
   <script src="/static/pan-zoom.js?v=1"></script>
-  <script src="/static/chat-render.js?v=34"></script>
+  <script src="/static/chat-render.js?v=37"></script>
   <script src="/static/code-hl.js?v=1"></script>
   <script src="/static/dataview.js?v=2"></script>
   <!-- window.NaotaCopy: chép một chuỗi vào bảng nhớ tạm, có đường lui cho http trần. Đứng
@@ -1251,7 +1270,7 @@
   <script src="/static/screen-awake.js?v=1"></script>
   <script src="/static/incoming-call.js?v=1"></script>
   <script src="/static/call-bar.js?v=1"></script>
-  <script src="/static/app.js?v=187"></script>
+  <script src="/static/app.js?v=190"></script>
   <!-- Pinned answers bar above the main chat, Partners and Chat (chat-pins.js). After app.js: it reads
        window.NaotaChatPinHost. -->
   <script src="/static/chat-pins.js?v=1"></script>
@@ -1268,12 +1287,12 @@
   <script src="/static/model-picker.js?v=28"></script>
   <script src="/static/composer-plus.js?v=4"></script>
   <script src="/static/composer-folder.js?v=6"></script>
-  <script src="/static/github-connect.js?v=13"></script>
+  <script src="/static/github-connect.js?v=15"></script>
   <!-- Brain backup on the signed-in GitHub account: the top of the sync box on the Self-learning page. -->
   <script src="/static/backup-link.js?v=2"></script>
   <script src="/static/branding.js?v=12"></script>
   <script src="/static/quick-settings.js?v=11"></script>
-  <script src="/static/remote-access.js?v=2"></script>
+  <script src="/static/remote-access.js?v=3"></script>
   <script src="/static/chat-zoom.js?v=6"></script>
   <script src="/static/brains-ui.js?v=11"></script>
   <!-- Brain picker drawn by NAOSO over #graphSource: after brains-ui.js and app.js. -->
@@ -1283,7 +1302,7 @@
   <!-- One roomy box to write or fix a short text (notes, lessons, document descriptions). Before sessions-ui.js and
        teams.js, which open it instead of prompt(). -->
   <script src="/static/text-edit-dialog.js?v=2"></script>
-  <script src="/static/sessions-ui.js?v=44"></script>
+  <script src="/static/sessions-ui.js?v=45"></script>
   <script src="/static/agent-picker.js?v=1"></script>
   <!-- studio.js (with the skill review it opens), workspace.js and the improvement files load with the lazy group
        "congviec": only the Skills, partners and Teams pages run them. window.openStudio and the Studio button,
@@ -1297,7 +1316,7 @@
   <!-- Bộ phán xử nói / chờ / im của từng trợ lý: lịch sử quyết định và nút sửa. Nạp TRƯỚC teams.js
        (ngăn Nhóm gọi window.NaotaAgentJudge.hydrate); góp phần "judge" vào khung nhịp qua window.NaotaPulseParts. -->
   <!-- Nút mic nhập chữ của khung soạn Nhóm: nạp TRƯỚC teams.js. -->
-  <script src="/static/dictate.js?v=9"></script>
+  <script src="/static/dictate.js?v=11"></script>
   <script src="/static/composer-dictate.js?v=10"></script>
   <!-- Trang Hội thoại (hộp thư khách): nạp TRƯỚC console.js để renderConversations uỷ quyền được. -->
   <script src="/static/ht-media.js?v=4"></script>
@@ -1323,7 +1342,7 @@
   <script src="/static/login-vault.js?v=4"></script>
   <!-- messenger-connect.js loads with the lazy group "packs": only the Connections page draws it. -->
   <script src="/static/voice-catalog.js?v=1"></script>
-  <script src="/static/console.js?v=262"></script>
+  <script src="/static/console.js?v=267"></script>
   <script src="/static/mobile-chat.js?v=24"></script>
   <script src="/static/brain-view.js?v=1"></script>
   <script src="/static/push.js?v=5"></script>
@@ -1334,8 +1353,8 @@
        (setOrbState -> NaotaPet.setState), và sau console.js để trang Cài đặt vẽ được thẻ chọn. -->
   <!-- Mascot menu the owner arranges (Settings > Mascot): load BEFORE pet.js, which builds its menu from it. -->
   <script src="/static/pet-menu.js?v=5"></script>
-  <script src="/static/pet.js?v=8"></script>
-  <script src="/static/agent-avatar.js?v=4"></script>
+  <script src="/static/pet.js?v=9"></script>
+  <script src="/static/agent-avatar.js?v=5"></script>
   <!-- (Nút đổi tông TỐI ↔ SÁNG: theme.js đã nạp ở đầu khối script phía trên) -->
   <!-- Alpine self-host (dashboard/vendor): bản unpkg đo được 2.1s lúc first load + chết khi offline -->
   <script defer src="/static/vendor/alpinejs-3.14.1.min.js?v=1"></script>

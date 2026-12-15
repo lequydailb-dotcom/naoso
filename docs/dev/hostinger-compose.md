@@ -131,11 +131,11 @@ step the gateway is at.
 sees the VPS hostname (`srv<id>.hstgr.cloud`), which Hostinger never tells a pasted compose at
 install time, so an empty `DOMAIN_NAME` still gets a link. An earlier version checked that name through
 `getent`, which reads the VPS's `/etc/hosts` first (Ubuntu maps the hostname to 127.0.1.1), so
-Caddy asked a certificate for `srv<id>.hstgr.cloud` while NAOSO sent people to
+Caddy asked a certificate for `srv<id>.hstgr.cloud` while Naota sent people to
 `naota.srv<id>.hstgr.cloud` and nobody reached HTTPS. Since then the
 gateway stops guessing through DNS: Caddy serves both names (`<name>.<host>` and, for the default
 instance, the host name itself), whichever name DNS points at the VPS gets a certificate, and the
-list goes into the status file so NAOSO can try those names.
+list goes into the status file so Naota can try those names.
 
 **How it sees busy ports.** It reads `/proc/net/tcp` and `/proc/net/tcp6` for a socket listening
 (`0A`) on port 80 (`0050`) or 443 (`01BB`), and also tries `nc` on 127.0.0.1, for a Docker that

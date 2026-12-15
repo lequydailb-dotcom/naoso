@@ -68,6 +68,7 @@ from xml.etree import ElementTree
 
 import httpx
 
+import inbound_media
 import localefmt
 import stt
 from bot_gateway import HangLuot, parse_chat_ids, ten_tool, with_trace
@@ -236,6 +237,12 @@ def parse_xml(raw) -> dict:
     if root.tag != "xml":
         return {}
     return {str(c.tag): (c.text or "").strip() for c in root if isinstance(c.tag, str)}
+
+
+def _is_menu_click(msg: dict) -> bool:
+    """A follower tapped a custom-menu button of type "click" (its key set by menu/create)."""
+    return (msg.get("MsgType") == "event" and str(msg.get("Event") or "").upper() == "CLICK"
+            and bool(str(msg.get("EventKey") or "").strip()))
 
 
 # ---- Access token -----------------------------------------------------------------------
@@ -663,7 +670,8 @@ class WeChatBot(HangLuot):
             try:
                 data, mime = await self._download_media(client, msg.get("MediaId"))
             except Exception as e:
-                return f"[image: {type(e).__name__}: {e}]"
+                inbound_media.log_failure("wechat", "image", e)
+                return inbound_media.failed_note("image", "WeChat")
             ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp"}.get(mime, ".jpg")
             dest = await asyncio.to_thread(self._save, chat, data, ext)
             return localefmt.chu(f"[Người dùng gửi ảnh qua WeChat, đã tải về: {dest}]",
@@ -690,7 +698,9 @@ class WeChatBot(HangLuot):
                     f"{msg.get('Label') or ''}]").replace(" ]", "]")
         if mtype == "link":
             return "\n".join(x for x in (msg.get("Title", ""), msg.get("Description", ""), msg.get("Url", "")) if x)
-        return ""      # events (follow, menu click, scan) and unknown types start no turn
+        if _is_menu_click(msg):
+            return f"[The user tapped the WeChat menu button: {str(msg.get('EventKey') or '').strip()}]"
+        return ""      # other events (follow, link menu, scan) and unknown types start no turn
 
     async def _safe_message(self, msg):
         try:
@@ -702,10 +712,12 @@ class WeChatBot(HangLuot):
         chat = str(msg.get("FromUserName") or "")
         # WeChat repeats a message up to three times when the answer was slow: same MsgId, and for
         # the types without one the same sender and second.
-        mid = msg.get("MsgId") or f"{chat}:{msg.get('CreateTime')}:{msg.get('MsgType')}:{msg.get('Event', '')}"
+        mid = msg.get("MsgId") or (f"{chat}:{msg.get('CreateTime')}:{msg.get('MsgType')}:{msg.get('Event', '')}"
+                                   f":{msg.get('EventKey', '')}")
         if self._stop or not chat or self._seen_before(mid):
             return
-        if msg.get("MsgType") == "event":
+        # A tap on a "click" menu button is the customer asking, like a typed message.
+        if msg.get("MsgType") == "event" and not _is_menu_click(msg):
             return
         self.last_inbound = time.time()
         client = self._client or httpx.AsyncClient(timeout=httpx.Timeout(60.0))

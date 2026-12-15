@@ -8,7 +8,7 @@ The vault is optional. With no sign-ins in it, NAOSO works exactly as before.
 
 ## Add a sign-in
 
-**The easiest way:** press **Add cookies**, then **Open the Browser**. The [Browser](38-browser.md) page opens a Chromium that runs on the NAOSO machine itself: sign in as you would in Chrome, press the **Save sign-in** chip and the session lands on the Cookies page. No extension needed, and when NAOSO runs on a VPS the site sees the IP NAOSO will use.
+**The easiest way:** press **Add cookies**, then **Open the Browser**. The [Browser](38-browser.md) page opens a Chromium that runs on the Naota machine itself: sign in as you would in Chrome, press the **Save sign-in** chip and the session lands on the Cookies page. No extension needed, and when Naota runs on a VPS the site sees the IP Naota will use.
 
 Pasting cookies from your own browser still works:
 
@@ -75,7 +75,7 @@ What NAOSO takes care of:
 - A web page can carry text written to push an AI into doing things you did not ask for. NAOSO treats page content as data, not orders, but no guard is absolute.
 - While NAOSO drives the signed-in browser, the AI sees everything in that session, like a person sitting at the screen.
 - A service may ask for verification or lock the account when it sees a session driven automatically, and many services forbid this in their terms.
-- Facebook and Google often ask to verify when a session is used from a different IP than the one you signed in from (for example NAOSO on a VPS). Smaller sites are usually more relaxed.
+- Facebook and Google often ask to verify when a session is used from a different IP than the one you signed in from (for example Naota on a VPS). Smaller sites are usually more relaxed.
 - Every session expires at some point. Then press **Sign in again in the Browser** on the card, or sign in again in your own browser, export the cookies and press **Update**.
 - If a site has an official API or MCP (Facebook Ads, Gmail, Calendar), prefer that: it is sturdier and safer than cookies.
 

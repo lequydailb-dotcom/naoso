@@ -441,7 +441,7 @@
       '<div class="lv-meta">' + esc(tw("gh.signin_sub")) + "</div>" +
       '<div class="gh-or"><span>' + esc(tw("gh.or_token")) + "</span></div>" : "") +
       '<div class="si-field"><label>' + esc(tw("gh.token")) + infoBtn() + "</label>" + infoBody(esc(tw("gh.token_how"))) +
-      '<input class="js-input" data-f="token" type="password" autocomplete="off" spellcheck="false" placeholder="' + esc(tw("gh.token_ph")) + '"></div>' +
+      '<input class="js-input" data-f="token" type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="' + esc(tw("gh.token_ph")) + '"></div>' +
       '<div class="lv-form-act"><button class="s-btn-ghost" type="button" data-f="go">' + esc(tw("gh.connect")) + "</button>" +
       (st && st.backup_token ? '<button class="s-btn-ghost" type="button" data-f="backup">' + esc(tw("gh.use_backup")) + "</button>" : "") +
       '<button class="s-btn-ghost" type="button" data-f="cancel">' + esc(tw("gh.cancel")) + "</button>" +
@@ -1057,8 +1057,8 @@
         return '<li class="gh-chk gh-chk-' + esc(c.conclusion || "") + '">' + (c.url ? '<a href="' + esc(c.url) + '" target="_blank" rel="noopener">' + esc(c.name) + "</a>" : esc(c.name)) +
           " · " + esc(c.conclusion || "") + "</li>";
       }).join("");
-      var canMerge = !r.merging && (r.integ === "ready") && (r.ci === "green" || r.ci === "no_ci");
-      // A push or PR that failed after green local checks: NAOSO retries on its own, this is the shortcut.
+      var canMerge = !r.merging && (r.integ === "ready" || r.integ === "merge_failed") && (r.ci === "green" || r.ci === "no_ci");
+      // Push or PR failed after green local checks: NAOSO retries itself; this is the shortcut.
       var canPush = !!(r.gate && r.gate.ship_failed);
       // Cross review is the person's call: Review now on an open PR, and Fix / Skip on its findings.
       var found = r.review_open || [];

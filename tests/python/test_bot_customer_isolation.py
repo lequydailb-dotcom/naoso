@@ -3,10 +3,10 @@
     python tests/run.py bot_customer_isolation      (no model call: the engine is built, not run)
 
 A personal-Zalo bot on Claude Code answered a customer's sticker plus "onew" with "what do you want me to
-do in the install folder?". Its chat-only turn ran in the server's own folder (the install, a git clone holding NAOSO's
+do in the install folder?". Its chat-only turn ran in the server's own folder (the install, a git clone holding Naota's
 CLAUDE.md) and the SDK loaded every settings source; the customer's words came bare; nothing checked the answer.
   1. a chat-only turn with no brain (a customer bot's default level, also a title or a summary) runs in an empty folder
-     of NAOSO's own and loads no settings (`setting_sources=[]`); the tool level does the same, and has no Skill;
+     of Naota's own and loads no settings (`setting_sources=[]`); the tool level does the same, and has no Skill;
   2. a narrow bot turn carries "[Customer message]" under the clock line;
   3. an answer naming one of this server's folders is held back as a failed turn (not sent, the owner told); a path on
      the customer's own computer (C:\\Users, %APPDATA%) still goes out.
@@ -40,7 +40,7 @@ try:
     msgs = [{"role": "system", "content": "You are the shop's assistant."}, {"role": "user", "content": "onew"}]
     cli = main._claude_sub_stream("sonnet", msgs, tiet_kiem=True, tag="bot")
     bare = main._bare_claude_cwd()
-    check("a chat-only turn with no brain runs in NAOSO's own empty folder, not the server's folder",
+    check("a chat-only turn with no brain runs in Naota's own empty folder, not the server's folder",
           cli.cwd == bare and Path(bare).parent == Path(cfgmod.STATE_DIR) and cli.cwd != os.getcwd(), cli.cwd)
     check("that folder holds no CLAUDE.md and is no git repo",
           not (Path(bare) / "CLAUDE.md").exists() and not (Path(bare) / ".git").exists())

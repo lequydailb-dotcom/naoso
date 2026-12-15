@@ -62,7 +62,7 @@ check("items capped", len(cr.diff({"loop": {}, "agent": {}, "workflow": {}, "ski
       <= cr.MAX_ITEMS)
 
 # A partner's own chat (Partners page) gets no receipt line: a schedule some flow made meanwhile could land
-# there, nobody undoes from it, and the work that made it reports in its own chat. NAOSO chats keep the line. The
+# there, nobody undoes from it, and the work that made it reports in its own chat. Naota chats keep the line. The
 # diff itself still runs there, so an assistant the partner made without a model still gets one picked.
 _main = (SERVER / "main.py").read_text(encoding="utf-8")
 _diff_at = _main.find("_doi = await asyncio.to_thread(change_receipt.diff, _cap_snap, _brain_root(brain),")

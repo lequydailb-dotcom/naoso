@@ -11,7 +11,7 @@ Models page asked the CLI and drew OpenRouter as MAIN.
 Covered here:
   1. the CLI's own word (`claude_cli.last_signed_in`): none, fresh, stale, unknown;
   2. routing skips Claude Code when the CLI says it is not signed in; an API key or a long-lived token saved in
-     NAOSO keeps it in;
+     Naota keeps it in;
   3. the status bar's light follows the card a turn runs on (`connect_health.chat_route`);
   4. the saved MAIN stands aside to the first card that can run, keeps that memory over MAIN's model saves, gives
      the top back once Claude Code signs in, and forgets it when the owner puts another card on top;
@@ -118,7 +118,7 @@ def _routing(mp):
           main._chat_provider(m)[0] == CLAUDE, str(main._chat_provider(m)))
     mp.setattr(main, "find_claude_cli", lambda: "/opt/fake/claude")
 
-    # Claude Code on a credential saved in NAOSO does not hang on the CLI's login.
+    # Claude Code on a credential saved in Naota does not hang on the CLI's login.
     _word(False)
     cfg = cfgmod.read_settings()
     cfg["model"].update(claude_auth="api_key", anthropic_api_key="sk-ant-api03-test")

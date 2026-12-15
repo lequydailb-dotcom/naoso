@@ -19,6 +19,8 @@
  * window.NaotaConversations. Ghi chú: KHÔNG dùng ký tự em dash. */
 (function () {
   "use strict";
+  // Key boxes: masked text, not type=password (style.css [data-secret]).
+  var SECRET = 'type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false"';
 
   // Brain đang mở. Cùng cách chatbots.js lấy, để hai tab của cùng một trang không lệch nhau.
   function brain() { try { return (window.currentBrainPath && window.currentBrainPath()) || "brain"; } catch (e) { return "brain"; } }
@@ -1650,7 +1652,7 @@
     var c = _conv || {}, u = _msgs[_msgs.length - 1] || {};
     return JSON.stringify([c.id, c.mode, c.bot_id, c.bot_name, c.title, c.customer_name, c.channel, c.chat_type, c.account_name,
       c.tags || [], c.contact || "", c.email || "", c.note || "", c.profile_at || 0, c.who, c.who_code, c.ai_allowed, c.ai_pending, c.draft || null, c.reply_when,
-      c.yield_min, !!(c.metadata && c.metadata.blocked), !!(c.metadata && c.metadata.left), _silence, _running, u.sender_type,
+      c.reply_when_own || "", c.reply_when_bot || "", c.yield_min, !!(c.metadata && c.metadata.blocked), !!(c.metadata && c.metadata.left), _silence, _running, u.sender_type,
       (c.metadata && c.metadata.post) || null]);
   }
 
@@ -1877,6 +1879,8 @@
       if (plus && plusIn) {
         plus.onclick = function () { plusIn.click(); };
         plusIn.onchange = function () { addFiles(c, plusIn.files); };
+        // A pasted or dropped file joins the same list as the + button.
+        wireFileDrop(c, box.querySelector(".ht-compose"));
       }
       box.querySelectorAll(".ib-file-x").forEach(function (b) {
         b.onclick = function () { dropFile(c, Number(b.getAttribute("data-i")) || 0); };
@@ -2160,6 +2164,10 @@
   }
 
   var YIELD_MIN = [0, 5, 10, 30, 60];
+  var WHEN = ["mention", "auto", "always"];
+  function whenLabel(v) {
+    return window.t(v === "auto" ? "ib.i_when_auto" : v === "always" ? "ib.i_when_always" : "ib.i_when_mention");
+  }
   function paintInfo() {
     var p = _host && _host.querySelector(".ht-info");
     if (!p) return;
@@ -2172,6 +2180,8 @@
     var t = window.t, k = kenhCua(c.channel);
     var ten = c.title || c.customer_name || c.external_chat_id;
     var nb = p.querySelector(".ib-notebox"), noteFocus = !!(nb && document.activeElement === nb);
+    var oi = document.activeElement && p.contains(document.activeElement) && document.activeElement.getAttribute("data-od");
+    var odFocus = oi ? [oi, document.activeElement.getAttribute("data-i") || ""] : null;
     var ci = p.querySelector(".ib-ct-in"), ctFocus = ci && document.activeElement === ci ? [ci.selectionStart, ci.selectionEnd] : null;
     var sel = function (key, label, opts, cur, hint) {
       return '<div class="ib-fld"><label for="ibSet-' + key + '">' + esc(label) + '</label><select id="ibSet-' + key + '" data-set="' + key + '">' +
@@ -2187,8 +2197,11 @@
       ai = '<div class="ib-sec"><h4>' + ic("sparkles") + ' ' + esc(t("ib.i_ai")) + '</h4>' +
         sel("who", t("ib.i_who"), [["off", t("ib.i_off")], ["ai", t("ib.m_ai")], ["draft", t("ib.m_draft")], ["human", t("ib.m_human")]],
             c.ai_allowed ? modeOf(c) : "off") +
+        // "Speak when" belongs to this group alone: the first choice follows the bot, naming what it is.
         (c.chat_type === "group" && c.ai_allowed ? sel("when", t("ib.i_when"),
-            [["mention", t("ib.i_when_mention")], ["auto", t("ib.i_when_auto")], ["always", t("ib.i_when_always")]], c.reply_when || "mention") : "") +
+            [["", t("ib.i_when_bot", { mode: whenLabel(c.reply_when_bot || c.reply_when) })]].concat(WHEN.map(function (w) {
+              return [w, whenLabel(w)];
+            })), c.reply_when_own || "") : "") +
         (c.ai_allowed ? sel("yield", t("ib.i_yield"), yOpts, c.yield_min == null ? "" : String(c.yield_min)) +
           '<p class="ib-hint">' + esc(t("ib.i_botwide", { bot: bot })) + '</p>' : "") +
         '<button type="button" class="ib-link ib-open-bot">' + ic("settings") + ' ' + esc(t("ib.i_open_bot", { bot: bot })) + '</button></div>';
@@ -2227,11 +2240,12 @@
         (c.chat_type !== "group" || phone ? contactLine(c, "phone", phone) : "") +
         (c.chat_type !== "group" || email ? contactLine(c, "email", email) : "") +
         '<div class="ht-tagrow"></div>' + (prof ? "" : noteBox) + '</div>' +
-      profSec + rulesSec + ai +
+      profSec + rulesSec + orderSecHtml(c) + ai +
       '<div class="ib-sec"><h4>' + ic("plug") + ' ' + esc(t("ib.i_channel")) + '</h4><div class="ib-line">' + logoKenh(c.channel) + ' <span>' +
         esc(k.nhan) + (accLabel(c) ? ' · ' + esc(accLabel(c)) : "") + '</span></div></div>' + infoActsHtml(c);
     veTagRow();
     wireContact(p, c, ctFocus);
+    wireOrder(p, c, odFocus);
     var note = p.querySelector(".ib-notebox");
     note.value = _noteEdit && _noteEdit.id === c.id ? _noteEdit.text : (c.note || "");
     note.oninput = function () { _noteEdit = { id: c.id, text: note.value }; };
@@ -2351,6 +2365,200 @@
     if (i) i.focus();
   }
 
+  // Draft order from this chat (radar weapon 2, part A). The background model fills it on a tap; every value shows the
+  // words of the message it came from, so the owner checks it at a glance, fixes what is wrong, approves or copies it.
+  // Nothing goes to the customer or a POS. Only a private chat with one customer has it.
+  var OD_FIELDS = ["name", "phone", "address", "note"];
+  var OD_LABEL = { name: "ib.od_f_name", phone: "ib.od_f_phone", address: "ib.od_f_address", note: "ib.od_f_note" };
+  var _odEdit = null, _odBusy = 0, _odPos = null;
+  function orderDraftOf(c) { var d = ((c && c.metadata) || {}).order_draft; return d && d.items && d.items.length ? d : null; }
+  function odView(c) {
+    var d = orderDraftOf(c);
+    if (!d) return null;
+    if (_odEdit && _odEdit.id === c.id && _odEdit.at === d.made_at && _odEdit.status === d.status) return _odEdit;
+    var v = { id: c.id, at: d.made_at, status: d.status, fields: {}, items: [] };
+    OD_FIELDS.forEach(function (k) { v.fields[k] = ((d.fields || {})[k] || {}).value || ""; });
+    v.items = d.items.map(function (it) { return { name: it.name || "", qty: it.qty || 1 }; });
+    return v;
+  }
+  function odSource(src) {
+    var t = window.t;
+    if (!src) return "";
+    if (src.edited) return '<p class="ib-hint od-src">' + esc(t("ib.od_edited")) + '</p>';
+    if (src.from_contact) return '<p class="ib-hint od-src">' + esc(t("ib.od_from_contact")) + '</p>';
+    if (!src.quote) return "";
+    return '<p class="ib-hint od-src">' + esc(t(src.who === "customer" ? "ib.od_said_customer" : "ib.od_said_shop")) +
+      ' <q>' + esc(src.quote) + '</q></p>';
+  }
+  function orderSecHtml(c) {
+    var t = window.t, JI = window.NaotaInfo;
+    if (!c || c.chat_type === "group" || isComment(c)) return "";
+    var d = orderDraftOf(c), busy = _odBusy === c.id;
+    var head = '<h4>' + ic("file-text") + ' <span>' + esc(t("ib.od_title")) + '</span>' + (JI ? JI.btn(t("info.more")) : "") + '</h4>' +
+      (JI ? JI.body(esc(t("ib.od_info"))) : "");
+    if (!d) {
+      return '<div class="ib-sec ib-od">' + head + '<button type="button" class="s-btn od-make"' + (busy ? " disabled" : "") + '>' +
+        (busy ? spin() : ic("sparkles")) + ' ' + esc(t(busy ? "ib.od_making" : "ib.od_make")) + '</button></div>';
+    }
+    var v = odView(c), ok = d.status === "approved" || d.status === "pushed";
+    var rows = OD_FIELDS.map(function (k) {
+      var src = (d.fields || {})[k];
+      var big = k === "address" || k === "note";
+      return '<div class="ib-fld"><label for="od-' + k + '">' + esc(t(OD_LABEL[k])) + '</label>' +
+        (big ? '<textarea id="od-' + k + '" rows="2" data-od="' + k + '" maxlength="300"></textarea>'
+             : '<input id="od-' + k + '" data-od="' + k + '" maxlength="' + (k === "phone" ? 20 : 80) + '"' +
+               (k === "phone" ? ' type="tel" inputmode="tel"' : "") + '>') + odSource(src) + '</div>';
+    }).join("");
+    var items = v.items.map(function (it, i) {
+      var src = d.items.filter(function (x) { return x.name === it.name; })[0] || (it.name ? { edited: true } : null);
+      return '<li><div class="od-item"><input data-od="item" data-i="' + i + '" maxlength="160" aria-label="' + esc(t("ib.od_item")) + '">' +
+        '<input class="od-qty" data-od="qty" data-i="' + i + '" type="number" min="1" max="9999" inputmode="numeric" aria-label="' +
+        esc(t("ib.od_qty")) + '">' + '<button type="button" class="s-btn-ghost ib-rule-x od-rm" data-i="' + i + '" title="' +
+        esc(t("ib.od_item_rm")) + '" aria-label="' + esc(t("ib.od_item_rm")) + '">' + ic("x") + '</button></div>' + odSource(src) + '</li>';
+    }).join("");
+    return '<div class="ib-sec ib-od">' + head +
+      (ok ? '<p class="od-ok">' + ic("check") + ' ' + esc(t("ib.od_approved", { time: gio(d.approved_at) })) + '</p>'
+          : '<p class="ib-hint">' + esc(t(d.auto ? "ib.od_made_auto" : "ib.od_made", { time: gio(d.made_at) })) + '</p>') + odPosHtml(c, d, busy) +
+      rows + '<div class="ib-fld"><label>' + esc(t("ib.od_items")) + '</label><ul class="od-items">' + items + '</ul>' +
+      '<button type="button" class="ib-link od-add">' + ic("plus") + ' ' + esc(t("ib.od_item_add")) + '</button></div>' +
+      '<div class="od-acts">' +
+        (ok ? "" : '<button type="button" class="s-btn od-approve"' + (busy ? " disabled" : "") + '>' + ic("check") + ' ' + esc(t("ib.od_approve")) + '</button>') +
+        '<button type="button" class="s-btn-ghost od-copy">' + esc(t("ib.od_copy")) + '</button>' +
+        '<button type="button" class="s-btn-ghost od-make"' + (busy ? " disabled" : "") + '>' + (busy ? spin() : ic("sparkles")) + ' ' +
+          esc(t("ib.od_remake")) + '</button>' +
+        '<button type="button" class="s-btn-ghost od-drop" title="' + esc(t("ib.od_drop")) + '" aria-label="' + esc(t("ib.od_drop")) + '">' +
+          ic("trash-2") + '</button></div></div>';
+  }
+  // Part B: an approved draft goes to the POS when a connection can create orders. Preview first, then one tap sends.
+  function odPosHtml(c, d, busy) {
+    var t = window.t, pos = d.pos || {}, tr = d.pos_try || {};
+    if (pos.order_id) return '<p class="od-ok">' + ic("check") + ' ' + esc(t("ib.od_pos_done", { id: pos.order_id })) + '</p>';
+    if (d.status !== "approved") return "";
+    var warn = tr.result === "unsure" ? '<p class="od-warn">' + esc(t("ib.od_pos_unsure")) + '</p>'
+      : tr.result === "refused" ? '<p class="od-warn">' + esc(t("ib.od_pos_refused", { detail: tr.detail || "" })) + '</p>' : "";
+    var pv = _odPos && _odPos.id === c.id ? _odPos : null;
+    if (!pv) {
+      return warn + '<div class="od-acts"><button type="button" class="s-btn od-pos"' + (busy ? " disabled" : "") + '>' +
+        (busy ? spin() : ic("send")) + ' ' + esc(t("ib.od_pos")) + '</button></div>';
+    }
+    var pick = pv.tools.length > 1 ? '<div class="ib-fld"><label for="od-pos-tool">' + esc(t("ib.od_pos_tool")) + '</label>' +
+      '<select id="od-pos-tool" class="od-pos-tool">' + pv.tools.map(function (n) {
+        return '<option value="' + esc(n) + '"' + (n === pv.tool ? " selected" : "") + '>' + esc(n) + '</option>';
+      }).join("") + '</select></div>' : "";
+    var rows = pv.rows.map(function (r) {
+      return '<li><span class="od-pos-k">' + esc(r.key) + '</span> ' + esc(r.value) + '</li>';
+    }).join("");
+    var miss = pv.missing.length ? '<p class="od-warn">' + esc(t("ib.od_pos_missing", { fields: pv.missing.join(", ") })) + '</p>' : "";
+    return warn + '<div class="od-pos-box">' + pick +
+      '<p class="ib-hint">' + esc(t("ib.od_pos_head", { tool: pv.tool })) + '</p><ul class="od-pos-rows">' + rows + '</ul>' + miss +
+      '<div class="od-acts">' +
+        (pv.missing.length ? "" : '<button type="button" class="s-btn od-pos-send"' + (busy ? " disabled" : "") + '>' +
+          (busy ? spin() : ic("send")) + ' ' + esc(t("ib.od_pos_send")) + '</button>') +
+        '<button type="button" class="s-btn-ghost od-pos-cancel">' + esc(t("ib.od_pos_cancel")) + '</button></div></div>';
+  }
+  function odText(v) {
+    var t = window.t, out = [];
+    OD_FIELDS.forEach(function (k) { if (String(v.fields[k] || "").trim()) out.push(t(OD_LABEL[k]) + ": " + String(v.fields[k]).trim()); });
+    v.items.forEach(function (it) { if (String(it.name || "").trim()) out.push("- " + String(it.name).trim() + " x " + (parseInt(it.qty, 10) || 1)); });
+    return out.join("\n");
+  }
+  function wireOrder(p, c, focus) {
+    var box = p.querySelector(".ib-od");
+    if (!box) return;
+    box.querySelectorAll(".od-make").forEach(function (b) { b.onclick = function () { makeOrder(c.id); }; });
+    var v = odView(c);
+    if (!v) return;
+    var touch = function () { _odEdit = v; };
+    box.querySelectorAll("[data-od]").forEach(function (el) {
+      var k = el.getAttribute("data-od"), i = parseInt(el.getAttribute("data-i") || "0", 10);
+      el.value = k === "item" ? v.items[i].name : k === "qty" ? String(v.items[i].qty) : (v.fields[k] || "");
+      el.oninput = function () {
+        if (k === "item") v.items[i].name = el.value; else if (k === "qty") v.items[i].qty = el.value; else v.fields[k] = el.value;
+        touch();
+      };
+      if (focus && focus[0] === k && String(focus[1]) === String(el.getAttribute("data-i") || "")) el.focus();
+    });
+    box.querySelectorAll(".od-rm").forEach(function (b) {
+      b.onclick = function () { v.items.splice(parseInt(b.getAttribute("data-i"), 10), 1); touch(); paintInfo(); };
+    });
+    var add = box.querySelector(".od-add");
+    if (add) add.onclick = function () {
+      v.items.push({ name: "", qty: 1 }); touch(); paintInfo();
+      var last = box.ownerDocument.querySelectorAll('.ht-info [data-od="item"]');
+      if (last.length) last[last.length - 1].focus();
+    };
+    var cp = box.querySelector(".od-copy");
+    if (cp) cp.onclick = async function () { toast(window.t(await copyText(odText(v)) ? "ib.od_copied" : "ib.od_copy_fail")); };
+    var ap = box.querySelector(".od-approve");
+    if (ap) ap.onclick = function () { approveOrder(c.id, v); };
+    var dr = box.querySelector(".od-drop");
+    if (dr) dr.onclick = function () { dropOrder(c.id); };
+    var pb = box.querySelector(".od-pos");
+    if (pb) pb.onclick = function () { previewPos(c.id, ""); };
+    var ps = box.querySelector(".od-pos-tool");
+    if (ps) ps.onchange = function () { previewPos(c.id, ps.value); };
+    var pg = box.querySelector(".od-pos-send");
+    if (pg) pg.onclick = function () { pushPos(c.id, _odPos && _odPos.tool); };
+    var pc = box.querySelector(".od-pos-cancel");
+    if (pc) pc.onclick = function () { _odPos = null; paintInfo(); };
+  }
+  async function previewPos(id, tool) {
+    if (_odBusy) return;
+    _odBusy = id; paintInfo();
+    try {
+      var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "pos_preview", tool: tool || "" }) });
+      _odPos = { id: id, tool: d.tool, tools: d.tools || [], rows: d.rows || [], missing: d.missing || [] };
+    } catch (e) { _odPos = null; toast(e.message); }
+    _odBusy = 0; paintInfo();
+  }
+  async function pushPos(id, tool) {
+    if (_odBusy || !tool) return;
+    _odBusy = id; paintInfo();
+    try {
+      var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "pos_push", tool: tool }) });
+      _odPos = null;
+      if (_conv && _conv.id === id && d.conversation) _conv.metadata = d.conversation.metadata;
+      toast(window.t("ib.od_t_pushed", { id: d.order_id }));
+    } catch (e) {
+      _odPos = null;
+      toast(e.message);
+      refreshChat();
+    }
+    _odBusy = 0; paintInfo();
+  }
+  async function makeOrder(id) {
+    if (_odBusy) return;
+    _odBusy = id; paintInfo();
+    try {
+      var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "make" }) });
+      _odEdit = null; _odPos = null;
+      if (_conv && _conv.id === id && d.conversation) _conv.metadata = d.conversation.metadata;
+      toast(window.t(d.dropped ? "ib.od_t_made_drop" : "ib.od_t_made", { n: d.dropped || 0 }));
+    } catch (e) { toast(e.message); }
+    _odBusy = 0; paintInfo();
+  }
+  async function approveOrder(id, v) {
+    var body = { items: v.items.map(function (it) { return { name: String(it.name || "").trim(), qty: parseInt(it.qty, 10) || 1 }; }) };
+    OD_FIELDS.forEach(function (k) { body[k] = String(v.fields[k] || "").trim(); });
+    _odBusy = id; paintInfo();
+    try {
+      var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "approve", fields: JSON.stringify(body) }) });
+      _odEdit = null;
+      if (_conv && _conv.id === id && d.conversation) _conv.metadata = d.conversation.metadata;
+      toast(window.t("ib.od_t_approved"));
+    } catch (e) { toast(e.message); }
+    _odBusy = 0; paintInfo();
+  }
+  async function dropOrder(id) {
+    try {
+      var d = await api("/conversations/" + id + "/order-draft", { method: "POST", body: fd({ action: "discard" }) });
+      _odEdit = null; _odPos = null;
+      if (_conv && _conv.id === id && d.conversation) _conv.metadata = d.conversation.metadata;
+      toast(window.t("ib.od_t_dropped"));
+    } catch (e) { toast(e.message); }
+    paintInfo();
+  }
+
   async function saveNote(id) {
     if (!_noteEdit || _noteEdit.id !== id) return;
     var text = _noteEdit.text;
@@ -2367,14 +2575,20 @@
   async function onInfoSet(c, key, v) {
     if (key === "who") return setWho(c, v);
     if (!c.bot_id) return;
-    var patch = {}, prev = {};
-    if (key === "when") { patch.reply_when = v; prev.reply_when = c.reply_when || "mention"; }
-    else if (key === "yield") { patch.nhuong_tay_phut = v; prev.nhuong_tay_phut = c.yield_min == null ? "" : String(c.yield_min); }
-    else return;
-    await setBot(c.bot_id, patch, prev, key === "when" ? "ib.t_when" : "ib.t_yield");
+    if (key === "when") return setGroupWhen(c.id, v, c.reply_when_own || "");
+    if (key !== "yield") return;
+    await setBot(c.bot_id, { nhuong_tay_phut: v }, { nhuong_tay_phut: c.yield_min == null ? "" : String(c.yield_min) }, "ib.t_yield");
   }
 
-  // Bot-wide settings changed from a chat (reply_when, how long the A.I. waits after you type). Same route as the bot form.
+  // When the A.I. speaks in this one group. "" = follow the bot's setting; other groups never change.
+  async function setGroupWhen(convId, v, prev, noUndo) {
+    try { await api("/conversations/" + convId + "/reply-when", { method: "POST", body: fd({ value: v }) }); }
+    catch (e) { setNote(window.t("ht.act_fail", { err: e.message }), true); refreshChat(); return; }
+    toast(window.t(v ? "ib.t_when_group" : "ib.t_when_follow"), noUndo ? null : function () { setGroupWhen(convId, prev, v, true); });
+    refreshChat();
+  }
+
+  // Bot-wide settings changed from a chat (how long the A.I. waits after you type). Same route as the bot form.
   async function setBot(botId, patch, prev, key, noUndo) {
     try { await api("/chatbots/" + encodeURIComponent(botId) + "/update", { method: "POST", body: fd(patch) }); }
     catch (e) { setNote(window.t("ht.act_fail", { err: e.message }), true); return; }
@@ -3014,6 +3228,57 @@
         '<button type="button" class="ib-file-x" data-i="' + i + '" aria-label="' + esc(window.t("ht.file_remove")) + '">' + ic("x") + '</button></span>';
     }).join("") + '</div>';
   }
+  // ───── paste and drop into the reply box, as in the main chat and Teams ─────
+  // The main chat listens for paste on the whole document and for drop on the whole window, so before this a picture
+  // pasted or dropped here went into the hidden main chat. The box is marked data-localdrop and stops the event, and the
+  // main chat now also ignores files while it is off screen (app.js mainChatOnScreen). Only where the + button is shown;
+  // a Facebook comment thread keeps pictures only, like its + button.
+  // Copy the bytes while the event runs: a phone only lets a page read a pasted or dropped file then (teams.js grabFile).
+  function grabFile(f) {
+    var read;
+    try { read = f.arrayBuffer(); } catch (e) { return Promise.resolve(f); }
+    return Promise.resolve(read).then(function (buf) {
+      return buf && buf.byteLength
+        ? new File([buf], f.name || "pasted.png", { type: f.type || "application/octet-stream", lastModified: f.lastModified || Date.now() })
+        : f;
+    }).catch(function () { return f; });
+  }
+  function takeFiles(c, list) {
+    var fm = fileMode(c, privOn(c)), skipped = [];
+    var files = Array.prototype.filter.call(list || [], function (f) {
+      var ok = fm === "any" || (fm === "image" && /^image\//.test(f.type || ""));
+      if (!ok && fm === "image") skipped.push(f.name || "file");
+      return ok;
+    });
+    if (skipped.length) alert(window.t("ht.file_img_only", { ten: skipped.join(", ") }));
+    if (files.length) Promise.all(files.map(grabFile)).then(function (got) { addFiles(c, got); });
+  }
+  function hasFiles(e) {
+    return !!(e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") >= 0);
+  }
+  function wireFileDrop(c, compose) {
+    if (!compose) return;
+    compose.setAttribute("data-localdrop", "");
+    compose.onpaste = function (e) {
+      var cd = e.clipboardData, files = [];
+      Array.prototype.forEach.call((cd && cd.items) || [], function (it) {
+        if (it.kind === "file") { var f = it.getAsFile(); if (f) files.push(f); }
+      });
+      if (!files.length) return;          // text pastes as usual
+      e.preventDefault(); e.stopPropagation();
+      takeFiles(c, files);
+    };
+    var depth = 0;
+    compose.ondragenter = function (e) { if (hasFiles(e)) { depth++; compose.classList.add("is-drop"); } };
+    compose.ondragover = function (e) { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } };
+    compose.ondragleave = function () { if (--depth <= 0) { depth = 0; compose.classList.remove("is-drop"); } };
+    compose.ondrop = function (e) {
+      depth = 0; compose.classList.remove("is-drop");
+      if (!hasFiles(e)) return;
+      e.preventDefault(); e.stopPropagation();
+      takeFiles(c, e.dataTransfer.files);
+    };
+  }
   function addFiles(c, list) {
     var ds = _files[c.id] || (_files[c.id] = []);
     var big = [];
@@ -3234,6 +3499,8 @@
   // reply shows no line. The reasons are the codes of `conversations.ZALO_DELIVERY_REASONS`, plus "stale".
   var ZALO_RECEIPT = { sending: "ht.zalo_sending", failed: "ht.zalo_failed", unknown: "ht.zalo_unknown",
     cancelled: "ht.zalo_cancelled" };
+  // What the bot passed on to another chat with a send tool, and how it went (`send_receipt.take`).
+  var SEND_OUTCOME = { sent: "ht.send_sent", failed: "ht.send_failed", unknown: "ht.send_unknown" };
   var ZALO_WHY = { superseded: "ht.zalo_why.superseded", silent: "ht.zalo_why.silent",
     image_unconfirmed: "ht.zalo_why.image_unconfirmed", bot_stopped: "ht.zalo_why.bot_stopped",
     interrupted: "ht.zalo_why.interrupted", stale: "ht.zalo_why.stale" };
@@ -3312,6 +3579,14 @@
       deliveryHtml = '<div class="' + (bad ? "ht-msg-loi" : "ht-msg-h") + '">' + (bad ? ic("triangle-alert") + ' ' : '') +
         esc(window.t(ZALO_RECEIPT[delivery.state])) + (why ? ' · ' + esc(why) : '') + '</div>';
     }
+    // On the bot's reply, or on the customer's message when the turn ended without one (a silent hand-off).
+    var sends = t.metadata && t.metadata.sends;
+    (Array.isArray(sends) ? sends : []).forEach(function (s) {
+      if (!s || !SEND_OUTCOME[s.status]) return;
+      var ok = s.status === "sent", note = ok ? s.message_id : s.reason;
+      deliveryHtml += '<div class="' + (ok ? "ht-msg-h" : "ht-msg-loi") + '">' + ic(ok ? "send" : "triangle-alert") + ' ' +
+        esc(window.t(SEND_OUTCOME[s.status], { to: s.to || s.tool || "?" })) + (note ? ' · ' + esc(note) : '') + '</div>';
+    });
     if (t.metadata && t.metadata.private_reply_to) {
       // Earlier, a private message was also written into the comment thread: now one line that opens the
       // private chat, where the message really lives.
@@ -3575,8 +3850,8 @@
           '<div class="cb-hint" data-st="' + esc(f.key) + '" role="status"></div>' +
           (f.options.network ? '<div class="ht-dup" data-dup="' + esc(f.key) + '" role="alert" hidden></div>' : "");
       } else {
-        var input = '<input id="' + id + '" type="' + (f.type === "password" ? "password" : "text") +
-          '" autocomplete="off" value="' + esc(initialOf(f)) + '">';
+        var input = '<input id="' + id + '" ' + (f.type === "password" ? SECRET : 'type="text" autocomplete="off"') +
+          ' value="' + esc(initialOf(f)) + '">';
         // `generate`: the value is a secret WE make (e.g. a webhook secret pasted into the provider's settings).
         o += f.generate ? '<div class="cb-row">' + input +
           '<button type="button" class="s-btn-ghost" data-gen="' + esc(f.key) + '">' + esc(window.t("ht.form_generate")) + '</button>' +
@@ -3706,7 +3981,7 @@
           var b = new Uint8Array(32);
           (window.crypto || globalThis.crypto).getRandomValues(b);
           n.value = Array.prototype.map.call(b, function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
-          n.type = "text";          // shown, so the owner can copy it into the provider's settings
+          n.dataset.secret = "shown";   // shown, so the owner can copy it into the provider's settings
           status(f.key, window.t("ht.form_generated"));
           n.oninput();
         };
@@ -3714,7 +3989,7 @@
         if (bc) bc.onclick = async function () {
           if (!n.value) { status(f.key, window.t("ht.form_nothing_to_copy")); return; }
           try { await navigator.clipboard.writeText(n.value); status(f.key, window.t("ht.form_copied")); }
-          catch (e) { n.type = "text"; if (n.select) n.select(); status(f.key, window.t("ht.form_copy_by_hand")); }
+          catch (e) { n.dataset.secret = "shown"; if (n.select) n.select(); status(f.key, window.t("ht.form_copy_by_hand")); }
         };
       }
     });
@@ -3796,7 +4071,7 @@
       '<div id="htTokenPart">' +
       '<label id="htTokenLabel"></label>' +
       '<div id="htFormTK" hidden></div>' +
-      '<div class="cb-row" id="htTokenRow"><input id="htToken" type="password" placeholder="' + esc(window.t("cb.ph_token")) + '">' +
+      '<div class="cb-row" id="htTokenRow"><input id="htToken" ' + SECRET + ' placeholder="' + esc(window.t("cb.ph_token")) + '">' +
         '<button class="s-btn-ghost" id="htCheck" type="button">' + esc(window.t("cb.kiem_tra")) + '</button></div>' +
       '<div class="cb-hint" id="htTokenNote"></div>' +
       '<div class="cb-hint ht-webhook" id="htWebhook" hidden></div>' +
@@ -4095,7 +4370,7 @@
           '<button class="s-btn-ghost" id="htXoayKhoa" type="button">' + esc(window.t("ht.khoa_xoay")) + '</button></div>' +
         '<div class="cb-hint">' + esc(window.t("ht.khoa_tran")) + '</div>' + accountSettingsHtml(k, md)
       : '<label>Token ' + esc(k.nhan) + ' ' + esc(window.t("cb.token_de_trong")) + '</label>' +
-        '<div class="cb-row"><input id="htToken" type="password" placeholder="' + esc(window.t("cb.ph_token")) + '">' +
+        '<div class="cb-row"><input id="htToken" ' + SECRET + ' placeholder="' + esc(window.t("cb.ph_token")) + '">' +
           '<button class="s-btn-ghost" id="htCheck" type="button">' + esc(window.t("cb.kiem_tra")) + '</button></div>' +
         '<div class="cb-hint" id="htTokenNote">' + (a.external_id ? esc(window.t("cb.dang_dung")) + " " + esc((a.tien_to_ten || "") + a.external_id) : "") + '</div>' +
         // Zalo OA: a dead refresh token is fixed by granting again, with the keys already saved on the account.

@@ -8,7 +8,7 @@ This is where you create specialised AI assistants (Agents) and chain them into 
 
 - **An Agent** is an "AI employee" with a fixed role. Each agent has: a name, a role description, a detailed working instruction (system prompt), a list of skills it may use, a **model to run on**, and its **own memory** that accumulates over time. The model can come from **any provider you connected** on the Models page: Claude (Claude Code), ChatGPT (Codex), Grok Build CLI, Antigravity CLI, OpenRouter, Anthropic API, OpenAI, Google Gemini, Groq. The picker reads straight from your connected providers, so connecting more adds more choices. Every provider can read and write vault files and use MCP; Claude Code and Codex additionally have shell commands and can browse the web. If the chosen provider fails at runtime, NAOSO falls back to another brain rather than leaving the agent silent. (Ollama cannot run agents yet, so it does not appear here.) An agent's model is REALLY applied when the workflow runs.
   - Safety note: when a workflow runs **automatically in the background** (the Kanban dispatcher, restricted file-tool mode), the agent uses Claude Code to keep the safe tool restrictions, even if you picked another provider. Your chosen model applies when you send a message on the **Partners** page.
-  - The one exception is an agent set to **ChatGPT**: its restricted background step really runs on ChatGPT (Codex). It can call only the step's own tool list through NAOSO Hub, at the job's permission level; shell commands, web, sub-agents and apps outside the Hub are off, and file writes go through the Hub. If Codex is not installed or the restricted environment cannot be built, that step runs on Claude Code as before.
+  - The one exception is an agent set to **ChatGPT**: its restricted background step really runs on ChatGPT (Codex). It can call only the step's own tool list through Naota Hub, at the job's permission level; shell commands, web, sub-agents and apps outside the Hub are off, and file writes go through the Hub. If Codex is not installed or the restricted environment cannot be built, that step runs on Claude Code as before.
   - An agent set to **Ollama** (local or Ollama Cloud) works the same way: its restricted background step runs on Ollama with only the tools the step grants and no shell. If Ollama is not set up or cannot be reached, the step fails with a clear error instead of moving to Claude Code without a word.
 - **A Workflow** is a chain of steps, each handing one task to one agent. The result of a step can flow into the next. You can attach a **verification step**: another agent playing the reviewer, which by default assumes the result is wrong and must be proven otherwise; if it fails, the workflow retries a few times.
 - Every agent and workflow is stored as an **.md file in the vault** (the selected brain), so you can read them, edit them by hand, and NAOSO can create them from chat.
@@ -115,6 +115,20 @@ A tag is **not** a chat group: tagging adds the agent to no group chat. It also 
 5. The new agent card appears in the list with a 🤖 icon, the model name and the assigned skill labels. With no skills assigned, the card reads "no skills assigned".
 
 A note on the Skills field: the list comes from the vault's skill folder. If the vault has no skills, the panel says so and notes that you can create the agent now and assign skills later. Creating skills is covered on the [Skills](06-skills.md) page.
+
+### The assistant's picture
+
+The editor opens with the assistant's picture. By default it is a Naota figure; change its shape, colour and eyes under **Change avatar**. To use your own picture:
+
+1. Click **Upload a picture** and choose an image (PNG, JPG, WEBP or GIF).
+2. The **Fit your picture** box opens. Drag the picture to move it. Zoom in or out with the slider, the **-** and **+** buttons, the mouse wheel, or two fingers on a phone. What sits inside the circle becomes the avatar.
+3. Click **Use this picture** (**Cancel** keeps the old one), then **Save changes**.
+
+**See the whole picture:** click the avatar to open the whole picture, uncropped, with zoom and download like a picture in the chat. Naota keeps a large copy, at most 2048px on the long side, without the location where it was taken.
+
+A picture uploaded before this feature only has its small 256px copy, so it opens small with a line saying so. Upload it once more to see it whole.
+
+A Team's picture (in the team settings) works the same way: fit it when you upload it, click it to see it whole. The mascot's own picture also goes through the fitting box when you upload it.
 
 ### What the Model picker offers
 

@@ -58,6 +58,14 @@ class ConversationsDeps:
     # `learn_owner(conv, msgs, sent, instruction, draft) -> {"learned", "path", "reason"}` (2026-11-19): a draft the
     # owner ordered or rewrote, once sent, joins the Agent's knowledge (`chatbot_runtime.learn_from_owner`). Blocking.
     learn_owner: Callable = None
+    # `order_draft_ask(prompt) -> text` (12/12/2026): one text-only turn of the background model, no tool, to fill a
+    # draft order from a chat (order_draft.py). Missing: the "draft order" button answers 503.
+    order_draft_ask: Callable = None
+    # `pos_specs(brain) -> [spec]` and `pos_call(brain, tool, args) -> text` (13/12/2026): the hub's tools of a brain at
+    # the owner's level, and one direct call of one of them, so an approved draft order goes to the POS (order_push.py).
+    # Missing: "Đẩy sang POS" says the POS is not connected.
+    pos_specs: Callable = None
+    pos_call: Callable = None
 
 
 # Ảnh và file khách gửi chỉ được phát từ hai thư mục mà các kênh tự tải về: `inbox/` (Telegram, Zalo Bot, Slack, WhatsApp,
@@ -508,8 +516,16 @@ def register(app, deps: ConversationsDeps):
             st = ctx.of(it)
             bot = ctx.bots.get(str(it.get("bot_id") or "")) or {}
             yield_min = bot.get("nhuong_tay_phut")
+            # A group may carry its own "speak when": `reply_when` is what applies here, `reply_when_bot`
+            # the bot's own, `reply_when_own` this group's pick ("" = follows the bot).
+            own = ""
+            if bot and it.get("chat_type") == "group":
+                p = conversations.chat_reply_when(it)
+                if p and str(p.get("bot_id") or "") == str(bot.get("id") or ""):
+                    own = str(p.get("value") or "")
+            bot_rw = str(bot.get("reply_when") or "")
             it.update(who=st["who"], who_code=st["who_code"], ai_allowed=st["ai_allowed"], ai_pending=st["pending"],
-                      draft=st["draft"], reply_when=str(bot.get("reply_when") or ""),
+                      draft=st["draft"], reply_when=own or bot_rw, reply_when_bot=bot_rw, reply_when_own=own,
                       yield_min=yield_min if isinstance(yield_min, int) else None)
 
     def _day_range(date_from: str, date_to: str) -> tuple:
@@ -1245,12 +1261,141 @@ def register(app, deps: ConversationsDeps):
                 pass
         return {"ok": True, "conversation": _detail_with_state(conv_id)}
 
+    @router.post("/conversations/{conv_id}/reply-when")
+    async def conversations_reply_when(conv_id: int, value: str = Form("")):
+        """When the A.I. speaks in THIS group (inbox Info panel): `mention`, `auto` or `always` for this
+        group alone; empty hands it back to the bot's own setting, which every other group keeps following. Only a
+        group with a bot on duty."""
+        c = conversations.chi_tiet(conv_id)
+        if not c:
+            return _404()
+        bot_id = str(c.get("bot_id") or "")
+        if not bot_id or not chatbot_store.get_bot(bot_id):
+            return JSONResponse({"ok": False, "code": "no_bot", "error": localefmt.chu(
+                "Cuộc chat này chưa có bot nào trực", "No bot is on duty in this chat")}, status_code=400)
+        if str(c.get("chat_type") or "") != "group":
+            return JSONResponse({"ok": False, "code": "not_group", "error": localefmt.chu(
+                "Chỉ nhóm mới có cài đặt này", "Only a group has this setting")}, status_code=400)
+        v = str(value or "").strip().lower()
+        if v and v not in conversations.CHAT_REPLY_WHEN_VALUES:
+            return JSONResponse({"ok": False, "error": localefmt.chu(
+                "Lựa chọn không hợp lệ", "Not a valid choice")}, status_code=400)
+        conversations.set_chat_reply_when(conv_id, v, bot_id)
+        return {"ok": True, "conversation": _detail_with_state(conv_id)}
+
     @router.post("/conversations/{conv_id}/note")
     async def conversations_note(conv_id: int, note: str = Form("")):
         """The owner's note about the customer of this chat (Chatbot v5 Info panel; only the owner sees it)."""
         if not conversations.set_note(conv_id, note):
             return _404()
         return {"ok": True, "conversation": _detail_with_state(conv_id)}
+
+    def _chat_brain(c: dict) -> str:
+        """The brain whose connections serve this chat: the bot's, else the channel account's, else the default."""
+        bot = chatbot_store.get_bot(str(c.get("bot_id") or "")) if c.get("bot_id") else None
+        if bot and bot.get("brain"):
+            return str(bot["brain"])
+        for key in (str(c.get("channel_account_id") or ""), _tk_goc(c)):
+            try:
+                a = channel_accounts.get_account(key) if key else None
+            except Exception:      # noqa: BLE001
+                a = None
+            if a and a.get("brain"):
+                return str(a["brain"])
+        return ""
+
+    _POS_ERR = {
+        "no_draft": ("Không còn đơn nháp", "There is no draft order"),
+        "not_approved": ("Duyệt đơn trước rồi mới đẩy sang POS", "Approve the order before sending it to the POS"),
+        "already": ("Đơn này đã có trên POS", "This order is already in the POS"),
+        "no_pos": ("Chưa có kết nối POS nào cho tạo đơn", "No connected POS lets NAOSO create orders"),
+        "no_tool": ("Không thấy công cụ tạo đơn đã chọn", "The chosen order tool was not found"),
+        "missing": ("POS cần thêm thông tin mà đơn nháp không có", "The POS needs details the draft does not have"),
+        "busy": ("Đơn này đang được gửi", "This order is being sent"),
+        "refused": ("POS từ chối đơn", "The POS refused the order"),
+        "unsure": ("POS không xác nhận rõ. Kiểm trong POS trước khi gửi lại",
+                   "The POS did not clearly confirm. Check the POS before sending again"),
+    }
+
+    async def _order_pos(conv_id: int, c: dict, action: str, tool: str):
+        import order_push
+        if not (_DEPS.pos_specs and _DEPS.pos_call):
+            return JSONResponse({"ok": False, "code": "no_pos", "error": localefmt.chu(*_POS_ERR["no_pos"])},
+                                status_code=400)
+        brain = _chat_brain(c)
+        try:
+            specs = await _DEPS.pos_specs(brain)
+        except Exception as e:      # noqa: BLE001
+            print(f"[order push] tools of brain {brain!r}: {type(e).__name__}: {e}", file=sys.stderr)
+            specs = []
+        if action == "pos_preview":
+            r = order_push.preview(conv_id, specs, tool)
+        else:
+            r = await order_push.push(conv_id, specs, lambda name, args: _DEPS.pos_call(brain, name, args), tool)
+        if not r.get("ok"):
+            code = str(r.get("code") or "")
+            body = {"ok": False, "code": code, "error": localefmt.chu(*_POS_ERR.get(code, _POS_ERR["refused"]))}
+            for k in ("missing", "detail"):
+                if r.get(k):
+                    body[k] = r[k]
+            body["conversation"] = _detail_with_state(conv_id)
+            return JSONResponse(body, status_code=404 if code == "not_found" else 400)
+        r["conversation"] = _detail_with_state(conv_id)
+        return r
+
+    @router.post("/conversations/{conv_id}/order-draft")
+    async def conversations_order_draft(conv_id: int, action: str = Form(...), fields: str = Form(""),
+                                        tool: str = Form("")):
+        """Draft order from this private chat (Info panel). `action=make` asks the background model to fill one from
+        the last messages (each value tied to the words it came from); `action=approve` keeps the owner's fixes
+        (`fields`, JSON) and marks it approved; `action=discard` deletes it. `action=pos_preview` shows what the POS
+        would get (`tool`: which order tool, the first one when empty) and the fields it still needs; `action=pos_push`
+        sends the approved draft to that POS tool (order_push.py). Nothing is ever sent to the customer."""
+        import order_draft
+        c = conversations.chi_tiet(conv_id)
+        if not c:
+            return _404()
+        if action in ("pos_preview", "pos_push"):
+            return await _order_pos(conv_id, c, action, str(tool or "").strip()[:128])
+        if action == "discard":
+            order_draft.discard(conv_id)
+            return {"ok": True, "conversation": _detail_with_state(conv_id)}
+        if action == "approve":
+            try:
+                edited = json.loads(fields) if fields else {}
+            except ValueError:
+                edited = None
+            if not isinstance(edited, dict):
+                return JSONResponse({"ok": False, "error": localefmt.chu("Dữ liệu đơn không hợp lệ",
+                                                                         "The order data is not valid")}, status_code=400)
+            r = order_draft.approve(conv_id, edited)
+            if not r.get("ok"):
+                return JSONResponse({"ok": False, "code": r.get("code"), "error": localefmt.chu(
+                    "Đơn cần ít nhất một món", "The order needs at least one item") if r.get("code") == "no_items"
+                    else localefmt.chu("Không còn đơn nháp để duyệt", "There is no draft order to approve")},
+                    status_code=400)
+            return {"ok": True, "conversation": _detail_with_state(conv_id)}
+        if action != "make":
+            return JSONResponse({"ok": False, "error": localefmt.chu(
+                "action phải là make, approve, discard, pos_preview hoặc pos_push",
+                "action must be make, approve, discard, pos_preview or pos_push")},
+                                status_code=400)
+        if not _DEPS.order_draft_ask:
+            return JSONResponse({"ok": False, "code": "no_engine", "error": localefmt.chu(
+                "Model nền chưa sẵn sàng", "The background model is not ready")}, status_code=503)
+        r = await order_draft.make(conv_id, _DEPS.order_draft_ask)
+        if not r.get("ok"):
+            msg = {
+                "not_private": ("Chỉ tạo đơn nháp ở cuộc chat riêng với một khách",
+                                "A draft order is only made in a private chat with one customer"),
+                "busy": ("Đơn nháp của cuộc chat này đang được tạo", "This chat's draft order is being made"),
+                "empty": ("Khách chưa nhắn gì để lên đơn", "The customer has not written anything to make an order from"),
+                "no_order": ("Chưa thấy khách chốt món nào trong các tin gần đây",
+                             "No item the customer wants to buy was found in the recent messages"),
+            }.get(r.get("code"), ("Model nền chưa trả lời được, thử lại sau", "The background model could not answer, try again later"))
+            return JSONResponse({"ok": False, "code": r.get("code"), "error": localefmt.chu(*msg)},
+                                status_code=503 if r.get("code") == "failed" else 400)
+        return {"ok": True, "dropped": int(r["draft"].get("dropped") or 0), "conversation": _detail_with_state(conv_id)}
 
     @router.post("/conversations/{conv_id}/contact")
     async def conversations_contact(conv_id: int, field: str = Form(...), value: str = Form("")):

@@ -18,6 +18,7 @@ Zalo and Facebook give was dropped. What this file guards:
 """
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import base64
 import contextlib
 import io
 import os
@@ -461,7 +462,9 @@ async def eye_stream(prov, model, messages):
 main._mat_muon_ung_vien = lambda prov, model: [("main", "openai", "gpt-x")]
 main._mat_muon_stream = eye_stream
 img = BRAIN / "eye.png"
-img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+# A real 1x1 PNG: with Pillow installed (python-pptx brings it) vision_input.load opens the file and drops one it
+# cannot decode, so a PNG header followed by filler would read as "no image".
+img.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))
 r = run(main._customer_avatar_look(str(img)))
 check("main's look answers through the first connected brain", r.get("ok") and r["text"] == "female; young adult; chị"
       and r["who"] == "openai/gpt-x", r)

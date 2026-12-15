@@ -87,11 +87,11 @@ check("the source has its own count", j["source_counts"].get("schedule") == 2, j
 check("filtering by the source keeps only them", {x["source"] for x in jobs("khoi", source="schedule")["jobs"]}
       == {"schedule"})
 
-# 2. Each assistant sees its own; a job that runs as NAOSO is in nobody's tab.
+# 2. Each assistant sees its own; a job that runs as Naota is in nobody's tab.
 lj = jobs("lan")
 check("another assistant sees only its own reminder", [x["id"] for x in lj["jobs"]] == [f"reminder:{lan_once}"], lj["jobs"])
 check("a one-off reminder has no repeat line", by_id(lj, f"reminder:{lan_once}").get("repeat") is None)
-check("a reminder running as NAOSO shows in no assistant's tab",
+check("a reminder running as Naota shows in no assistant's tab",
       not by_id(j, f"reminder:{naota_only}") and not by_id(lj, f"reminder:{naota_only}"))
 
 # 3. Running now: In progress, and the blue dot on the assistant's card. Waiting alone lights no dot.

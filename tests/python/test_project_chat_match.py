@@ -72,7 +72,7 @@ st = main.get_store()
 lcx = st.create_project("Biển Xanh", brain=str(BR))
 st.update_project(lcx, instructions="Bán nước mắm truyền thống, chăm khách mua sỉ và lẻ, giao hàng toàn quốc.")
 st.add_project_note(lcx, "nước mắm cá cơm", kind="term", source="owner")
-jos = st.create_project("NAOSO", brain=str(BR))
+jos = st.create_project("Naota", brain=str(BR))
 st.update_project(jos, instructions="Phần mềm trợ lý AI, cài đặt VPS, lỗi cập nhật, plugin và chatbot.")
 far = st.create_project("Biển Xanh", brain=str(OTHER))   # same name, another brain: never a candidate
 
@@ -90,7 +90,7 @@ sure_sid = chat("Đơn nước mắm Biển Xanh", "Khách hỏi giá nước m�
 maybe_sid = chat("Hỏi giá sỉ", "Khách muốn mua sỉ giao toàn quốc")
 none_sid = chat("Công thức bánh flan", "Chỉ mình cách làm bánh flan mềm")
 other_sid = chat("Đơn nước mắm Biển Xanh", "nước mắm cá cơm Biển Xanh", brain=OTHER)
-in_jos = chat("Lỗi cập nhật VPS", "NAOSO báo lỗi cập nhật trên VPS")
+in_jos = chat("Lỗi cập nhật VPS", "Naota báo lỗi cập nhật trên VPS")
 st.set_project(in_jos, jos)
 
 root = main._project_brain_root(str(BR))

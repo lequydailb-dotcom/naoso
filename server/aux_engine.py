@@ -42,6 +42,7 @@ from typing import Optional
 
 import config as cfgmod
 import model_routing
+import plan_ban
 
 CLAUDE = "anthropic-cli"
 CODEX = "openai-oauth"
@@ -793,6 +794,20 @@ def _note_plan_limit(e, error) -> None:
         print(f"[aux router] plan limit: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
+def _stated_reset(error) -> float:
+    """Epoch the provider says its quota resets at ("Resets in 111h48m", "resets 1am"), 0 when it does not say."""
+    try:
+        import limit_learner
+        text = str(error or "")
+        hit = limit_learner.parse_subscription_limit(text)
+        if hit is not None and hit.reset_epoch:
+            return float(hit.reset_epoch)
+        secs = limit_learner._reset_seconds(text)
+        return time.time() + secs if secs > 0 else 0.0
+    except Exception:  # noqa: BLE001 - an unread reset time only shortens the rest
+        return 0.0
+
+
 def _resting(e, now: float) -> float:
     """Monotonic time a resting link wakes, 0 when it is not resting."""
     key = _cool_key(e)
@@ -899,8 +914,26 @@ class _FallbackChain:
                 return
             if isinstance(acc, str) and acc:
                 # Plan engines (Codex, Grok, Claude) carry `account_provider`; API engines carry `provider`.
-                model_routing.mark_rest(getattr(e, "account_provider", None) or getattr(e, "provider", ""), acc,
-                                        seconds=secs)
+                prov = getattr(e, "account_provider", None) or getattr(e, "provider", "")
+                # A plan account that says when it resets ("Resets in 111h48m") rests until then, kept over a restart
+                # as chat does, so later jobs start on the next account instead of retrying it every 5 minutes.
+                until = _stated_reset(error) if isinstance(plan, str) and plan else 0.0
+                if until:
+                    model_routing.mark_rest(prov, acc, until=until, persist=True)
+                else:
+                    model_routing.mark_rest(prov, acc, seconds=secs)
+
+    @classmethod
+    def _ban(cls, e, error) -> None:
+        """The provider locked this link's plan account: the card's breaker trips (plan_ban), so the links of the
+        card's other accounts are skipped below and the job moves to the next card. Never raises."""
+        try:
+            prov = cls._link_spec(e)[0]
+            if prov in _PLAN_CLASS_PROVIDER.values() and plan_ban.is_ban_error(error):
+                acc = getattr(e, "account_id", "")
+                plan_ban.trip(prov, acc if isinstance(acc, str) and acc else "main", error)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[aux router] plan ban: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     async def query(self, prompt: str):
         fail = "chuỗi engine việc nền rỗng"
@@ -918,18 +951,26 @@ class _FallbackChain:
         object.__setattr__(self, "_last_run", {})
         for e in self._order():
             try:
+                if plan_ban.paused(self._link_spec(e)[0]):
+                    # An account of this plan card was locked by its provider. No other account of the
+                    # card runs until the owner has looked (plan_ban); the next card of the chain still does.
+                    fail = f"{self._name(e)}: {self._link_spec(e)[0]} tạm ngắt vì một tài khoản bị khoá"
+                    skip_reason = skip_reason or fail
+                    continue
                 if not e.is_available():
                     fail = f"{self._name(e)} không sẵn sàng"
                     skip_reason = skip_reason or fail
                     continue
                 last_ran_engine = e
                 got_final, got_error, acted = False, None, False
+                lock_src = ""     # the engine's own error, the only text that may say the account was locked
                 async for ev in _query_retrying_hub(e, prompt, self._name(e)):
                     t = (ev or {}).get("type")
                     if t == "tool_call":
                         acted = True
                     if t == "error":
                         got_error = ev.get("content") or f"{self._name(e)} trả error"
+                        lock_src = str(got_error)
                         # Hub bắt buộc không lên: mọi mắt sau lấy tool qua đúng hub đó, chạy tiếp
                         # là chạy mù rồi báo xong giả. Dừng cả chuỗi, trả nguyên lỗi
                         # (claude_cli.codex_error_text đã đặt lý do lên đầu).
@@ -969,6 +1010,7 @@ class _FallbackChain:
                     if t == "final" and ev.get("is_error"):
                         got_error = ((ev.get("content") or "").strip()[:300]
                                      or f"{self._name(e)} kết thúc lỗi ({ev.get('subtype') or 'final'})")
+                        lock_src = str(got_error)
                         break
                     _score_tokens(ev)
                     yield ev
@@ -989,6 +1031,7 @@ class _FallbackChain:
                     primary_err = str(fail)
                 _score_link(e, fail)
                 self._rest(e, fail)
+                self._ban(e, lock_src)
                 if acted:
                     # (spec 2.7): this link already called a tool before it broke. Running the prompt again on
                     # another engine could send the message or post the article twice, so the chain stops here and
@@ -1006,6 +1049,7 @@ class _FallbackChain:
                     primary_err = str(fail)
                 _score_link(e, fail)
                 self._rest(e, fail)
+                self._ban(e, fail)
             print(f"[aux router] {self._name(e)} lỗi → thử mắt xích kế tiếp. Lý do: {str(fail)[:300]}",
                   file=sys.stderr)
             dau = dau or str(fail)
@@ -1212,7 +1256,7 @@ def _build_grok(spec, claude_cli_obj, mode, tag):
             if bool(cfgmod.read_settings().get("mcp", {}).get("hub", True)):
                 hub = _g.hub_entry(mcp_hub.hub_url(),
                                    {"Authorization": f"Bearer {mcp_hub.hub_token()}",
-                                    "X-Naota-Mode": muc, "X-Naota-Vault": str(vault)})
+                                    "X-Naota-Mode": muc, "X-Naota-Vault": mcp_hub.vault_header_value(vault)})
             _g.ghi_mcp_settings(vault, hub)
         except Exception as e:
             print(f"[aux grok mcp] {e}", file=sys.stderr)
@@ -1248,7 +1292,7 @@ def _build_antigravity(spec, claude_cli_obj, mode, tag):
             if bool(cfgmod.read_settings().get("mcp", {}).get("hub", True)):
                 hub = _a.hub_entry(mcp_hub.hub_url(),
                                    {"Authorization": f"Bearer {mcp_hub.hub_token()}",
-                                    "X-Naota-Mode": muc, "X-Naota-Vault": str(vault)})
+                                    "X-Naota-Mode": muc, "X-Naota-Vault": mcp_hub.vault_header_value(vault)})
             _a.ghi_mcp_settings(vault, hub)
         except Exception as e:
             print(f"[aux antigravity mcp] {e}", file=sys.stderr)
@@ -1287,6 +1331,8 @@ def strip_tools(engine, base):
       also serves the owner's own chats, so there is no way to take the hub away for one turn.
 
     Nothing left: fall back to `base` (a dead Claude login then fails the turn, which the judge treats as silence).
+    The result goes back through `_chain_of`, so a lone link on a card paused after a lock (plan_ban) stays refused
+    here instead of reaching the locked account once per group message.
     """
     try:
         links = list(engine._all()) if isinstance(engine, _FallbackChain) else [engine]
@@ -1316,9 +1362,7 @@ def strip_tools(engine, base):
             print(f"[aux strip_tools] bỏ {type(e).__name__}: {type(ex).__name__}: {ex}", file=sys.stderr)
             continue
         print(f"[aux strip_tools] bỏ {type(e).__name__}: không tắt được công cụ cho riêng lượt này", file=sys.stderr)
-    if not keep:
-        return base
-    return keep[0] if len(keep) == 1 else _FallbackChain(keep)
+    return _chain_of(keep or [base])
 
 
 def _cli_effort(level: str):
@@ -1337,8 +1381,8 @@ def _plan_accounts_for(prov: str, settings) -> list:
             import claude_auth
             if claude_auth.che_do(s) == claude_auth.API_KEY:
                 return []                   # Claude on an API key: no plan account to rotate
-        if not plan_accounts.has_extra(m, prov):
-            return []
+        if not plan_accounts.supported(prov) or not plan_accounts.has_extra(m, prov):
+            return []               # Antigravity off Linux: one login per machine, nothing to rotate
         # None usable: the first switched-on account still runs (and reports its quota), never one switched off.
         fb = plan_accounts.fallback(m, prov)
         return plan_accounts.usable(m, prov) or ([fb] if fb else [])
@@ -1393,7 +1437,10 @@ def _links_for_step(step: dict, cli, mode, tag, codex_profile, settings, claude_
             return _apply_link_effort(_per_account(GROK_CLI, _build_grok(sp, cli, mode, tag), settings,
                                                    lambda: _build_grok(sp, cli, mode, tag)), prov, level)
         if prov == ANTIGRAVITY:
-            return _apply_link_effort([_build_antigravity(sp, cli, mode, tag)], prov, level)
+            # Each extra Google account runs with its own HOME (plan_accounts.use sets agy_home); off Linux the card
+            # holds no extra account, so this stays one link on the machine's login.
+            return _apply_link_effort(_per_account(ANTIGRAVITY, _build_antigravity(sp, cli, mode, tag), settings,
+                                                   lambda: _build_antigravity(sp, cli, mode, tag)), prov, level)
         if prov in API_PROVIDERS:
             s = settings if settings is not None else cfgmod.read_settings()
             m = s.get("model", {}) or {}
@@ -1415,6 +1462,17 @@ def _links_for_step(step: dict, cli, mode, tag, codex_profile, settings, claude_
     except Exception as e:  # noqa: BLE001 - one broken step must not cost the others
         print(f"[aux router] không dựng được bước {prov}: {type(e).__name__}: {e}", file=sys.stderr)
     return []
+
+
+def _chain_of(links: list):
+    """The engine background work runs: one link as itself, several as a `_FallbackChain`.
+
+    A lone link on a plan card paused after a lock (plan_ban) is still wrapped, so the chain refuses it here
+    instead of calling the provider: a 5-minute loop on an Antigravity-only machine would otherwise ask the locked
+    Google account 288 times a day while the owner appeals."""
+    if len(links) == 1 and not plan_ban.paused(_FallbackChain._link_spec(links[0])[0]):
+        return links[0]
+    return _FallbackChain(links)
 
 
 def swap(cli, mode: str = None, tag: str = None, spec: dict = None,
@@ -1471,7 +1529,7 @@ def swap(cli, mode: str = None, tag: str = None, spec: dict = None,
                                              cli, mode, tag, codex_profile, s, claude_used))
         if not chain:
             return cli
-        return chain[0] if len(chain) == 1 else _FallbackChain(chain)
+        return _chain_of(chain)
     except Exception as e:
         print(f"[aux swap] {e} → giữ engine Claude.", file=sys.stderr)
     return cli

@@ -6,6 +6,235 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.142.0] - 2026-12-15
+### Thêm mới
+- **Khách chốt đơn là có đơn nháp chờ bạn duyệt.** Bật ở trang Chatbot, phần cài đặt của bot: "Khách chốt đơn: tự tạo đơn nháp". Khách gửi số điện thoại hoặc nói chốt, giao về... rồi ngưng nhắn vài phút thì A.I. tự điền đơn nháp trong bảng Thông tin của cuộc chat và báo bạn ở chuông.
+- Bạn vẫn soát, sửa và bấm Duyệt như trước. Không gửi gì cho khách, không ghi vào POS, không thay đơn bạn đã tự tạo hay đã duyệt. Mặc định tắt vì mỗi đơn nháp tốn một lượt model nền.
+
+## [1.141.0] - 2026-12-15
+### Sửa lỗi
+- **Skill dài không còn bị cắt mất đoạn giữa.** Với bộ não chạy bằng khoá API (OpenRouter, Anthropic API, Gemini, DeepSeek...), skill dài hơn khoảng 8.000 ký tự trước đây chỉ tới model phần đầu và phần cuối, nên các mẫu file nằm giữa (ví dụ mẫu Loop, mẫu Plugin của naota-builder) bị mất. Giờ model nhận cả skill như khi chạy bằng Claude Code.
+
+## [1.140.0] - 2026-12-15
+### Thêm mới
+- **Cập nhật Claude Code và Codex ngay trên thẻ.** Mở trang Models là NAOSO xem có bản mới chưa; có thì thẻ hiện nút Cập nhật. Bật Tự cập nhật thì NAOSO tự lên bản mới.
+### Sửa lỗi
+- **Tạo tệp hay đổi tên trùng tên không còn làm mất tệp cũ.** NAOSO báo tên đã có ngay trong ô đặt tên và giữ nguyên tệp cũ, cả ở trang Tệp lẫn cây ghi chú.
+### Cải thiện
+- **Codex vẫn cập nhật được khi máy không cho ghi thư mục npm chung** (VPS, Docker): NAOSO cài bản mới vào thư mục của người dùng.
+
+## [1.139.0] - 2026-12-15
+### Sửa lỗi
+- **NAOSO Gate chỉ hiện tool chung cho AI bên ngoài.** ChatGPT hay Claude nối qua Gate không còn thấy tool riêng của một tài khoản (ví dụ tool gửi tin của một nick Zalo). Tool đó vẫn tìm và chạy được qua ô tìm tool.
+### Cải thiện
+- **Bước kiểm chứng soát cả con số.** Nghiệm thu việc nền, bước kiểm của workflow và Loop dùng chung 6 tiêu chí, có soát số khớp nguồn và số khớp nhau. Chỉ đánh trượt khi chỉ ra được chỗ sai, nên việc làm đúng không bị chạy lại oan.
+### Bảo mật
+- **Tin khách không thành luật chủ.** Ở khung Bàn với Agent, luật Agent tự ghi giờ hiện thành thẻ chờ bạn bấm lưu. Tự học chỉ đọc câu bạn gõ, không đọc nhầm tin khách là lời bạn.
+- **Trợ lý chạy nền chỉ nhớ "luật" có bằng chứng.** Câu kiểu "từ giờ luôn làm X" đọc được từ tin khách, trang web hay agent khác bị bỏ nếu không nói rõ tình huống và bằng chứng. Luật bạn dặn thẳng trong chat vẫn nhớ như cũ.
+
+## [1.138.0] - 2026-12-15
+### Sửa lỗi
+- **Zalo bị đăng xuất giờ đăng nhập lại ngay trên thẻ.** Thẻ báo rõ Zalo đã đăng xuất, nút Kết nối lại mở mã QR. Quét bằng đúng nick đó là xong: bộ não, bot và lịch sử tin nhắn giữ nguyên.
+- **Đăng nhập Webcake Landing chạy được trên VPS.** Đăng nhập xong, tab hiện một trang không tải được: chép địa chỉ trang đó dán vào ô NAOSO mở sẵn là kết nối xong.
+- **Thông báo lỗi đăng nhập không còn nhắc nhầm Meta Ads.** Máy chủ từ chối thì NAOSO nói đúng lý do, kèm tên thẻ khác của cùng dịch vụ (ví dụ thẻ Webcake Landing chạy trên máy với JWT).
+
+## [1.137.0] - 2026-12-13
+### Thêm mới
+- **Đơn nháp đẩy thẳng sang POS.** Đơn nháp đã duyệt có nút **Đẩy sang POS** khi bạn đã nối một POS cho tạo đơn. Bạn xem trước POS sẽ nhận gì, bấm **Gửi ngay** mới ghi vào POS.
+- **Mã đơn POS vào hồ sơ khách.** POS trả mã đơn thì bảng Thông tin hiện mã đó, hồ sơ khách thêm dòng "Đơn đã tạo trên POS". Mỗi đơn nháp chỉ gửi được một lần.
+- **Không gửi nửa vời.** POS đòi thứ đơn nháp không có (mã sản phẩm, mã tỉnh) thì NAOSO nói rõ thiếu gì và không gửi. POS không xác nhận rõ thì NAOSO nhắc kiểm trong POS trước khi gửi lại.
+
+## [1.136.0] - 2026-12-13
+### Bảo mật
+- **Chặn chặt hơn link trỏ vào máy chủ.** Máy chạy NAOSO ở mạng chỉ có IPv6 (NAT64) từng để lọt một số link trá hình trỏ vào chính máy hoặc vào dịch vụ giữ khoá của máy chủ đám mây. Giờ các link đó bị chặn khi bot tải ảnh, tải file Zalo, theo dõi trang web, cài gói, gọi webhook và kết nối MCP. Trang web thật vẫn mở bình thường.
+
+## [1.135.0] - 2026-12-13
+### Bảo mật
+- **Khoá trong đường link được che.** Khi Facebook, Threads hay một kết nối báo lỗi, đường link trong câu lỗi từng mang nguyên mã truy cập Trang. Giờ mã đó bị che trước khi vào nhật ký, kết quả công cụ hay lượt của A.I.
+- **Mật khẩu viết thường cũng được che.** Dòng như `password=...`, `client_secret=...`, mật khẩu trong ngoặc kép có dấu nháy, khoá đối tác của sàn đều bị che. Chữ thường và đoạn code vẫn giữ nguyên để A.I. đọc được.
+
+## [1.134.0] - 2026-12-13
+### Sửa lỗi
+- **Bot chăm khách giữ đúng vai ngay tin đầu.** Bot Toàn quyền không còn chào khách bằng giọng NAOSO khi khách chỉ gửi "Xin chào" hay sticker.
+- **Trang Messenger không còn điếc sau một lỗi của Meta.** Bot tự thử lại cho tới khi nghe được, và tin khách nhắn trong lúc chờ vẫn vào Hộp thư.
+- **Phiên Claude đầy tự khôi phục.** Câu "Autocompact is thrashing" không còn gửi tới khách, NAOSO mở phiên mới từ lịch sử đã lưu.
+- **Vài lỗi nhỏ khác.** Zalo và trình kết nối npm tự hết lỗi ETARGET, cảnh báo link file chỉ báo khi file thật sự không có và nói đúng ngôn ngữ giao diện, Antigravity biết lượt nào là của chủ.
+
+## [1.133.0] - 2026-12-13
+### Cải thiện
+- Model Astra 6.3 dùng đúng mức suy nghĩ bạn chọn khi chạy bằng OpenAI API. Bảng chi phí ước tính có thêm giá của Astra 6.3 và 6.2.
+- **Trợ lý chỉ ghi nhớ bài học có bằng chứng.** Mỗi bài học nói rõ ba thứ: gặp tình huống nào, làm gì, và lần chạy vừa rồi thấy gì chứng minh. Bài học đoán mò, không có bằng chứng thì bị bỏ.
+- **Bài học đúng nhiều lần không bị nhân bản.** Cùng tình huống và cách làm thì tính là một bài. Bài gặp lại được đưa lên đầu kèm bằng chứng mới, nên không bị bài mới đẩy ra.
+### Bảo mật
+- **Mật khẩu admin và token của NAOSO không còn lọt sang công cụ bên ngoài.** Claude Code, Codex, Grok, Antigravity và các MCP chạy trên máy không còn thấy các biến bí mật của NAOSO, nên không vô tình in chúng ra. MCP bên thứ ba cũng không nhận khoá API của máy chủ, trừ khoá bạn đặt riêng cho kết nối đó.
+
+## [1.132.0] - 2026-12-12
+### Thêm mới
+- **Đơn nháp từ chat.** Khách chốt món trong tin nhắn thì bạn mở bảng Thông tin của cuộc chat, bấm **Tạo đơn nháp từ chat**: A.I. điền sẵn người nhận, số điện thoại, địa chỉ, món và số lượng.
+- **Mỗi ô có câu gốc của khách ngay bên dưới**, soát một lần là xong. Ô nào A.I. không chỉ ra được câu gốc thì bỏ trống, không đoán.
+- Bạn sửa được mọi ô, rồi bấm **Duyệt** hoặc **Chép đơn** để dán sang POS, sổ đơn. Đơn nháp không gửi gì cho khách, không ghi vào POS; mỗi lần tạo tốn một lượt model chạy nền.
+
+## [1.131.0] - 2026-12-12
+### Sửa lỗi
+- **Bot trả lời khách trong nhóm không còn gộp tin của hai người làm một.** Lúc bot đang bận mà hai khách cùng nhắn, trước đây bot đọc chung cả hai rồi trả lời như thể một người nói. Nay tin của mỗi người thành một lượt riêng, bot trả lời đúng người, lần lượt.
+
+## [1.130.0] - 2026-12-11
+### Cải thiện
+- **Hồ sơ khách ghi cả đơn mua ở chỗ khác.** Khi bot tra đơn trên POS (khách mua tại quầy hay kênh khác), đơn nào mang đúng số điện thoại của khách thì thành dòng "Đơn trên POS" kèm ngày đặt, mã đơn, món và tổng tiền.
+- **Không lẫn đơn của người khác.** Đơn không có số điện thoại, hay số không khớp với số khách đã để lại, thì không ghi. Hồ sơ vẫn giữ 5 đơn gần nhất, bạn xoá được ở ô ghi chú.
+
+## [1.129.0] - 2026-12-11
+### Sửa lỗi
+- **Khách gửi ảnh hay file mà máy không tải về được, bot nói thật là chưa xem được và nhờ gửi lại**, không đoán nội dung ảnh. Đúng cho Telegram, Messenger, WhatsApp và WeChat.
+### Bảo mật
+- **Lỗi tải ảnh từ Telegram không còn lộ khoá bot.** Trước đây dòng báo lỗi có thể chứa đường dẫn mang khoá bot, nằm trong hộp thư và lượt chat của model. Nay chi tiết lỗi chỉ ghi vào nhật ký máy, đã che khoá.
+
+## [1.128.0] - 2026-12-11
+### Sửa lỗi
+- **Bot trả lời khách gọn hơn.** Không còn gửi kèm câu "Để em kiểm tra..." trước khi tra cứu, và không tự trả lời khi khách chỉ thả cảm xúc vào tin có tên bot. Bot kênh Pancake bật được cho từng cuộc chat.
+- **Kết nối Zalo bằng mã QR không còn kẹt ở "Đang khởi động".** Mã hiện ngay, mở lại hộp thoại không sinh thêm lượt đăng nhập.
+- **Telegram chạy Antigravity hay Grok nhận được tin thoại và ảnh**, cùng vài sửa lỗi cho Docker, Claude in Chrome và máy chỉ có Edge.
+### Cải thiện
+- **Bấm kết quả tìm trong lịch sử chat là mở đúng tin có chữ đó**, video trong bộ não phát ngay trong chat, bot đọc được Google Sheet, Doc dài tới 500.000 ký tự.
+
+## [1.127.0] - 2026-12-11
+### Sửa lỗi
+- **Gõ trong "Bàn với Agent" trên điện thoại không còn mất con trỏ.** Lúc bàn phím bật, khung chỉ giữ tên agent, tin nhắn và ô nhập. Viết dài thì ô tự cuộn bên trong.
+- **Không còn đơ khi viết dài**, bấm nút trúng chỗ, danh sách tin bám theo tin mới nhất. Ô trả lời khách cũng gọn lại lúc bàn phím bật.
+- **Cài gói trên Windows không còn báo lỗi thiếu file** với gói có thư mục lồng sâu, cả gói lẫn plugin zip.
+
+## [1.126.0] - 2026-12-11
+### Thêm mới
+- **Tài khoản gói bị khoá thì NAOSO ngắt cả thẻ.** Trước đây NAOSO chạy tiếp ngay bằng tài khoản kế, dễ bị khoá lây. Nay chat, chatbot và việc nền chuyển sang thẻ kế, chuông báo một lần. Bạn tắt hoặc gỡ tài khoản bị khoá thì thẻ chạy lại.
+- **ChatGPT bị ngắt thì đọc giọng nói, xem ảnh, tạo ảnh và cuộc gọi cũng dừng**, không gọi lén tài khoản nào của thẻ.
+### Cải thiện
+- **Thẻ Antigravity nói rõ rủi ro bị khoá** trong nút (i), và nhắc đừng thêm tài khoản Google chính.
+### Bảo mật
+- **Token tài khoản gói phụ chỉ chủ máy mở được**, không lọt vào git. Khách nhắn câu báo khoá cho chatbot cũng không ngắt được thẻ của bạn.
+
+## [1.125.0] - 2026-12-10
+### Cải thiện
+- **Hồ sơ khách ghi đơn thật trên POS.** Khi bot lên đơn cho khách và POS xác nhận, hồ sơ khách có thêm dòng "Đơn đã tạo trên POS" với mã đơn, món, tổng tiền và ngày. Lần sau khách nhắn, bot biết khách đã mua gì thật, không chỉ dựa vào lời trong chat.
+- Đơn bị POS từ chối hay chưa có mã đơn thì không ghi. Hồ sơ giữ 5 đơn gần nhất, bạn xem và xoá được ở ô ghi chú của bảng Thông tin.
+
+## [1.124.0] - 2026-12-10
+### Bảo mật
+- **Khoá quản trị Muse Gateway không bị gửi nhầm chỗ.** Nếu địa chỉ gateway chuyển hướng sang một máy chủ khác, NAOSO bỏ khoá ra trước khi đi tiếp, nên khoá chỉ tới đúng máy anh đã điền.
+
+## [1.123.0] - 2026-12-10
+### Cải thiện
+- **Thẻ "Cần bạn" nói rõ việc cần làm.** Ở tab Công việc của cộng sự, dòng đầu thẻ gọi tên quyết định (trả lời, duyệt, cho phép...) và đã chờ bao lâu. Thân thẻ ghi đủ câu hỏi và phần đã làm, khỏi phải mở việc.
+- **Giải quyết ngay trên thẻ.** Có sẵn ô trả lời và các nút Sửa lại, Nhận như vậy, Duyệt, Cho phép, Thử lại. Trên điện thoại chữ to hơn, nút chính rộng hết thẻ.
+- **Thẻ "Đang chờ" nói chờ cái gì.** AI tự vận hành đang tắt thì thẻ báo rõ việc sẽ không tự chạy, kèm nút bật lên hoặc chạy riêng việc đó.
+
+## [1.122.0] - 2026-12-10
+### Thêm mới
+- **Nút bấm trên Telegram.** Bản nháp hay câu hỏi NAOSO gửi qua Telegram giờ có nút bấm ngay dưới tin (ví dụ Đăng, Sửa, Bỏ). Bấm một cái là NAOSO làm luôn.
+- **Webhook chạy thẳng công cụ**, không qua AI, nên báo ngay và không tốn token. Có nút thử với dữ liệu mẫu trước khi lưu.
+
+### Sửa lỗi
+- **Messenger không lỡ tin khách.** NAOSO đối chiếu hộp thư Trang với Hộp thư của mình, báo khi có tin bị lỡ. Khách gửi ảnh rồi nhắn thêm thì bot trả lời một lần. Đồng hồ máy chủ chạy sai giờ cũng không làm bot im lặng.
+- **Bot báo "cần người" đúng hơn.** Bot tự biết lúc nào cần bạn vào giúp, dù bạn đổi cách bot nói. Bot chỉ báo khách chuyển tin lỗi khi lỗi thật, Hộp thư hiện bot đã chuyển tin cho ai.
+
+## [1.121.0] - 2026-12-10
+### Sửa lỗi
+- **Zalo hiểu khách hơn.** Khách gửi ghim vị trí thì bot đọc được để trả lời. Khách mở đầu bằng một sticker thì bot chào lại. Trong nhóm, bot xem đủ cả loạt ảnh và đọc được file PDF gửi từ trước.
+- **Đọc chữ không hụt câu.** Mic nghe thiếu thì NAOSO tự nghe lại hoặc nhờ bộ nghe khác, bạn không phải nói lại.
+- **Việc chạy nền lâu vẫn dừng được**, và danh sách không còn báo "vẫn chạy" cho việc đã xong.
+- Khách bấm nút menu trên WeChat được bot trả lời. NAOSO chạy bằng Claude Code dùng được Claude in Chrome trong chat của bạn.
+
+## [1.120.0] - 2026-12-09
+### Cải thiện
+- **Tạo file Word, Excel, PowerPoint chạy chắc chắn.** NAOSO giờ cài sẵn ba bộ công cụ tạo file văn phòng. Cài gói Hermes · Office trong Chợ ứng dụng rồi bảo NAOSO "làm file Word" hay "làm file Excel" là nhận được file, không còn lúc được lúc báo lỗi thiếu thư viện.
+
+## [1.119.0] - 2026-12-09
+### Cải thiện
+- **Hồ sơ khách ghi ngày cho từng điều.** Mỗi dòng trong hồ sơ khách (ô ghi chú ở bảng Thông tin của trang Hội thoại) giờ có ngày biết điều đó, ví dụ "Quan tâm: áo khoác (05/12/2026)". Bạn nhìn là biết khách thích gì từ bao giờ.
+- **Địa chỉ mới thay địa chỉ cũ.** Khách đổi địa chỉ, số điện thoại hay email thì hồ sơ giữ cái mới làm cái chính, cái cũ chuyển sang dòng "Địa chỉ cũ" kèm ngày. Bot đọc hồ sơ và giao theo cái mới, không gửi nhầm về chỗ cũ.
+
+## [1.118.0] - 2026-12-09
+### Bảo mật
+- **Che cả những khoá không có dạng quen.** Khoá của phần mềm bán hàng, giao vận hay sàn thường không có đầu nhận dạng như khoá AI, nên trước đây lọt nguyên văn khi trợ lý mở file cấu hình trong terminal hay đọc trang web. Giờ NAOSO nhận ra khoá theo tên ô chứa nó (mật khẩu, token, API key...) và che đi trước khi trợ lý đọc hay ghi vào nhật ký chat.
+- **Khoá toàn chữ số cũng được che.** Trước đây một khoá chỉ có số đi qua mà không bị che.
+
+## [1.117.0] - 2026-12-09
+### Thêm mới
+- **Mỗi nhóm chọn riêng lúc A.I. lên tiếng.** Ở bảng Thông tin của trang Hội thoại, ô "Ở nhóm này, A.I. lên tiếng khi" giờ chỉ đổi cho nhóm đang mở: nhóm này "Mọi tin", nhóm kia "Được gọi tên" đều được. Lựa chọn đầu "Theo cài đặt bot" để nhóm đi theo cài đặt chung như trước. Trước đây đổi ô này là đổi cho mọi nhóm của bot.
+
+## [1.116.0] - 2026-12-09
+### Thêm mới
+- **Đổi trợ lý phụ trách cho lịch có sẵn ngay trong chat.** Nói "chuyển các lịch này sang trợ lý X" là NAOSO đổi được, cả nhắc hẹn lẫn việc lặp, không phải xoá đi tạo lại. Từ lần chạy tới, việc chạy bằng vai trợ lý mới; nói "trả về NAOSO" để gỡ.
+- **Danh sách lịch trong chat ghi rõ ai đang chạy từng việc.** Hai trợ lý trùng tên thì NAOSO hỏi lại, không đoán.
+### Cải thiện
+- **Tin thoại của NAOSO tới Telegram đúng dạng tin nhắn thoại.** Bảo NAOSO "đọc cho tôi nghe" hay bật **Đọc thành tiếng** cho nhắc hẹn, bot gửi tin nhắn thoại có sóng âm và nút tua 1,5x, 2x như người ghi âm, không còn là file nhạc mp3. Máy chủ thiếu ffmpeg hay bạn đã tắt nhận tin nhắn thoại thì vẫn nhận file mp3 như trước.
+- **Hướng dẫn nói đúng cách NAOSO nghe tin thoại** trên Telegram, Zalo và các kênh khác. Không còn bắt buộc key Groq: gói ChatGPT, key OpenAI hay Gemini, hoặc bộ nghe offline đều dùng được.
+
+## [1.115.0] - 2026-12-09
+### Sửa lỗi
+- **Messenger báo đúng lỗi khi Meta chặn app**, chỉ cách gỡ thay vì bảo nhầm là app đang ở chế độ phát triển.
+- **Giọng nói ổn hơn.** Giọng Edge rớt mạng thì tự thử lại, đọc chữ không tự tắt giữa chừng, cuộc gọi giữ đúng cách xưng hô và ngôn ngữ bạn đã lưu.
+- **Antigravity nhiều tài khoản chạy đúng.** Việc nền xoay vòng các tài khoản, tài khoản hết lượt nghỉ tới giờ reset, ô chọn model hiện đúng tài khoản đang trả lời.
+- **Cập nhật và nhóm cần duyệt an toàn hơn.** Cập nhật không còn vướng file trạng thái máy tự ghi; nhóm cần duyệt chặn trợ lý tự dựng kho git để chạy lệnh, mà không bắt duyệt lệnh chỉ đọc. Merge GitHub bấm lại được sau lỗi bản nháp.
+
+## [1.114.0] - 2026-12-08
+### Sửa lỗi
+- **Cuộc chat dài giữ đúng ngôn ngữ của bạn.** Với bộ não dùng API key, khi cuộc chat dài NAOSO tóm tắt phần đầu để tiết kiệm. Bản tóm tắt đó từng có thể ra tiếng Việt dù bạn chat bằng tiếng Anh, kéo các câu trả lời sau lệch ngôn ngữ. Giờ tóm tắt luôn viết bằng ngôn ngữ bạn gõ, tên riêng và đường dẫn giữ nguyên.
+
+## [1.113.0] - 2026-12-08
+### Sửa lỗi
+- **Bộ não API không còn chạy công cụ với tham số rỗng.** Với DeepSeek, Groq, Ollama, OpenRouter và các bộ não dùng API key, khi model viết sai một dấu phẩy trong lệnh gọi công cụ, NAOSO từng chạy công cụ đó mà không có nội dung gì (ví dụ gửi tin trống, ghi file trống). Giờ lỗi nhỏ được tự sửa và công cụ chạy đúng nội dung model muốn.
+- **Lệnh gọi bị cắt dở thì không chạy, model được báo để gửi lại.** Lượt chat cũng không còn hỏng giữa chừng vì một lệnh gọi viết sai.
+
+## [1.111.0] - 2026-12-08
+### Sửa lỗi
+- **Số phiên bản và nút Cập nhật ở góc dưới bên trái lại nằm cùng một hàng.** Ở bản trước, nút Cập nhật bị rơi xuống dòng dưới trông lệch. Giờ cả hai gọn trên một hàng, kể cả khi nút đổi thành "Có bản mới".
+
+## [1.110.0] - 2026-12-08
+### Cải thiện
+- **Bỏ dòng "by Hoàng Ngọc Vương" ở góc dưới bên trái.** Góc đó giờ ghi gọn "NAOSO v1.110.0" cạnh nút Cập nhật, không còn tên người, hợp với người giới thiệu NAOSO cho người khác.
+
+## [1.109.0] - 2026-12-08
+### Sửa lỗi
+- **Trả lời bình luận dưới bài đăng ảnh không còn thành bình luận mới.** Trên Messenger, bài đăng chỉ có một tấm ảnh làm câu trả lời của bot hoặc của bạn hiện thành một bình luận riêng dưới bài, thay vì nằm dưới bình luận của khách. Giờ câu trả lời nằm đúng chỗ.
+- **Dán hoặc kéo ảnh vào ô trả lời khách giờ gắn vào đúng câu trả lời đó.** Ở Chatbot > Hội thoại, ảnh dán (Ctrl+V) hay kéo thả vào ô trả lời từng chạy sang khung chat chính đang ẩn. Giờ ảnh và file vào thẳng câu trả lời cho khách, như nút +. Luồng bình luận Facebook vẫn chỉ nhận ảnh.
+
+## [1.108.0] - 2026-12-08
+### Sửa lỗi
+- **Bộ não đặt tên có dấu không còn mất hết công cụ.** Trên engine Claude Code, bộ não tên tiếng Việt có dấu (như "Công việc") làm NAOSO mất toàn bộ công cụ: Zalo, bán hàng, file, việc, nhắc lịch. Giờ tên bộ não được mã hoá đúng cho mọi engine, cả việc chạy nền.
+- **Bot không còn chen lời khi nhân viên vừa nhắn khách.** Ở Messenger và Zalo OA, bot có bật "Nhường khi bạn nhắn tay" mà khách trả lời nhân viên trong vòng 10 giây thì bot từng trả lời chen vào. Giờ bot nhường đủ thời gian đã đặt.
+
+## [1.107.0] - 2026-12-08
+### Thêm mới
+- **Bàn với Agent nhận tin nhắn thêm trong lúc Agent đang làm.** Gõ thêm rồi bấm Gửi là tin tới thẳng phần việc đang chạy, như khung chat chính. Dưới tin có dòng cho biết Agent đã đọc, sẽ làm ngay sau, hay bị bỏ khi bấm Dừng.
+- **Chọn model và mức suy nghĩ ngay trong khung Bàn với Agent.** Hai nút dưới ô nhập mở đúng danh sách model và thanh mức suy nghĩ của khung chat chính. Lựa chọn chỉ áp cho cuộc bàn về khách đó; cài đặt của Agent và bot trả lời khách giữ nguyên.
+- **Nút Gọi để nói chuyện trực tiếp với Agent.** Nói xong là tin tự gửi, Agent trả lời bằng giọng rồi nghe tiếp. Trong lúc Agent đang nghĩ cứ nói thêm, lời đó tới thẳng phần việc đang chạy. Có nút Ngắt lời, Tắt mic và Cúp máy; bắt đầu gọi ở đây thì cuộc gọi ở khung chat chính dừng trước.
+### Sửa lỗi
+- **Tin nhắn riêng của bot gửi trước câu trả lời công khai dưới bình luận.** Câu "kiểm tra tin nhắn" chỉ lên khi tin riêng đã đi. Gửi lỗi thì chủ được báo ngay để nhắn tay từ Hộp thư; Meta báo bình luận đã có tin riêng thì bỏ qua êm, kể cả mã -1 kiểu Instagram.
+### Cải thiện
+- **Gõ chữ trong khung Bàn với Agent không còn trễ.** Ô nhập tự giãn bằng CSS thay vì đo lại cả trang Hộp thư sau mỗi phím.
+
+## [1.106.0] - 2026-12-07
+### Cải thiện
+- **Tự học chỉ chạy khi bạn đang chat.** Không còn mẻ học tự mở 15 phút sau khi bạn rời đi. Bạn quay lại sau một lúc nghỉ thì NAOSO học cuộc trò chuyện trước, chat liền một mạch thì 2 tiếng học một lần, nói "ghi nhớ giúp" thì học ngay. Không ai nhắn thì không tốn lượt model nào.
+- **Không học hội thoại của khách với chatbot.** Tự học chỉ đọc tin bạn tự nhắn. Hàng chờ học lưu xuống đĩa nên bấm Cập nhật không mất phần chưa học.
+### Sửa lỗi
+- **AI khác đổi effort qua NAOSO Gate là giữ nguyên cho cả hội thoại**, giống như đổi model: chip Effort hiện đúng mức mới, bạn đổi lại trên chip được.
+
+## [1.105.0] - 2026-12-07
+### Thêm mới
+- **Thẻ Google Maps trong kho Kết nối.** NAOSO tìm quán, cửa hàng, đối thủ quanh một khu vực kèm link Maps, tính đường đi, xem thời tiết. Chỉ cần dán một API key Google Cloud, mức Chỉ đọc là đủ.
+### Sửa lỗi
+- **Key sai không còn báo xanh giả.** Bấm Kết nối, Test kết nối hay Lưu và kiểm tra thì NAOSO gọi thử thật, đèn giữ màu đỏ tới khi key được sửa. Lỗi key của Google nói rõ sai ở đâu.
+- **Ô tìm kiếm không còn bị trình duyệt tưởng là ô đăng nhập.** Chrome thôi gợi ý mật khẩu đã lưu ở ô tìm kiếm và thôi điền mật khẩu vào ô dán API key, token.
+
+## [1.104.0] - 2026-12-07
+### Thêm mới
+- **Chọn khung khi tải ảnh đại diện.** Chọn ảnh xong, bạn kéo dời và phóng to, thu nhỏ ảnh trong một khung tròn. Áp dụng cho trợ lý, Team và linh vật.
+- **Bấm vào ảnh đại diện để xem ảnh gốc.** Ở phần cài đặt trợ lý và Team, bấm ảnh tự tải lên là mở cả tấm, phóng to và tải về được. Ảnh tải lên từ trước chỉ còn bản nhỏ: tải lại một lần để xem ảnh gốc.
+### Cải thiện
+- **Xoá hội thoại là xoá luôn file đã gửi trong đó** (ảnh, PDF, file dán vào khung chat), không để nằm lại trên máy chủ.
+- File đã lưu vào bộ não, file gắn vào project hay nhóm, file mà chat khác hay việc nền chưa xong còn dùng thì vẫn giữ. Lưu trữ hội thoại vẫn giữ nguyên mọi thứ.
+
 ## [1.103.0] - 2026-12-06
 ### Sửa lỗi
 - **Thẻ việc trong khung chat giữ đúng dấu tick.** Trước đây tick xong, sang trang khác rồi quay lại thì thẻ hiện như chưa làm, dù việc đã được lưu là xong. Giờ thẻ đọc trạng thái thật từ Nhiệm vụ, kể cả việc tick trên trang Nhiệm vụ.
@@ -24,10 +253,10 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 
 ## [1.100.0] - 2026-12-05
 ### Thêm mới
-- **Trang Trình duyệt (nhóm Năng lực).** Một Chromium thật chạy trên máy cài NAOSO, hình hiện ngay trong dashboard, dùng được cả trên điện thoại. Tự tắt sau 10 phút không ai xem.
-- **Đăng nhập rồi bấm Lưu đăng nhập là xong.** Phiên vào thẳng trang Cookies, không cần xuất cookie bằng tay. NAOSO chạy trên VPS thì trang web thấy đúng IP của NAOSO, nên ít bị bắt xác minh lại.
+- **Trang Trình duyệt (nhóm Năng lực).** Một Chromium thật chạy trên máy cài Naota, hình hiện ngay trong dashboard, dùng được cả trên điện thoại. Tự tắt sau 10 phút không ai xem.
+- **Đăng nhập rồi bấm Lưu đăng nhập là xong.** Phiên vào thẳng trang Cookies, không cần xuất cookie bằng tay. Naota chạy trên VPS thì trang web thấy đúng IP của Naota, nên ít bị bắt xác minh lại.
 - **Đăng nhập lại trong Trình duyệt.** Mỗi thẻ ở trang Cookies có nút này cho lúc phiên hết hạn.
-- **File tải về nằm trong bộ não**, có bảng Tệp đã tải để xoá hay tự dọn sau 30 ngày. Trên Windows trình duyệt tắt cùng NAOSO.
+- **File tải về nằm trong bộ não**, có bảng Tệp đã tải để xoá hay tự dọn sau 30 ngày. Trên Windows trình duyệt tắt cùng Naota.
 
 ## [1.99.0] - 2026-12-05
 ### Thêm mới
@@ -41,29 +270,29 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 - **Đang chờ mà bạn nhận cuộc chat thì bot không gửi nữa.** Chuyển cuộc chat sang "Tôi trả lời", hoặc nhân viên trả lời trong lúc bot chờ, thì câu của bot được bỏ đi.
 - **Đổi cộng sự chăm riêng một cuộc chat.** Khung "Bàn với Agent" ở trang Hội thoại có nút Đổi: chọn cộng sự khác chăm riêng khách này, khách khác vẫn như cũ. Bấm "Về cộng sự của bot" để trả lại.
 ### Sửa lỗi
-- **Chat với cộng sự không còn hiện dòng "Đã tạo lịch · Hoàn tác".** Dòng này đôi khi hiện cả lịch do việc khác tạo ra. Lịch vẫn tạo bình thường, chat với NAOSO giữ dòng này như cũ.
+- **Chat với cộng sự không còn hiện dòng "Đã tạo lịch · Hoàn tác".** Dòng này đôi khi hiện cả lịch do việc khác tạo ra. Lịch vẫn tạo bình thường, chat với Naota giữ dòng này như cũ.
 
 ## [1.97.0] - 2026-12-05
 ### Thêm mới
-- **Thẻ API tuỳ chỉnh tự học mọi lệnh của API.** Dán địa chỉ và API key là NAOSO tự tìm file mô tả (OpenAPI, Swagger, Postman), lưu thành bản đồ API để AI tra đúng lệnh rồi gọi. Menu của kết nối cho thấy số lệnh, key gửi tới đâu, và nút làm mới.
+- **Thẻ API tuỳ chỉnh tự học mọi lệnh của API.** Dán địa chỉ và API key là Naota tự tìm file mô tả (OpenAPI, Swagger, Postman), lưu thành bản đồ API để AI tra đúng lệnh rồi gọi. Menu của kết nối cho thấy số lệnh, key gửi tới đâu, và nút làm mới.
 - **Code mode ghi được qua API tuỳ chỉnh.** Kết nối để Toàn quyền thì một đoạn code có thể tạo, sửa, xoá qua API đó, có trần số lần ghi mỗi lượt và mỗi 10 phút.
 ### Sửa lỗi
 - **Làm mới bản đồ API bỏ đúng dấu "bị cắt bớt".** File mô tả đọc lại đầy đủ thì thẻ không còn báo bản đồ bị cắt từ lần đọc trước.
-- **Xoá kết nối API tuỳ chỉnh không để lại bản đồ sót.** Kể cả khi xoá lúc NAOSO còn đang đọc file mô tả của nó.
+- **Xoá kết nối API tuỳ chỉnh không để lại bản đồ sót.** Kể cả khi xoá lúc Naota còn đang đọc file mô tả của nó.
 - **Lệnh ghi bị chặn không ăn vào trần 10 phút.** Một loop ở mức giới hạn thử ghi rồi bị chặn sẽ không còn làm script của bạn bị từ chối ghi trên cùng kết nối.
 ### Cải thiện
 - **Thẻ nói rõ khi bạn tự đặt cách gửi key.** Menu kết nối hiện "Cách gửi key: bạn tự đặt" thay vì bỏ trống, và (i) ghi rõ API GraphQL cần Toàn quyền kể cả khi chỉ đọc.
 
 ## [1.96.0] - 2026-12-04
 ### Cải thiện
-- **Hỏi Wiki tốn ít token hơn hẳn.** NAOSO tìm trong `wiki/` và `sources/` bằng công cụ mới `naota_wiki` rồi chỉ đọc đúng đoạn hay đúng mục cần, thay vì đọc cả mục lục rồi nguyên từng trang. Gõ không dấu vẫn tìm ra.
+- **Hỏi Wiki tốn ít token hơn hẳn.** Naota tìm trong `wiki/` và `sources/` bằng công cụ mới `naota_wiki` rồi chỉ đọc đúng đoạn hay đúng mục cần, thay vì đọc cả mục lục rồi nguyên từng trang. Gõ không dấu vẫn tìm ra.
 - **Biết rõ phần bị cắt.** Kết quả dài quá trần thì luôn giữ đoạn khớp nhất và nêu tên phần bị bỏ, kèm cách lấy đủ.
 - **Bản đồ wiki gọn.** Hỏi "bản đồ wiki" là thấy số trang, trang được nối nhiều nhất, trang mồ côi và link gãy trong khoảng 1.500 ký tự. Tắt bằng `NAOTA_WIKI_RECALL=0`.
 
 ## [1.95.0] - 2026-12-04
 ### Thêm mới
-- **Thêm MCP chỉ cần dán link rồi bấm Kết nối.** NAOSO tự dò máy chủ trước khi lưu: vào được thì xong, đòi đăng nhập thì mở trang đăng nhập ngay, đòi key thì hiện đúng một ô API key. Tên tự điền, phần còn lại nằm trong Nâng cao.
-- **Nhờ NAOSO thêm MCP qua chat thì nhận luôn link đăng nhập.** Đăng nhập xong kết nối tự bật và NAOSO báo lại vào đúng chat đó.
+- **Thêm MCP chỉ cần dán link rồi bấm Kết nối.** Naota tự dò máy chủ trước khi lưu: vào được thì xong, đòi đăng nhập thì mở trang đăng nhập ngay, đòi key thì hiện đúng một ô API key. Tên tự điền, phần còn lại nằm trong Nâng cao.
+- **Nhờ Naota thêm MCP qua chat thì nhận luôn link đăng nhập.** Đăng nhập xong kết nối tự bật và Naota báo lại vào đúng chat đó.
 - **Thẻ kết nối báo đỏ vì chưa đăng nhập có nút Đăng nhập ngay trên thẻ.**
 ### Sửa lỗi
 - **Máy chỉ nối OpenRouter (hay model khác) mà Claude Code cài sẵn nhưng chưa đăng nhập giờ chạy bình thường.** Không còn báo "Chưa kết nối model AI", không còn câu "Claude Code mất đăng nhập" mỗi 10 phút, và kênh chat không bao giờ gửi dòng "Not logged in · Please run /login" cho người nhắn.
@@ -74,8 +303,8 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 ## [1.94.0] - 2026-12-04
 ### Thêm mới
 - **Bot hết lượt dùng model thì trả lời bằng model kế tiếp.** Trong cài đặt từng bot có công tắc mới "Hết lượt dùng model: trả lời bằng model kế tiếp". Bật lên, khi model của bot hết hạn mức (ví dụ Antigravity báo hết quota), bot trả lời khách bằng model kế tiếp theo thứ tự ở trang Models, vẫn đúng vai Agent và mức quyền của bot. Lượt nào bot đã dùng công cụ thì không chạy lại, để không làm một việc hai lần. Khách không thấy dòng báo đổi model. Mặc định tắt.
-- **Bot trả lời bình luận Facebook có gắn tên người bình luận.** Câu trả lời công khai của bot dưới một bình luận trên Fanpage giờ gắn tên người đã bình luận (tên tô xanh, họ nhận thông báo). Meta chỉ cho gắn tên khi ứng dụng có tính năng Page Mentioning: Trang nào bị từ chối, hoặc tên hiện ra thành chữ thô, thì NAOSO tự gửi lại câu trả lời không gắn tên và thôi gắn tên cho Trang đó. Instagram giữ cách cũ.
-- **Xếp chat vào dự án bằng lời.** Nhắn "gợi ý xếp các chat chưa có dự án" để NAOSO liệt kê chat nào hợp dự án nào, kèm mức Chắc hay Có thể và từ khớp. Nhắn "xếp chat này vào dự án X" là NAOSO xếp luôn. NAOSO chỉ xét chat của bộ não đang mở và không tự tạo dự án mới. Chat đã ở dự án khác chỉ được chuyển khi bạn nói rõ.
+- **Bot trả lời bình luận Facebook có gắn tên người bình luận.** Câu trả lời công khai của bot dưới một bình luận trên Fanpage giờ gắn tên người đã bình luận (tên tô xanh, họ nhận thông báo). Meta chỉ cho gắn tên khi ứng dụng có tính năng Page Mentioning: Trang nào bị từ chối, hoặc tên hiện ra thành chữ thô, thì Naota tự gửi lại câu trả lời không gắn tên và thôi gắn tên cho Trang đó. Instagram giữ cách cũ.
+- **Xếp chat vào dự án bằng lời.** Nhắn "gợi ý xếp các chat chưa có dự án" để Naota liệt kê chat nào hợp dự án nào, kèm mức Chắc hay Có thể và từ khớp. Nhắn "xếp chat này vào dự án X" là Naota xếp luôn. Naota chỉ xét chat của bộ não đang mở và không tự tạo dự án mới. Chat đã ở dự án khác chỉ được chuyển khi bạn nói rõ.
 - **Tự xếp chat vào dự án (tuỳ chọn).** Trong menu chọn dự án ở cột chat có công tắc mới "Tự xếp chat vào dự án", mặc định tắt. Khi bật, chat chưa có dự án mà rõ ràng thuộc một dự án sẽ tự vào dự án đó, kèm dòng "Đã xếp chat này vào dự án" có nút Hoàn tác. Chat chỉ có thể thuộc thì hiện dòng gợi ý kèm nút "Xếp vào". Mỗi chat chỉ được báo một lần.
 - Ghi chú dự án loại "term" được dùng làm từ khoá nhận diện chat của dự án đó.
 ### Sửa lỗi
@@ -84,20 +313,20 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 - **Bước workflow chạy nền giới hạn công cụ của agent dùng Ollama giờ chạy đúng bằng Ollama.** Trước đây bước đó âm thầm chạy bằng Claude Code và bỏ mất model Ollama đã chọn. Nay bước chạy bằng Ollama (trên máy hoặc Ollama Cloud), chỉ thấy đúng các công cụ bước đó được cấp, không có lệnh máy. Ollama chưa cài hay không kết nối được thì bước báo lỗi rõ, không chuyển sang Claude Code.
 - **Bot nhóm Zalo ở chế độ Mọi tin trả lời cả ảnh gửi không kèm chữ.** Trước đây ảnh trơn trong nhóm chỉ được nhớ cho tin người đó nhắn sau, ở mọi chế độ, nên bot im khi khách chỉ gửi ảnh. Nay một người gửi liền nhiều ảnh thì bot chờ người đó ngừng gửi 20 giây rồi trả lời một lần; người đó nhắn chữ trong lúc chờ thì bot trả lời tin chữ kèm ảnh, không trả lời hai lần. Các chế độ khác giữ nguyên.
 ### Bảo mật
-- **Câu trả lời có đường dẫn thư mục của máy chủ không bao giờ tới tay khách.** NAOSO giữ lại câu đó, không gửi, và báo chủ ở chuông thông báo. Đường dẫn trên máy của chính khách (ví dụ C:\Users) vẫn gửi bình thường.
+- **Câu trả lời có đường dẫn thư mục của máy chủ không bao giờ tới tay khách.** Naota giữ lại câu đó, không gửi, và báo chủ ở chuông thông báo. Đường dẫn trên máy của chính khách (ví dụ C:\Users) vẫn gửi bình thường.
 
 ## [1.93.1] - 2026-12-03
 ### Sửa lỗi
-- **Cập nhật xong không còn dòng cảnh báo "Sửa đổi cục bộ chưa khôi phục được trên bản mới".** Một file ghi hàng chờ thông báo bị đưa nhầm vào bản phát hành, nên lần cập nhật nào NAOSO cũng tưởng bạn tự sửa mã. Bản mới vẫn cài đúng, chỉ dòng cảnh báo là sai. Lần cập nhật lên bản này có thể còn hiện cảnh báo đó một lần cuối.
+- **Cập nhật xong không còn dòng cảnh báo "Sửa đổi cục bộ chưa khôi phục được trên bản mới".** Một file ghi hàng chờ thông báo bị đưa nhầm vào bản phát hành, nên lần cập nhật nào Naota cũng tưởng bạn tự sửa mã. Bản mới vẫn cài đúng, chỉ dòng cảnh báo là sai. Lần cập nhật lên bản này có thể còn hiện cảnh báo đó một lần cuối.
 
 ## [1.93.0] - 2026-12-03
 ### Sửa lỗi
 - **Mọi việc chạy Claude đều theo đúng thứ tự tài khoản trên thẻ Claude Code.** Trước đây chỉ khung chat, Telegram và việc nền làm đúng. Tóm tắt, đặt tiêu đề, bot có công cụ, quét Wiki, các bước workflow và cuộc gọi thoại vẫn chạy bằng tài khoản 1, kể cả khi tài khoản 1 đã tắt.
 - **Vòng đo hạn mức tách theo từng tài khoản.** Chuyển sang tài khoản khác thì không còn hiện % và tên gói của tài khoản cũ (ví dụ đã chuyển sang Max mà vòng vẫn ghi "Claude · Pro" và 71%).
 - **Thẻ Claude Code ghi rõ phiên claude.ai đang chạy là email nào, gói gì,** kèm nút **Đổi tài khoản claude.ai**. Trước đây "Lấy token mới" chỉ thay token dự phòng, phiên claude.ai cũ (có thể là tài khoản khác) vẫn chạy mà thẻ không nói.
-- **Kết nối Claude, bước 2 không lấy được token dự phòng thì thẻ nói rõ bước 1 đã đăng nhập xong,** kèm nút thử lại và Để sau. Trước đây thẻ vẫn ghi "Chưa đăng nhập" nên người dùng tưởng hỏng cả. NAOSO cũng chờ Claude Code lâu hơn (45 giây) trên máy chậm.
-- **Trên Mac, NAOSO tự đọc được khoá quản trị của Muse Gateway** (trước đây tìm sai thư mục nên phải gõ tay).
-- **Gateway đổi cổng (`muse serve --port 8090`) thì NAOSO tự nhận cổng mới,** không cần gõ lại địa chỉ.
+- **Kết nối Claude, bước 2 không lấy được token dự phòng thì thẻ nói rõ bước 1 đã đăng nhập xong,** kèm nút thử lại và Để sau. Trước đây thẻ vẫn ghi "Chưa đăng nhập" nên người dùng tưởng hỏng cả. Naota cũng chờ Claude Code lâu hơn (45 giây) trên máy chậm.
+- **Trên Mac, Naota tự đọc được khoá quản trị của Muse Gateway** (trước đây tìm sai thư mục nên phải gõ tay).
+- **Gateway đổi cổng (`muse serve --port 8090`) thì Naota tự nhận cổng mới,** không cần gõ lại địa chỉ.
 - **Việc định kỳ ghi đúng bộ não của nó.** Công cụ đọc, ghi file của một việc chạy nền trước đây theo bộ não bạn vừa chat gần nhất, nên việc của bộ não A có thể ghi nhầm sang bộ não B. Nay việc nào ghi đúng bộ não của việc đó.
 - **Vòng lặp viết code ở mức Toàn quyền ghi được vào thư mục Naota/.** Trước đây nó bị chặn như mức nhẹ hơn.
 - **Đọc được đoạn chữ dài trong kết quả công cụ đã lưu.** `naota_query` không còn từ chối khi đường dẫn trỏ vào một đoạn chữ dài hay một khối dữ liệu.
@@ -106,7 +335,7 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 - **Soạn tin trả lời trong Hộp thư trên điện thoại không còn bị bàn phím che.** Khi đang sửa bản nháp, các nút phụ tạm ẩn và nút Gửi tự cuộn vào tầm nhìn.
 - **Phiếu "đã nhớ" dưới câu trả lời chỉ liệt kê điều nhớ trong cuộc chat này,** không lẫn điều một cuộc chat khác vừa ghi.
 - **Trang Việc không báo lỗi khi rời trang lúc đang đếm ngược hoàn tác.**
-- **Windows: NAOSO tìm thấy Claude Code cài từ bên trong app Claude Desktop,** và câu báo thiếu Claude Code chỉ cách cài lại cho đúng.
+- **Windows: Naota tìm thấy Claude Code cài từ bên trong app Claude Desktop,** và câu báo thiếu Claude Code chỉ cách cài lại cho đúng.
 - **Lịch dài không còn bị cắt mất bước cuối.** Nội dung lịch trước đây bị cắt âm thầm ở 2.000 ký tự, nên việc nhiều bước có thể bỏ sót các bước sau. Nay giữ nguyên tới 20.000 ký tự; dài hơn thì báo ngay lúc tạo hoặc sửa để rút gọn hay tách lịch.
 ### Cải thiện
 - **Nhắc hẹn gọn thành một dải.** Nhắc hẹn và vòng lặp chạy xong thu lại thành một dải một dòng giống dải việc nền trên thanh trên cùng: icon, tên lịch, giờ chạy. Chạm vào dải mới mở kết quả, kèm nút icon mở trang Việc định kỳ. Thẻ lỗi, bị chặn, đang hỏi hay chưa xác minh vẫn mở nguyên để bạn đọc ngay. Nút mở trang trên các thẻ việc giờ là icon, ít chữ hơn.
@@ -119,12 +348,12 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 
 ## [1.91.0] - 2026-12-03
 ### Sửa lỗi
-- **Anthropic API không còn dừng giữa chừng khi gọi công cụ:** với Claude Opus 5.5, Sonnet 5.5 và Fable, lượt nhiều bước từng hỏng với lỗi "Invalid signature in thinking block ... bound to a different conversation" sau khi NAOSO rút gọn kết quả công cụ cũ. Giờ NAOSO báo cho Anthropic bỏ qua các khối suy nghĩ cũ không còn khớp, hoặc tự gỡ chúng rồi gửi lại, nên lượt chạy tiếp tới cuối.
-- **Haiku 5.5 bật "độ sâu suy nghĩ" được:** trước đây NAOSO gửi kiểu cài đặt cũ mà model này từ chối.
+- **Anthropic API không còn dừng giữa chừng khi gọi công cụ:** với Claude Opus 5.5, Sonnet 5.5 và Fable, lượt nhiều bước từng hỏng với lỗi "Invalid signature in thinking block ... bound to a different conversation" sau khi Naota rút gọn kết quả công cụ cũ. Giờ Naota báo cho Anthropic bỏ qua các khối suy nghĩ cũ không còn khớp, hoặc tự gỡ chúng rồi gửi lại, nên lượt chạy tiếp tới cuối.
+- **Haiku 5.5 bật "độ sâu suy nghĩ" được:** trước đây Naota gửi kiểu cài đặt cũ mà model này từ chối.
 - **Con trỏ không còn nhảy lung tung sau thẻ agent hay skill:** chọn một agent hay skill trong ô chat rồi gõ tiếp, con trỏ nằm đúng sau chữ vừa gõ thay vì lùi lại gần một ký tự, trên cả điện thoại lẫn máy tính.
-- **Bot không còn chèn tên app cờ bạc hay web đen tiếng Trung vào câu trả lời.** Model đời GPT-4o trở về sau thỉnh thoảng nhả bừa một cụm chữ Hán rác (ví dụ tên app cờ bạc "彩神争霸电脑版"), nhất là khi câu trả lời rất ngắn. NAOSO nay xoá các cụm đó trước khi gửi ra mọi kênh (Zalo, Telegram, Messenger, hòm thư, nhắc việc, kết quả việc nền) và trước khi ghi vào lịch sử. Chữ Hán bình thường giữ nguyên. Câu trả lời chỉ toàn rác thì tính là lượt lỗi, không gửi gì cho khách.
+- **Bot không còn chèn tên app cờ bạc hay web đen tiếng Trung vào câu trả lời.** Model đời GPT-4o trở về sau thỉnh thoảng nhả bừa một cụm chữ Hán rác (ví dụ tên app cờ bạc "彩神争霸电脑版"), nhất là khi câu trả lời rất ngắn. Naota nay xoá các cụm đó trước khi gửi ra mọi kênh (Zalo, Telegram, Messenger, hòm thư, nhắc việc, kết quả việc nền) và trước khi ghi vào lịch sử. Chữ Hán bình thường giữ nguyên. Câu trả lời chỉ toàn rác thì tính là lượt lỗi, không gửi gì cho khách.
 - **Cài trên Hostinger không còn bị chặn vì vượt 32.768 ký tự:** file compose cho Docker Manager gọn hơn một phần tư (rút bớt ghi chú, thiết lập giữ nguyên), nên hPanel nhận được kể cả khi bạn sửa thêm tên miền trong khung soạn. Dự án tạo từ bản cũ: vào Docker Manager, Compose, URL, dán lại link cài và Deploy với cùng tên dự án, dữ liệu vẫn giữ nguyên.
-- **Cài từ Chợ ứng dụng không còn dừng ở bước tải với lỗi 404:** token GitHub đã lưu mà hết hạn thì GitHub trả 404 như thể không có tệp. Giờ NAOSO hỏi lại một lần không kèm token, vì tệp trong Chợ ứng dụng là công khai.
+- **Cài từ Chợ ứng dụng không còn dừng ở bước tải với lỗi 404:** token GitHub đã lưu mà hết hạn thì GitHub trả 404 như thể không có tệp. Giờ Naota hỏi lại một lần không kèm token, vì tệp trong Chợ ứng dụng là công khai.
 - **Ảnh kèm lời nhắn mà agent gửi qua Zalo không còn bị mất khỏi hộp thư Chatbot.** Trước đây, nếu trong 15 phút trước đó có một lần gửi ảnh hỏng hoặc chưa có hồi âm, vòng đọc Zalo coi ảnh kế tiếp của tài khoản là tiếng vọng của ảnh cũ và bỏ qua. Khách vẫn nhận được tin (ví dụ ảnh bill kèm chi tiết đơn), nhưng hộp thư không có dòng đó. Nay ảnh có lời nhắn luôn được ghi vào hộp thư, và một lần gửi ảnh hỏng không còn để lại bản ghi treo.
 
 ## [1.90.2] - 2026-12-04

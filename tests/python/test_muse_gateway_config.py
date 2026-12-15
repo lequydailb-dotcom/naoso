@@ -1,8 +1,8 @@
-"""NAOSO finds Muse Gateway where it really lives: its config.json and its saved port.
+"""Naota finds Muse Gateway where it really lives: its config.json and its saved port.
 
     python tests/run.py muse_gateway_config
 
-NAOSO reads the gateway's config.json where the gateway really writes it: a Mac was looked up under ~/.config, and a
+Naota reads the gateway's config.json where the gateway really writes it: a Mac was looked up under ~/.config, and a
 port moved with `muse serve --port` had to be typed by hand.
 """
 from _paths import ROOT, SERVER  # noqa: E402,F401

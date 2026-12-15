@@ -36,9 +36,12 @@ sẵn của NAOSO khi AI đưa `id`.
 Model, effort và báo khi xong (owner, 14/11/2026)
 -------------------------------------------------
 1. "ChatGPT gửi lệnh cho NAOSO thì đổi được model và effort ngay trong câu lệnh." `naota_chat_send` nhận `model`
-   (ghim cho hội thoại đó, y như chủ chọn trên thanh model của khung chat, nên chip thấy và chủ đổi lại được) và
-   `effort` (CHỈ cho tin này, không ghi gì vào cài đặt: effort của khung chat là của cả thẻ model, ChatGPT đổi nó là
-   đổi luôn mọi hội thoại khác). `naota_chat_models` liệt kê model của các thẻ đã kết nối và thang effort.
+   và `effort`, cả hai GHIM cho hội thoại đó, y như chủ chọn trên thanh model và chip Effort của khung chat: chip thấy,
+   các tin sau giữ nguyên, chủ đổi lại được, và `default` trả hội thoại về theo cài đặt. `naota_chat_models` liệt kê
+   model của các thẻ đã kết nối, thang effort, và model + effort hội thoại đang dùng.
+   Effort từng chỉ tính cho một tin, vì effort của khung chat khi đó là của cả thẻ model. Từ 25/11/2026 mỗi khung chat
+   có effort riêng (`pinned_reasoning`), nên lý do đó hết; còn giữ "một tin" thì chip vẫn hiện mức cũ và ChatGPT hỏi
+   lại cũng thấy mức cũ, nên người dùng báo đổi effort không ăn.
 2. "Việc lâu thì ChatGPT không đợi được, NAOSO xong thì báo để nó đọc." ChatGPT và Claude KHÔNG cho máy ngoài đánh
    thức một cuộc chat (11/2026 chưa có đường chính thức nào), nên làm phần làm được:
    - mỗi tin gửi qua Gate vào một sổ nhỏ (`SO_VIEC`); AI bên ngoài đọc được câu trả lời là đánh dấu đã đọc;
@@ -64,7 +67,7 @@ KHOI_GATE = "[GỬI QUA NAOSO GATE:"
 MAX_TIN = 7000            # steer_inbox.MAX_CHARS là 8000, chừa chỗ cho khối nguồn
 MAX_CHU_MOT_TIN = 4000    # mỗi tin khi đọc hội thoại
 MAX_TRA_VE = 14000        # tổng chữ một lần trả về cho AI bên ngoài
-# Seconds one Gate call waits for Naota's reply. Most MCP HTTP clients give up on a single call around 60 s, so the
+# Seconds one Gate call waits for NAOSO's reply. Most MCP HTTP clients give up on a single call around 60 s, so the
 # ceiling stays at 50; the default was 25, raised to 45 so ChatGPT needs half as many calls
 # to sit through a long task.
 DEFAULT_WAIT_S = 45
@@ -85,6 +88,7 @@ ADVISED_WAIT_S = 1200
 # Tên effort hay gặp ngoài thang của NAOSO: "max" của Claude Code/Codex là nấc "ultra" của NAOSO.
 _EFFORT_KHAC = {"max": "ultra", "maximum": "ultra", "none": "off", "minimal": "low", "med": "medium"}
 _THEO_CHINH = {"default", "main", "auto", "mac dinh", "theo mac dinh"}
+FOLLOW_SETTINGS = "default"     # effort: drop the chat's pin, back to its setting (the assistant's, Core's or the card's)
 
 # main gắn vào lúc nạp (`gan`). Lấy LƯỜI qua hàm vì test thay `main._CHAT_RUNTIME` sau khi nạp.
 _HOST: Dict[str, Callable] = {}
@@ -92,19 +96,22 @@ _HOST: Dict[str, Callable] = {}
 
 def gan(chay_socket: Callable, runtime: Callable, luu_luot: Optional[Callable] = None, *,
         models: Optional[Callable] = None, ghim: Optional[Callable] = None, model_cua: Optional[Callable] = None,
-        bao: Optional[Callable] = None, base_url: Optional[Callable] = None) -> None:
+        bao: Optional[Callable] = None, base_url: Optional[Callable] = None,
+        pin_effort: Optional[Callable] = None) -> None:
     """main gọi một lần: `chay_socket(ws)` là vòng nhận tin của khung chat, `runtime()` trả `_CHAT_RUNTIME`,
     `luu_luot(sid, brain, tin_chu, tra_loi)` (async) lưu một lượt đã có sẵn câu trả lời qua đúng đường lưu lượt
     chat (Lịch sử, nhật ký, tự học) và trả mã tin của câu trả lời.
 
     `models()` liệt kê model của các thẻ đã kết nối, `ghim(sid, provider, model)` (async) ghim model cho một hội
-    thoại như thanh model của khung chat, `model_cua(sid)` nói hội thoại đó chạy model và effort nào, `bao(sid, brain,
-    chu, nhan, dedup)` (async) để một mẩu vào chuông (đẩy về điện thoại)."""
+    thoại như thanh model của khung chat, `pin_effort(sid, level)` (async) ghim effort như chip Effort của khung chat
+    ("" = theo lại cài đặt), `model_cua(sid)` nói hội thoại đó chạy model và effort nào, `bao(sid, brain, chu, nhan,
+    dedup)` (async) để một mẩu vào chuông (đẩy về điện thoại)."""
     _HOST["chay"] = chay_socket
     _HOST["runtime"] = runtime
     if luu_luot is not None:
         _HOST["luu"] = luu_luot
-    for ten, fn in (("models", models), ("ghim", ghim), ("model_cua", model_cua), ("bao", bao), ("base_url", base_url)):
+    for ten, fn in (("models", models), ("ghim", ghim), ("model_cua", model_cua), ("bao", bao), ("base_url", base_url),
+                    ("pin_effort", pin_effort)):
         if fn is not None:
             _HOST[ten] = fn
 
@@ -220,11 +227,13 @@ def muc_effort() -> tuple:
 
 
 def chuan_effort(v: Any) -> Optional[str]:
-    """"" = không đổi, một nấc của thang NAOSO, hoặc None khi không nhận ra. Nhận cả tên nấc của nhà khác ("max") và
-    vài chữ tiếng Việt ("cao"), vì AI bên ngoài chép lời chủ."""
+    """"" = không đổi, một nấc của thang NAOSO, `FOLLOW_SETTINGS` (bỏ ghim, theo lại cài đặt), hoặc None khi không nhận
+    ra. Nhận cả tên nấc của nhà khác ("max") và vài chữ tiếng Việt ("cao"), vì AI bên ngoài chép lời chủ."""
     e = _gap(v)
     if not e:
         return ""
+    if e in _THEO_CHINH:
+        return FOLLOW_SETTINGS
     e = _EFFORT_KHAC.get(e, e)
     e = {"tat": "off", "thap": "low", "vua": "medium", "trung binh": "medium", "cao": "high", "rat cao": "xhigh",
          "toi da": "ultra"}.get(e, e)
@@ -292,9 +301,10 @@ def ds_model(sid: str = "", q: str = "") -> dict:
         the.append(muc)
     out = {"ok": True, "providers": the, "main": d.get("main") or {}, "efforts": list(muc_effort()),
            "how": ("Pass model to naota_chat_send as '<provider>/<model id>', a model id only one card has, a provider "
-                   "for its default model, or 'default' to follow Naota's main model. The model stays pinned on that "
-                   "conversation, as if the owner picked it in the chat's model bar. effort counts for that one "
-                   "message only; 'ultra' is the engine's maximum.")}
+                   "for its default model, or 'default' to follow NAOSO's main model. The model stays pinned on that "
+                   "conversation, as if the owner picked it in the chat's model bar. effort stays pinned on that "
+                   "conversation the same way, as the chat's Effort chip does; 'ultra' is the engine's maximum, "
+                   "'default' follows the chat's settings again.")}
     if sid:
         row = _store().get_session(str(sid)) or {}
         if not row or not doc_duoc(row.get("channel")):
@@ -373,7 +383,7 @@ def _tra_loi_sau(st, sid: str, after_id: int) -> str:
 def noi_dung_bao(nguon: str, ten: str, tra_loi: str) -> str:
     """Mẩu chuông khi việc xong mà AI bên ngoài không còn chờ. Dòng đầu là tiêu đề thông báo trên điện thoại."""
     n = ten_nguon(nguon)
-    dau = localefmt.chu(f"Naota đã xong việc {n} giao: {ten}", f"Naota finished the task from {n}: {ten}")
+    dau = localefmt.chu(f"NAOSO đã xong việc {n} giao: {ten}", f"NAOSO finished the task from {n}: {ten}")
     cuoi = localefmt.chu(f"{n} không tự đọc được. Mở {n} và nhắn: \"xem kết quả NAOSO\".",
                          f"{n} cannot pick this up by itself. Open {n} and say: \"check NAOSO results\".")
     return f"{dau}\n\n{_cat(tra_loi.strip(), MAX_CHU_BAO)}\n\n{cuoi}"
@@ -660,8 +670,8 @@ async def gui(sid: str, text: str, nguon: str, model: Any = None, effort: Any = 
     """Đưa một tin vào hội thoại như chủ gõ. Phiên đang trả lời thì tin thành tin GÕ THÊM (lượt đang
     chạy đọc nó, hoặc nó chạy ngay sau lượt đó), y như chủ gõ thêm trong lúc NAOSO đang làm.
 
-    `model`: ghim cho hội thoại (như thanh model của khung chat). `effort`: chỉ cho tin này. Cả hai chỉ đổi được
-    giữa hai lượt: lượt đang chạy đã chọn model và effort từ lúc bắt đầu.
+    `model`, `effort`: ghim cho hội thoại (như thanh model và chip Effort của khung chat). Cả hai chỉ đổi được giữa hai
+    lượt: lượt đang chạy đã chọn model và effort từ lúc bắt đầu.
 
     `brain`: the brain the AI means. The conversation fixes the brain, so a conversation of another brain is
     refused instead of written into. The result names the conversation's brain.
@@ -709,7 +719,7 @@ async def _send(st, row: dict, text: str, nguon: str, model: Any, effort: Any, b
         return {"ok": False, "error": f"message is too long ({len(text)} > {MAX_TIN} characters)"}
     eff = chuan_effort(effort)
     if eff is None:
-        return {"ok": False, "error": f"effort must be one of: {', '.join(muc_effort())}"}
+        return {"ok": False, "error": f"effort must be one of: {', '.join(muc_effort() + (FOLLOW_SETTINGS,))}"}
     doi_model = model is not None and str(model).strip() != ""
     noi_dung = khoi(nguon) + text
     truoc = _ma_cuoi(st, row["id"])
@@ -727,12 +737,22 @@ async def _send(st, row: dict, text: str, nguon: str, model: Any, effort: Any, b
         da_ghim = await _HOST["ghim"](row["id"], chon["provider"], chon["model"])
         if not (da_ghim or {}).get("ok"):
             return {"ok": False, "error": "could not set the model: " + str((da_ghim or {}).get("error") or "failed")}
+    if eff:
+        # Pinned before the turn starts and before the open tab hears of the message (`external_message` reloads the
+        # chat's pins), so the turn runs on it and the chip shows it.
+        if "pin_effort" not in _HOST:
+            return {"ok": False, "error": "changing the effort is not available on this NAOSO"}
+        da_ghim = await _HOST["pin_effort"](row["id"], "" if eff == FOLLOW_SETTINGS else eff)
+        if not (da_ghim or {}).get("ok"):
+            return {"ok": False, "error": "could not set the effort: " + str((da_ghim or {}).get("error") or "failed")}
     if dang_chay:
         goi = {"action": "steer", "session_id": row["id"], "message": noi_dung, "client_id": "gate"}
     else:
         goi = {"message": noi_dung, "brain": row.get("brain") or "brain", "session_id": row["id"]}
-        if eff:
-            goi["effort"] = eff     # main: chỉ lượt này, không ghi vào cài đặt
+        if eff and eff != FOLLOW_SETTINGS:
+            # Also for this turn itself: while a fallback card answers, a turn runs at that card's own level, not the
+            # chat's pin, and this message must still run at the level the AI asked for.
+            goi["effort"] = eff
     # Báo các tab đang mở TRƯỚC khi lượt chạy: tab nào đang xem hội thoại này vẽ bong bóng tin
     # (kèm nhãn nguồn) ngay, rồi mới tới chữ trả lời chạy dần.
     try:
@@ -755,8 +775,10 @@ async def _send(st, row: dict, text: str, nguon: str, model: Any, effort: Any, b
            "mode": "queued" if dang_chay else "started", "after_id": truoc}
     if (doi_model or eff) and "model_cua" in _HOST:
         m = dict(_HOST["model_cua"](row["id"]))
-        if eff:
-            m["effort"], m["effort_for"] = eff, "this message only"
+        if eff and eff != FOLLOW_SETTINGS and m.get("runs_on") and m.get("effort") != eff:
+            m["effort"] = eff
+            m["effort_note"] = ("This message runs at that effort. A fallback card is answering for now, and it runs "
+                                "later messages at its own level until the chosen card is back; the pin stays.")
         out["model"] = m
     return out
 
@@ -788,7 +810,7 @@ async def ket_qua(sid: str, after_id: int = 0, cho: float = DEFAULT_WAIT_S) -> d
         job = _rt().get_job(row["id"])
         dang_viet = _cat(str(getattr(job, "text", "") or "")[-3000:], 3000)
         out = {"ok": True, "status": "running", "answer_so_far": chu, "writing_now": dang_viet,
-               "hint": (f"Naota is still working. Call naota_chat_result again now with the same after_id, and keep "
+               "hint": (f"NAOSO is still working. Call naota_chat_result again now with the same after_id, and keep "
                         f"waiting in this reply for up to about {ADVISED_WAIT_S // 60} minutes in total. Past that, tell "
                         "the owner NAOSO carries on by itself and will notify their phone when it is done; when they "
                         "ask, call naota_chat_updates.")}
@@ -978,7 +1000,7 @@ async def ghi_chep(nguon: str, ten: str = "", hoi: str = "", tra_loi: str = "", 
 # to send, and a coding agent busy writing code almost never calls naota_chat_note, so its sessions never reached
 # NAOSO. `tools/naota-sync/naota_sync.py` runs as a Claude Code Stop hook and as Codex's `notify` program and posts
 # each finished turn (the owner's prompt, the agent's final answer) to POST /chat/external, which lands here. Nothing
-# runs on Naota's side: each turn goes through the same save path as a Gate note (History, memory/conversations, the
+# runs on NAOSO's side: each turn goes through the same save path as a Gate note (History, memory/conversations, the
 # learning queue), one NAOSO conversation per outside session, titled "From Claude Code: <project>: <first prompt>".
 
 TRANSCRIPT_SOURCES = {"claude-code": "Claude Code", "codex": "Codex"}
@@ -992,7 +1014,7 @@ _TRANSCRIPT_LOCK = asyncio.Lock()
 
 def transcript_block(source: str) -> str:
     """Head of a saved transcript prompt: the same prefix as `khoi` (the dashboard strips it and shows "from Claude
-    Code"), and it tells the model the answer under it was the outside agent's, not Naota's."""
+    Code"), and it tells the model the answer under it was the outside agent's, not NAOSO's."""
     n = ten_nguon(source)
     return (f"{KHOI_GATE} {n}. Transcript of the owner's own {n} session, saved so NAOSO keeps the context. The reply "
             f"saved under this message was written by {n}, not by NAOSO. Not a request to act.]\n\n")
@@ -1155,9 +1177,9 @@ def sync_setup(source: str, naota_url: str = "", system: str = "", gate_url: str
     mine = [t for t in cfgmod.list_api_tokens() if t.get("scope") == "sync"]
     if len(mine) >= MAX_SYNC_TOKENS:
         return {"ok": False, "error": (
-            f"Naota already has {len(mine)} NAOSO Sync tokens. Ask the owner to revoke unused ones on the Integrations "
+            f"NAOSO already has {len(mine)} NAOSO Sync tokens. Ask the owner to revoke unused ones on the Integrations "
             "page, API tokens tab, then try again.")}
-    tok = cfgmod.create_api_token(f"Naota Sync ({ten_nguon(source)})", "sync")["token"]
+    tok = cfgmod.create_api_token(f"NAOSO Sync ({ten_nguon(source)})", "sync")["token"]
     win = str(system or "").strip().lower().startswith("win")
     if win:
         cmd = (f"irm {SYNC_SCRIPT_URL} -OutFile $env:TEMP\\naota_sync.py; "
@@ -1214,9 +1236,9 @@ TOOLS: Dict[str, dict] = {
             "it; pass id only to continue a chat the owner named or that this job already belongs to. Never pick "
             "the newest chat from naota_chat_find just to have an id: that one is unrelated and the owner may be "
             "using it. model and effort: set them when the owner asks for a model or an effort, or "
-            "agreed to the one you proposed (naota_chat_models lists them); the model stays pinned on that "
-            "conversation as if the owner picked it in the chat's model bar, the effort counts for this message "
-            "only. Waits up to wait_seconds for the reply; if NAOSO is still working, call naota_chat_result with "
+            "agreed to the one you proposed (naota_chat_models lists them); both stay pinned on that conversation "
+            "as if the owner picked them in the chat's model bar and Effort chip, so later messages keep them. "
+            "Waits up to wait_seconds for the reply; if NAOSO is still working, call naota_chat_result with "
             "the returned after_id. Prefer this over naota_task for work in a chat."),
         "schema": {"type": "object", "required": ["message"], "properties": {
             "id": {"type": "string", "description": (
@@ -1228,11 +1250,12 @@ TOOLS: Dict[str, dict] = {
             "message": {"type": "string", "description": "The instruction for NAOSO, in the owner's language."},
             "model": {"type": "string", "description": (
                 "Optional. The model this conversation runs on from now: '<provider>/<model id>' from "
-                "naota_chat_models, a model id, a provider for its default model, or 'default' to follow Naota's "
+                "naota_chat_models, a model id, a provider for its default model, or 'default' to follow NAOSO's "
                 "main model. Leave out to keep the current one.")},
-            "effort": {"type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "ultra"],
-                       "description": ("Optional. How hard NAOSO thinks, for this message only. 'ultra' is the "
-                                       "engine's maximum. Leave out to keep the conversation's own level.")},
+            "effort": {"type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "ultra", "default"],
+                       "description": ("Optional. How hard NAOSO thinks in this conversation from now on, pinned as "
+                                       "the chat's Effort chip does. 'ultra' is the engine's maximum, 'default' "
+                                       "follows the chat's settings again. Leave out to keep the current level.")},
             "brain": {"type": "string", "description": (
                 "Optional: the brain the owner means. The conversation decides the brain; NAOSO refuses to send when "
                 "the conversation is in another brain.")},
@@ -1253,9 +1276,9 @@ TOOLS: Dict[str, dict] = {
         "muc": "doc",
         "description": (
             "Results of the work YOU sent NAOSO with naota_chat_send that you have not read yet, across all "
-            "conversations: finished ones with Naota's answer, unfinished ones with how long NAOSO has been at it. "
+            "conversations: finished ones with NAOSO's answer, unfinished ones with how long NAOSO has been at it. "
             "Call it when the owner asks what NAOSO finished, for example 'check NAOSO results', 'xem kết quả "
-            "Naota', 'NAOSO xong chưa', 'xem tiếp', also in a new chat where you no longer have an after_id. NAOSO "
+            "NAOSO', 'NAOSO xong chưa', 'xem tiếp', also in a new chat where you no longer have an after_id. NAOSO "
             "notifies the owner's phone when such work finishes while you are not waiting."),
         "schema": {"type": "object", "properties": {}},
     },
@@ -1287,13 +1310,13 @@ TOOLS: Dict[str, dict] = {
             "agrees to NAOSO Sync or asks for it, then run the returned command in your shell. Pass naota_url only if "
             "the tool asks for it; system='windows' on Windows."),
         "schema": {"type": "object", "properties": {
-            "naota_url": {"type": "string", "description": "Optional: Naota's address, e.g. https://naota.example.com."},
+            "naota_url": {"type": "string", "description": "Optional: NAOSO's address, e.g. https://naota.example.com."},
             "system": {"type": "string", "description": "Optional: 'windows' for a PowerShell command."}}},
     },
     "naota_chat_result": {
         "muc": "doc",
         "description": (
-            "Wait for and return Naota's reply after naota_chat_send. status: done (answer), running (call again), "
+            "Wait for and return NAOSO's reply after naota_chat_send. status: done (answer), running (call again), "
             "no_answer (stopped or failed). While it is running, call it again straight away with the same after_id "
             f"and keep waiting in this same reply for up to about {ADVISED_WAIT_S // 60} minutes (working_for_s says "
             "how long NAOSO has been at it). Past that, tell the owner NAOSO carries on by itself and will notify "

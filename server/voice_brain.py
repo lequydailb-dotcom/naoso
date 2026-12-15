@@ -512,6 +512,27 @@ class ApiVoiceBrain(VoiceBrain):
                     raise RuntimeError(str(ev.get("content") or localefmt.chu("lỗi provider", "provider error")))
 
 
+def _agy_account_env():
+    """The environment of a voice `agy` on the Antigravity account a run uses now, the one /voice/options lists the
+    models of. None for account 1, as before: the spawn then uses `child_env.for_engine()`, the server's own
+    environment without NAOSO's secrets, like every other `agy` turn."""
+    try:
+        import config as _cfg
+        import plan_accounts
+        env = plan_accounts.run_env(_cfg.read_settings().get("model") or {}, "antigravity-cli")[1]
+    except Exception:  # noqa: BLE001
+        return None
+    if not env:
+        return None
+    import child_env
+    return {**child_env.for_engine(), **env}
+
+
+def _engine_env():
+    import child_env
+    return child_env.for_engine()
+
+
 class AntigravityVoiceBrain(VoiceBrain):
     """Một tiến trình `agy` sống lâu, nhận từng lượt qua stdin NDJSON.
 
@@ -551,7 +572,8 @@ class AntigravityVoiceBrain(VoiceBrain):
         else:
             self.proc = await asyncio.create_subprocess_exec(
                 *self._args(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, **winproc.kwargs_no_window())
+                stderr=asyncio.subprocess.DEVNULL, env=_agy_account_env() or _engine_env(),
+                **winproc.kwargs_no_window())
         self._seeded = False
         self.turns = 0
 
@@ -649,10 +671,12 @@ def codex_default_model() -> str:
 
 def _chatgpt_main_resting() -> bool:
     """ChatGPT account 1 is out of quota (resting, model_routing). The quick-reply brain runs on account 1's token only,
-    so while it rests the call's Basic path must not pick ChatGPT again."""
+    so while it rests the call's Basic path must not pick ChatGPT again. Also while the ChatGPT card is paused after
+    a lock (plan_ban): every turn would be refused locally."""
     try:
         import model_routing
-        return bool(model_routing.resting_until("openai-oauth", "main"))
+        import plan_ban
+        return bool(model_routing.resting_until("openai-oauth", "main")) or plan_ban.paused("openai-oauth")
     except Exception:   # noqa: BLE001
         return False
 
@@ -792,6 +816,10 @@ class ClaudeVoiceBrain(VoiceBrain):
                     kw["env"] = _acc
         except Exception:
             pass
+        if "env" in fields:
+            # NAOSO's own secrets reach `claude` empty: the SDK copies the server's environment itself (child_env).
+            import child_env
+            kw["env"] = {**(kw.get("env") or {}), **child_env.blanked()}
         return ClaudeAgentOptions(**kw)
 
     async def _ensure(self):

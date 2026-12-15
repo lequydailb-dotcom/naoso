@@ -43,6 +43,7 @@ import uuid
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
+import child_env
 import localefmt
 import own_writes
 from claude_cli import _ACTIVE_PROCS, _PROC_LOCK, _home_dir, _kill_tree, _no_window, tim_binary
@@ -678,7 +679,7 @@ def _clip_request(request: str) -> str:
             + request[-_DUOI_NHAC_CAU_HOI:].lstrip())
 
 
-# The first message of a new agy thread carries Naota's whole context: no system prompt flag exists, so the
+# The first message of a new agy thread carries NAOSO's whole context: no system prompt flag exists, so the
 # instructions go in front and the user's message comes LAST. agy cuts the END of a message that is too long and
 # leaves "<truncated N bytes>" in its place (owner report: an assistant with a 52.8 KB memory file, asked
 # "can you make images?", saw its memory cut at line 234 and answered "your request was cut off, please resend
@@ -748,7 +749,7 @@ _CANH_BAO_CHUA_DOC = (
 )
 _CANH_BAO_CHUA_DOC_EN = (
     "\n\n_(Note from NAOSO: the `agy` version on this machine does not open the context file, so the last "
-    "answer was given without Naota's system prompt and memory. To fix this, upgrade `agy` to a newer version "
+    "answer was given without NAOSO's system prompt and memory. To fix this, upgrade `agy` to a newer version "
     "(that takes the prompt over stdin), or switch to another brain on the Models page.)_"
 )
 # Bơm stdin theo mẩu bao nhiêu byte. 4096 là kích thước một trang ống dẫn: đủ nhỏ để bên đọc
@@ -812,7 +813,7 @@ _CANH_BAO_DOC_HONG = (
 )
 _CANH_BAO_DOC_HONG_EN = (
     "\n\n_(Note from NAOSO: `agy` tried to open the context file but could NOT read it (usually blocked by "
-    "the permission level or sandbox), so the last answer was given without Naota's system prompt and "
+    "the permission level or sandbox), so the last answer was given without NAOSO's system prompt and "
     "memory. `agy` 1.1.1 and later takes the prompt over stdin, and NAOSO re-measures that route daily; "
     "to force it now, set the environment variable NAOTA_AGY_PROMPT_DAI=stdin.)_"
 )
@@ -933,8 +934,11 @@ def _tach_model(doc) -> list[str]:
 _MODELS_JSON_REFUSED: dict = {}
 
 
-def list_models() -> Optional[list]:
+def list_models(env: Optional[dict] = None) -> Optional[list]:
     """Danh sách model hỏi thẳng CLI. None = chưa cài CLI (phía trên còn biết mà nói lý do).
+
+    `env`: variables of the plan account to ask (`plan_accounts.run_env`), merged over the server's own; None or {}
+    asks account 1 (an extra account may be offered other models than account 1).
 
     Không giữ bảng model chép tay: Google đổi tên model liên tục, và chính người dùng mới là
     người biết tài khoản mình được cấp những gì. `agy models` trả đúng thứ hiện trong trình
@@ -943,6 +947,7 @@ def list_models() -> Optional[list]:
     cli = find_antigravity_cli()
     if not cli:
         return None
+    run_env = {**child_env.for_engine(), **env} if env else None   # `agy models` only lists, no agent turn
     # Bản >= 1.1.12 có --output-format cho `models`; bản cũ thì chỉ in chữ. Thử JSON trước.
     # 1.5.15 dropped the flag from `models` again ("flags provided but not defined"), so every
     # refresh paid for a failing process first. A binary that refused it once is not asked again.
@@ -950,7 +955,7 @@ def list_models() -> Optional[list]:
         try:
             r = subprocess.run([cli, "models", "--output-format", "json"], capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=30,
-                               creationflags=_no_window(), stdin=subprocess.DEVNULL)
+                               creationflags=_no_window(), stdin=subprocess.DEVNULL, env=run_env)
             if r.returncode == 0 and (r.stdout or "").strip():
                 ds = _tach_model(json.loads(r.stdout))
                 if ds:
@@ -964,7 +969,7 @@ def list_models() -> Optional[list]:
         # phím; cắt stdin cho nó thoát nhanh thay vì ngồi đủ 30 giây.
         r = subprocess.run([cli, "models"], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=30, creationflags=_no_window(),
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, env=run_env)
     except Exception:
         return []
     if r.returncode != 0:
@@ -1113,7 +1118,7 @@ _AUTH_EN = {
     "Code (Terminal) NGAY TRONG NAOSO, gõ `agy` rồi làm theo hướng dẫn - "
     "phải đăng nhập bằng ĐÚNG user đang chạy NAOSO; SSH bằng user khác "
     "(vd root) đăng nhập xong NAOSO vẫn không thấy.":
-        "Antigravity CLI is installed but Naota's session is not signed in. Open the "
+        "Antigravity CLI is installed but NAOSO's session is not signed in. Open the "
         "Terminal page RIGHT IN NAOSO, type `agy` and follow the steps - "
         "you must sign in as the SAME user that runs NAOSO; signing in over SSH as another user "
         "(e.g. root) still leaves NAOSO unable to see it.",
@@ -1520,16 +1525,18 @@ class AntigravityCLI:
         return self.cli_path is not None
 
     def engine_env(self):
-        """The environment agy starts with (None = the server's own)."""
+        """The environment agy starts with: the server's own without NAOSO's secrets (child_env, after
+        Harness2#37), so an `env` agy's shell prints never shows the admin password or a NAOSO token."""
+        base = child_env.for_engine()
         try:   # what agy's shell leaves running is adopted after the turn (tien_trinh_nen.ENV_MARK)
             import tien_trinh_nen
-            env = tien_trinh_nen.mark_env(None, self.tag)
+            env = tien_trinh_nen.mark_env(base, self.tag)
         except Exception:  # noqa: BLE001
-            env = None
+            env = base
         # An extra Google account (plan_accounts, Linux only): agy runs with that account's own HOME and keeps
         # its token in a file there instead of the machine's one keyring login.
         if getattr(self, "agy_home", None):
-            env = dict(env if env is not None else os.environ)
+            env = dict(env)
             env["HOME"] = self.agy_home
             env["GEMINI_FORCE_FILE_STORAGE"] = "true"
         return env
@@ -1832,7 +1839,7 @@ class AntigravityCLI:
                            f"quyền ghi của thư mục state, hoặc đổi bộ não khác ở trang "
                            f"Models.",
                            f"Could not write the context file for Antigravity CLI "
-                           f"({type(e).__name__}: {e}). Naota's prompt is longer than the operating "
+                           f"({type(e).__name__}: {e}). NAOSO's prompt is longer than the operating "
                            f"system's command-line limit, so it must go through a file. Check "
                            f"write permission on the state folder, or switch to another brain on the "
                            f"Models page.")}
@@ -2280,7 +2287,7 @@ def unwrap_mcp_call(name: str, params: dict) -> tuple[str, dict]:
          "Arguments": {"name": "naota_workflow", "args": {"op": "runs"}},
          "toolAction": "Calling naota_workflow", "toolSummary": "List workflow runs"}
 
-    and Naota's hub wraps once more behind `naota_run_tool` (the lazy tool tier). Shown as is, the
+    and NAOSO's hub wraps once more behind `naota_run_tool` (the lazy tool tier). Shown as is, the
     chat read "call_mcp_tool" for every hub call and nothing else. The model's own `toolSummary`
     rides along so the step label stays readable. Anything else comes back untouched.
     """
@@ -2363,7 +2370,7 @@ def kiem_tra_nhanh(timeout: float = 60.0) -> dict:
         # (xem chú thích dưới) - cắt stdin để nó thoát ngay với mã lỗi thay vì treo đủ timeout.
         r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=timeout, creationflags=_no_window(),
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, env=child_env.for_engine())   # a real agent turn
     except subprocess.TimeoutExpired as e:
         # Hết giờ ở đây gần như LUÔN là "chưa đăng nhập" chứ không phải máy chậm: chưa có phiên
         # thì `agy` mở menu "Select login method" rồi ngồi chờ bàn phím, mà ở đây không có ai
