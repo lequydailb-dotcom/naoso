@@ -4,6 +4,10 @@
 
 NAOTA release history. Newest first.
 
+## [1.146.0] - 2026-12-16
+### Security
+- **Passwords inside links are masked.** A link like `https://name:password@host` (a proxy, a git remote, an internal server) showing up in command output, errors or logs now reads `name:***@host`.
+
 ## [1.145.0] - 2026-12-16
 ### Security
 - **Sign-in tokens no longer sit on disk as they are.** Naota stores only a hash, so reading the session file is not enough to sign in as you. Updating does not sign you out.

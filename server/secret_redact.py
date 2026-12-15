@@ -29,9 +29,52 @@ _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_=-]{4,}){0,2}")
 _TELEGRAM_BOT_RE = re.compile(r"(bot)?(\d{8,}):([-A-Za-z0-9_]{30,})")
 _AUTH_HEADER_RE = re.compile(r"(authorization\s*:\s*)([A-Za-z][\w.+-]*\s+)?(\S+)", re.IGNORECASE)
 _DB_CONN_RE = re.compile(
-    r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s]+:)([^@\s]+)(@)",
+    r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s]+:)([^@\s]+)(@)",
     re.IGNORECASE,
 )
+
+# Passwords in URL userinfo for every other scheme.
+# Adapted from Hermes Agent (MIT, Nous Research): agent/redact.py (_URL_USERINFO_PAIR_RE,
+# _redact_userinfo_passwords, _URL_BARE_TOKEN_RE) and agent/redact_db_url.py (_is_userinfo_placeholder).
+# A proxy (`http://user:pass@proxy:3128`), a git remote (`https://user:pass@git.example/x.git`) or an
+# internal server URL printed by a command or an error kept its password in full: only DB schemes were
+# masked. The username and host stay readable for diagnosis.
+_URL_USERINFO_PAIR_RE = re.compile(r"(//)([^/\s?#@\"']+)@")
+# `https://TOKEN@host` (no colon): a single opaque credential in the userinfo slot, e.g.
+# `git remote set-url origin https://<token>@github.com/...`. 8+ chars so short usernames
+# (`ssh://git@host`) stay; `/` is excluded so an `@` in a path or query never counts.
+_URL_BARE_TOKEN_RE = re.compile(
+    r"((?:https?|wss?|git|ssh|ftps?|sftp)://)([^\s:@/\"']{8,})(@[^\s]+)",
+    re.IGNORECASE,
+)
+_USERINFO_PLACEHOLDER_RE = re.compile(
+    r"\{.*\}|<[^<>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Z_][A-Z0-9_]*%|\*+|x+",
+)
+_USERINFO_PLACEHOLDER_WORDS = frozenset({"password", "passwd", "pass", "pw", "pwd", "secret", "token"})
+
+
+def _is_userinfo_placeholder(value: str) -> bool:
+    """A template (`{pw}`, `${TOKEN}`), docs placeholder, field name or existing mask, not a secret."""
+    return (_USERINFO_PLACEHOLDER_RE.fullmatch(value) is not None
+            or value.casefold() in _USERINFO_PLACEHOLDER_WORDS)
+
+
+def _redact_url_userinfo(text: str) -> str:
+    """Mask `scheme://user:PASSWORD@host` and `scheme://TOKEN@host`, keeping scheme, user and host."""
+    def _pair(m):
+        user, sep, password = m.group(2).partition(":")
+        if not sep or not password or _is_userinfo_placeholder(password):
+            return m.group(0)
+        return f"{m.group(1)}{user}:***@"
+
+    def _bare(m):
+        token = m.group(2)
+        if _is_userinfo_placeholder(token):
+            return m.group(0)
+        return f"{m.group(1)}{_mask_secret(token)}{m.group(3)}"
+
+    text = _URL_BARE_TOKEN_RE.sub(_bare, text)
+    return _URL_USERINFO_PAIR_RE.sub(_pair, text)
 
 def _mask_secret(token: str) -> str:
     """head6...tail4 nếu đủ dài, ngược lại '***' để không leak token ngắn."""
@@ -64,6 +107,8 @@ def redact_secrets(text: str) -> str:
         )
     if "://" in text:
         text = _DB_CONN_RE.sub(lambda m: f"{m.group(1)}***{m.group(3)}", text)
+    if "@" in text and "//" in text:
+        text = _redact_url_userinfo(text)
     return redact_secret_fields(text)
 
 
