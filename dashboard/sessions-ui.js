@@ -358,7 +358,7 @@
         autoProject = want;
         if (window.NaotaToast) window.NaotaToast(window.t(want ? "sess.auto_project_on" : "sess.auto_project_off"));
       }).catch(function () {
-        if (window.NaotaToast) window.NaotaToast(window.t("sess.auto_project_fail"));
+        if (window.NaotaToast) window.NaotaToast(window.t("sess.auto_project_fail"), true);
       });
   }
 

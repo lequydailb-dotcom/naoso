@@ -4,6 +4,14 @@
 
 NAOTA release history. Newest first.
 
+## [1.145.0] - 2026-12-16
+### Security
+- **Sign-in tokens no longer sit on disk as they are.** Naota stores only a hash, so reading the session file is not enough to sign in as you. Updating does not sign you out.
+### Fixed
+- **Seven short notices that never appeared now show**, for example when turning "auto-file chats into projects" on or off, or renaming a file to a name already taken.
+### Improved
+- **A long notice is readable on a phone:** it is as wide as its words and stays longer when the sentence is long.
+
 ## [1.144.0] - 2026-12-16
 ### Added
 - **Bot active hours have a Timezone box.** It follows the timezone in Settings by default. A bot selling to customers elsewhere can use their timezone, so 08:00 means 08:00 there.

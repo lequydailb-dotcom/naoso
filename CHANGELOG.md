@@ -6,6 +6,14 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.145.0] - 2026-12-16
+### Bảo mật
+- **Mã phiên đăng nhập không còn nằm nguyên văn trên đĩa.** Naota chỉ lưu bản băm, ai đọc được file phiên cũng không đăng nhập thành bạn được. Cập nhật không làm bạn bị đăng xuất.
+### Sửa lỗi
+- **Bảy thông báo ngắn trước đây không bao giờ hiện, giờ đã hiện**, ví dụ khi bật tắt "tự xếp chat vào dự án" hay khi đổi tên file trùng tên.
+### Cải thiện
+- **Thông báo dài đọc được trên điện thoại:** rộng theo chữ và ở lại lâu hơn khi câu dài.
+
 ## [1.144.0] - 2026-12-16
 ### Thêm mới
 - **Giờ trực của bot có ô Múi giờ.** Mặc định theo múi giờ trong Cài đặt. Bot bán cho khách ở nơi khác thì chọn múi giờ của khách, để 08:00 là 08:00 giờ bên đó.
