@@ -51,6 +51,7 @@ from pathlib import Path
 
 import httpx
 
+import inbound_media
 import localefmt
 import stt
 from bot_gateway import HangLuot, parse_chat_ids, ten_tool, with_trace
@@ -459,7 +460,8 @@ class WhatsAppBot(HangLuot):
             try:
                 data, mime = await self._download_media(client, media.get("id"))
             except Exception as e:
-                return (f"[{mtype}: {type(e).__name__}: {e}]\n" + caption).strip()
+                inbound_media.log_failure("whatsapp", mtype, e)
+                return inbound_media.failed_note(mtype, "WhatsApp", caption)
             if mtype == "audio":
                 if not self.stt_fn:
                     return stt.loi_thanh_dong("thieu_key")

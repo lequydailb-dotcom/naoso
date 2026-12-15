@@ -235,6 +235,16 @@ Chủ thử trên iPhone, iPad và app thêm vào màn hình chính, thường g
   nút mở đúng chỗ sửa và nút Thử lại chạy thật. Nút chỉ hiện khi bấm có nghĩa, gọi tên theo việc người dùng nhờ ("Nhờ
   kiểm tra lại"). Việc kẹt ở chỗ NAOSO không tự gỡ được thì tự đóng sau vài ngày kèm tin báo,
   không nằm mãi trên màn hình.
+- **Thẻ "Cần bạn" mở đầu bằng quyết định** (tab Công việc của cộng sự). Dòng đầu gọi tên việc phải làm
+  ("Trả lời để chạy tiếp", "Nhận kết quả hay sửa lại", "Duyệt kết quả", "Cho phép làm thật") kèm đã chờ bao lâu; thân thẻ
+  nói ai nói gì (câu hỏi đầy đủ của cộng sự, từng chỗ máy tự kiểm thấy chưa đạt), rồi "Đã làm" để quyết mà không mở
+  việc. Nút giải quyết nằm ngay trên thẻ, một nút chính nền cam đặc; Mở và Huỷ việc ở chân thẻ, Huỷ cuối và màu đỏ.
+  Không lặp nhãn trạng thái mà tiêu đề khu đã nói, không chip vai mặc định, không tên cộng sự trong tab của chính cộng
+  sự, đường dẫn file rút thành tên file. Mẫu ở `dashboard/agent-jobs.js`, `askHtml`.
+- **Thẻ "Đang chờ" nói chờ cái gì** (tab Công việc của cộng sự). Không nhãn trạng thái màu (tiêu đề khu đã
+  nói), viền xám vì chưa cần người dùng. Dòng lý do gọi tên việc đang chắn trước nếu có, chân thẻ ghi đã vào hàng bao lâu.
+  Việc sẽ không tự chạy (AI tự vận hành tắt) thì không được trông như chờ thường: viền cam, nói rõ lý do, nút gỡ ngay
+  trên thẻ. Mẫu ở `dashboard/agent-jobs.js`, `waitHtml`.
 - **Không lộ máy móc cho khách:** ẩn dấu vết máy móc để khách thấy như người thật đang trả lời.
 
 ## 8. Giải thích, hướng dẫn, trạng thái trống
@@ -411,3 +421,4 @@ Mọi giải thích nằm sau nút (i), đóng sẵn.
 - **22/11:** "anh muốn đổi lại đưa folder và repo github lên khung trên kiểu như này sẽ dễ nhìn hơn trên điện thoại".
 - **27/11:** nút "NAOSO soạn" và "Gửi" ở khung chat Chatbot "không cần phải ghi text, chỉ cần giữ icon thôi ... hover vào thì
   hiển thị cái thông tin chức năng lên là được".
+- **09/12:** thẻ "Cần bạn" mở đầu bằng quyết định, giải quyết ngay trên thẻ; thẻ "Đang chờ" nói chờ cái gì, gỡ được khi AI tự vận hành tắt.

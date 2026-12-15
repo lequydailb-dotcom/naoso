@@ -287,11 +287,8 @@ def _addr_blocked(ip: str) -> bool:
         import packs_fetch
         return packs_fetch._dia_chi_cam(ip)
     except Exception:
-        try:
-            a = ipaddress.ip_address(ip)
-            return not a.is_global
-        except ValueError:
-            return True
+        import ip_safety
+        return not ip_safety.is_public_ip(ip)
 
 
 # 2026-11-05 audit (DNS rebinding): check_url resolved the name, then httpx resolved it AGAIN to connect, so a name

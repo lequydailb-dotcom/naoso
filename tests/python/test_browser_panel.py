@@ -1,7 +1,7 @@
 """Browser page (spec docs/dev/2026-12-trinh-duyet-tren-naota-spec.txt; server/browser_panel.py,
 server/browser_downloads.py, server/routes/browser.py, the browser half of server/login_vault.py).
 
-A real Chromium runs on the NAOSO machine and its picture streams to the dashboard. These tests keep, without a
+A real Chromium runs on the Naota machine and its picture streams to the dashboard. These tests keep, without a
 browser: what the address bar may open, the page size per mode, the addresses a page can never reach, the frame
 flow (one frame out at a time, every frame Chromium sent acked so the stream never stops), the cookie hand-over
 with the Cookies vault, downloads that only ever delete under attachments/browser/, and the rule that every
@@ -390,7 +390,7 @@ class _FakeProc:
 
 
 def test_on_windows_the_browser_sits_in_a_job_that_dies_with_naota(tmp_path, monkeypatch):
-    """Windows has no DevTools pipe to close when NAOSO crashes, so the browser goes in a Job object, and every way
+    """Windows has no DevTools pipe to close when Naota crashes, so the browser goes in a Job object, and every way
     the browser stops (a failed start, a normal stop) closes that job."""
     import winproc
     started, closed = [], []

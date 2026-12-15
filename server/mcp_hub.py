@@ -47,6 +47,8 @@ import wiki_recall    # naota_wiki: the brain's wiki/ and sources/ searched inst
 import code_mode
 import delivery_ledger   # What a tool delivered is not sent again
 import secret_guard
+import send_receipt     # A send tool tells the model sent, failed or unknown
+import order_receipt    # An order-creating tool notes the order the POS confirmed, for the customer profile
 import main_prompt_rendering   # the router's fixed skill order, shared with the system prompt
 import skill_finder      # Find a skill by its whole description (search, suggestions, learning)
 import skill_router
@@ -506,6 +508,33 @@ def _shaped_call(call, ent, fn, scope):
         return shaped.text if shaped.kind in tool_result_shaper.CHANGED_KINDS else result
 
     return _call
+
+
+def add_send_receipts(route):
+    """A connection or plugin tool that sends a message ends a model's result with a DELIVERY line (sent,
+    failed or unknown, send_receipt.py), so a bot never guesses whether its message went out. Outside the shaping, the
+    guard and plugin hooks, which keep seeing the tool's own result."""
+    for fn, ent in route.items():
+        name = ent.get("tool") or fn
+        if (ent.get("call") and (ent.get("conn") or ent.get("source_type") == "plugin")
+                and ent.get("effect") != "read" and send_receipt.is_send_tool(name)):
+            ent["call"] = send_receipt.wrap(ent["call"], name)
+    return route
+
+
+def add_order_receipts(route):
+    """A connection or plugin tool that creates an order (a POS's `create_order`) notes the order the POS confirmed,
+    and one that reads orders (`list_orders`, `search_orders`) notes the orders it returned with their phone, so a bot's
+    turn can put this customer's orders in the profile (order_receipt.py). The result itself is left as it was."""
+    for fn, ent in route.items():
+        name = ent.get("tool") or fn
+        if not (ent.get("call") and (ent.get("conn") or ent.get("source_type") == "plugin")):
+            continue
+        if ent.get("effect") != "read" and order_receipt.is_order_tool(name):
+            ent["call"] = order_receipt.wrap(ent["call"], name)
+        elif order_receipt.is_order_lookup_tool(name):
+            ent["call"] = order_receipt.wrap_lookup(ent["call"], name)
+    return route
 
 
 def _guard(ent, fn, mode):
@@ -2270,13 +2299,13 @@ def _scope_tools(tools, route, allowlist):
 
 async def discover_all(mode="full", vault_root=None, include_plugins=True, include_ambient=False,
                        force_refresh=False, force_lazy=False, staging=False, workspace_root=None,
-                       coding_ctx_cua_phien=None, for_bot=False, tool_allowlist=None):
+                       coding_ctx_cua_phien=None, for_bot=False, tool_allowlist=None, use_pins=True):
     """(tools_spec, route) for one mode: the shared, cached list (`_discover_all_cached`) plus the tools that belong to
     the turn bound now (`_with_turn_tools`). See `_discover_all_cached` for the arguments."""
     tools, route = await _discover_all_cached(
         mode, vault_root, include_plugins, include_ambient, force_refresh=force_refresh, force_lazy=force_lazy,
         staging=staging, workspace_root=workspace_root, coding_ctx_cua_phien=coding_ctx_cua_phien, for_bot=for_bot,
-        tool_allowlist=tool_allowlist)
+        tool_allowlist=tool_allowlist, use_pins=use_pins)
     if tool_allowlist is not None:
         return tools, route          # a gated step answers its own list only
     return _with_turn_tools(tools, route, mode)
@@ -2305,8 +2334,12 @@ def _with_turn_tools(tools, route, mode):
 
 async def _discover_all_cached(mode="full", vault_root=None, include_plugins=True, include_ambient=False,
                                force_refresh=False, force_lazy=False, staging=False, workspace_root=None,
-                               coding_ctx_cua_phien=None, for_bot=False, tool_allowlist=None):
+                               coding_ctx_cua_phien=None, for_bot=False, tool_allowlist=None, use_pins=True):
     """(tools_spec, route) đầy đủ cho 1 mode. route entries ĐÃ bọc quyền + audit.
+    use_pins=False (NAOSO Gate): no pinned tools (tool_pins) in this list, and no call through it is
+    counted. Pins follow what the brain itself calls, so they name single accounts (one Zalo account out of three)
+    and do not belong in the list a system-wide door gives to an outside AI. Every tool is still reached through the
+    tool search, as before.
     include_plugins=False: bỏ nhóm tool plugin - dùng khi engine SDK đã đấu plugin
     IN-PROCESS (header X-Naota-No-Plugins) để model không thấy tool trùng chức năng.
     include_ambient=True (đường engine Claude, header X-Naota-Engine=claude): naota_connections +
@@ -2344,8 +2377,10 @@ async def _discover_all_cached(mode="full", vault_root=None, include_plugins=Tru
     # The brain's pinned tools (tool_pins) are part of the list, so they are part of the key: when the pins change
     # (at most once a day) the next turn builds a new list and the old entry ages out. The session id stays LAST,
     # `bo_cache_phien` reads it there.
-    pins_key = tool_pins.key(vault_root, bot=for_bot)
-    pins = tool_pins.pinned(pins_key)
+    # use_pins=False: an empty counter key, so nothing is counted, and None in the pins slot, so this list never
+    # shares a cache entry with a brain that simply has no pins yet (that entry's route still counts calls).
+    pins_key = tool_pins.key(vault_root, bot=for_bot) if use_pins else ""
+    pins = tool_pins.pinned(pins_key) if use_pins else None
     key = (mode, str(vault_root or ""), bool(include_plugins), _ambient_kind(include_ambient),
            bool(force_lazy), lang, bool(staging), _ten_goc(workspace_root), _quyen_ctx, bool(for_bot),
            pins, str(_sid_ctx or ""))
@@ -2374,7 +2409,7 @@ async def _discover_all_cached(mode="full", vault_root=None, include_plugins=Tru
                                                force_refresh=True, force_lazy=force_lazy, staging=staging,
                                                workspace_root=workspace_root,
                                                coding_ctx_cua_phien=coding_ctx_cua_phien, for_bot=for_bot,
-                                               tool_allowlist=tool_allowlist)
+                                               tool_allowlist=tool_allowlist, use_pins=use_pins)
                 except Exception as e:  # noqa: BLE001 - the next caller simply dials again
                     print(f"[hub] background refresh failed: {type(e).__name__}: {e}", file=sys.stderr)
                 finally:
@@ -2518,6 +2553,8 @@ async def _discover_all_cached(mode="full", vault_root=None, include_plugins=Tru
     for fn, ent in route.items():
         if ent.get("conn") and ent.get("tool") and ent.get("call"):
             ent["call"] = _shaped_call(ent["call"], ent, fn, str(vault_root or ""))
+    add_send_receipts(route)
+    add_order_receipts(route)
     inventory_tools = list(tools_spec)
     inventory_route = dict(route)
     query_route.update(route)
@@ -2651,8 +2688,11 @@ def invalidate_cache():
                 continue
             # A session still in its first package download is closed as soon as its handshake
             # is over, not now: killing it mid-install leaves a half-installed npx folder that npx
-            # reuses forever. The new credentials or the disabled state apply right after.
-            mcp_client.pool.invalidate(c["id"], defer_if_starting=True)
+            # reuses forever. One in the middle of a tool call is closed when the call is over:
+            # closing kills its process tree, and with it a message half sent (a Zalo connection
+            # signed in again while its bot sends). The new credentials or the disabled state
+            # apply right after.
+            mcp_client.pool.invalidate(c["id"], defer_if_starting=True, defer_if_busy=True)
     except Exception:
         pass
 
@@ -2800,7 +2840,7 @@ def resolve_vault(raw_vault):
     header_hong = ""
     if raw:
         # Ba cách đọc, nguyên văn trước: đường dẫn ASCII như cũ; dạng mã hoá phần trăm (Codex
-        # gửi brain tên có dấu như vậy, xem `ma_hoa_vault`); và UTF-8 thô mà Starlette đã giải
+        # gửi brain tên có dấu như vậy, xem `encode_vault_header`); và UTF-8 thô mà Starlette đã giải
         # thành latin-1, trường hợp một client khác gửi thẳng byte UTF-8 trong header.
         ung = [raw, unquote(raw)]
         try:
@@ -2942,10 +2982,13 @@ async def _handle_one(msg, mode, include_plugins=True, include_ambient=False, va
                 "prompts/list": "prompts"}[method]
         return {"jsonrpc": "2.0", "id": mid, "result": {khoa: []}}
     if method == "tools/list":
+        # NAOSO Gate: no pinned tools. They follow what the brain calls most, so an outside AI saw one
+        # Zalo account's tools (zalo-<account>__...) listed as if they were the system's own. See `_discover_all_cached`.
         tools, listed_route = await discover_all(mode, vault_root=vault_root, include_plugins=include_plugins,
                                                  include_ambient=include_ambient,
-                                                 for_bot=for_bot, **({"tool_allowlist": tool_allowlist}
-                                                                    if tool_allowlist is not None else {}))
+                                                 for_bot=for_bot, use_pins=gate is None,
+                                                 **({"tool_allowlist": tool_allowlist}
+                                                    if tool_allowlist is not None else {}))
         if gate is not None:
             # NAOSO Gate: bốn tool chat CHỈ có ở cửa cho AI bên ngoài (chat_bridge.py).
             # Every brain-bound tool also shows the optional `brain` argument there (gate_brain.py).
@@ -2975,7 +3018,9 @@ async def _handle_one(msg, mode, include_plugins=True, include_ambient=False, va
                     "content": [{"type": "text", "text": result}],
                     "isError": result.startswith("ERROR:"),
                 }}
+        # The same list tools/list gave: through the Gate no pins, and its calls do not feed the brain's pin counter.
         discover_kw = dict(include_plugins=include_plugins, include_ambient=include_ambient, for_bot=for_bot,
+                           use_pins=gate is None,
                            **({"tool_allowlist": tool_allowlist} if tool_allowlist is not None else {}))
         arguments = params.get("arguments") or {}
         tools, route = await discover_all(mode, vault_root=vault_root, **discover_kw)
@@ -3189,11 +3234,8 @@ def claude_config_path(mode="full", vault_root=None, bot=False):
                "X-Naota-Engine": "claude"}
     hau_to = ""
     if vault_root:
-        try:
-            vault = str(Path(vault_root).expanduser().resolve())
-        except Exception:
-            vault = str(vault_root)
-        headers["X-Naota-Vault"] = vault
+        vault = resolved_vault_path(vault_root)
+        headers["X-Naota-Vault"] = encode_vault_header(vault)
         hau_to = "_" + hashlib.sha1(vault.encode("utf-8")).hexdigest()[:10]
     if bot:
         headers["X-Naota-Bot"] = "1"
@@ -3227,11 +3269,8 @@ def antigravity_config_path(mode="full", vault_root=None):
                "X-Naota-Engine": "antigravity"}
     hau_to = ""
     if vault_root:
-        try:
-            vault = str(Path(vault_root).expanduser().resolve())
-        except Exception:
-            vault = str(vault_root)
-        headers["X-Naota-Vault"] = vault
+        vault = resolved_vault_path(vault_root)
+        headers["X-Naota-Vault"] = encode_vault_header(vault)
         hau_to = "_" + hashlib.sha1(vault.encode("utf-8")).hexdigest()[:10]
     try:
         import antigravity_cli
@@ -3343,11 +3382,29 @@ def codex_profile(mode="full"):
 CODEX_VAULT_KEY = "mcp_servers.naota.http_headers.X-Naota-Vault"
 
 
-def ma_hoa_vault(vault: str) -> str:
-    """Giá trị header CHỈ được là ASCII: rmcp-client dựng header bằng `HeaderValue::from_str`,
-    hàm này từ chối ký tự ngoài ASCII, và brain tên tiếng Việt ("Lê Văn A") thì đường
-    dẫn có dấu. Mã hoá phần trăm; hub thử nguyên văn trước rồi mới giải mã (`resolve_vault`)."""
+def encode_vault_header(vault: str) -> str:
+    """An X-Naota-Vault value must be ASCII: HTTP header values are, and every engine's client refuses anything else
+    (rmcp-client in Codex builds it with `HeaderValue::from_str`; Claude Code drops the whole naota MCP server). A brain
+    with an accented name ("Lê Văn A") has a non-ASCII path, so it is percent-encoded; the hub tries the value
+    as is first and then decodes it (`resolve_vault`). An ASCII path is returned unchanged."""
     return vault if vault.isascii() else quote(vault, safe="/:\\ ")
+
+
+def resolved_vault_path(vault_root) -> str:
+    """The brain folder as an absolute path, or the value as given when it cannot be resolved."""
+    try:
+        return str(Path(vault_root).expanduser().resolve())
+    except Exception:
+        return str(vault_root)
+
+
+def vault_header_value(vault_root) -> str:
+    """The X-Naota-Vault value for a brain folder: resolved, then encoded (`encode_vault_header`).
+
+    Every place that writes the header goes through here. Only the Codex override encoded it, so on a
+    brain with an accented name Claude Code, Grok and Antigravity got a raw non-ASCII header and lost every hub tool.
+    """
+    return encode_vault_header(resolved_vault_path(vault_root))
 
 
 def codex_vault_override(vault_root):
@@ -3358,11 +3415,7 @@ def codex_vault_override(vault_root):
     """
     if not vault_root:
         return None
-    try:
-        vault = str(Path(vault_root).expanduser().resolve())
-    except Exception:
-        vault = str(vault_root)
-    return f"{CODEX_VAULT_KEY}={_toml_str(ma_hoa_vault(vault))}"
+    return f"{CODEX_VAULT_KEY}={_toml_str(vault_header_value(vault_root))}"
 
 
 CODEX_MODE_KEY = "mcp_servers.naota.http_headers.X-Naota-Mode"
@@ -3562,6 +3615,19 @@ def chan_doan_loi(err, conn_id=""):
                 " Bấm Đăng nhập lại và tick chọn đầy đủ các quyền. Nếu vừa cập nhật NAOSO thì"
                 " BẮT BUỘC đăng nhập lại: token cũ chỉ mang những quyền xin ở bản trước, xoá"
                 " kết nối rồi tạo lại cũng không thêm được quyền mới." + REVOKE_HINT)
+    if "api key not valid" in low or "api_key_invalid" in low:
+        # A Google API key (Maps and other key-based Google servers), not an OAuth sign-in: signing in again does nothing.
+        return localefmt.chu(
+            "Google từ chối API key này: key gõ sai, đã bị xoá hoặc thuộc project khác. Copy lại key ở trang"
+            " Credentials của Google Cloud rồi dán vào.",
+            "Google turned this API key down: it is mistyped, deleted, or belongs to another project. Copy the key"
+            " again from the Credentials page in Google Cloud and paste it.")
+    if "api_key_service_blocked" in low or ("requests to this api" in low and "are blocked" in low):
+        return localefmt.chu(
+            "API key này đã bị giới hạn mà chưa cho phép API cần dùng. Vào Credentials, bấm vào key > API"
+            " restrictions, thêm đúng API của dịch vụ này rồi Save.",
+            "This API key is restricted and does not allow the API this service needs. In Credentials open the key >"
+            " API restrictions, add this service's API and Save.")
     if ("missing required authentication credential" in low or "unauthenticated" in low
             or "invalid_grant" in low or "invalid_token" in low):
         return "Phiên đăng nhập hỏng hoặc hết hạn. Bấm Đăng nhập lại để lấy token mới."
@@ -3635,11 +3701,12 @@ async def validate_connection(conn_id):
         spec["headers"].update(await mcp_client._oauth_headers(conn))
         tools = await mcp_client.pool.list_tools(spec, fresh=True)   # the Test button reaches the server
     except Exception as e:
-        if conn.get("connector_id") == "composio":
+        if conn.get("connector_id") in ("composio", "zalo"):
             import connect_health
             kind, msg = connect_health.classify_error(f"{type(e).__name__}: {e}", conn)
             if kind == "auth":
-                return {"ok": False, "label": "", "tools": 0, "error": msg}
+                # A personal Zalo account signed out: the fix is a new QR scan, never a key or URL to check.
+                return {"ok": False, "label": "", "tools": 0, "error": connect_health.shown(msg)}
         # Kèm nội dung lỗi thật: chỉ tên loại (vd "ValueError") thì không lần ra manh mối.
         # Giữ ĐUÔI chứ không giữ đầu: traceback Python để nguyên nhân ở dòng CUỐI, mà một
         # dòng "File .../.cache/uv/..." đã ~135 ký tự nên cắt [:160] từ đầu là NUỐT đúng
@@ -3664,10 +3731,20 @@ async def validate_connection(conn_id):
                          + "). " + goi_y}
     label = ""
     val = (conn.get("connector") or {}).get("validate")
+    listed = {str(t.get("name")) for t in tools or [] if isinstance(t, dict) and t.get("name")}
+    if val and val.get("tool") and listed and val["tool"] not in listed:
+        # The server renamed or dropped the tool the card checks with. Calling it would fail with "tool not found" and
+        # blame the owner's key, and the Connect flow deletes a connection whose check fails: a good key could no
+        # longer be added at all. The tool list answered, so connect, and say so in the log for the catalog fix.
+        print(f"[hub validate] {conn.get('label') or conn_id}: tool {val['tool']} is not listed, check skipped",
+              file=sys.stderr)
+        val = None
     if val and val.get("tool"):
         res = await mcp_client.pool.call_tool(spec, val["tool"], val.get("args") or {})
         if str(res).startswith("ERROR:"):
-            return {"ok": False, "label": "", "tools": len(tools),
+            # `stage`: the server answered and the real call turned the key down, as opposed to not reaching the
+            # server at all. connect_health.note_key_check keeps only this kind of failure on the status light.
+            return {"ok": False, "label": "", "tools": len(tools), "stage": "validate",
                     "error": _friendly_tool_error(str(res)[7:], conn_id)}
         label = _extract_label(str(res), val.get("label_paths"))
     return {"ok": True, "label": label, "tools": len(tools), "error": ""}

@@ -884,7 +884,7 @@ class SessionStore:
                 (session_id, role, stored, now, tc_json, client_msg_id or None),
             )
             # a new message from a person brings an archived chat back to the list (like a mail reply).
-            # Naota's own replies and background reports do not: a report into an archived chat stays out of sight.
+            # NAOSO's own replies and background reports do not: a report into an archived chat stays out of sight.
             conn.execute(
                 "UPDATE sessions SET msg_count = msg_count + 1, updated_at = ?, "
                 "archived = CASE WHEN ? THEN 0 ELSE archived END WHERE id = ?",
@@ -1587,8 +1587,8 @@ class SessionStore:
 
         `channel`: None (mặc định) = danh sách cho thanh lịch sử trang Trò chuyện, loại các
         kênh cộng sự (`KENH_CONG_SU`) vì chúng đã có chỗ riêng ở trang Cộng sự; "*" = MỌI
-        kênh, không lọc gì cả (chỗ nào coi hội thoại cộng sự cũng là hội thoại của chủ thì
-        dùng giá trị này, ví dụ vòng tự học); còn lại = CHỈ đúng kênh đó.
+        kênh, không lọc gì cả; "owner" = every channel but a chatbot's customer chats (the
+        self-learning loop); còn lại = CHỈ đúng kênh đó.
 
         `also_channels`: kênh phụ được gộp vào khi đã chọn `channel`. Lịch sử của một Agent gồm cả
         hội thoại của các bot chuyên trách dùng Agent đó (`bot:<tên>`), nên trang Cộng sự truyền chúng vào đây.
@@ -1656,6 +1656,11 @@ class SessionStore:
             params.append(project)
         if channel == "*":
             pass  # mọi kênh, không lọc gì thêm
+        elif channel == "owner":
+            # Every chat the owner had: all channels but a chatbot's customer chats (self-learning).
+            for tien_to in KENH_BOT:
+                where.append("s.channel NOT LIKE ?")
+                params.append(tien_to + "%")
         elif channel:
             chs = [channel] + [c for c in (also_channels or []) if c and c != channel]
             if len(chs) == 1:
@@ -2410,6 +2415,22 @@ class SessionStore:
             c.execute("DELETE FROM session_prefs WHERE session_id = ?", (session_id,))
             c.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         self._write(_del)
+
+    def message_texts(self, session_id: str) -> List[tuple]:
+        """(ts, text) of every message of one chat, its tool calls included (chat_delete_files reads the files it
+        brought)."""
+        rows = self._read("SELECT ts, content, tool_calls_json FROM messages WHERE session_id = ?", (session_id,))
+        return [(r[0], (r[1] or "") + "\n" + (r[2] or "")) for r in rows]
+
+    def texts_mentioning(self, needle: str, since: float = 0.0) -> List[tuple]:
+        """(ts, text) of the messages of EVERY chat written at or after `since` that contain `needle`, tool calls
+        included. The time test comes first, so only recent messages are searched for the text."""
+        if not needle:
+            return []
+        rows = self._read("SELECT ts, content, tool_calls_json FROM messages WHERE ts >= ? "
+                          "AND (instr(content, ?) > 0 OR instr(tool_calls_json, ?) > 0)",
+                          (float(since), needle, needle))
+        return [(r[0], (r[1] or "") + "\n" + (r[2] or "")) for r in rows]
 
     def archive(self, session_id: str, archived: bool = True) -> None:
         # updated_at stays: archiving is not activity, so a chat brought back sits at its own date in the

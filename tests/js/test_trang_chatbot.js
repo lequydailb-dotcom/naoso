@@ -214,7 +214,7 @@ check("có nút sang trang Cộng sự để tạo trợ lý", /id="cbNewAgent"/
 check("the agent is picked from a search list, no <option> that cuts the role short",
   !/function optAgent\(/.test(CB) && /function drawAgResults\(/.test(CB) && /cb-ag-hit/.test(CB) &&
   /\.cb-ag-hit \.cb-nl-who small[^{]*\{[^}]*-webkit-line-clamp: 2/.test(CSS));
-// NAOSO keeps the bot's own name box and the Edit Agent button on the chosen agent's card.
+// NAOTA keeps the bot's own name box and the Edit Agent button on the chosen agent's card.
 check("the bot keeps its own name box and an Edit Agent button",
   /id="cbName"/.test(CB) && /id="cbEditAgent"/.test(CB) && /function editAgent\(slug\)/.test(CB) &&
   /St\.editAgent\(\{ slug: slug \}/.test(CB));

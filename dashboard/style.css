@@ -891,6 +891,13 @@ body.in-console .graph-stats { display: none; }
 
 /* Auth + Settings overlays */
 .auth-modal { max-width: 360px; width: 90%; }
+/* Naota's own sign-in fields sit in <form class="cred-form">, so a password manager keeps them apart from every other
+   box on the page instead of offering the saved password on a search box. display: contents keeps the layout. */
+.cred-form { display: contents; }
+/* Keys and tokens are masked text rather than type="password", so the saved Naota password is never filled into them
+. data-secret="shown" is the eye button's reveal. Trade-off: screen readers read the value. */
+input[data-secret]:not([data-secret="shown"]) { -webkit-text-security: disc; }
+input[data-secret]::placeholder { -webkit-text-security: none; }
 .auth-body { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
 .auth-body input {
   background: var(--field-bg); border: 1px solid var(--border); color: var(--text);
@@ -3110,6 +3117,8 @@ textarea.sug-ghosted::placeholder { color: transparent; }
 .msg-naota .bubble .task-item { list-style: none; margin-left: -16px; }
 .msg-naota .bubble .task-item input { margin-right: 6px; vertical-align: middle; }
 .chat-img { max-width: min(100%, 440px); border-radius: 8px; display: block; margin: 6px 0; cursor: zoom-in; }
+/* A video file linked in chat plays in place: never wider than the bubble, a portrait one never taller than the screen. */
+.nt-video { display: block; max-width: min(100%, 440px); max-height: 70vh; border-radius: 8px; margin: 6px 0; background: #000; }
 /* Anh da bi don khoi vung cache (media_gc) hoac bi xoa tay. Vien dut de nhin ra ngay day la
    cho trong chu khong phai mot the anh that. */
 .chat-img-gone { display: inline-block; margin: 6px 0; padding: 10px 14px; border-radius: 8px;
@@ -3156,6 +3165,8 @@ body.nt-lb-open { overflow: hidden; }        /* khoá cuộn nền để lăn ch
 /* a gallery of every picture in the chat. Counter "2 / 4" in the bar, round arrows on the sides (a swipe does
    the same on a phone), the first and last picture dim the arrow that leads nowhere. */
 .nt-lb-dem { color: #fff; font-size: 16px; font-variant-numeric: tabular-nums; flex: none; opacity: .9; }
+/* One line under the bar (NaotaLightbox.open opts.note), e.g. why an old avatar opens small. */
+.nt-lb-note { color: #fff; font-size: 15px; line-height: 1.45; text-align: center; padding: 0 16px 10px; flex: none; opacity: .9; }
 .nt-lb-di { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; display: inline-flex; align-items: center;
   justify-content: center; width: 48px; height: 48px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(0, 0, 0, 0.45); color: #fff; cursor: pointer; font-size: 20px; }
@@ -3264,6 +3275,7 @@ a.nt-mt-open .ic { width: 17px; height: 17px; }
 a.nt-fcode { text-decoration: none; }
 a.nt-fcode code { cursor: pointer; transition: color .12s; }
 a.nt-fcode:hover code { color: var(--accent-ink); text-decoration: underline; }
+code.nt-appcode { cursor: help; }   /* Naota app code (/app/...): not a Brain file, the note sits in the tooltip */
 
 /* The artifact trong luong chat */
 .nt-art { display: flex; align-items: center; gap: 10px; margin: 8px 0; padding: 10px 12px;

@@ -35,6 +35,8 @@ from pathlib import Path
 
 import httpx
 
+import safe_redirect
+
 PROVIDER = "muse"
 # The gateway's default model. An agent or the Models page may name another one the gateway serves (an agent on
 # `muse-wonder-1.0` was silently sent as `muse-1`), so every request carries the model it was asked for.
@@ -179,7 +181,8 @@ def _request(mcfg: dict, method: str, path: str, body=None, timeout: float = 90)
         "Authorization": "Bearer " + key, "Accept": "application/json",
         **({"Content-Type": "application/json"} if data else {})})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        # The admin key must never follow a redirect to another server (plain urlopen re-sends it).
+        with safe_redirect.open_credentialed(req, timeout=timeout) as r:
             raw = r.read()
     except urllib.error.HTTPError as ex:
         text = ex.read().decode("utf-8", "replace")

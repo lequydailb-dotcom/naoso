@@ -1,4 +1,4 @@
-"""Thinking blocks stay valid in the Anthropic tool loop after NAOSO trims old tool results.
+"""Thinking blocks stay valid in the Anthropic tool loop after Naota trims old tool results.
 
     python tests/run.py anthropic_thinking_binding
 

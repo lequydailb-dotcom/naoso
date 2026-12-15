@@ -72,7 +72,35 @@ top = messenger_bot.comment_event(change(TOP, POST)["value"], PAGE)
 rep = messenger_bot.comment_event(change(REPLY, TOP)["value"], PAGE)
 check("a top-level comment is its own thread", top and top["root_id"] == TOP, top)
 check("a reply under it joins that thread", rep and rep["root_id"] == TOP, rep)
-check("the Page's own comment (a reply NAOSO sent) is skipped",
+
+# On a photo post Meta sends `parent_id` as `<photo>_<object>` and `post_id` as `<page>_<object>`, so the
+# two never match even for a top-level comment. The answer went out as a new comment on the photo, and every commenter
+# on it shared one thread.
+PHOTO_PAGE = "1589144664707632"
+
+
+def photo_change(cid, parent):
+    return {"item": "comment", "verb": "add", "comment_id": cid, "post_id": f"{PHOTO_PAGE}_1655417483054401",
+            "parent_id": parent, "message": "Còn size M không?", "from": {"id": "9", "name": "Khách"}}
+
+
+photo_top = messenger_bot.comment_event(photo_change("1655417483054401_111", "3751790248267239_1655417483054401"),
+                                        PHOTO_PAGE)
+photo_other = messenger_bot.comment_event(photo_change("1655417483054401_333", "3751790248267239_1655417483054401"),
+                                          PHOTO_PAGE)
+photo_reply = messenger_bot.comment_event(photo_change("1655417483054401_222", "1655417483054401_111"), PHOTO_PAGE)
+check("a top-level comment on a photo post is its own thread",
+      photo_top and photo_top["root_id"] == "1655417483054401_111", photo_top)
+check("two people commenting on one photo get two threads",
+      photo_other and photo_other["root_id"] == "1655417483054401_333", photo_other)
+check("a reply under a photo comment still joins that comment's thread",
+      photo_reply and photo_reply["root_id"] == "1655417483054401_111", photo_reply)
+check("the post card of a photo comment thread finds the photo post",
+      messenger_bot.post_id_of_comment(photo_top["root_id"], PHOTO_PAGE) == f"{PHOTO_PAGE}_1655417483054401")
+check("a comment with no parent at all is top-level", messenger_bot.is_top_level_comment("", POST))
+check("a parent that is the post's bare object id (a video) is top-level too",
+      messenger_bot.is_top_level_comment("1655417483054401", f"{PHOTO_PAGE}_1655417483054401"))
+check("the Page's own comment (a reply Naota sent) is skipped",
       messenger_bot.comment_event(change("555_102", TOP, who=PAGE)["value"], PAGE) is None)
 check("an edited comment is skipped", messenger_bot.comment_event(change(TOP, POST, verb="edited")["value"], PAGE) is None)
 check("a reaction or a post is skipped",
@@ -218,12 +246,12 @@ async def _subscribe(refuse_feed):
         return await messenger_bot.subscribe_page(c, PAGE, TOKEN), asked
 
 r, asked = run(_subscribe(False))
-check("subscribe asks for messages, postbacks, echoes, referrals and feed", r == {"ok": True, "feed": True}
-      and asked == ["messages,messaging_postbacks,message_echoes,messaging_referrals,feed"], (r, asked))
+check("subscribe asks for messages, postbacks, echoes, referrals, standby and feed", r == {"ok": True, "feed": True}
+      and asked == ["messages,messaging_postbacks,message_echoes,messaging_referrals,standby,feed"], (r, asked))
 r, asked = run(_subscribe(True))
 check("feed refused: the Page is still subscribed for messages",
       r.get("ok") and r.get("feed") is False
-      and asked[-1] == "messages,messaging_postbacks,message_echoes,messaging_referrals", (r, asked))
+      and asked[-1] == "messages,messaging_postbacks,message_echoes,messaging_referrals,standby", (r, asked))
 
 import messenger_setup  # noqa: E402
 item = messenger_setup.comments_item(["pages_messaging"], ["messages"])

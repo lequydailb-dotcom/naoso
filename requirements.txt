@@ -95,3 +95,11 @@ yt-dlp>=2026.8.19
 # 6.21.4 (2026-11-10): 6.18.1 had 21 advisories, all of the same kind: a crafted PDF sends the parser into an endless
 # loop or makes it allocate without bound. NAOSO reads PDFs that strangers control (web pages, files customers send).
 pypdf==6.21.4
+
+# Office files (2026-12-09): the Word, Excel and PowerPoint skills of the store pack naota.hermes-office run their
+# scripts with the `python` on PATH, which is this venv (systemd, Docker and the desktop launchers put .venv first).
+# Without these three the skills fail on first use or try a pip install mid-chat. All MIT, pure Python plus lxml
+# and Pillow wheels. A floor and a ceiling: same major series only.
+python-docx>=1.1,<2
+openpyxl>=3.1,<4
+python-pptx>=1.0,<2

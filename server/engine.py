@@ -29,6 +29,7 @@ import limit_learner
 import localefmt
 import vision_input
 import steer_inbox   # messages the owner sends while a turn runs
+import tool_args_repair   # malformed tool-call arguments are repaired or refused, never run empty
 import tool_result_reuse   # 2026-11-17: repeated results become references, JSON compact
 import section_select   # 2026-11-18: the turn's request, for choosing the parts of a long skill
 
@@ -1154,9 +1155,9 @@ def _strip_thinking(conv) -> int:
 
 
 def _openai_is_reasoning(model):
-    """OpenAI: chỉ model o-series / gpt-5 nhận reasoning_effort (gpt-4o sẽ 400 nếu gửi)."""
+    """Only reasoning families receive reasoning_effort; GPT-4 rejects it."""
     m = (model or "").lower()
-    return m.startswith(("o1", "o3", "o4")) or "gpt-5" in m
+    return m.startswith(("o1", "o3", "o4")) or "gpt-5" in m or "gpt-6" in m
 
 
 def _groq_is_reasoning(model):
@@ -2010,7 +2011,10 @@ def _clip_tool_result(result, max_chars: int = 0, head_ratio: float = 0.6, ten: 
     chúng ở 8.000 là cắt mất đúng chỗ cần sửa hay đúng đoạn bài cần đọc, trong khi kết quả MCP
     (báo cáo POS, danh sách đơn) vẫn giữ trần cũ để lượt chat thường không phình theo."""
     if not max_chars:
-        max_chars = CAT_KET_QUA_CODING if ten in CAT_RONG else 8000
+        if ten in WHOLE_RESULT:
+            max_chars = WHOLE_RESULT_MAX
+        else:
+            max_chars = CAT_KET_QUA_CODING if ten in CAT_RONG else 8000
     text = str(result)
     if len(text) <= max_chars:
         return text
@@ -2039,11 +2043,21 @@ def _note_question(messages) -> None:
         return
 
 
+def _clip_name(fn, args) -> str:
+    """The tool whose cut applies: the inner tool of a `naota_run_tool` call, so a skill loaded through the lazy
+    route keeps the same whole-result rule as a direct `naota_use_skill` call."""
+    if fn == "naota_run_tool" and isinstance(args, dict):
+        inner = str(args.get("name") or "").strip()
+        if inner:
+            return inner
+    return fn or ""
+
+
 def _result_text_for_model(result, fn, args, reuse) -> str:
     """The text a model gets for one tool result in the tool loop: compact JSON first (so the cut below keeps more),
     then the usual cut, then a reference instead of a byte-identical repeat (tool_result_reuse)."""
     fn = fn or ""
-    text = _clip_tool_result(tool_result_reuse.compact_json(str(result), fn), ten=fn)
+    text = _clip_tool_result(tool_result_reuse.compact_json(str(result), fn), ten=_clip_name(fn, args))
     return reuse.text_for(fn, args, text) if reuse is not None else text
 
 
@@ -2694,10 +2708,13 @@ async def _cc_tool_loop(url, headers, model, messages, mcp_tools, mcp_route, rea
             msgs.append(_asst)
             for tc in tcs:
                 fn = (tc.get("function") or {}).get("name")
-                try:
-                    args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    args = {}
+                args, args_error = tool_args_repair.parse_tool_arguments((tc.get("function") or {}).get("arguments"))
+                if isinstance(tc.get("function"), dict):
+                    # The history keeps valid JSON: a malformed string makes strict APIs reject the next request.
+                    tc["function"]["arguments"] = tool_args_repair.wire_arguments(tc["function"].get("arguments"), args)
+                if args_error:
+                    msgs.append({"role": "tool", "tool_call_id": tc.get("id"), "content": args_error})
+                    continue
                 if _schedule_tool_allowed(messages, fn, args):
                     yield {"type": "tool_call", "name": fn, "input": args}
                     result = await _call_tool_for_model(mcp_route, fn, args)
@@ -2787,6 +2804,13 @@ CAT_RONG = frozenset({"naota_read_file", "naota_terminal", "naota_process", "nao
                       "naota_query",
                       # cuts its own answer to `max_chars` and says what it left out (wiki_recall)
                       "naota_wiki"})
+# Adapted from Hermes Agent (MIT, Nous Research): tools/results.py (skill_view is never spilled to a preview).
+# A loaded skill reaches the model whole: the middle of a long skill is where its templates and rules sit, and a
+# head+tail cut reads as "I have the skill" while those are missing (naota-builder is ~17,000 characters, its Loop
+# and Plugin templates sat in the dropped middle). The hub already caps a skill at 60,000 characters plus its base
+# line; WHOLE_RESULT_MAX is only a safety net for a section load, which the hub does not cap.
+WHOLE_RESULT = frozenset({"naota_use_skill"})
+WHOLE_RESULT_MAX = 100_000
 # Còn ngần này vòng thì nhắc model chốt việc, để lượt kết thúc bằng một bản tóm tắt chứ không bị
 # cắt ngang giữa chừng.
 NHAC_KHI_CON = 10
@@ -3182,10 +3206,13 @@ async def _responses_with_mcp_account(access_token, account_id, model, messages,
                     if o.get("type") in ("message", "function_call", "reasoning"):
                         items.append(o)
                 for fc in fcalls:
-                    try:
-                        args = json.loads(fc.get("arguments") or "{}")
-                    except json.JSONDecodeError:
-                        args = {}
+                    args, args_error = tool_args_repair.parse_tool_arguments(fc.get("arguments"))
+                    # The history keeps valid JSON: a malformed string makes the API reject the next request.
+                    fc["arguments"] = tool_args_repair.wire_arguments(fc.get("arguments"), args)
+                    if args_error:
+                        items.append({"type": "function_call_output", "call_id": fc.get("call_id"),
+                                      "output": args_error})
+                        continue
                     if _schedule_tool_allowed(messages, fc.get("name"), args):
                         yield {"type": "tool_call", "name": fc.get("name"), "input": args}
                         result = await _call_tool_for_model(mcp_route, fc.get("name"), args)

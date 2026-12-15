@@ -9,7 +9,7 @@ A dedicated bot can answer a Facebook Page's inbox, the same way a bot answers o
 | How NAOSO connects | Webhook: Meta calls NAOSO, **needs an HTTPS domain** |
 | Groups | No, private chats with the Page only |
 | Files | Images and documents, both ways |
-| Voice notes | Transcribed (needs a Groq key on the Models page) |
+| Voice notes | Transcribed (needs one ear: a ChatGPT plan, a Groq/OpenAI/Gemini key or the offline ear) |
 | Replies | Only within 24 hours of the customer's last message |
 | Formatting | Plain text: Messenger shows no Markdown, NAOSO strips the symbols |
 | Page comments | Yes: every top-level comment is a conversation in the inbox |

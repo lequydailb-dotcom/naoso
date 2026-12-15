@@ -1,11 +1,11 @@
-"""A Windows Job object takes a child down with NAOSO, and leaves what the child starts outside (server/winproc.py).
+"""A Windows Job object takes a child down with Naota, and leaves what the child starts outside (server/winproc.py).
 
     python tests/run.py winproc_job        (real processes on Windows; elsewhere only the no-op half)
 
 Why (2026-12): the Browser page starts Chromium with DevTools on a 127.0.0.1 port on Windows. On Linux and macOS the
-browser exits when its DevTools pipe closes, so a NAOSO that crashes takes it along; on Windows nothing did, and the
+browser exits when its DevTools pipe closes, so a Naota that crashes takes it along; on Windows nothing did, and the
 browser kept running with every sign-in it had loaded and its DevTools port open. browser_panel.py now holds it in a
-job set to kill on close. The handle lives in NAOSO, so Windows closes it when NAOSO dies, however it dies. The job
+job set to kill on close. The handle lives in Naota, so Windows closes it when Naota dies, however it dies. The job
 lets the browser's own helpers break away (Chromium jails them in jobs Windows will not nest under ours); they exit
 once the browser is gone. test_browser_panel_smoke.py, also run on Windows in CI, shows pages still open.
 

@@ -58,7 +58,14 @@ _SLUG_CAM = re.compile(r"[/\\\x00-\x1f\x7f]")           # tách đường dẫn 
 # Zalo Bot group ids carry a "zgr-" prefix (e.g. "zgr-0123456789abcdef0123").
 # Without it here "Allow this group" returned OK while the id was silently dropped.
 # A WeChat follower is an OpenID: "o" then 27 letters, digits, "-" or "_" (e.g. "o6_bmjrPTlm6_2sgVt7hMZOPfL2M").
-_CHAT_ID_RE = re.compile(r"^(-?\d{1,20}|(?:zgr-)?[0-9a-fA-F]{8,40}|[CGDUW][A-Z0-9]{6,20}|o[0-9A-Za-z_-]{20,40})$")
+# A Pancake chat (Store pack naota.pancake-chat) is "<page id>_<customer id>": a Facebook page is digits
+# ("1234567890_24987361234567890"); other networks put a prefix from Pancake's page id table before the page
+# ("ttm_<page>_<base64 with + / =>" for TikTok). Only those prefixes pass, so a pasted name like "shop_ha_noi" does not,
+# and ".." never does, so an id can never climb out of a folder if one is ever used in a path.
+_PANCAKE_PREFIX = "waba|igo|tlb|ttm|tts|spo|lzd|pzl|web|ggl|th|wa|zl|tl|ln|yt|tt|tk|ml|ab|bk|em"
+_CHAT_ID_RE = re.compile(r"^(-?\d{1,20}|(?:zgr-)?[0-9a-fA-F]{8,40}|[CGDUW][A-Z0-9]{6,20}|o[0-9A-Za-z_-]{20,40}"
+                         r"|\d{5,25}_\d{5,25}"
+                         r"|(?!.*\.\.)(?:" + _PANCAKE_PREFIX + r")_[0-9A-Za-z.-][0-9A-Za-z_.-]{0,79}_[0-9A-Za-z+/=_.-]{6,110})$")
 
 # Kênh nhắn tin của bot. Trường này có nhưng ghim cứng "telegram"; nay là
 # lựa chọn thật, đọc từ SỔ ĐĂNG KÝ KÊNH (`channels`) thay vì chép ở đây: kênh nào
@@ -418,10 +425,14 @@ CHO_GIAY_TOI_DA = 60
 _HANG_MUC = {m: i for i, m in enumerate(MUC_QUYEN)}     # suggest < read_docs < auto < full
 
 
+# Longest platform id an exception keeps. 64 was too short for a Pancake TikTok chat (about 80 chars).
+CHAT_ID_MAX = 200
+
+
 def _clean_ma(v: Any) -> str:
-    """A platform id (chat or channel account): trimmed, no whitespace, at most 64 chars; "" when unusable."""
+    """A platform id (chat or channel account): trimmed, no whitespace, at most CHAT_ID_MAX chars; "" when unusable."""
     s = str(v or "").strip()
-    return s if s and len(s) <= 64 and not any(c.isspace() for c in s) else ""
+    return s if s and len(s) <= CHAT_ID_MAX and not any(c.isspace() for c in s) else ""
 
 
 def parse_ngoai_le(v: Any) -> tuple[Optional[list], str]:
@@ -1199,6 +1210,8 @@ def create_bot(data: dict) -> tuple[Optional[str], str]:
             "escalate_private": clean_escalate_private(data.get("escalate_private")),
             # Out of quota: answer on the next model of the Models order. Default off.
             "quota_fallback": clean_bat(data.get("quota_fallback")),
+            # A customer settles in chat: fill a draft order by itself (order_draft.py part C). Default off.
+            "auto_order_draft": clean_bat(data.get("auto_order_draft")),
             # Seconds to wait for a customer to finish typing in a private chat, every channel.
             "quiet_wait_s": clean_quiet_wait(data.get("quiet_wait_s")),
             # Random reply time in seconds, [min, max]. None = not set: 3 to 10 (`reply_delay_of`).
@@ -1252,7 +1265,7 @@ _PATCHABLE = ("name", "icon", "groups", "people", "audience", "reply_when", "han
               "nguon_tra_loi", "muc_quyen", "ngon_ngu", "account_ids", "reply_policy", "gio_truc",
               "nhuong_tay_phut", "ngoai_le", "nhan_ket_ban", "skip_labels", "blocked",
               "group_typing", "bell_gap_min", "staff_contact", "escalate_private", "quiet_wait_s", "quota_fallback",
-              "reply_delay_s")
+              "reply_delay_s", "auto_order_draft")
 # `channel` CỐ Ý đứng ngoài danh sách trắng. Đổi kênh của một bot đã tạo là đổi sang một CON
 # BOT KHÁC: token khác, danh tính khác, khách khác, và cả đống id nhóm đang lưu lập tức vô
 # nghĩa. Cho sửa tại chỗ thì bản ghi còn nguyên tên và lịch sử của con cũ trong khi nó đã là
@@ -1384,6 +1397,8 @@ def update_bot(bot_id: str, patch: dict) -> tuple[bool, str]:
                     b["escalate_private"] = clean_escalate_private(v)
                 elif k == "quota_fallback":
                     b["quota_fallback"] = clean_bat(v)
+                elif k == "auto_order_draft":
+                    b["auto_order_draft"] = clean_bat(v)
                 elif k == "quiet_wait_s":
                     # Blank clears it (the default); an unreadable value keeps the old one, like bell_gap_min.
                     if str(v if v is not None else "").strip() == "":

@@ -229,18 +229,18 @@ def chan_doan_trinh_duyet() -> str:
     """
     try:
         if not BROWSERS_DIR.exists():
-            return localefmt.chu(f"Naota đã tìm trong {BROWSERS_DIR} nhưng thư mục đó chưa có.",
-                                 f"Naota looked in {BROWSERS_DIR} but that folder does not exist.")
+            return localefmt.chu(f"NAOSO đã tìm trong {BROWSERS_DIR} nhưng thư mục đó chưa có.",
+                                 f"NAOSO looked in {BROWSERS_DIR} but that folder does not exist.")
         ten = sorted(d.name for d in BROWSERS_DIR.iterdir() if d.is_dir())
         if not ten:
-            return localefmt.chu(f"Naota đã tìm trong {BROWSERS_DIR} nhưng thư mục đó rỗng.",
-                                 f"Naota looked in {BROWSERS_DIR} but that folder is empty.")
-        return localefmt.chu(f"Naota đã tìm trong {BROWSERS_DIR}, thấy {', '.join(ten[:6])} "
+            return localefmt.chu(f"NAOSO đã tìm trong {BROWSERS_DIR} nhưng thư mục đó rỗng.",
+                                 f"NAOSO looked in {BROWSERS_DIR} but that folder is empty.")
+        return localefmt.chu(f"NAOSO đã tìm trong {BROWSERS_DIR}, thấy {', '.join(ten[:6])} "
                              f"nhưng không có file chạy nào bên trong.",
-                             f"Naota looked in {BROWSERS_DIR}, found {', '.join(ten[:6])} "
+                             f"NAOSO looked in {BROWSERS_DIR}, found {', '.join(ten[:6])} "
                              f"but no executable inside.")
     except OSError as e:
-        return localefmt.chu(f"Naota không đọc được {BROWSERS_DIR}: {e}", f"Naota could not read {BROWSERS_DIR}: {e}")
+        return localefmt.chu(f"NAOSO không đọc được {BROWSERS_DIR}: {e}", f"NAOSO could not read {BROWSERS_DIR}: {e}")
 
 
 def _so_ban(ten: str) -> int:
@@ -630,10 +630,10 @@ def _flag_in(args, flags) -> bool:
 
 
 def executable_env(env: dict, args=()) -> dict:
-    """`{PLAYWRIGHT_MCP_EXECUTABLE_PATH: <file>}` when the Playwright MCP should run Naota's download.
+    """`{PLAYWRIGHT_MCP_EXECUTABLE_PATH: <file>}` when the Playwright MCP should run NAOSO's download.
 
     Why this exists (16/11/2026, a team chat where every Playwright call failed): the connector runs
-    `@playwright/mcp@latest` and Naota's download button runs `playwright@latest install
+    `@playwright/mcp@latest` and NAOSO's download button runs `playwright@latest install
     --only-shell chromium`. Two packages on their own release schedule: that day the MCP (0.0.85,
     playwright-core 1.66.0-alpha) wanted the full build `chromium-1254`, the button fetched
     `chromium_headless_shell-1255` with Playwright 1.65.1, and that install garbage-collected
@@ -666,10 +666,19 @@ def executable_env(env: dict, args=()) -> dict:
 def trinh_duyet_mac_dinh() -> str:
     """Giá trị `browser` hợp lý cho connector Playwright trên máy này.
 
-    Máy cá nhân có Chrome thì dùng luôn Chrome (không phải tải gì). Máy chủ Linux thì phải là
-    `chromium` - bản NAOSO tải về. Đặt sai chỗ này là connector đi tìm Google Chrome trên một
-    container Debian và chết với câu lỗi không ai đoán ra.
+    Máy cá nhân có Chrome hoặc Edge thì dùng đúng kênh tương ứng (`chrome` hoặc `msedge`, không
+    phải tải gì). Máy chủ Linux hoặc bản Chromium hệ thống thì dùng `chromium`. Nếu chỉ kiểm tra
+    `_chrome_he_thong()` khác rỗng rồi trả cứng `chrome` thì máy Windows chỉ cài Edge bị Playwright
+    MCP báo thiếu Chrome.
     """
     if _da_tai():
         return "chromium"
-    return "chrome" if _chrome_he_thong() else "chromium"
+    sys_browser = _chrome_he_thong()
+    if not sys_browser:
+        return "chromium"
+    name = Path(sys_browser).name.lower()
+    if "edge" in name:
+        return "msedge"
+    if "chromium" in name:
+        return "chromium"
+    return "chrome"

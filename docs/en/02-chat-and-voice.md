@@ -518,7 +518,7 @@ Start a new chat that refers to an old one ("carry on with the fish sauce landin
 
 ## Voice notes
 
-Ask NAOSO to "read it to me", "send a voice note", or say you would rather hear a report than read it, and NAOSO calls the `naota_voice_note` tool: a short spoken message (up to 1000 characters) is saved as an mp3 in the brain's `attachments/voice/`. The chat shows a player next to the link, Telegram receives it as audio, and NAOSO still writes the words as text below. The voice is a free Edge voice picked by the language of the text.
+Ask Naota to "read it to me", "send a voice note", or say you would rather hear a report than read it, and Naota calls the `naota_voice_note` tool: a short spoken message (up to 1000 characters) is saved as an mp3 in the brain's `attachments/voice/`. The chat shows a player next to the link. Telegram receives a real **voice message**, like a recorded one: a waveform, the 1.5x or 2x speed button, and "Voice message" in the notification (without ffmpeg on the server it gets the mp3 file as before). Naota still writes the words as text below. The voice is a free Edge voice picked by the language of the text.
 
 Reminders also have a **Read it aloud** box: at the set time, the reminder or the report arrives with a voice note. If NAOSO is open on a computer or phone, the voice note plays at once like a call (press play when the browser blocks autoplay).
 

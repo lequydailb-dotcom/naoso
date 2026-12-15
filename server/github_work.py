@@ -314,7 +314,7 @@ def auth_message() -> str:
     return _c("GitHub không nhận đăng nhập của NAOSO khi đẩy code: chưa kết nối, hoặc token đã hết hạn hay bị thu hồi. "
               "Vào trang Kết nối, đăng nhập lại GitHub. Kết nối xong NAOSO tự đẩy lại ngay, không cần nhắn gì, code "
               "đã commit trên máy không mất.",
-              "GitHub did not accept Naota's sign-in when pushing: not connected, or the token expired or was revoked. "
+              "GitHub did not accept NAOSO's sign-in when pushing: not connected, or the token expired or was revoked. "
               "Sign in to GitHub again on the Connections page. Once connected NAOSO pushes again on its own, no "
               "message needed; the committed code on this machine is safe.")
 
@@ -394,7 +394,7 @@ def pr_body(info: Dict[str, Any], report: Dict[str, Any], sid: str) -> str:
     eng = " ".join(x for x in (info.get("engine"), info.get("model")) if x)
     if eng:
         lines.append(f"Engine: {eng}")
-    lines.append(f"Naota chat: `{sid[:8]}`")
+    lines.append(f"NAOSO chat: `{sid[:8]}`")
     return "\n".join(lines)
 
 
@@ -1011,7 +1011,7 @@ async def merge_now(row: Dict[str, Any], pr: Dict[str, Any], by_person: bool = F
     lock = _MERGE_LOCKS.setdefault(fn.lower(), asyncio.Lock())
     async with lock:
         # A person pressing Merge again after a failure is a new decision; the automatic attempt happens once per head.
-        key = f"merge:{fn}:{head}" + (f":person:{time.time():.0f}" if by_person else "")
+        key = f"merge:{fn}:{head}" + (f":person:{time.time_ns()}" if by_person else "")
         if not st().mark_step(key):
             return st().get(sid, fn) or row
         gh = github_repos.client()
@@ -1025,6 +1025,13 @@ async def merge_now(row: Dict[str, Any], pr: Dict[str, Any], by_person: bool = F
             return st().get(sid, fn) or row
         if fresh.get("mergeable") is False:
             return await _conflict(row)
+        if by_person and fresh.get("draft") and row.get("pr_node_id"):
+            # NAOSO opens drafts and marks them ready only on green CI (on_green). Without CI, a person's Merge on
+            # this same head is that go-ahead; otherwise GitHub refuses the merge of a draft.
+            try:
+                await asyncio.to_thread(gh.mark_ready, fn, row["pr_node_id"])
+            except (GitHubError, github_repos.RepoError):
+                pass
         rec = github_repos.find(row.get("brain") or "", fn) or {}
         last_err = ""
         for method in rec.get("merge_methods") or ["squash", "merge", "rebase"]:
@@ -1096,8 +1103,8 @@ async def _conflict(row: Dict[str, Any]) -> Dict[str, Any]:
         if failed:
             # No fix round: the merge could not work. `integ` is left alone, so the watcher keeps this row and the
             # next tick downloads again ("conflict" would take the row off its list).
-            reason += " " + _c(f"Naota chưa tải được nhánh chính về để gộp ({failed}), sẽ tự thử lại.",
-                               f"Naota could not download the base branch to merge it ({failed}) and will try again.")
+            reason += " " + _c(f"NAOSO chưa tải được nhánh chính về để gộp ({failed}), sẽ tự thử lại.",
+                               f"NAOSO could not download the base branch to merge it ({failed}) and will try again.")
             st().update(sid, fn, stuck_reason=reason)
             await _say(sid, f"**{fn}**: {reason}{_pr_tail(row)}", False,
                        once=f"conflict-wait:{sid}:{fn}:{row['head_sha']}")
@@ -1107,7 +1114,7 @@ async def _conflict(row: Dict[str, Any]) -> Dict[str, Any]:
     # A conflict is work for the chat: one fix round to merge the base branch in and resolve it. The engine only
     # merges; it is never asked to fetch, its shell has no GitHub credential.
     await request_fix(st().get(sid, fn) or row, _c("PR xung đột với nhánh chính", "The PR conflicts with the base"),
-                      f"Naota đã tải sẵn bản mới nhất của nhánh {row.get('base_branch')} về máy, không cần tải lại. "
+                      f"NAOSO đã tải sẵn bản mới nhất của nhánh {row.get('base_branch')} về máy, không cần tải lại. "
                       f"Trong thư mục làm việc của {fn}: `git merge origin/{row.get('base_branch')}`, "
                       "giải quyết xung đột giữ đúng ý của cả hai bên, chạy lại test. Không rebase, không force push.",
                       key)
@@ -1573,15 +1580,18 @@ async def review_fix(sid: str, full_name: str) -> Dict[str, Any]:
 
 
 async def review_skip(sid: str, full_name: str, merge: bool = True) -> Dict[str, Any]:
-    """"Skip and merge": the findings stop holding the PR, and it merges now when CI is green."""
+    """"Skip and merge": the findings stop holding the PR, and it merges now when CI is green.
+
+    "merge_failed" counts too: a person asking again after a refused merge (a draft since marked ready) is a new
+    decision. merge_now reads the PR again first, so a moved head goes back to CI instead of merging."""
     row = _review_row(sid, full_name)
     gate = dict(row.get("gate") or {})
     if gate.get("review_open"):
         gate["review_dismissed"] = gate.pop("review_open")
         row = st().update(sid, full_name, gate=gate)
-    await _say(sid, _c(f"**{full_name}**: đã bỏ qua các phát hiện của review chéo theo lựa chọn của bạn.",
-                       f"**{full_name}**: the cross-review findings were skipped, as you chose."), True)
-    if merge and row.get("integ") == "ready" and row.get("ci") in ("green", "no_ci"):
+        await _say(sid, _c(f"**{full_name}**: đã bỏ qua các phát hiện của review chéo theo lựa chọn của bạn.",
+                           f"**{full_name}**: the cross-review findings were skipped, as you chose."), True)
+    if merge and row.get("integ") in ("ready", "merge_failed") and row.get("ci") in ("green", "no_ci"):
         return await merge_by_person(sid, full_name)
     return {"row": _row_view(row)}
 
@@ -1589,7 +1599,7 @@ async def review_skip(sid: str, full_name: str, merge: bool = True) -> Dict[str,
 def _rerun_denied(status: int) -> str:
     return _c(f"GitHub không cho chạy lại (GitHub {status}): token GitHub của NAOSO cần quyền Actions là Read and "
               "write. Cấp thêm ở thẻ GitHub trên trang Kết nối rồi thử lại.",
-              f"GitHub refused the rerun (GitHub {status}): Naota's GitHub token needs Actions set to Read and write. "
+              f"GitHub refused the rerun (GitHub {status}): NAOSO's GitHub token needs Actions set to Read and write. "
               "Grant it on the GitHub card of the Connections page, then try again.")
 
 

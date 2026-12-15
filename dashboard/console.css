@@ -405,6 +405,7 @@ button.ord-mi:hover, button.ord-mi:focus-visible { background: var(--bg3); }
 .prov-code .js-input { flex: 1 1 240px; min-width: 0; font-size: 16px; font-family: var(--mono, ui-monospace, monospace); }
 .prov-action .gcard-btn { width: auto; flex: 0 0 auto; margin-top: 0; font-size: 16px; }
 .prov-note { font-size: 16px; line-height: 1.55; color: var(--text3); margin-top: 8px; overflow-wrap: anywhere; }
+.prov-note .cli-upd-new { color: var(--accent-ink); }   /* a newer Claude Code / Codex is out */
 /* Warning box on a provider card (missing CLI, a vendor cutting off a plan). Something the user
    MUST read, so it gets its own colors and frame instead of the muted note style. */
 .prov-note.warn { color: var(--warn-ink); background: var(--warn-wash); border: 1px solid var(--warn-line);
@@ -586,22 +587,21 @@ button.ord-mi:hover, button.ord-mi:focus-visible { background: var(--bg3); }
 .rail-lang-sel:hover { color: var(--text); background: var(--surface-2); }
 .rail-lang-sel option { background: var(--panel-solid); color: var(--text); }
 .rail-lang[hidden], .rail.collapsed .rail-lang { display: none; }         /* a select does not fit the icon-only rail */
-.rf-meta { flex: none; text-align: left; min-width: 0; padding: 8px 10px 4px; font-family: var(--font); line-height: 1.35; }
-.rf-ver-row { display: flex; align-items: center; gap: 8px; }
-.rf-meta .rf-ver { font-size: 13px; font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; }
+.rf-meta { flex: none; text-align: left; min-width: 0; padding: 8px 8px 4px; font-family: var(--font); line-height: 1.35; }
+.rf-ver-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; min-width: 0; }
+.rf-meta .rf-ver { flex: none; white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; }
 /* Update button beside the version: quiet, yellow once a new version is out. */
-.rf-upd { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 8px;
+.rf-upd { margin-left: auto; min-width: 0; display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border-radius: 8px;
   border: 1px solid var(--hairline); background: transparent; color: var(--text2); font: 600 12px var(--font-ui); cursor: pointer; }
-.rf-upd svg { width: 13px; height: 13px; }
+.rf-upd svg { flex: none; width: 13px; height: 13px; }
+.rf-upd span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-upd:hover { background: var(--surface-2); color: var(--text); }
 .rf-upd.on { background: var(--accent); border-color: var(--accent); color: #0e1116; }
 .rf-upd.on:hover { background: #ffb100; }
 .rail.collapsed .rf-meta { padding: 6px 0; }
-.rail.collapsed .rf-meta .rf-ver, .rail.collapsed .rf-meta .rf-author, .rail.collapsed .rf-upd span { display: none; }
+.rail.collapsed .rf-meta .rf-ver, .rail.collapsed .rf-upd span { display: none; }
 .rail.collapsed .rf-ver-row { justify-content: center; }
 .rail.collapsed .rf-upd { margin: 0; padding: 6px; }
-.rf-meta .rf-author { display: block; margin-top: 2px; font-size: 10px; color: var(--text3); text-decoration: none; }
-.rf-meta .rf-author:hover { text-decoration: underline; }
 
 /* Tooltip nhanh cho rail thu gọn (JS đặt vị trí; body-level nên không bị overflow rail cắt) */
 .rail-tip {
@@ -2389,7 +2389,34 @@ body.has-rail .hud { margin-left: var(--rail-w); width: calc(100% - var(--rail-w
 @keyframes aa-think { 0%,100% { transform:translateY(0) rotate(-5deg); } 50% { transform:translateY(-3px) rotate(5deg); } }
 @keyframes aa-talk { 0%,100% { transform:scaleY(.7); } 50% { transform:scaleY(1.1); } }
 .aa-preview { display:flex; justify-content:center; padding:12px 0; min-height:112px; }
-/* Ảnh tự tải lên: tròn, phủ kín ô, cùng cỡ với hình NAOSO ở mọi chỗ vẽ. Hàng nút tải ảnh nằm ngay dưới ô xem thử. */
+/* Zoom: an uploaded picture in the agent or team settings is a button that opens it whole. */
+.aa-zoom { display:inline-flex; padding:0; border:0; background:none; border-radius:50%; line-height:0; cursor:zoom-in; }
+.aa-zoom > * { transition:box-shadow .15s ease; }
+.aa-zoom:hover > * { box-shadow:0 0 0 3px var(--accent-line); }
+.aa-zoom:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+/* Fit the picture to the frame (agent-avatar.js chooseFrame): the picture moves and scales under a round
+   frame; what is outside the circle is dimmed but stays visible, since the saved square keeps those corners. */
+body.aa-crop-open { overflow:hidden; }
+.aa-crop { position:fixed; inset:0; z-index:5100; display:flex; align-items:center; justify-content:center;
+  background:rgba(0,0,0,.6); padding:max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+  max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+.aa-crop-card { width:min(100%, 400px); max-height:100%; overflow:auto; display:flex; flex-direction:column; gap:12px;
+  padding:18px; border-radius:16px; background:var(--bg2); color:var(--text); box-shadow:0 20px 60px var(--shadow-veil); }
+.aa-crop-title { font-size:18px; font-weight:600; }
+.aa-crop-stage { position:relative; width:100%; aspect-ratio:1 / 1; overflow:hidden; border-radius:12px; background:#111;
+  touch-action:none; cursor:grab; user-select:none; -webkit-user-select:none; }
+.aa-crop-stage:active { cursor:grabbing; }
+.aa-crop-stage:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.aa-crop-stage canvas { position:absolute; left:0; top:0; max-width:none; transform-origin:0 0; }
+.aa-crop-ring { position:absolute; inset:0; border-radius:50%; border:2px solid rgba(255,255,255,.9);
+  box-shadow:0 0 0 999px rgba(0,0,0,.45); pointer-events:none; z-index:1; }
+.aa-crop-hint { margin:0; font-size:15px; line-height:1.45; color:var(--text2); }
+.aa-crop-zoom { display:flex; align-items:center; gap:10px; }
+.aa-crop-zoom input { flex:1; min-width:0; height:44px; accent-color:var(--accent); }
+.aa-crop .ws-btn { min-height:44px; min-width:44px; justify-content:center; font-size:16px; }
+.aa-crop-acts { display:flex; gap:10px; }
+.aa-crop-acts .ws-btn { flex:1; }
+/* Ảnh tự tải lên: tròn, phủ kín ô, cùng cỡ với hình Naota ở mọi chỗ vẽ. Hàng nút tải ảnh nằm ngay dưới ô xem thử. */
 .agent-avatar.has-img { border-radius:50%; overflow:hidden; background:var(--surface-2); }
 .agent-avatar.has-img img { display:block; width:100%; height:100%; object-fit:cover; }
 .aa-upload { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; margin:0 0 6px; }
@@ -4605,7 +4632,7 @@ button.tm-gh-st { border: 0; background: none; padding: 0; font: inherit; font-s
 .tm-typing-sum:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
 @media (max-width: 760px) { .tm-typing-sum { min-height: 44px; } }
 /* A file dragged over the team chat lands in its composer; the composer says so. */
-.tm-composer.is-drop { outline: 2px dashed var(--accent); outline-offset: -4px; background: var(--accent-wash); }
+.tm-composer.is-drop, .ht-compose.is-drop { outline: 2px dashed var(--accent); outline-offset: -4px; background: var(--accent-wash); }
 /* A picture attached in the team composer shows itself on its chip. */
 .tm-chip.has-thumb { padding-left: 4px; }
 .tm-chip-thumb { width: 28px; height: 28px; border-radius: 6px; object-fit: cover; flex: none; }
@@ -4739,6 +4766,65 @@ button.tm-quote-src:hover, button.tm-quote-src:focus-visible { border-color: var
 .aj-arch-toggle { display: inline-flex; align-items: center; gap: 6px; background: none; border: 0; padding: 4px 0; font: inherit;
   font-size: 13px; font-weight: 700; color: var(--text2); cursor: pointer; }
 .aj-arch-toggle svg { width: 14px; height: 14px; }
+/* Needs you card: the decision first. The first line names what to do and how long it has waited, the body
+   says who says what (the question, the checker's points), "Done so far" shows the work, the buttons resolve it on the
+   card. Open and Cancel sit in a quiet footer, Cancel last and red. Bigger type on a phone, where it is mostly read. */
+.aj-job.aj-ask { gap: 8px; padding: 12px; }
+.aj-ask-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.aj-ask-kind { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; font-weight: 700; color: var(--red); }
+.aj-ask-kind svg { width: 16px; height: 16px; flex: none; }
+.aj-ask-wait { flex: none; font-size: 12px; color: var(--text3); }
+.aj-ask .aj-title { font-size: 14px; line-height: 1.4; }
+.aj-ask-body { display: flex; flex-direction: column; gap: 4px; }
+.aj-ask-who { font-size: 12.5px; color: var(--text2); }
+.aj-ask-q { font-size: 14px; line-height: 1.55; color: var(--text); overflow-wrap: anywhere; display: -webkit-box;
+  -webkit-line-clamp: 8; -webkit-box-orient: vertical; overflow: hidden; }
+.aj-ask-pts { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 14px; line-height: 1.5; color: var(--text);
+  overflow-wrap: anywhere; }
+.aj-ask-hint { font-size: 12.5px; line-height: 1.45; color: var(--text2); }
+.aj-ask-did { font-size: 13px; line-height: 1.5; color: var(--text2); padding: 8px 10px; border-radius: 10px;
+  background: var(--surface-2); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  overflow: hidden; }
+.aj-ask-did-l { font-weight: 600; color: var(--text); }
+.aj-ask-box { display: grid; gap: 8px; }
+.aj-ask-ta { font: inherit; font-size: 14px; line-height: 1.5; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--surface-1); color: var(--text); resize: vertical; min-height: 64px; width: 100%; box-sizing: border-box; }
+.aj-ask-ta:focus { outline: none; border-color: var(--accent); }
+.aj .aj-ask .ws-btn.primary { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); font-weight: 600; }
+.aj .aj-ask .ws-btn.primary:disabled { opacity: .6; }
+.aj-ask-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding-top: 6px; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--text3); }
+.aj-ask-foot .aj-src { color: var(--text2); }
+.aj-ask-line { min-width: 0; overflow-wrap: anywhere; }
+.aj-ask-more { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; }
+.aj .aj-ask-more .ws-btn { min-height: 30px; padding: 0 8px; font-size: 12.5px; border-color: transparent; background: none;
+  color: var(--text2); }
+.aj .aj-ask-more .aj-cancel { margin-left: 0; color: var(--danger-ink); }
+.aj-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+@media (max-width: 860px) {
+  .aj-ask-kind { font-size: 14px; }
+  .aj-ask-wait, .aj-ask-who, .aj-ask-hint, .aj-ask-foot { font-size: 13px; }
+  .aj-ask .aj-title, .aj-ask-q, .aj-ask-pts, .aj-ask-ta { font-size: 16px; }
+  .aj-ask-did { font-size: 15px; }
+  .aj .aj-ask .aj-acts .ws-btn { flex: 1 1 0; justify-content: center; min-height: 44px; font-size: 14px; }
+}
+@media (pointer: coarse) { .aj .aj-ask-more .ws-btn { min-height: 44px; } }
+/* Waiting card: nothing is asked of the owner, so it stays calm: grey edge, no badge, one plain line on
+   what it waits for, a quiet footer. Only AI self-running switched off (the job never starts by itself) turns amber. */
+.aj-job.aj-wait { gap: 6px; padding: 12px; border-left-color: var(--text3); }
+.aj-job.aj-wait.aj-wait-stuck { border-left-color: var(--warn-ink); }
+.aj-wait .aj-title { font-size: 14px; line-height: 1.4; }
+.aj-wait-why { display: flex; align-items: flex-start; gap: 6px; font-size: 13px; line-height: 1.5; color: var(--text2);
+  overflow-wrap: anywhere; }
+.aj-wait-why svg, .aj-wait-off svg { width: 15px; height: 15px; flex: none; margin-top: 2px; }
+.aj-wait-off { display: flex; align-items: flex-start; gap: 6px; font-size: 13px; line-height: 1.5; color: var(--warn-ink);
+  background: var(--warn-wash); border: 1px solid var(--warn-line); border-radius: 10px; padding: 8px 10px; }
+.aj .aj-wait .ws-btn.primary { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); font-weight: 600; }
+@media (max-width: 860px) {
+  .aj-wait .aj-title { font-size: 16px; }
+  .aj-wait-why, .aj-wait-off { font-size: 15px; }
+  .aj .aj-wait .aj-acts .ws-btn { flex: 1 1 100%; justify-content: center; min-height: 44px; font-size: 14px; }
+}
 /* team tags the filter bar and the row-menu
    tag picker are the Partners page's own (tag-picker.js, .cs-proj-* and .ws-menu-it / .ws-tag-new). Only placing them
    here: the bar sits under the list title, the picker inside the team's row menu. */

@@ -232,7 +232,7 @@ check("LỚP 5: config hub đánh dấu là bot, và tool chỉ-của-chủ bị
       "bot=True" in _ham_sub and "mcp_hub.OWNER_ONLY_TOOLS" in _ham_sub)
 check("LỚP 4: strict, nên bot không thấy MCP ambient của máy chủ",
       "cli.mcp_strict = cli.mcp_config is not None" in _ham_sub)
-# The tool files reach the bot's brain through the hub; the engine's own folder is an empty one of NAOSO's,
+# The tool files reach the bot's brain through the hub; the engine's own folder is an empty one of Naota's,
 # never the install (gốc project) and never the owner's brain with its CLAUDE.md, and no settings load from disk.
 check("và cwd của engine là thư mục trống riêng, không phải gốc project, không nạp cài đặt nào",
       "cwd=_bare_claude_cwd()" in _ham_sub and "_without_claude_settings(cli)" in _ham_sub)

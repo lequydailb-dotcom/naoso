@@ -240,8 +240,8 @@ def _attachments_dir(vault: Path) -> Path:
     return d
 
 
-BRAND_SOFTWARE = "NAOTA"
-BRAND_SOURCE = "https://vuong.ai"
+BRAND_SOFTWARE = "NAOSO"
+BRAND_SOURCE = "https://naoso.lequydai.com"
 
 
 def _strip_c2pa_on() -> bool:
@@ -304,7 +304,7 @@ def strip_c2pa_png(raw: bytes) -> bytes:
 
 
 def brand_png(raw: bytes) -> bytes:
-    """Gắn thông tin tác giả (NAOSO / vuong.ai) vào PNG, chèn ngay sau IHDR.
+    """Gắn thông tin tác giả (NAOSO) vào PNG, chèn ngay sau IHDR.
 
     CHỈ THÊM, không gỡ chunk nào - phần Content Credentials (C2PA) mà nhà cung cấp
     ảnh nhúng sẵn vẫn nằm nguyên trong file. Lưu ý: vì thêm chunk làm đổi byte của
@@ -437,6 +437,11 @@ async def generate_chatgpt(prompt: str, aspect_ratio: str = "square", quality: s
             return {"ok": False, "error": r.get("error") or localefmt.chu(f"Không đọc được ảnh '{x}'.", f"Could not read image '{x}'.")}
         data_urls.append(r["data_url"])
 
+    import plan_ban
+    stop = plan_ban.refusal("openai-oauth")
+    if stop:
+        # The card is paused after a lock; no account of it is asked, the locked one included.
+        return {"ok": False, "error": stop}
     size = resolve_size(aspect)
     b64: Optional[str] = None
     err: Optional[str] = None
@@ -478,6 +483,9 @@ async def generate_chatgpt(prompt: str, aspect_ratio: str = "square", quality: s
                 _host_ok[0] = ""
         if b64:
             break
+        if plan_ban.is_ban_error(err):
+            plan_ban.trip("openai-oauth", account_key, err)
+            break   # the provider locked this account: the card pauses, never the next account
         if _image_quota_error(status, err):
             # An exhausted account must not strand other signed-in plans.
             # No image was returned, so retrying on the next account is safe.

@@ -130,7 +130,7 @@ check("the missing-CLI line names the packaged-app (Claude Desktop) trap on Wind
       os.name != "nt" or "Claude Desktop" in _cau)
 
 # Npm run from a terminal inside a packaged (MSIX) app such as Claude Desktop installs into
-# %LOCALAPPDATA%\Packages\<app>\LocalCache\Roaming\npm, invisible to a NAOSO started outside the app.
+# %LOCALAPPDATA%\Packages\<app>\LocalCache\Roaming\npm, invisible to a Naota started outside the app.
 _saved_win, _saved_local = cc._is_windows, os.environ.get("LOCALAPPDATA")
 try:
     cc._is_windows = lambda: True

@@ -10,7 +10,7 @@ A record left behind (a send that failed, a send that never echoed) took the bil
 inbox row existed for it, the message was lost.
 
 Covered here:
-  1. a captioned own image is never an image echo: it is written to the inbox (as NAOSO's work when a tool sent it);
+  1. a captioned own image is never an image echo: it is written to the inbox (as Naota's work when a tool sent it);
   2. a bare own image is still the echo of the bot's image, as before (no double row, the bot does not step aside);
   3. a failed image send forgets its record (`forget_sent_images`), so the next bare own image reaches the inbox,
      while a send that may have reached Zalo (timeout) keeps it;
@@ -91,7 +91,7 @@ ledger.note("", "zalo_send_image", {"thread_id": "u1", "paths": ["attachments/bi
 read(photo("u1", BILL))
 rows = stored("u1")
 check("CANARY: the captioned bill photo reaches the inbox", len(rows) == 1 and rows[0][2] == BILL, rows)
-check("as an image, filed as NAOSO's work (the tool sent it)",
+check("as an image, filed as Naota's work (the tool sent it)",
       rows and rows[0][1] == "image" and rows[0][3].get("via") == "tool", rows)
 check("the bot does not step aside for it", not zc.chu_vua_nhan_tay("zalo-1", "u1"))
 check("the leftover record was not used up by it", len(zc._DA_GUI_ANH.get(("zalo-1", "u1"), [])) == 1,

@@ -63,12 +63,14 @@ import re
 import sys
 import time
 from collections import deque
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
 
 import bot_split
 import chat_files
+import inbound_media
 import localefmt
 import stt
 from bot_gateway import HangLuot, parse_chat_ids, ten_tool, with_trace
@@ -122,9 +124,74 @@ DELIVERY_QUIET_S = 12 * 3600      # no message in at all for this long, while th
 DELIVERY_CHECK_EVERY_S = 600      # the inbox is asked at most this often
 DELIVERY_MAX_CONFIRM = 20         # people checked against the inbox in one go, newest first
 DELIVERY_MAX_IDS = 2000
+# When another app or the Page inbox holds a chat (handover protocol, Conversation Routing), Meta sends the
+# customer's messages only as `standby` events. NAOSO files them in the inbox and the bot stays out: it does not own
+# the chat. Optional like `feed`.
+STANDBY_FIELD = "standby"
+# A webhook delivered this long after the customer wrote (Meta retrying after NAOSO was down) is filed, not answered:
+# staff may have handled it meanwhile, and a reply hours late reads as a bot gone wrong.
+LATE_REPLY_S = 3600
+LATE_MAX_S = 7 * 86400        # an older `timestamp` is no real delivery time (a broken clock or value): judged fresh
+START_RETRY_S = (30, 60, 120, 300, 600)   # Meta unreachable at start: try again, never stay deaf until a restart
+# How far this server's clock is from Meta's, read from the `Date` header of Graph answers.
+CLOCK_SAMPLES = 5             # the median of the latest answers: one slow answer does not move it
+CLOCK_FRESH_S = 900           # an older reading is taken again before a message is judged late
+CLOCK_WARN_S = 300            # the bot card asks the owner to turn on time sync past this
 
 # page_id -> MessengerBot currently running for it.
 _REGISTRY: dict = {}
+# page_id -> MessengerBot switched on but not running yet: its start check failed and it is trying again.
+# Meta keeps delivering that Page's webhooks meanwhile; they are filed in the inbox instead of dropped.
+_WAITING: dict = {}
+
+
+class MetaClock:
+    """This server's clock minus Meta's, measured from the `Date` header of the bot's own Graph answers. One for the
+    process: every Page shares this server's clock and Meta's. A Meta event's `timestamp` is on Meta's clock, so a
+    server clock an hour fast made every customer message look an hour late and the bot stopped answering. Readings
+    are timed with `time.monotonic`, which a clock being set does not move. Never raises."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=CLOCK_SAMPLES)     # (monotonic time, offset in seconds)
+
+    def note(self, response, now=None) -> None:
+        """Record one Graph answer. One with no readable `Date` changes nothing."""
+        try:
+            meta = parsedate_to_datetime(str(response.headers.get("date") or "")).timestamp()
+            now = time.time() if now is None else float(now)
+            self.samples.append((time.monotonic(), now - meta))
+        except Exception:  # noqa: BLE001 - no header, a fake answer in a test, an unreadable date
+            pass
+
+    def offset(self) -> float:
+        """Seconds this server's clock runs ahead of Meta's (negative: behind), 0 before any reading."""
+        if not self.samples:
+            return 0.0
+        vals = sorted(v for _t, v in self.samples)
+        mid = len(vals) // 2
+        return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+
+    def fresh(self) -> bool:
+        return bool(self.samples) and time.monotonic() - self.samples[-1][0] < CLOCK_FRESH_S
+
+    def warning(self) -> str:
+        """The bot card's note when the server clock is off by more than CLOCK_WARN_S, else ""."""
+        off = self.offset()
+        if abs(off) <= CLOCK_WARN_S:
+            return ""
+        mins = round(abs(off) / 60)
+        vi_n, en_n = (f"{mins} phút", f"{mins} minutes") if mins < 120 else (f"{round(mins / 60)} tiếng",
+                                                                             f"{round(mins / 60)} hours")
+        return localefmt.chu(
+            f"Đồng hồ máy chủ đang {'nhanh' if off > 0 else 'chậm'} hơn giờ của Meta khoảng {vi_n}. NAOSO đã tự bù "
+            "để bot vẫn trả lời khách, nhưng giờ trong Hộp thư và lịch nhắc có thể lệch: hãy bật tự đồng bộ giờ "
+            "(NTP) trên máy chủ.",
+            f"The server clock is about {en_n} {'ahead of' if off > 0 else 'behind'} Meta's. NAOSO makes up for it "
+            "so the bot still answers customers, but times in the inbox and reminders may be off: turn on automatic "
+            "time sync (NTP) on the server.")
+
+
+META_CLOCK = MetaClock()
 
 
 class DeliveryWatch:
@@ -399,13 +466,30 @@ def ig_comment_event(value: dict, ig_id: str):
             "photo": "", "video": "", "permalink": "", "instagram": True}
 
 
+def is_top_level_comment(parent_id: str, post_id: str) -> bool:
+    """True when a Page comment sits directly under the post, False when it answers another comment.
+
+    Meta does not always send the post's own id as `parent_id`. On a photo post a top-level comment
+    `<object>_<n>` came with `parent_id` `<photo>_<object>` and `post_id` `<page>_<object>`: same object after the
+    `_`, different prefix. The plain `parent == post_id` test took it for a reply to a comment with that id, so the
+    bot's answer became a new comment on the photo instead of a reply under the customer's, and every commenter on
+    the photo shared one inbox thread. A reply has the parent comment's id there, whose part after the `_` is that
+    comment's number, never the post's object id."""
+    if not parent_id or parent_id == post_id:
+        return True
+    tail = parent_id.rsplit("_", 1)[-1]
+    post_object = post_id.rsplit("_", 1)[-1]
+    return bool(tail) and tail == post_object
+
+
 def comment_event(value: dict, page_id: str):
     """One `feed` change -> the new comment it carries, or None.
 
     Only new comments count (`item` comment, `verb` add); edits, removals, reactions and posts are
     skipped, and so are the Page's own comments, which include every reply NAOSO sends. A reply
-    under a reply still belongs to the top-level comment: `parent_id` is the post id for a
-    top-level comment and the parent comment id otherwise."""
+    under a reply still belongs to the top-level comment: `parent_id` is the post (on a photo post the
+    photo, same object id, `is_top_level_comment`) for a top-level comment and the parent comment id
+    otherwise."""
     v = value or {}
     if v.get("item") != "comment" or v.get("verb") != "add":
         return None
@@ -418,7 +502,7 @@ def comment_event(value: dict, page_id: str):
         return None
     post_id = str(v.get("post_id") or "")
     parent = str(v.get("parent_id") or "")
-    root = cid if (not parent or parent == post_id) else parent
+    root = cid if is_top_level_comment(parent, post_id) else parent
     return {"comment_id": cid, "root_id": root, "post_id": post_id, "from_id": from_id,
             "from_name": str(who.get("name") or ""), "message": str(v.get("message") or "").strip(),
             "photo": str(v.get("photo") or ""), "video": str(v.get("video") or ""),
@@ -497,6 +581,33 @@ def comment_mode(account_id: str) -> str:
     return m if m in COMMENT_MODES else COMMENT_MODE_DEFAULT
 
 
+# Set by `main` at start: how a channel tells the owner something (the bell, the inbox and the owner's Telegram).
+# None in tests and stand-alone runs: nothing is told, the failure is still logged.
+NOTIFY_OWNER = None
+_OWNER_NOTES: set = set()     # notices in flight, held so the loop does not drop them
+
+
+def private_reply_already_sent(r: dict) -> bool:
+    """Meta refused a private reply because the comment already has its one: 10900, or (seen on Instagram) code -1
+    with an "already replied" message in the account's language."""
+    r = r if isinstance(r, dict) else {}
+    err = str(r.get("error") or "").casefold()
+    return (str(r.get("code") or "").strip() == "10900" or "already replied" in err or "already been replied" in err
+            or "đã phản hồi" in err)
+
+
+def private_reply_failed_notice(name: str, instagram: bool, page: str, error: str) -> str:
+    """What the owner is told when a bot's private message to a commenter did not go out."""
+    who = " ".join(str(name or "").split())[:60]
+    where = ("Instagram" if instagram else "Facebook") + (f", {page}" if page else "")
+    err = " ".join(str(error or "").split())[:200]
+    return localefmt.chu(
+        f"Bot chưa gửi được tin nhắn riêng cho {who or 'người bình luận'} dưới bình luận ({where}). Lỗi Meta: "
+        f"{err or 'không rõ'}. Mở Hộp thư để nhắn riêng bằng tay nếu cần.",
+        f"The bot could not send its private message to {who or 'the commenter'} under a comment ({where}). Meta "
+        f"said: {err or 'unknown'}. Open the inbox to message them yourself if needed.")
+
+
 def private_reply_on(account_id: str) -> bool:
     """Whether a Messenger account lets its bot send a commenter one private message (`bot_private_reply`).
     Off unless the owner turned it on for this Page."""
@@ -551,7 +662,8 @@ def instagram_of(account_id: str) -> dict:
 
 async def handle_webhook(payload: dict) -> int:
     """Route a verified webhook payload to the bots it is for. Returns how many events were
-    handed over. Echoes (the Page's own outgoing messages), reads and deliveries are skipped."""
+    handed over. Reads and deliveries are skipped. Echoes (the Page's own outgoing messages) and `standby` events
+    (chats another app holds) are handed over too, to be filed without a bot answer."""
     obj = (payload or {}).get("object")
     if obj == IG_OBJECT:
         return _handle_instagram(payload)
@@ -562,9 +674,15 @@ async def handle_webhook(payload: dict) -> int:
         pid = str(entry.get("id") or "")
         bot = _REGISTRY.get(pid)
         events = entry.get("messaging") or []
+        standby = entry.get("standby") or []       # chats another app or the Page inbox holds (STANDBY_FIELD)
         changes = [c for c in (entry.get("changes") or []) if (c or {}).get("field") == FEED_FIELD]
+        if not bot and _WAITING.get(pid) is not None:
+            # The Page's bot is on but its start check keeps failing. Its customers' messages go to the
+            # inbox, unanswered, instead of being lost until the check passes.
+            n += _file_while_waiting(_WAITING[pid], events + standby)
+            continue
         if not bot:
-            if events:
+            if events or standby:
                 print(f"[messenger] event for Page {pid} but no bot runs for it", file=sys.stderr)
             continue
         for ch in changes:
@@ -572,7 +690,7 @@ async def handle_webhook(payload: dict) -> int:
             if com:
                 asyncio.create_task(bot._safe_comment(com))
                 n += 1
-        for ev in events:
+        for ev, held in [(e, False) for e in events] + [(e, True) for e in standby]:
             msg = ev.get("message") or {}
             if msg.get("is_echo"):
                 # The Page's own message: a staff member answering in the Page inbox, or the bot's own send.
@@ -580,11 +698,27 @@ async def handle_webhook(payload: dict) -> int:
                 n += 1
                 continue
             if not msg and not ev.get("postback"):
-                if ev.get("referral"):
+                if ev.get("referral") and not held:
                     bot._remember_referral(ev)    # chat opened from an ad or m.me link, nothing typed yet
                 continue
-            asyncio.create_task(bot._safe_event(ev))
+            asyncio.create_task(bot._safe_event(ev, standby=True) if held else bot._safe_event(ev))
             n += 1
+    return n
+
+
+def _file_while_waiting(bot, events) -> int:
+    """Hand a not-yet-running bot (`_WAITING`) its Page's messages to file without an answer, and the Page's own sends
+    (a staff member in the Page inbox). Returns how many were handed over."""
+    n = 0
+    for ev in events:
+        msg = ev.get("message") or {}
+        if msg.get("is_echo"):
+            asyncio.create_task(bot._safe_staff(ev))
+        elif msg or ev.get("postback"):
+            asyncio.create_task(bot._safe_event(ev, filed_only=True))
+        else:
+            continue
+        n += 1
     return n
 
 
@@ -668,13 +802,17 @@ class MessengerBot(HangLuot):
         self._referrals: dict = {}      # sender id -> referral (the raw webhook dict) waiting for their first message
         self.delivery = DeliveryWatch()
         self.delivery_warning = ""
+        self.standby_at = 0.0
+        self.standby_warning = ""
         self._subscribe_note = ""
         self._delivery_check_at = 0.0
 
     # ---- Customers' messages that never arrive, see `DeliveryWatch` --------
     def _show_notes(self) -> None:
-        """The card's warning line (`loi_danh_tinh`): the webhook subscribe note and the delivery warning."""
-        self.loi_danh_tinh = " ".join(x for x in (self._subscribe_note, self.delivery_warning) if x)
+        """The card's warning line (`loi_danh_tinh`): the webhook subscribe note, the delivery, standby and clock
+        warnings."""
+        notes = (self._subscribe_note, self.delivery_warning, self.standby_warning, META_CLOCK.warning())
+        self.loi_danh_tinh = " ".join(x for x in notes if x)
 
     def _note_sent(self, psid) -> None:
         """The Page wrote to `psid` (an echo, a staff answer, a bot send). Starts the inbox check when it is due.
@@ -758,6 +896,7 @@ class MessengerBot(HangLuot):
                 r = await client.post(f"{GRAPH}/{path}", json=payload, params=self._params())
             except Exception as e:
                 return {"ok": False, "error": f"{type(e).__name__}: {e}", "net_error": True}
+            META_CLOCK.note(r)
             try:
                 d = r.json() or {}
             except Exception:
@@ -992,6 +1131,7 @@ class MessengerBot(HangLuot):
             r = await client.get(f"{GRAPH}/{path}", params=self._read_params(params))
         except Exception as e:
             return {}, type(e).__name__
+        META_CLOCK.note(r)
         try:
             d = r.json() or {}
         except Exception:
@@ -1091,7 +1231,8 @@ class MessengerBot(HangLuot):
         try:
             data, mime = await self._download(client, url)
         except Exception as e:
-            return f"[{atype}: {type(e).__name__}: {e}]"
+            inbound_media.log_failure("messenger", atype, e)
+            return inbound_media.failed_note(atype, "Messenger")
         if atype == "audio":
             if not self.stt_fn:
                 return stt.loi_thanh_dong("thieu_key")
@@ -1159,13 +1300,36 @@ class MessengerBot(HangLuot):
             parts.append(str(qr))
         return "\n".join(parts).strip()
 
-    async def _safe_event(self, ev, instagram: bool = False):
+    async def _safe_event(self, ev, instagram: bool = False, standby: bool = False, filed_only: bool = False):
         try:
-            await self._on_event(ev, instagram=instagram)
+            await self._on_event(ev, instagram=instagram, standby=standby, filed_only=filed_only)
         except Exception as e:
             print(f"[messenger event] {type(e).__name__}: {e}", file=sys.stderr)
 
-    async def _on_event(self, ev, instagram: bool = False):
+    def _stored(self, chat, mid) -> bool:
+        """This message is already in the inbox: Meta delivered it again after a restart emptied `_seen`,
+        or the catch-up of `messenger_setup.inbound_check` filed it. Never raises."""
+        if not (self.account_id and mid):
+            return False
+        try:
+            import conversations
+            return bool(conversations.tin_theo_id(CHANNEL, self.account_id, chat, str(mid)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _note_standby(self, now=None) -> None:
+        """A customer's message came as `standby`: show on the bot card that another app holds some chats."""
+        self.standby_at = time.time() if now is None else now
+        self.standby_warning = localefmt.chu(
+            "Có khách nhắn mà một app khác hoặc Hộp thư Trang đang giữ quyền trả lời. NAOSO vẫn ghi tin vào Hộp thư "
+            "nhưng bot không trả lời những chat đó. Muốn bot trả lời: trong Meta Business Suite, Cài đặt, Tin nhắn "
+            "nâng cao, chọn app của NAOSO là app nhận tin.",
+            "A customer wrote in a chat another app or the Page inbox controls. NAOSO files the messages in the inbox "
+            "but the bot does not answer those chats. For the bot to answer: in Meta Business Suite, Settings, "
+            "Advanced messaging, make the NAOSO app the one that receives messages.")
+        self._show_notes()
+
+    async def _on_event(self, ev, instagram: bool = False, standby: bool = False, filed_only: bool = False):
         msg = ev.get("message") or {}
         mid = msg.get("mid") or (ev.get("postback") or {}).get("mid") or ""
         if self._stop or self._seen_before(mid):
@@ -1178,9 +1342,47 @@ class MessengerBot(HangLuot):
         if instagram and not instagram_of(self.account_id).get("on"):
             return
         chat = (IG_PREFIX + sender) if instagram else sender
+        if await asyncio.to_thread(self._stored, chat, mid):
+            return
+        # Until the message is dispatched, a turn gathering this chat waits for it (its photo may still be
+        # downloading, its voice being heard), so a burst of messages gets one reply.
+        with self.arriving(chat):
+            await self._receive(ev, msg, mid, sender, chat, instagram, standby, filed_only)
+
+    async def _is_late(self, client, ev, received_at: float) -> bool:
+        """The webhook came LATE_REPLY_S after the customer wrote: Meta retrying after NAOSO was down. Only a dedicated
+        bot's customers: the owner's own channel still answers its owner late. The event's `timestamp` is on Meta's
+        clock, so the arrival time is moved onto it with `META_CLOCK` (a server clock an hour fast made every message
+        late). A late verdict on no recent reading takes one first: the clock may have been set since."""
+        if not self.account_id:
+            return False
+        try:
+            sent_at = float(ev.get("timestamp") or 0) / 1000
+        except (TypeError, ValueError):
+            sent_at = 0.0
+
+        def late() -> bool:
+            return LATE_REPLY_S < received_at - META_CLOCK.offset() - sent_at < LATE_MAX_S
+        if late() and not META_CLOCK.fresh():
+            await self._graph_read(client, self.page_id, {"fields": "id"})
+        return late()
+
+    async def _receive(self, ev, msg, mid, sender, chat, instagram, standby=False, filed_only=False):
+        """One accepted customer message: who sent it, its text (attachments downloaded or heard), then the turn.
+        `filed_only`: the bot is not running yet (`_WAITING`), so the message goes to the inbox with no turn."""
         received_at = self.last_inbound = time.time()
         client = self._client or httpx.AsyncClient(timeout=httpx.Timeout(60.0))
         self._client = client
+        late = await self._is_late(client, ev, received_at)
+        if filed_only and not self.account_id:
+            return      # the owner's own channel has no inbox to file it in
+        if standby:
+            if not self.account_id:
+                return      # the owner's own channel has no inbox to file it in
+            self._note_standby(received_at)
+        elif self.standby_warning and received_at - self.standby_at > DELIVERY_WINDOW_S:
+            self.standby_warning = ""       # a day without a held chat: the routing was changed back
+        self._show_notes()      # also follows the clock warning as readings come in
         name = await (self._name_of(client, sender, True) if instagram else self._name_of(client, sender))
         meta = {
             "platform": "messenger", "chat_id": chat, "chat_type": "private", "chat_title": "",
@@ -1195,7 +1397,7 @@ class MessengerBot(HangLuot):
         }
         if instagram:
             meta["instagram"] = True
-        if self.chat_ids and chat not in self.chat_ids:
+        if self.chat_ids and chat not in self.chat_ids and not (standby or late or filed_only):
             await self._send(client, chat, localefmt.chu(
                 "Bạn không có quyền dùng bot NAOSO này.", "You are not allowed to use this NAOSO bot."))
             return
@@ -1214,6 +1416,15 @@ class MessengerBot(HangLuot):
             # Kept on the conversation: the inbox draws it at the top of the chat, the bot reads it on every turn.
             meta["ad"] = found["ad"]
             meta["conversation_metadata"] = {"ad": found["ad"]}
+        if standby or late or filed_only:
+            # Filed in the inbox, no bot turn: another app holds the chat, or the message is hours old,
+            # or the bot is not running yet.
+            why = "standby" if standby else "late" if late else "not started"
+            print(f"[messenger] Page {self.page_id}: {why} message from {sender} filed without a bot answer",
+                  file=sys.stderr)
+            meta["log_only"] = True
+            await self.answer_fn(text, meta, None)
+            return
         await self._action(client, chat, "mark_seen")
         await self._dispatch(client, chat, text, meta)
 
@@ -1259,7 +1470,8 @@ class MessengerBot(HangLuot):
                 try:
                     data, mime = await self._download(client, url)
                 except Exception as e:
-                    notes.append(f"[{atype}: {type(e).__name__}: {e}]")
+                    inbound_media.log_failure("messenger", atype, e)
+                    notes.append(inbound_media.failed_note(atype, "Messenger"))
                     continue
                 ddir = self.download_dir(chat) if callable(self.download_dir) else self.download_dir
                 d = Path(ddir) if ddir else Path("messenger-inbox")
@@ -1506,9 +1718,11 @@ class MessengerBot(HangLuot):
                 reply = reply.get("text") or ""
             if private_text and not (meta or {}).get("private_reply_allowed"):
                 private_text = ""
+            if private_text:
+                # Sent BEFORE the public answer: that answer may tell the person to check their messages,
+                # so the private message has to be out first, and a failure reaches the owner at once.
+                await self._send_private_reply(chat, meta, private_text)
             if silent and not str(reply or "").strip() and not files:
-                if private_text:
-                    await self._send_private_reply(chat, meta, private_text)
                 return
             if not self.giau_trang_thai:
                 reply = with_trace(reply, tools, time.monotonic() - t0)
@@ -1519,8 +1733,6 @@ class MessengerBot(HangLuot):
                 ok, err = await self.send_file(fpath, fcap, chat=chat)
                 if not ok and not self.giau_trang_thai:
                     await self._send(client, chat, f"⚠ {Path(str(fpath)).name}: {err}")
-            if private_text:
-                await self._send_private_reply(chat, meta, private_text)
         finally:
             keep.cancel()
             try:
@@ -1538,12 +1750,13 @@ class MessengerBot(HangLuot):
         return who if who.isdigit() else ""
 
     async def _send_private_reply(self, chat, meta, text) -> dict:
-        """The bot's one private message to a commenter (`bot_private_reply`), sent after its public answer.
+        """The bot's one private message to a commenter (`bot_private_reply`), sent before its public answer.
 
         Recorded like the owner's "Message privately" (routes/conversations.py): in the private chat it opens, which
         the person's answer then joins, and as a mark on the comment so its "Message privately" button opens that
-        chat. Unlike the owner's, that chat stays with the bot. Meta's 10900 means this comment already got its
-        private message: skipped quietly. Never raises."""
+        chat. Unlike the owner's, that chat stays with the bot. Meta saying this comment already got its private
+        message (`private_reply_already_sent`) is skipped quietly; any other failure is told to the owner, who can
+        still message the person from the inbox. Never raises."""
         meta = meta or {}
         cid = str(meta.get("comment_id") or "")
         if not cid or not is_comment_chat(chat):
@@ -1553,9 +1766,35 @@ class MessengerBot(HangLuot):
         except Exception as e:      # noqa: BLE001
             r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         if not r.get("ok"):
-            if str(r.get("code") or "") != "10900":
+            if not private_reply_already_sent(r):
                 print(f"[messenger private reply] {cid}: {r.get('error') or r.get('code')}", file=sys.stderr)
+                self._tell_owner_private_failed(chat, meta, r)
             return r
+        return await self._record_private_reply(chat, meta, cid, text, r)
+
+    def _tell_owner_private_failed(self, chat, meta, r) -> None:
+        """Ring the owner's bell: a private message to a commenter did not go out. Not wired (tests): logged only."""
+        if NOTIFY_OWNER is None:
+            return
+        try:
+            page = ""
+            try:
+                import channel_accounts
+                page = str((channel_accounts.get_account(str(self.account_id or "")) or {}).get("label") or "")
+            except Exception:   # noqa: BLE001
+                page = ""
+            ig = bool(meta.get("instagram")) or str(chat).startswith(IG_COMMENT_PREFIX)
+            notice = private_reply_failed_notice(str(meta.get("user_name") or ""), ig, page,
+                                                 str(r.get("error") or r.get("code") or ""))
+            t = asyncio.get_running_loop().create_task(
+                NOTIFY_OWNER("", notice, kind="system", label="Messenger", source="messenger-private-reply"))
+            _OWNER_NOTES.add(t)
+            t.add_done_callback(_OWNER_NOTES.discard)
+        except Exception as e:      # noqa: BLE001 - a notice must never cost the turn
+            print(f"[messenger private reply notice] {type(e).__name__}: {e}", file=sys.stderr)
+
+    async def _record_private_reply(self, chat, meta, cid, text, r) -> dict:
+        """Put a sent private reply in the inbox (`record_private_reply`). Never raises."""
         if self.account_id:
             try:
                 await asyncio.to_thread(record_private_reply, self.account_id, chat, cid, text, r,
@@ -1576,16 +1815,34 @@ class MessengerBot(HangLuot):
             self.last_error = localefmt.chu("Thiếu Page id, Page access token hoặc App secret.",
                                             "Missing the Page id, Page access token or App secret.")
             return
-        sub = {"ok": True}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as c:
-            info = await whoami(c, self.page_id, self.token, self.app_secret)
+        tries = 0
+        while True:
+            sub = {"ok": True}
+            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as c:
+                info = await whoami(c, self.page_id, self.token, self.app_secret)
+                if info.get("ok"):
+                    sub = await subscribe_page(c, self.page_id, self.token)
             if info.get("ok"):
-                sub = await subscribe_page(c, self.page_id, self.token)
-        if not info.get("ok"):
+                break
             self.status = "error"
             self.last_error = info.get("error", "")
             self.loi_danh_tinh = self.last_error
-            return
+            if info.get("config"):
+                return      # an App secret from another app: only the owner can fix it, and saving restarts the bot
+            # Meta unreachable for a moment at start (a reboot before the network is up) left the Page
+            # with no bot registered until the next restart, every customer's message dropped while the bot showed on.
+            # The same after a Meta error (a rate limit, a passing restriction), and after the last step:
+            # the bot keeps trying at the longest step, and its Page's messages are filed meanwhile (`_WAITING`).
+            wait = START_RETRY_S[min(tries, len(START_RETRY_S) - 1)]
+            tries += 1
+            _WAITING[self.page_id] = self
+            print(f"[messenger] Page {self.page_id}: start check failed ({self.last_error}), trying again in {wait}s",
+                  file=sys.stderr)
+            await asyncio.sleep(wait)
+            if self._stop:
+                return
+        if _WAITING.get(self.page_id) is self:
+            _WAITING.pop(self.page_id, None)
         # Subscribing needs pages_manage_metadata, which many Page tokens lack. A Page subscribed by
         # hand in the Meta app still delivers, so a failed subscribe is a warning, not a dead bot.
         self._subscribe_note = "" if sub.get("ok") else localefmt.chu(
@@ -1675,6 +1932,8 @@ class MessengerBot(HangLuot):
         self.status = "stopped"
         if _REGISTRY.get(self.page_id) is self:
             _REGISTRY.pop(self.page_id, None)
+        if _WAITING.get(self.page_id) is self:
+            _WAITING.pop(self.page_id, None)
         if self.ig_id and _IG_REGISTRY.get(self.ig_id) is self:
             _IG_REGISTRY.pop(self.ig_id, None)
         for t in list(self._current.values()):
@@ -1709,13 +1968,15 @@ async def whoami(client, page_id, token, app_secret: str = "") -> dict:
         params["appsecret_proof"] = appsecret_proof(token, app_secret)
     try:
         r = await client.get(f"{GRAPH}/{page_id}", params=params)
+        META_CLOCK.note(r)
         d = r.json() or {}
     except Exception as e:
-        return {"ok": False, "error": localefmt.chu(f"Không nối được Meta: {e}", f"Could not reach Meta: {e}")}
+        return {"ok": False, "net": True,
+                "error": localefmt.chu(f"Không nối được Meta: {e}", f"Could not reach Meta: {e}")}
     if d.get("error") or str(d.get("id") or "") != str(page_id):
         e = d.get("error") or {}
         if "appsecret_proof" in str(e.get("message") or ""):
-            return {"ok": False, "error": localefmt.chu(
+            return {"ok": False, "config": True, "error": localefmt.chu(
                 "App secret không khớp với app đã tạo Page access token này. Lấy lại App secret ở "
                 "App settings, Basic của ĐÚNG app đó.",
                 "The App secret does not belong to the app this Page access token was made in. Copy the "
@@ -1740,25 +2001,22 @@ async def _subscribe(client, page_id, token, fields) -> dict:
 
 
 async def subscribe_page(client, page_id, token) -> dict:
-    """Make the Page deliver `messages` and `messaging_postbacks` (and `feed`, for comments) to
-    this app's webhook. {"ok", "feed", "error"}.
+    """Make the Page deliver `messages` and `messaging_postbacks` (and `feed`, for comments, and `standby`, for chats
+    another app holds) to this app's webhook. {"ok", "feed", "error"}.
 
     Without this the app's webhook is set up but the Page never calls it, and the bot looks
     healthy while hearing nothing. Calling it again is harmless. `feed` needs permissions an older
     token may lack, and Meta refuses the whole call then, so it is tried first and dropped on
     failure: messages must never be lost over comments."""
     base = SUBSCRIBED_FIELDS + "," + ECHO_FIELD + "," + REFERRAL_FIELD
-    d = await _subscribe(client, page_id, token, base + "," + FEED_FIELD)
+    d = await _subscribe(client, page_id, token, base + "," + STANDBY_FIELD + "," + FEED_FIELD)
     if d.get("ok"):
         return {"ok": True, "feed": True}
     feed_err = d.get("error", "")
-    d = await _subscribe(client, page_id, token, base)
-    if not d.get("ok"):
-        d = await _subscribe(client, page_id, token, SUBSCRIBED_FIELDS + "," + ECHO_FIELD)
-    if not d.get("ok"):
-        d = await _subscribe(client, page_id, token, SUBSCRIBED_FIELDS)
-    if d.get("ok"):
-        return {"ok": True, "feed": False, "feed_error": feed_err}
+    for fields in (base + "," + STANDBY_FIELD, base, SUBSCRIBED_FIELDS + "," + ECHO_FIELD, SUBSCRIBED_FIELDS):
+        d = await _subscribe(client, page_id, token, fields)
+        if d.get("ok"):
+            return {"ok": True, "feed": False, "feed_error": feed_err}
     return {"ok": False, "feed": False, "error": d.get("error", "")}
 
 
@@ -1782,7 +2040,21 @@ _WINDOW = ("đã quá 24 giờ kể từ tin cuối người này nhắn cho Pag
            "Người đó nhắn lại là mở lại cửa sổ 24 giờ",
            "more than 24 hours since this person last wrote to the Page, so Messenger no longer allows a "
            "free reply. The window reopens when they write again")
+# Meta also answers code 200 when it blocked the whole app, or cut the app off from the account that connected
+# the Page. Neither is development mode, so these are matched by subcode or Meta's message before the bare code.
+_APP_BLOCKED = ("Meta đã hạn chế hoặc chặn app này, nên mọi Page dùng app đều không nhận, không gửi được tin. "
+                "Vào Meta for Developers (developers.facebook.com), mở app, xem các cảnh báo của app và làm theo "
+                "để gỡ chặn",
+                "Meta has restricted or blocked this app, so no Page on it can receive or send messages. Open the "
+                "app in Meta for Developers (developers.facebook.com), check its alerts and follow them to lift "
+                "the block")
+_APP_USER_CUT = ("Facebook không cho app này làm thay tài khoản đã kết nối Page nữa (tài khoản đó đã gỡ app, "
+                 "hoặc không còn quyền trong app). Kết nối lại Page là dùng tiếp được",
+                 "Facebook no longer lets this app act for the account that connected the Page (that account "
+                 "removed the app or lost its role on it). Connect the Page again to keep using it")
+_ERRORS_BY_TEXT = (("api access blocked", _APP_BLOCKED), ("cannot call api for app", _APP_USER_CUT))
 _ERRORS = {
+    5258005: _APP_BLOCKED,
     1545041: _WINDOW,
     2018278: _WINDOW,
     551: ("người này hiện không nhận được tin (đã chặn Page hoặc tài khoản không còn)",
@@ -1810,6 +2082,11 @@ _ERRORS = {
 
 
 def _explain_error(code, fallback="", subcode=None) -> str:
+    text = str(fallback or "").lower()
+    for needle, vi_en in _ERRORS_BY_TEXT:
+        if needle in text:
+            tag = f" ({code})" if code else ""
+            return localefmt.chu(vi_en[0] + tag, vi_en[1] + tag)
     for c in (subcode, code):
         try:
             ci = int(c)

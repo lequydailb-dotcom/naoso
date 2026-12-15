@@ -70,7 +70,11 @@ server/connector-home/
 server/connector-files/
 server/connector-cred/
 server/purge-trash/
-# Công cụ NAOSO tự cài ngầm lúc chạy (bản ghim của CLI Zalo naota-zalo, chạy thẳng bằng Node). Sinh ra lúc chạy, có node_modules nặng.
+# Sign-in folders of extra plan accounts (Codex auth.json, Grok and Claude logins, a Google token file), and the
+# record of accounts their provider locked. Same entries as .gitignore.
+server/accounts/
+server/plan_bans.json*
+# Công cụ Naota tự cài ngầm lúc chạy (bản ghim của CLI Zalo naota-zalo, chạy thẳng bằng Node). Sinh ra lúc chạy, có node_modules nặng.
 server/tools/
 # Lựa chọn GỠ năng lực mặc định (connector lõi...). Dữ liệu người dùng, mỗi máy một kiểu.
 server/core-off.json
@@ -97,6 +101,7 @@ server/conversations.db
 server/conversations.db-wal
 server/conversations.db-shm
 server/tg_brain.json
+server/telegram_reply_buttons.json*
 server/update_state.json
 server/logs/
 server/brain-trash/

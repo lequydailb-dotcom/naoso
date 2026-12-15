@@ -202,7 +202,7 @@ COLD_CACHE_TTL_S = 60 * 60
 # Characters of transcript per token, on the LOW side for Vietnamese text: guessing too many tokens for the fresh
 # thread only makes the rule fire less often.
 COLD_CHARS_PER_TOKEN = 2.5
-# What every thread carries whatever its length: Naota's system prompt, tool schemas and the channel block. Measured
+# What every thread carries whatever its length: NAOSO's system prompt, tool schemas and the channel block. Measured
 # at 57,000 to 66,000 tokens on the Claude Code lane (spec section 1); the upper end keeps the estimate of the fresh
 # thread on the safe side.
 COLD_FIXED_TOKENS = 66_000
@@ -367,6 +367,30 @@ async def prepare_history(head, store, conv_sid, raw_msgs, prov, api_key, model,
     return list(head) + seed_messages(store, conv_sid, raw_msgs)
 
 
+_LANG_SAMPLE_CLIP = 300
+
+
+def _language_rule(chunk) -> str:
+    """The closing language rule of the summary prompt.
+
+    The summary is re-injected ahead of every later turn, so its language must be the user's own: a
+    summary written in the language of NAOSO's replies (or of this Vietnamese prompt) would pull an
+    English-speaking user's next answers into Vietnamese. The rule keys on the User lines only, ends the
+    prompt (the place a model weighs most) and quotes the user's latest typed words as the reference."""
+    # Adapted from Hermes Agent (MIT, Nous Research): agent/context_compressor.py
+    typed = [str(m.get("content") or "").strip() for m in chunk if m.get("role") == "user"]
+    typed = [t for t in typed if t]
+    # Blocks the app prepends to a message (an open file, a channel note) start with "[" and are not the user's words.
+    own = [t for t in typed if not t.startswith("[")] or typed
+    if not own:
+        return ("NGÔN NGỮ: đoạn này không có lời User. Viết tóm tắt bằng ngôn ngữ chủ đạo của đoạn hội thoại, "
+                "không dịch.")
+    sample = own[-1][:_LANG_SAMPLE_CLIP]
+    return ("NGÔN NGỮ (bắt buộc): viết tóm tắt bằng ĐÚNG ngôn ngữ của các dòng 'User:', KHÔNG theo ngôn ngữ của "
+            "các dòng 'NAOSO:', của tóm tắt cũ hay của chính hướng dẫn này. Giữ nguyên, không dịch: tên riêng, "
+            "đường dẫn, tên công cụ, code. Lời User gần nhất để đối chiếu ngôn ngữ:\n<<<\n" + sample + "\n>>>")
+
+
 async def _summarize(old, chunk, prov, api_key, model, api_stream):
     """Gọi provider tóm tắt GỘP `old` (tóm tắt cũ, có thể rỗng) + `chunk` (list message
     user/assistant) → chuỗi tóm tắt mới (đã strip + clip MAX_SUMMARY_CHARS).
@@ -383,7 +407,8 @@ async def _summarize(old, chunk, prov, api_key, model, api_stream):
         "ĐOẠN HỘI THOẠI MỚI CẦN GỘP THÊM:\n" + "\n\n".join(lines) + "\n\n"
         "Viết TÓM TẮT MỚI gộp cả hai (tối đa ~350 từ), giữ lại: chủ đề chính, quyết định đã chốt, "
         "con số/tên riêng/đường dẫn quan trọng, việc đang dang dở, sở thích hay yêu cầu User đã nêu. "
-        "Bỏ chào hỏi xã giao. Viết gọn dạng gạch đầu dòng '- '. CHỈ in tóm tắt, không mở bài."
+        "Bỏ chào hỏi xã giao. Viết gọn dạng gạch đầu dòng '- '. CHỈ in tóm tắt, không mở bài.\n\n"
+        + _language_rule(chunk)
     )
     text = ""
     async for ev in api_stream(prov, api_key, model, [{"role": "user", "content": prompt}], "off"):

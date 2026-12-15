@@ -2,17 +2,17 @@
 
 *[Tiếng Việt](../38-trinh-duyet.md) · **English***
 
-The **Browser** page (Capabilities group in the sidebar) runs a real Chromium on the machine where NAOSO is installed and shows it inside the dashboard. You type addresses, click, type and open several tabs as in any browser, from a computer or a phone.
+The **Browser** page (Capabilities group in the sidebar) runs a real Chromium on the machine where Naota is installed and shows it inside the dashboard. You type addresses, click, type and open several tabs as in any browser, from a computer or a phone.
 
-The main job of this page is **signing in to an account and saving the session for NAOSO to use**. When NAOSO runs on a VPS you sign in from that very machine, so the site sees the same IP that NAOSO will use later and asks for verification less often. No Cookie-Editor extension, no exporting cookies by hand.
+The main job of this page is **signing in to an account and saving the session for Naota to use**. When Naota runs on a VPS you sign in from that very machine, so the site sees the same IP that Naota will use later and asks for verification less often. No Cookie-Editor extension, no exporting cookies by hand.
 
 ## The picture is a stream, not a Chrome tab on your device
 
-The browser runs on the NAOSO machine. The dashboard only receives a continuous stream of screenshots (a page that does not move sends almost none) and sends your actions back: clicks, scrolling, keys. So:
+The browser runs on the Naota machine. The dashboard only receives a continuous stream of screenshots (a page that does not move sends almost none) and sends your actions back: clicks, scrolling, keys. So:
 
 - The picture is a little softer than the real page and small text can blur. The page is for signing in and basic use, not for watching video or long reading.
-- Pages load from the IP of the machine that runs NAOSO, not yours.
-- The passwords you type travel over your dashboard connection to that machine. Open the dashboard over HTTPS when NAOSO is on a VPS.
+- Pages load from the IP of the machine that runs Naota, not yours.
+- The passwords you type travel over your dashboard connection to that machine. Open the dashboard over HTTPS when Naota is on a VPS.
 
 ## Toolbar
 
@@ -27,16 +27,16 @@ The page has no page header like the other pages: the rail already says Browser,
 
 **Start page.** A blank tab (right after the browser starts, or after New tab) shows a large address box in the middle; type and press the arrow or the Go key on a phone keyboard. On a computer the box takes the keyboard at once; on a phone the keyboard comes up when you tap the box, or right after New tab. When an address is refused, the start page comes back with what you typed. Each tab keeps its own text, so a new tab always starts with an empty box. A blank window a web page opens itself (a receipt, a print preview) gets no start page over it, since the page may have written into it.
 
-Page dialogs (alerts, confirmations, text prompts, "leave this page?") show as a NAOSO popup with the same text and buttons.
+Page dialogs (alerts, confirmations, text prompts, "leave this page?") show as a Naota popup with the same text and buttons.
 
 ## Sign in, then save to Cookies
 
 1. Open the Browser page, type the address of the site, and sign in as you would in Chrome, OTP codes and captchas included.
 2. Press the **Save sign-in** chip. The popup names the site. When the vault already has a sign-in for it, you choose **Update** that sign-in or **Save as a new sign-in**. Update replaces only the cookies of the sites you chose; the sign-in keeps its other sites.
 3. If the sign-in spans several domains (you sign in at `accounts.abc.com` and land on `abc.vn`), open **Other sites to save too** and add the other domain.
-4. Press **Save**. The sign-in goes to the Cookies page, encrypted like every other one. From then on NAOSO reads pages with it (tool `naota_login`) and can watch pages that need it.
+4. Press **Save**. The sign-in goes to the Cookies page, encrypted like every other one. From then on Naota reads pages with it (tool `naota_login`) and can watch pages that need it.
 
-A new sign-in starts with **Let NAOSO use it** and **Let NAOSO click and fill forms** on, as the Add cookies form does. The risk is stated right above the Save button, with the details behind the (i).
+A new sign-in starts with **Let Naota use it** and **Let Naota click and fill forms** on, as the Add cookies form does. The risk is stated right above the Save button, with the details behind the (i).
 
 ## Signing in again when a session expires
 
@@ -47,14 +47,14 @@ The **Add cookies** form also starts with a **Sign in in the Browser** option. P
 ## Where the session lives
 
 - Each run of the browser uses a private profile, like an incognito window: **cookies live in RAM only** and are never written to disk.
-- On start, NAOSO loads every sign-in from the Cookies page (one per site), including those with Let NAOSO use it switched off, because that switch is about the AI. Typing an address takes you straight to the signed-in page.
+- On start, Naota loads every sign-in from the Cookies page (one per site), including those with Let Naota use it switched off, because that switch is about the AI. Typing an address takes you straight to the signed-in page.
 - Turning the browser off loses any session you **did not save**. A session linked to a vault sign-in is saved back to the vault before the browser stops, but only when the last page load of that site was still signed in.
 
 ## Stops by itself when idle
 
-When nobody watches the Browser page, or the dashboard tab is hidden, for more than **10 minutes**, NAOSO turns the browser off to give the RAM back. Opening the page starts it again in about a second, with the old tabs back in a "sleeping" state (they load when you click them). One device watches at a time: opening the page on another device shows a **Use it here** button on the first one to take it back.
+When nobody watches the Browser page, or the dashboard tab is hidden, for more than **10 minutes**, Naota turns the browser off to give the RAM back. Opening the page starts it again in about a second, with the old tabs back in a "sleeping" state (they load when you click them). One device watches at a time: opening the page on another device shows a **Use it here** button on the first one to take it back.
 
-Left idle the browser uses about 150 MB of RAM. Real sites such as Shopee or Facebook are much heavier, an estimated 100 to 250 MB per tab, hence the default limit of 6 tabs. The RAM in use shows in the three-dots menu. With less than 300 MB of RAM free, NAOSO does not start the browser and says why.
+Left idle the browser uses about 150 MB of RAM. Real sites such as Shopee or Facebook are much heavier, an estimated 100 to 250 MB per tab, hence the default limit of 6 tabs. The RAM in use shows in the three-dots menu. With less than 300 MB of RAM free, Naota does not start the browser and says why.
 
 ## On a phone
 
@@ -65,26 +65,26 @@ Left idle the browser uses about 150 MB of RAM. Real sites such as Shopee or Fac
 
 ## Downloads
 
-Files downloaded from a page are saved in the brain, under `attachments/browser/<date>/`, so they open right away in NAOSO's file viewer and can be attached to notes. Each file can be up to 200 MB.
+Files downloaded from a page are saved in the brain, under `attachments/browser/<date>/`, so they open right away in Naota's file viewer and can be attached to notes. Each file can be up to 200 MB.
 
 The **Downloads** panel (download button on the toolbar) lists files by day, with an **In use** tag when a note, a project or a chat still points to the file. There you can:
 
-- **Open** a file or **Delete** it. For a file in use, NAOSO asks again before deleting.
-- Press **Clean up**: delete files older than 7, 30 or 90 days, or all of them. NAOSO first counts the files and the space it will free, then asks you to confirm. Files in use are always kept, even with All: delete those one by one. The real run deletes only the files shown in the preview, so a file downloaded meanwhile stays.
-- Turn on **Auto delete files older than 30 days** to have NAOSO clean up every day (off by default).
+- **Open** a file or **Delete** it. For a file in use, Naota asks again before deleting.
+- Press **Clean up**: delete files older than 7, 30 or 90 days, or all of them. Naota first counts the files and the space it will free, then asks you to confirm. Files in use are always kept, even with All: delete those one by one. The real run deletes only the files shown in the preview, so a file downloaded meanwhile stays.
+- Turn on **Auto delete files older than 30 days** to have Naota clean up every day (off by default).
 
-NAOSO's automatic media sweeper never touches this folder: downloads go away only when you delete them or turn on auto delete.
+Naota's automatic media sweeper never touches this folder: downloads go away only when you delete them or turn on auto delete.
 
 ## Safety
 
 - The Browser page needs a **real dashboard sign-in**, like the Cookies and Terminal pages. An API token, even a full one, cannot open it, see its picture or save a sign-in from it.
 - **The AI does not drive this browser.** It is yours. The AI keeps its own Playwright browser (Connections page) and gets sign-ins only through the Cookies page.
-- Pages opened in it cannot call NAOSO itself (NAOSO's port on the machine) or the cloud metadata service (`169.254.169.254` and the like). Other ports on your local network stay reachable.
+- Pages opened in it cannot call Naota itself (Naota's port on the machine) or the cloud metadata service (`169.254.169.254` and the like). Other ports on your local network stay reachable.
 - No extensions, no saved passwords, no Google account sync.
 
 ## Getting a browser
 
-NAOSO uses, in this order: the path in `NAOTA_BROWSER_PATH`, the Chromium downloaded on the Tools page (the lighter headless shell first), then a Chrome or Edge already installed on the machine. With none of these the page shows a button to the Tools page to download Chromium.
+Naota uses, in this order: the path in `NAOTA_BROWSER_PATH`, the Chromium downloaded on the Tools page (the lighter headless shell first), then a Chrome or Edge already installed on the machine. With none of these the page shows a button to the Tools page to download Chromium.
 
 ## Settings
 
@@ -99,6 +99,6 @@ NAOSO uses, in this order: the path in `NAOTA_BROWSER_PATH`, the Chromium downlo
 
 ## Technical details
 
-NAOSO runs Chromium without a window and drives it over the Chrome DevTools Protocol through a pipe (`--remote-debugging-pipe`): on Linux and macOS no network port is opened. On Windows it uses a port on `127.0.0.1` instead, which pages in the browser cannot reach, and the browser sits in a Windows Job object: however NAOSO ends, a crash or Task Manager included, the browser ends with it. The picture comes from `Page.startScreencast` (JPEG, quality lowered automatically on a slow link); one frame travels to the dashboard at a time and the newest one waits its turn. Typing goes through a hidden text box: on every change the dashboard works out how many characters to erase and what to insert, so Vietnamese input methods and phone keyboards that rewrite a word mid-way still come out right.
+Naota runs Chromium without a window and drives it over the Chrome DevTools Protocol through a pipe (`--remote-debugging-pipe`): on Linux and macOS no network port is opened. On Windows it uses a port on `127.0.0.1` instead, which pages in the browser cannot reach, and the browser sits in a Windows Job object: however Naota ends, a crash or Task Manager included, the browser ends with it. The picture comes from `Page.startScreencast` (JPEG, quality lowered automatically on a slow link); one frame travels to the dashboard at a time and the newest one waits its turn. Typing goes through a hidden text box: on every change the dashboard works out how many characters to erase and what to insert, so Vietnamese input methods and phone keyboards that rewrite a word mid-way still come out right.
 
 Code: `server/browser_panel.py` (browser lifecycle, tabs, picture, input, loading and saving sign-ins), `server/cdp_client.py` (DevTools connection), `server/browser_downloads.py` (downloads, clean up), `server/routes/browser.py` (WebSocket `/ws/browser` and the `/browser/...` routes), page `dashboard/browser-panel.js` and `dashboard/browser-panel.css`. Spec: `docs/dev/2026-12-trinh-duyet-tren-naota-spec.txt`.

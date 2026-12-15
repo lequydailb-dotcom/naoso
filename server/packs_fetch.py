@@ -26,10 +26,10 @@ màn hình xác nhận cộng chữ ký nội dung, chứ không phải bộ t�
 """
 from __future__ import annotations
 
-import ipaddress
 import socket
 from urllib.parse import urlparse
 
+import ip_safety
 import localefmt
 
 MAX_TAI = 25 * 1024 * 1024      # khớp trần của pack_install.MAX_ZIP
@@ -48,13 +48,15 @@ def _dia_chi_cam(ip: str) -> bool:
     Gộp mọi dải KHÔNG phải Internet công cộng, chứ không liệt kê từng dải: liệt kê tay là kiểu
     danh sách luôn thiếu một mục. `is_global` của thư viện chuẩn đã biết loopback, riêng tư,
     link-local (gồm 169.254.169.254 của máy ảo đám mây), multicast và các dải để dành."""
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return True         # không phân giải ra IP hợp lệ thì coi như cấm
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped     # ::ffff:127.0.0.1 phải bị bắt như 127.0.0.1
-    return not addr.is_global
+    # Text that is not an address counts as blocked; ::ffff:127.0.0.1, 64:ff9b::7f00:1 (NAT64) and the other
+    # IPv6 forms that carry an IPv4 are judged by that IPv4.
+    return not ip_safety.is_public_ip(ip)
+
+
+def _with_status(e, status: int, had_token: bool):
+    """Attach the HTTP status and whether a token rode along, so `tai` can decide to ask again without it."""
+    e.status, e.had_token = status, had_token
+    return e
 
 
 def _with_status(e, status: int, had_token: bool):

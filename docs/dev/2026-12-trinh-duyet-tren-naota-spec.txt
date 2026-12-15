@@ -1,4 +1,4 @@
-SPEC: TRÌNH DUYỆT NGAY TRÊN MÀN NAOSO
+SPEC: TRÌNH DUYỆT NGAY TRÊN MÀN NAOTA
 Ngày viết: 2026-12-04, trên bản 0.695.1. Trạng thái: đã làm xong trong một PR (mục 11); chỗ làm khác bản thiết kế ghi ở mục 14. Chủ đã chốt các câu hỏi cùng ngày (mục 13) và thêm yêu cầu xem lại, dọn file tải về (4.9). Bản HTML cho chủ duyệt: docs/design/browser-page.html.
 Người làm: một phiên Claude Code bất kỳ. Không cần máy đặc biệt; máy có Chromium thì chạy được thêm test với trình duyệt thật.
 
@@ -18,12 +18,12 @@ Luật chung của repo, bắt buộc:
 1. VẤN ĐỀ VÀ MỤC TIÊU
 ====================================================================================================
 
-Hôm nay, muốn NAOSO dùng một trang cần đăng nhập (kênh người bán Shopee, trang affiliate, trang quản trị web), chủ phải cài tiện ích Cookie-Editor, đăng nhập trên Chrome của mình, xuất cookie rồi dán vào trang Cookies. Đây là bước khó nhất của trang Cookies. Với NAOSO chạy trên VPS, phiên tạo từ IP nhà còn hay bị Facebook, Google bắt xác minh lại khi NAOSO dùng từ IP máy chủ.
+Hôm nay, muốn Naota dùng một trang cần đăng nhập (kênh người bán Shopee, trang affiliate, trang quản trị web), chủ phải cài tiện ích Cookie-Editor, đăng nhập trên Chrome của mình, xuất cookie rồi dán vào trang Cookies. Đây là bước khó nhất của trang Cookies. Với Naota chạy trên VPS, phiên tạo từ IP nhà còn hay bị Facebook, Google bắt xác minh lại khi Naota dùng từ IP máy chủ.
 
-Chủ cũng không có cách nào lướt web từ chính máy chạy NAOSO: mở một trang trên VPS, tải một file báo cáo thẳng vào brain, hay dùng một trình duyệt máy tính ngay trên điện thoại.
+Chủ cũng không có cách nào lướt web từ chính máy chạy Naota: mở một trang trên VPS, tải một file báo cáo thẳng vào brain, hay dùng một trình duyệt máy tính ngay trên điện thoại.
 
 Mục tiêu:
-- Trang mới "Trình duyệt" trong nhóm Năng lực: một trình duyệt thật chạy trên máy chạy NAOSO, hiện hình ngay trong dashboard. Bấm, cuộn, gõ (cả tiếng Việt có dấu), nhiều tab, ô địa chỉ, lùi, tiến, tải lại.
+- Trang mới "Trình duyệt" trong nhóm Năng lực: một trình duyệt thật chạy trên máy chạy Naota, hiện hình ngay trong dashboard. Bấm, cuộn, gõ (cả tiếng Việt có dấu), nhiều tab, ô địa chỉ, lùi, tiến, tải lại.
 - Đăng nhập ngay trong khung, bấm một nút là phiên vào kho Cookies. Từ đó AI dùng phiên như mọi đăng nhập khác.
 - File tải về từ trang web rơi thẳng vào brain.
 - Chạy giống nhau trên VPS (Docker), Linux, Windows, macOS; dùng được trên điện thoại.
@@ -43,15 +43,15 @@ D3. Kho Cookies là cầu nối duy nhất giữa hai trình duyệt. Chủ đă
 
 D4. Phiên chỉ nằm trong RAM. Mọi tab mở trong một browser context riêng (Target.createBrowserContext), giống cửa sổ ẩn danh: cookie không ghi ra đĩa (đã kiểm, file Cookies của hồ sơ không chứa cookie đặt trong context đó). Tắt trình duyệt là mất phiên chưa lưu. Phiên đã gắn với một đăng nhập trong kho thì được lưu ngược vào kho (vẫn mã hoá) trước khi tắt. Lý do: kho Cookies có nguyên tắc thà từ chối lưu chứ không ghi cookie dạng đọc được ra đĩa, còn Chrome trên Linux không có keyring thì lưu cookie gần như không mã hoá.
 
-D5. Dùng bản Chromium headless shell mà NAOSO đã tải ở trang Công cụ. Không cần màn hình ảo, VNC hay Chrome có giao diện. Headless shell tốn khoảng một nửa RAM so với Chromium đầy đủ (mục 7). Máy chỉ có Chrome hoặc Edge của hệ thống (Windows, macOS) thì chạy bản đó với --headless=new.
+D5. Dùng bản Chromium headless shell mà Naota đã tải ở trang Công cụ. Không cần màn hình ảo, VNC hay Chrome có giao diện. Headless shell tốn khoảng một nửa RAM so với Chromium đầy đủ (mục 7). Máy chỉ có Chrome hoặc Edge của hệ thống (Windows, macOS) thì chạy bản đó với --headless=new.
 
-D6. NAOSO nói chuyện thẳng với Chromium bằng giao thức DevTools (CDP), viết bằng Python, không qua Playwright và không thêm thư viện. Linux và macOS nối bằng đường ống (--remote-debugging-pipe), không mở cổng mạng nào. Windows nối qua cổng 127.0.0.1 ngẫu nhiên bằng thư viện websockets đã có trong requirements.txt.
+D6. Naota nói chuyện thẳng với Chromium bằng giao thức DevTools (CDP), viết bằng Python, không qua Playwright và không thêm thư viện. Linux và macOS nối bằng đường ống (--remote-debugging-pipe), không mở cổng mạng nào. Windows nối qua cổng 127.0.0.1 ngẫu nhiên bằng thư viện websockets đã có trong requirements.txt.
 
 D7. Mỗi lúc một thiết bị xem. Thiết bị mở sau giành quyền; thiết bị trước hiện "Đang mở ở thiết bị khác" kèm nút "Dùng ở đây". Lý do: cỡ trang đi theo cỡ màn hình người xem, hai màn khác cỡ thì không dùng chung được.
 
-D8. Bật khi mở trang, tắt khi không ai xem 10 phút. Một NAOSO có tối đa một tiến trình trình duyệt này, tối đa 6 tab.
+D8. Bật khi mở trang, tắt khi không ai xem 10 phút. Một Naota có tối đa một tiến trình trình duyệt này, tối đa 6 tab.
 
-D9. File tải về nằm trong brain (attachments/browser/<ngày>/) và ở đó tới khi chủ xoá. Máy tự dọn media của NAOSO (media_gc, xoá file quá 30 ngày và cắt khi attachments vượt 300 MB) KHÔNG đụng thư mục này; trang Trình duyệt có bảng Tệp đã tải để xoá từng file, dọn theo tuổi, và một công tắc tự dọn mặc định tắt. Lý do chọn attachments/ chứ không phải một thư mục mới: sao lưu git của brain đã bỏ qua attachments/, nên file .csv hay .json tải về (thường chứa dữ liệu khách) không bao giờ nằm vĩnh viễn trong lịch sử git.
+D9. File tải về nằm trong brain (attachments/browser/<ngày>/) và ở đó tới khi chủ xoá. Máy tự dọn media của Naota (media_gc, xoá file quá 30 ngày và cắt khi attachments vượt 300 MB) KHÔNG đụng thư mục này; trang Trình duyệt có bảng Tệp đã tải để xoá từng file, dọn theo tuổi, và một công tắc tự dọn mặc định tắt. Lý do chọn attachments/ chứ không phải một thư mục mới: sao lưu git của brain đã bỏ qua attachments/, nên file .csv hay .json tải về (thường chứa dữ liệu khách) không bao giờ nằm vĩnh viễn trong lịch sử git.
 
 ====================================================================================================
 3. NGOÀI PHẠM VI
@@ -87,8 +87,8 @@ D9. File tải về nằm trong brain (attachments/browser/<ngày>/) và ở đ�
 - Thanh công cụ: lùi, ô địa chỉ, nút số tab (ô vuông ghi số, như Chrome điện thoại), nút bàn phím, nút "...". Chip đăng nhập thu thành nút chìa khoá nằm ở cuối ô địa chỉ; trang đã gắn đăng nhập thì nút có nền cam nhạt và chấm xanh. Tiến, Tải lại và Tệp đã tải nằm đầu menu "...", menu là bảng kéo từ dưới lên.
 - Nút số tab mở bảng kéo từ dưới lên: danh sách tab (tiêu đề, địa chỉ, nút đóng) và nút "Tab mới".
 - Mặc định mở ở chế độ điện thoại: trang hiện bản mobile, chữ đọc được.
-- Chế độ máy tính trên điện thoại: trang rộng 1280px, thu nhỏ vừa màn. Phóng to bằng hai ngón (chỉ phóng hình phía NAOSO, trang không đổi). Đang phóng thì kéo một ngón để dịch khung nhìn.
-- Nút bàn phím: bật bàn phím điện thoại khi NAOSO không tự bật được (4.4).
+- Chế độ máy tính trên điện thoại: trang rộng 1280px, thu nhỏ vừa màn. Phóng to bằng hai ngón (chỉ phóng hình phía Naota, trang không đổi). Đang phóng thì kéo một ngón để dịch khung nhìn.
+- Nút bàn phím: bật bàn phím điện thoại khi Naota không tự bật được (4.4).
 
 4.4 Lướt và thao tác
 - Bấm, kéo chọn chữ, cuộn bằng chuột hoặc bàn di chuột. Điện thoại: chạm, vuốt để cuộn.
@@ -97,7 +97,7 @@ D9. File tải về nằm trong brain (attachments/browser/<ngày>/) và ở đ�
 - Dán (Ctrl hoặc Cmd+V; điện thoại nhấn giữ rồi Dán) đưa chữ vào ô đang chọn trên trang. Sao chép: Ctrl hoặc Cmd+C, hoặc mục "Sao chép chữ đang chọn" trong menu.
 - Ô địa chỉ: chữ có dấu chấm và không có khoảng trắng thì mở trang, tự thêm https://. Chữ thường thì tìm trên Google. Chỉ nhận http, https và about:blank.
 - Liên kết mở tab mới và window.open thành một tab mới trong dải tab, rồi chuyển sang đó.
-- Hộp thoại của trang (alert, confirm, prompt, hỏi "rời trang?") hiện thành popup của NAOSO với đúng nội dung và nút. Trả lời xong thì trang chạy tiếp.
+- Hộp thoại của trang (alert, confirm, prompt, hỏi "rời trang?") hiện thành popup của Naota với đúng nội dung và nút. Trả lời xong thì trang chạy tiếp.
 
 4.5 Đăng nhập rồi lưu vào kho Cookies (luồng chính)
 1. Mở trang Trình duyệt, gõ địa chỉ (ví dụ banhang.shopee.vn), đăng nhập như trên Chrome, kể cả OTP và captcha.
@@ -108,21 +108,21 @@ D9. File tải về nằm trong brain (attachments/browser/<ngày>/) và ở đ�
    - "Các trang khác cũng lưu" (gập sẵn): những tên miền gốc khác đang có cookie trong trình duyệt, kèm số cookie, chưa chọn. Dùng cho trang mà đăng nhập trải qua nhiều tên miền.
    - Một câu rủi ro ngắn như form Thêm cookie (dùng lại khoá i18n đang có); giải thích dài nằm trong (i).
    - Nút "Lưu".
-3. Lưu xong: chip đổi thành tên đăng nhập, toast "Đã lưu vào Cookies" kèm nút "Xem". Đăng nhập mới bật sẵn "Cho NAOSO dùng" và "Cho bấm và điền form", như form Thêm cookie (câu rủi ro đã hiện trước khi bấm Lưu).
+3. Lưu xong: chip đổi thành tên đăng nhập, toast "Đã lưu vào Cookies" kèm nút "Xem". Đăng nhập mới bật sẵn "Cho Naota dùng" và "Cho bấm và điền form", như form Thêm cookie (câu rủi ro đã hiện trước khi bấm Lưu).
 4. AI dùng được ngay: naota_login op=fetch đọc trang bằng phiên này. Với op=browser, lần mở kế tiếp nạp hẳn bản mới vào trình duyệt của AI, đúng như sau khi bấm nút Cập nhật ở trang Cookies.
 
 4.6 Trang đã có đăng nhập trong kho
-- Khi trình duyệt bật, NAOSO nạp sẵn mọi đăng nhập trong kho vào context, mỗi tên miền gốc một đăng nhập (chọn như LoginVault.pick: lần kiểm gần nhất còn đăng nhập, rồi dùng gần nhất). Nhờ vậy gõ địa chỉ hay bấm một liên kết sang trang đó đều đã đăng nhập sẵn, như một trình duyệt bình thường.
-- Nạp cả khi công tắc "Cho NAOSO dùng" đang tắt: công tắc đó dành cho AI, còn đây là chủ tự lướt.
+- Khi trình duyệt bật, Naota nạp sẵn mọi đăng nhập trong kho vào context, mỗi tên miền gốc một đăng nhập (chọn như LoginVault.pick: lần kiểm gần nhất còn đăng nhập, rồi dùng gần nhất). Nhờ vậy gõ địa chỉ hay bấm một liên kết sang trang đó đều đã đăng nhập sẵn, như một trình duyệt bình thường.
+- Nạp cả khi công tắc "Cho Naota dùng" đang tắt: công tắc đó dành cho AI, còn đây là chủ tự lướt.
 - Chip hiện tên đăng nhập đang gắn với tên miền gốc của tab.
-- Sau mỗi lần tải xong trang chính của tab, NAOSO ghi nhận trang đó còn đăng nhập hay đã bị đẩy về màn đăng nhập (login_vault.looks_signed_out). Đây là điều kiện để lưu ngược (4.8).
+- Sau mỗi lần tải xong trang chính của tab, Naota ghi nhận trang đó còn đăng nhập hay đã bị đẩy về màn đăng nhập (login_vault.looks_signed_out). Đây là điều kiện để lưu ngược (4.8).
 
 4.7 Đăng nhập lại từ trang Cookies
 - Thẻ đăng nhập có thêm nút "Đăng nhập lại trong Trình duyệt" cạnh nút Cập nhật. Bấm thì sang trang Trình duyệt, xoá cookie của trang đó trong trình duyệt, mở trang kiểm tra của đăng nhập. Đăng nhập xong bấm chip, popup chọn sẵn "Cập nhật <tên>".
 - Form "Thêm cookie" có thêm lựa chọn "Đăng nhập trong Trình duyệt", đứng trước cách dán cookie. Cách Cookie-Editor vẫn giữ.
 
 4.8 Tắt khi rảnh, mở lại
-- Không thiết bị nào xem, hoặc trang dashboard bị ẩn, quá 10 phút: NAOSO lưu ngược các đăng nhập đã gắn mà lần tải gần nhất còn đăng nhập, rồi tắt trình duyệt.
+- Không thiết bị nào xem, hoặc trang dashboard bị ẩn, quá 10 phút: Naota lưu ngược các đăng nhập đã gắn mà lần tải gần nhất còn đăng nhập, rồi tắt trình duyệt.
 - Mở lại trang: trình duyệt bật lại (dưới một giây). Dải tab hiện lại các tab cũ ở dạng "ngủ" (tiêu đề và địa chỉ, chưa tải). Tab đang xem tải lại ngay, tab khác tải khi bấm vào. Phiên trong kho được nạp lại theo 4.6. Phiên chưa lưu thì mất, nên chip trang đó lại ghi "Lưu đăng nhập".
 - Tắt bằng tay (menu "...") cũng lưu ngược như trên.
 - Server khởi động lại thì bắt đầu từ một tab trống.
@@ -130,18 +130,18 @@ D9. File tải về nằm trong brain (attachments/browser/<ngày>/) và ở đ�
 4.9 Tải file về, xem lại và dọn dẹp
 Tải về:
 - File trang web cho tải về được ghi vào brain đang chọn, ở attachments/browser/<YYYY-MM-DD>/<tên file>. Trùng tên thì thêm (1), (2).
-- Toast hiện tên file, dung lượng, nút "Mở" (mở bằng trình xem file của NAOSO). Nút Tệp đã tải có chấm cam tới khi chủ mở bảng.
+- Toast hiện tên file, dung lượng, nút "Mở" (mở bằng trình xem file của Naota). Nút Tệp đã tải có chấm cam tới khi chủ mở bảng.
 - File lớn hơn 200 MB thì huỷ và báo.
 Bảng Tệp đã tải (máy tính: popup dưới nút download; điện thoại: bảng kéo lên từ mục "Tệp đã tải" trong menu):
 - Đầu bảng: "Tệp đã tải", tổng số file và dung lượng, nút "Dọn dẹp" (icon eraser), nút đóng.
 - Danh sách mới nhất trước, nhóm theo ngày tải (Hôm nay, Hôm qua, rồi ngày cụ thể). Mỗi dòng: icon theo loại file, tên (cắt gọn), dung lượng và giờ tải, nút Mở, nút X để xoá.
 - File đang được dùng có nhãn "Đang được dùng". "Đang được dùng" là có ghi chú (.md) trong brain, tài liệu gắn vào một dự án, hoặc tài liệu gắn vào một cuộc trò chuyện trỏ tới file đó (cách tìm ở 5.9).
 - Bấm X: ngay dưới dòng đó hiện câu hỏi lại và hai nút "Giữ", "Xoá" (đỏ). File đang được dùng thì câu hỏi nói rõ "Ghi chú hoặc dự án đang trỏ tới file này, xoá thì chỗ đó mất file. Vẫn xoá?". Xoá là xoá hẳn khỏi đĩa, như nút xoá của trang Tệp tin.
-- Cuối bảng: công tắc "Tự dọn file quá 30 ngày", mặc định TẮT, kèm (i): bật thì mỗi ngày NAOSO xoá file tải về đã quá 30 ngày, trừ file đang được dùng. Dưới cùng một dòng nhỏ ghi thư mục attachments/browser.
+- Cuối bảng: công tắc "Tự dọn file quá 30 ngày", mặc định TẮT, kèm (i): bật thì mỗi ngày Naota xoá file tải về đã quá 30 ngày, trừ file đang được dùng. Dưới cùng một dòng nhỏ ghi thư mục attachments/browser.
 - Danh sách dài thì bảng tự cuộn, không tràn khỏi màn.
 Dọn dẹp (bấm nút "Dọn dẹp"; máy tính là popup giữa màn, điện thoại là bảng kéo lên):
 - Chọn một mốc (nút radio dạng chip): Cũ hơn 7 ngày, Cũ hơn 30 ngày (chọn sẵn), Cũ hơn 90 ngày, Tất cả.
-- NAOSO đếm trước và nói rõ: "Sẽ xoá N file, giải phóng X MB." và nếu có thì "Giữ lại M file đang được dùng." File đang được dùng LUÔN được giữ, kể cả khi chọn Tất cả (muốn xoá thì xoá từng file bằng X).
+- Naota đếm trước và nói rõ: "Sẽ xoá N file, giải phóng X MB." và nếu có thì "Giữ lại M file đang được dùng." File đang được dùng LUÔN được giữ, kể cả khi chọn Tất cả (muốn xoá thì xoá từng file bằng X).
 - Dòng gập "Xem N file" mở ra danh sách sẽ xoá kèm dung lượng.
 - Nút "Huỷ" và nút đỏ "Xoá N file" ở cuối. Không có gì để xoá thì chỉ có câu "Không có file nào để xoá." và nút Huỷ.
 
@@ -162,19 +162,19 @@ Dọn dẹp (bấm nút "Dọn dẹp"; máy tính là popup giữa màn, điện
 
 5.1 Tổng quan
 
-  Dashboard (browser-panel.js)        Server NAOSO                         Chromium headless shell
+  Dashboard (browser-panel.js)        Server Naota                         Chromium headless shell
   canvas, ô ẩn bắt chữ,      <-- WS /ws/browser -->  routes/browser.py     <-- CDP qua đường ống -->  1 browser context riêng
   thanh công cụ, dải tab     <-- REST /browser/* -->  browser_panel.py                                  tab 1 tới 6
                                                       cdp_client.py
                                                       login_vault.py (lưu, nạp phiên)
 
-- cdp_client.py: kết nối CDP thuần, không biết gì về NAOSO. Gửi lệnh, chờ kết quả theo id, phát sự kiện theo sessionId (chế độ flatten). Hai đường: PipeTransport (fd 3 và 4, mỗi thông điệp là JSON kết thúc bằng byte 0) và WebSocketTransport (Windows).
-- browser_panel.py: một đối tượng BrowserPanel cho cả NAOSO. Giữ tiến trình, browser context, danh sách tab, tab đang xem, người xem hiện tại, đồng hồ rảnh, bản đồ tên miền gốc sang đăng nhập đã gắn.
+- cdp_client.py: kết nối CDP thuần, không biết gì về Naota. Gửi lệnh, chờ kết quả theo id, phát sự kiện theo sessionId (chế độ flatten). Hai đường: PipeTransport (fd 3 và 4, mỗi thông điệp là JSON kết thúc bằng byte 0) và WebSocketTransport (Windows).
+- browser_panel.py: một đối tượng BrowserPanel cho cả Naota. Giữ tiến trình, browser context, danh sách tab, tab đang xem, người xem hiện tại, đồng hồ rảnh, bản đồ tên miền gốc sang đăng nhập đã gắn.
 - routes/browser.py: WebSocket và REST, kiểm đăng nhập dashboard, đăng ký theo khuôn login_vault.register(app, deps).
 
 5.2 Chọn file trình duyệt, theo thứ tự
 1. NAOTA_BROWSER_PATH, nếu đặt và file chạy được.
-2. optional_tools.downloaded_executable(): bản NAOSO đã tải. Có cả hai bản thì ưu tiên headless shell.
+2. optional_tools.downloaded_executable(): bản Naota đã tải. Có cả hai bản thì ưu tiên headless shell.
 3. optional_tools._chrome_he_thong(): Chrome hoặc Edge của hệ thống, chạy với --headless=new. (Đổi tên hàm này sang tiếng Anh khi PR đụng tới, kèm mọi chỗ gọi.)
 Không có gì thì trạng thái "missing" (4.10). Không tự tải: việc tải vẫn thuộc trang Công cụ.
 
@@ -226,7 +226,7 @@ Toạ độ: dashboard đổi toạ độ trên canvas sang toạ độ CSS củ
 - Chế độ máy tính: Emulation.setDeviceMetricsOverride({width: w, height: h, deviceScaleFactor: dsf, mobile: false}). Trên điện thoại ở chế độ này: width cố định 1280, height theo tỉ lệ khung, rồi thu nhỏ vừa màn (4.3).
 - Chế độ điện thoại: mobile: true, Emulation.setTouchEmulationEnabled({enabled: true, maxTouchPoints: 5}), Emulation.setUserAgentOverride với chuỗi Chrome Android cùng số phiên bản (lấy từ Browser.getVersion).
 - dsf luôn 1 trên máy tính. Chế độ điện thoại dùng min(dpr, 2): khung chỉ rộng khoảng 390px nên ảnh 1x nhoè tới mức khó đọc chữ, còn ở 2x số điểm ảnh vẫn ngang một khung máy tính. Không có tuỳ chọn ảnh nét hơn: chủ repo chốt 2026-12-04 trang này dùng để đăng nhập và thao tác cơ bản, ảnh kém một chút không sao, nên ưu tiên ít băng thông.
-- Giao diện sáng hay tối của NAOSO đi theo vào trang: Emulation.setEmulatedMedia với prefers-color-scheme.
+- Giao diện sáng hay tối của Naota đi theo vào trang: Emulation.setEmulatedMedia với prefers-color-scheme.
 - Cỡ chỉ áp cho tab đang xem; tab khác nhận cỡ khi được chuyển tới.
 
 5.8 Cookie: nạp, lưu, lưu ngược
@@ -304,7 +304,7 @@ REST (cùng cách kiểm đăng nhập với WebSocket):
 
 5.12 Chặn vài địa chỉ nhạy cảm
 Ngay khi gắn vào mỗi tab (trước khi tab chạy, nhờ waitForDebuggerOnStart): Fetch.enable với patterns CHỈ khớp các địa chỉ dưới đây, rồi Fetch.failRequest(errorReason: "BlockedByClient") khi có yêu cầu khớp. Chỉ yêu cầu khớp mới bị dừng, nên phần còn lại không tốn gì.
-- Chính NAOSO: 127.0.0.1, localhost, [::1] ở cổng server NAOSO đang nghe.
+- Chính Naota: 127.0.0.1, localhost, [::1] ở cổng server Naota đang nghe.
 - Địa chỉ metadata của máy chủ đám mây: 169.254.169.254, metadata.google.internal, [fd00:ec2::254].
 - Trên Windows: cổng DevTools của chính trình duyệt.
 Mạng LAN và localhost ở cổng khác vẫn mở, vì chủ có thể cần xem trang quản trị router hay một app đang chạy thử.
@@ -368,7 +368,7 @@ Không sửa: optional_tools.py (chỉ gọi hàm có sẵn), mcp_store.py, mcp_
 ====================================================================================================
 
 - NAOTA_BROWSER: 0, off, false hoặc no thì tắt hẳn trang Trình duyệt. Mặc định bật.
-- NAOTA_BROWSER_PATH: file trình duyệt muốn dùng thay cho bản NAOSO tự chọn.
+- NAOTA_BROWSER_PATH: file trình duyệt muốn dùng thay cho bản Naota tự chọn.
 - NAOTA_BROWSER_IDLE_MIN: số phút không ai xem thì tắt. Mặc định 10.
 - NAOTA_BROWSER_MAX_TABS: số tab tối đa. Mặc định 6.
 - NAOTA_BROWSER_MAX_DOWNLOAD_MB: cỡ file tải về tối đa. Mặc định 200.
@@ -388,7 +388,7 @@ Python, không cần trình duyệt (CDP giả trả lời theo kịch bản):
 - Đổi cookie CDP sang dạng kho: cookie phiên, thiếu sameSite, có partitionKey.
 - create_from_cookies và replace_from_cookies: có mã hoá, giữ giới hạn MAX_COOKIES, replace đặt browser_at = 0.
 - Nạp sẵn lúc bật: mỗi tên miền gốc một đăng nhập, chọn đúng như pick.
-- Chặn mạng: patterns có cổng NAOSO và các địa chỉ metadata; yêu cầu khớp bị failRequest.
+- Chặn mạng: patterns có cổng Naota và các địa chỉ metadata; yêu cầu khớp bị failRequest.
 - Cửa vào: WebSocket không có cookie phiên bị đóng mã 1008; REST gọi bằng token API bị 401; NAOTA_BROWSER=0 thì báo tắt.
 - Không có tool nào của trang này trong mcp_hub.discover_all (D2).
 - browser_downloads: list nhóm đúng file, mới nhất trước; in_use nhận ![[tên]], [x](attachments/browser/...) và đường dẫn trong kept; thư mục attachments/ và memory/conversations/ không tính; chạm trần đọc thì mọi file là đang được dùng. plan_cleanup với 7, 30, 90, 0 ngày không bao giờ chọn file đang được dùng. delete_paths từ chối .., đường dẫn tuyệt đối, file ngoài attachments/browser/ và symlink trỏ ra ngoài; thư mục ngày rỗng bị xoá.
@@ -403,7 +403,7 @@ JS:
 - Bảng phím đặc biệt và tham số commands cho Ctrl hoặc Cmd với A, Z, Y, X.
 Kiểm tay trước khi báo xong (ảnh chụp thật, theo mục 0 của design-style):
 - Máy tính và điện thoại 390px, sáng và tối. iPhone Safari và app thêm vào màn hình chính. Android Chrome với Gboard tiếng Việt. Windows với Unikey Telex. macOS với bộ gõ tiếng Việt.
-- Trên VPS thật: đăng nhập một trang thật bằng tài khoản thử, lưu, rồi trong chat nhờ NAOSO đọc một trang chỉ thấy khi đã đăng nhập (naota_login op=fetch) và bấm một nút trên trang (naota_login op=browser). Đo RAM với 3 tab trang thật.
+- Trên VPS thật: đăng nhập một trang thật bằng tài khoản thử, lưu, rồi trong chat nhờ Naota đọc một trang chỉ thấy khi đã đăng nhập (naota_login op=fetch) và bấm một nút trên trang (naota_login op=browser). Đo RAM với 3 tab trang thật.
 - Tải một file báo cáo về, mở bằng trình xem file. Nhúng nó vào một ghi chú, thấy nhãn "Đang được dùng", rồi Dọn dẹp "Tất cả": file đó còn nguyên. Xoá từng file bằng X.
 - Để rảnh 10 phút rồi mở lại: tab ngủ hiện lại, phiên đã lưu vẫn còn.
 - Mở cùng lúc trên máy tính và điện thoại: giành quyền qua lại.
@@ -422,7 +422,7 @@ Bước 1 (một PR, chủ chốt 2026-12-04 sau khi duyệt bản HTML): lướ
 
 - Đưa file lên trang web (ô chọn file): Page.setInterceptFileChooserDialog rồi DOM.setFileInputFiles, file lấy từ brain hoặc tải lên từ máy người dùng.
 - Đổi qua lại giữa các đăng nhập cùng một trang ngay trên chip.
-- Nút "Gửi vào chat" cho file vừa tải, để hỏi NAOSO về file đó.
+- Nút "Gửi vào chat" cho file vừa tải, để hỏi Naota về file đó.
 - Khi naota_login báo phiên hết hạn hay gặp captcha, câu trả lời trong chat kèm nút "Mở trong Trình duyệt" để chủ đăng nhập lại rồi lưu.
 - localStorage: lưu vào cột origins_enc và nạp lại (cần chạy trong isolated world, mỗi origin một đoạn có kiểm origin).
 - Tìm trong trang (Ctrl+F), favicon thật trên tab, nhớ tab qua lần khởi động lại server.
@@ -463,5 +463,5 @@ Câu hỏi đã chủ chốt ngày 2026-12-04:
 12. Nạp và lưu đăng nhập theo từng trang. Lúc bật, mỗi trang chỉ nhận cookie của chính trang đó từ đăng nhập được chọn cho nó: một đăng nhập giữ nhiều trang có thể bị chọn cho trang này nhưng không cho trang kia, nạp cả bộ thì cookie nạp sau đè lên tài khoản của đăng nhập khác. Lưu ngược và nút Cập nhật chỉ thay cookie của các trang được gắn hoặc được chọn, đăng nhập giữ nguyên cookie các trang còn lại.
 13. Lệnh Page.navigate chạy riêng, không chặn vòng nhận gói của người xem: trang chậm vẫn để Dừng, đổi tab, trả lời hộp thoại và ack khung đi qua. Hết 20 giây mà trang chưa trả lời thì không báo lỗi thô, thanh tải của trang tự nói.
 14. Giới hạn 600 cookie khi gộp (sau 0.696.0). Cập nhật mà gộp với cookie các trang khác của đăng nhập vượt 600 thì từ chối và bảo lưu thành đăng nhập mới; lưu ngược lúc tắt thì bỏ qua lượt lưu đó, giữ bản trong kho. Không bao giờ cắt bớt cookie của trang chủ không chọn.
-15. Windows (sau 0.696.0): Chromium nằm trong một Job object đặt JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (winproc.job_kill_on_close), gán ngay sau Popen. Handle nằm trong NAOSO nên NAOSO chết kiểu gì Windows cũng đóng nó và giết tiến trình trình duyệt chính. Job bật silent breakaway: tiến trình con của Chromium (renderer, GPU, network) không ở trong job, vì Chromium nhốt chúng vào job riêng có giới hạn UI mà Windows không cho lồng dưới job khác; chúng tự thoát khi tiến trình chính mất. Tắt bình thường thì _teardown đóng job sau khi kill, lấy job ra khỏi run trước để không đóng một số handle hai lần. CI Windows chạy test_browser_panel_smoke.py với Chrome thật để chắc trang vẫn mở được trong job. Linux và macOS không cần: trình duyệt tự thoát khi đường ống DevTools đóng. Trên Windows, NAOSO chờ file DevToolsActivePort theo đồng hồ, tới DEVTOOLS_WAIT_S = 30 giây: lần bật đầu với hồ sơ mới, có trình diệt virus quét từng file, từng mất hơn 10 giây trên máy CI. Trình duyệt thoát sớm hoặc hết giờ mà chưa có cổng đều thành lỗi start_failed có lời và đuôi stderr, không còn CdpError trần.
-16. Trang mở đầu và không tiêu đề trang: trang Trình duyệt bỏ đầu trang chung (lớp cview-brw trên #cview), chiều cao đó dành cho trang web. Tab trống hiện .bw-home: một ô nhập thật trên dashboard nằm giữa khung, không phải trang HTML trong Chromium, nên bàn phím điện thoại, phím Đi và tắt tự sửa chữ chạy như ô địa chỉ thường, và chạm hay cuộn trên nó không đi tới trang. Hiện khi tab đang xem trống (about:blank), do NAOSO mở (Tab.own: Tab mới, tab đầu tiên, tab được đánh thức; cửa sổ trống do trang mở bằng window.open có thể đã được trang viết nội dung vào nên không bị che) và chưa có địa chỉ nào vừa gửi từ tab đó (showsHome, có test JS). Địa chỉ đang chờ và chữ đã gõ được giữ theo từng tab, nên chữ của tab này không lọt sang tab khác. Cờ own đi kèm mọi tin nav (tab mới của NAOSO gắn vào trước khi Target.createTarget trả lời nên own được quyết ngay lúc gắn), nên trang mở đầu không tắt rồi bật giữa nav và danh sách tab. Bấm Tab mới khi trang mở đầu đang hiện: ô xoá trắng và nhận phím ngay, chữ gõ trong lúc chờ thuộc về tab mới (bấm Tab mới nhiều lần liền thì thuộc về tab cuối cùng, máy chủ không kéo màn hình về tab trước khi nó gắn muộn), bấm Đi sớm thì địa chỉ đợi tab mới tới rồi mới gửi, không mở nhầm vào tab cũ. Kết nối rớt giữa chừng thì sau hello tab mới vẫn nhận chữ và lệnh Đi. Gửi địa chỉ từ ô nào cũng ẩn nó ngay để thanh tải của trang hiện ra; địa chỉ bị từ chối, hoặc tải xong mà vẫn trống (tải xuống), thì nó quay lại với chữ đã gõ. Máy tính tự đưa con trỏ vào ô; điện thoại chỉ làm vậy sau Tab mới, để mỗi lần mở trang bàn phím không tự bật che màn hình. Kèm theo: [hidden] luôn thắng display riêng của từng phần (nút chìa khoá, chip Lưu đăng nhập, dải tab trên điện thoại trước đó vẫn hiện dù đã ẩn), và tab trống tên là Tab mới thay vì about:blank.
+15. Windows (sau 0.696.0): Chromium nằm trong một Job object đặt JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (winproc.job_kill_on_close), gán ngay sau Popen. Handle nằm trong Naota nên Naota chết kiểu gì Windows cũng đóng nó và giết tiến trình trình duyệt chính. Job bật silent breakaway: tiến trình con của Chromium (renderer, GPU, network) không ở trong job, vì Chromium nhốt chúng vào job riêng có giới hạn UI mà Windows không cho lồng dưới job khác; chúng tự thoát khi tiến trình chính mất. Tắt bình thường thì _teardown đóng job sau khi kill, lấy job ra khỏi run trước để không đóng một số handle hai lần. CI Windows chạy test_browser_panel_smoke.py với Chrome thật để chắc trang vẫn mở được trong job. Linux và macOS không cần: trình duyệt tự thoát khi đường ống DevTools đóng. Trên Windows, Naota chờ file DevToolsActivePort theo đồng hồ, tới DEVTOOLS_WAIT_S = 30 giây: lần bật đầu với hồ sơ mới, có trình diệt virus quét từng file, từng mất hơn 10 giây trên máy CI. Trình duyệt thoát sớm hoặc hết giờ mà chưa có cổng đều thành lỗi start_failed có lời và đuôi stderr, không còn CdpError trần.
+16. Trang mở đầu và không tiêu đề trang: trang Trình duyệt bỏ đầu trang chung (lớp cview-brw trên #cview), chiều cao đó dành cho trang web. Tab trống hiện .bw-home: một ô nhập thật trên dashboard nằm giữa khung, không phải trang HTML trong Chromium, nên bàn phím điện thoại, phím Đi và tắt tự sửa chữ chạy như ô địa chỉ thường, và chạm hay cuộn trên nó không đi tới trang. Hiện khi tab đang xem trống (about:blank), do Naota mở (Tab.own: Tab mới, tab đầu tiên, tab được đánh thức; cửa sổ trống do trang mở bằng window.open có thể đã được trang viết nội dung vào nên không bị che) và chưa có địa chỉ nào vừa gửi từ tab đó (showsHome, có test JS). Địa chỉ đang chờ và chữ đã gõ được giữ theo từng tab, nên chữ của tab này không lọt sang tab khác. Cờ own đi kèm mọi tin nav (tab mới của Naota gắn vào trước khi Target.createTarget trả lời nên own được quyết ngay lúc gắn), nên trang mở đầu không tắt rồi bật giữa nav và danh sách tab. Bấm Tab mới khi trang mở đầu đang hiện: ô xoá trắng và nhận phím ngay, chữ gõ trong lúc chờ thuộc về tab mới (bấm Tab mới nhiều lần liền thì thuộc về tab cuối cùng, máy chủ không kéo màn hình về tab trước khi nó gắn muộn), bấm Đi sớm thì địa chỉ đợi tab mới tới rồi mới gửi, không mở nhầm vào tab cũ. Kết nối rớt giữa chừng thì sau hello tab mới vẫn nhận chữ và lệnh Đi. Gửi địa chỉ từ ô nào cũng ẩn nó ngay để thanh tải của trang hiện ra; địa chỉ bị từ chối, hoặc tải xong mà vẫn trống (tải xuống), thì nó quay lại với chữ đã gõ. Máy tính tự đưa con trỏ vào ô; điện thoại chỉ làm vậy sau Tab mới, để mỗi lần mở trang bàn phím không tự bật che màn hình. Kèm theo: [hidden] luôn thắng display riêng của từng phần (nút chìa khoá, chip Lưu đăng nhập, dải tab trên điện thoại trước đó vẫn hiện dù đã ẩn), và tab trống tên là Tab mới thay vì about:blank.

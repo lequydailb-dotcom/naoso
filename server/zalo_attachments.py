@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import re
 import socket
@@ -12,6 +11,7 @@ from urllib.parse import urlparse
 
 import httpx
 import image_vision
+import ip_safety
 
 MAX_BYTES = 20 * 1024 * 1024
 TIMEOUT = 60
@@ -57,7 +57,7 @@ async def public_target(url: str) -> tuple:
         raise ValueError("link file có thông tin đăng nhập hoặc cổng không được phép")
     addresses = await asyncio.get_running_loop().getaddrinfo(u.hostname, 443, type=socket.SOCK_STREAM)
     ips = [a[4][0] for a in addresses]
-    if not ips or any(not ipaddress.ip_address(ip).is_global for ip in ips):
+    if not ips or any(not ip_safety.is_public_ip(ip) for ip in ips):
         raise ValueError("link file trỏ đến địa chỉ mạng không an toàn")
     return u.hostname, ips[0]
 

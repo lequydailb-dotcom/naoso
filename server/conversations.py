@@ -1050,6 +1050,40 @@ def last_customer_message_at(channel: str, account_id: str, external_chat_id: st
         return None
 
 
+def inbound_mark_at(channel: str, account_id: str, external_chat_id: str) -> Optional[float]:
+    """Up to when the inbox holds this customer's messages: the newest customer message stored, or when the owner
+    deleted the chat (what came before is gone on purpose). None when neither. Never raises (None on a read error)."""
+    try:
+        key, chat = _tai_khoan_id(channel, account_id), str(external_chat_id)
+        with _lock:
+            db = _conn()
+            r = db.execute(
+                "SELECT MAX(m.created_at) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
+                " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.sender_type='customer'", (key, chat)).fetchone()
+            d = db.execute("SELECT deleted_at FROM deleted_chats WHERE channel_account_id=? AND external_chat_id=?",
+                           (key, chat)).fetchone()
+        marks = [float(x) for x in ((r[0] if r else None), (d[0] if d else None)) if x is not None]
+        return max(marks) if marks else None
+    except Exception as ex:      # noqa: BLE001
+        print(f"[conversations] inbound mark read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        return None
+
+
+def last_customer_message_on_account(channel: str, account_id: str) -> Optional[float]:
+    """Time of the newest customer message stored for this channel account, in any chat. None when there is none.
+    Never raises."""
+    try:
+        with _lock:
+            r = _conn().execute(
+                "SELECT MAX(m.created_at) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
+                " WHERE c.channel_account_id=? AND m.sender_type='customer'",
+                (_tai_khoan_id(channel, account_id),)).fetchone()
+        return float(r[0]) if r and r[0] is not None else None
+    except Exception as ex:      # noqa: BLE001
+        print(f"[conversations] last customer message read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        return None
+
+
 def own_messages_between(channel: str, account_id: str, external_chat_id: str, start: float, end: float,
                          n: int = 50) -> list:
     """Messages this account sent in a chat (the bot, or the owner from the inbox or the phone) with `start <=
@@ -2245,6 +2279,41 @@ def _set_meta_key(conversation_id: int, key: str, value) -> bool:
     return True
 
 
+def set_order_auto_mark(conversation_id: int, upto: int, at: float) -> bool:
+    """How far the automatic draft order has read this chat (`metadata.order_draft_auto`, see order_draft.py part C):
+    the last message row id it looked at, so the same messages never cost a second background model call."""
+    return _set_meta_key(conversation_id, "order_draft_auto", {"upto": int(upto or 0), "at": float(at or 0)})
+
+
+def order_auto_candidates(since: float, bot_ids, limit: int = 500) -> List[dict]:
+    """Private chats (no group, no comment thread) of the bots in `bot_ids` with a message since `since`, where a bot
+    has answered: `[{conversation_id, bot_id, last_message_at, last_id, mark, draft}]`, least recently active first.
+    `mark` is the row id the automatic draft order has read up to, `draft` the draft kept on the chat (or None)."""
+    ids = [str(b) for b in (bot_ids or []) if str(b or "").strip()]
+    if not ids:
+        return []
+    n = max(1, min(int(limit or 500), 5000))
+    marks = ",".join("?" * len(ids))
+    with _lock:
+        rows = _conn().execute(
+            "SELECT c.id, c.bot_id, c.last_message_at, c.metadata_json,"
+            " (SELECT MAX(m.id) FROM messages m WHERE m.conversation_id=c.id) AS last_id"
+            f" FROM conversations c WHERE {_PROFILE_CHAT_SQL} AND c.bot_id IN ({marks})"
+            " AND c.last_message_at >= ?"
+            " AND EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=c.id AND a.sender_type='ai')"
+            " ORDER BY c.last_message_at ASC LIMIT ?", (*ids, float(since or 0), n)).fetchall()
+    out = []
+    for r in rows:
+        meta = _loads(r["metadata_json"], {})
+        meta = meta if isinstance(meta, dict) else {}
+        mark = meta.get("order_draft_auto") if isinstance(meta.get("order_draft_auto"), dict) else {}
+        draft = meta.get("order_draft") if isinstance(meta.get("order_draft"), dict) else None
+        out.append({"conversation_id": int(r["id"]), "bot_id": str(r["bot_id"] or ""),
+                    "last_message_at": float(r["last_message_at"] or 0), "last_id": int(r["last_id"] or 0),
+                    "mark": int(mark.get("upto") or 0), "draft": draft})
+    return out
+
+
 def set_post_card(conversation_id: int, card: dict) -> bool:
     """Keep the post a comment thread sits under (`metadata.post`). An empty card leaves what is there."""
     if not isinstance(card, dict) or not card:
@@ -2257,6 +2326,11 @@ def set_ad_card(conversation_id: int, card: dict) -> bool:
     if not isinstance(card, dict) or not card:
         return False
     return _set_meta_key(conversation_id, "ad", card)
+
+
+def set_order_draft(conversation_id: int, draft: Optional[dict]) -> bool:
+    """Keep (or, with None, remove) the draft order filled from this chat (`metadata.order_draft`, see order_draft.py)."""
+    return _set_meta_key(conversation_id, "order_draft", draft if isinstance(draft, dict) and draft else None)
 
 
 def ad_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict:
@@ -2306,6 +2380,48 @@ def chat_partner_of_chat(channel: str, account_id: str, external_chat_id: str) -
         return dict(p) if isinstance(p, dict) and str(p.get("slug") or "").strip() else {}
     except Exception as ex:      # noqa: BLE001
         print(f"[conversations] chat partner read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        return {}
+
+
+# When the A.I. speaks in ONE group (inbox Info panel): "mention", "auto" or "always" for this group alone,
+# instead of the bot's own `reply_when` that every other group follows. Kept like the partner pick: with the bot it was
+# set under, so a group whose account later moves to another bot follows that bot's own setting.
+CHAT_REPLY_WHEN_KEY = "reply_when"
+CHAT_REPLY_WHEN_VALUES = ("mention", "auto", "always")
+
+
+def set_chat_reply_when(conversation_id: int, value: str, bot_id: str) -> bool:
+    """Keep this group's own "speak when" (`metadata.reply_when`). An empty or unknown value hands the group back to the
+    bot's setting. False when there is no such conversation."""
+    value = str(value or "").strip().lower()
+    if value not in CHAT_REPLY_WHEN_VALUES:
+        return _set_meta_key(conversation_id, CHAT_REPLY_WHEN_KEY, None)
+    return _set_meta_key(conversation_id, CHAT_REPLY_WHEN_KEY,
+                         {"value": value, "bot_id": str(bot_id or ""), "at": _now()})
+
+
+def _clean_reply_when(p) -> dict:
+    return dict(p) if isinstance(p, dict) and str(p.get("value") or "") in CHAT_REPLY_WHEN_VALUES else {}
+
+
+def chat_reply_when(conv: Optional[dict]) -> dict:
+    """This group's own "speak when" (a `chi_tiet` or list row): {"value", "bot_id", "at"}, or {} when it follows its
+    bot."""
+    meta = (conv or {}).get("metadata")
+    return _clean_reply_when(meta.get(CHAT_REPLY_WHEN_KEY)) if isinstance(meta, dict) else {}
+
+
+def chat_reply_when_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict:
+    """`chat_reply_when` by channel key, {} when there is none or the store fails. Read on group turns: never raises."""
+    try:
+        with _lock:
+            r = _conn().execute(
+                "SELECT metadata_json FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
+                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
+        meta = _loads(r["metadata_json"], {}) if r else {}
+        return _clean_reply_when(meta.get(CHAT_REPLY_WHEN_KEY)) if isinstance(meta, dict) else {}
+    except Exception as ex:      # noqa: BLE001
+        print(f"[conversations] chat reply_when read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
         return {}
 
 
@@ -3149,13 +3265,13 @@ def set_customer_avatar(customer_id: int, url: Optional[str] = None, look: Optio
 
 def profile_read(conversation_id: int) -> Optional[dict]:
     """What the profile writer needs to know about one conversation, None when it is not a private chat with a known
-    customer (a group and a comment thread are not): `{conversation_id, customer_id, bot_id, name, note, upto, last_id, has_ai}`. `upto` is the row id of the
+    customer (a group and a comment thread are not): `{conversation_id, customer_id, bot_id, name, note, upto, last_id, has_ai, phones}`. `upto` is the row id of the
     last message already read into the profile (0 = never), `last_id` the newest message, `has_ai` whether a bot has
     ever answered in this chat."""
     with _lock:
         db = _conn()
         r = db.execute(
-            "SELECT c.id, c.customer_id, c.bot_id, c.metadata_json, k.note, k.name FROM conversations c"
+            "SELECT c.id, c.customer_id, c.bot_id, c.metadata_json, c.contact, k.note, k.name, k.phone FROM conversations c"
             f" JOIN customers k ON k.id=c.customer_id WHERE c.id=? AND {_PROFILE_CHAT_SQL}",
             (int(conversation_id),)).fetchone()
         if r is None:
@@ -3166,7 +3282,8 @@ def profile_read(conversation_id: int) -> Optional[dict]:
     mark = _profile_mark(_loads(r["metadata_json"], {}))
     return {"conversation_id": int(r["id"]), "customer_id": int(r["customer_id"]), "bot_id": str(r["bot_id"] or ""),
             "name": str(r["name"] or ""), "note": str(r["note"] or ""), "upto": int(mark.get("upto") or 0),
-            "last_id": int(last or 0), "has_ai": bool(ai)}
+            "last_id": int(last or 0), "has_ai": bool(ai),
+            "phones": [p for p in (phone_of({"contact": r["contact"]}), str(r["phone"] or "")) if p]}
 
 
 def profile_candidates(since: float, limit: int = 5000) -> List[dict]:

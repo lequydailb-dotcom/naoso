@@ -225,6 +225,31 @@ for bad, why in (("", "empty"), ("⚠ Không nhận được nội dung nào.", 
         check(f"{why} is never saved as a profile", True)
 check("tags are stripped from what the model returns too", "<customer_profile>" not in cp.parse_answer("Tên: A <customer_profile>"))
 
+# --- every fact carries the day it was learned (radar weapon 1, 09/12/2026) ---
+check("the prompt asks for a day on each line", "(DD/MM/YYYY)" in p and "ngày của tin nhắn" in p)
+check("the prompt keeps one current address and moves the old one aside", "Địa chỉ cũ:" in p and "MỘT cái hiện tại" in p
+      and "Địa chỉ nhận hàng" in p)
+old_note = "Tên: Lan\nQuan tâm: áo khoác (01/12/2026)"
+stamped = cp.stamp_new_lines("Tên: Lan\nQuan tâm: áo khoác (01/12/2026)\nĐịa chỉ nhận hàng: 5 Trần Phú\n"
+                             "Địa chỉ cũ: 12 Lý Thường Kiệt (đến 08/12/2026)\nGhi thêm không nhãn", old_note, "08/12/2026")
+sl = stamped.split("\n")
+check("a line kept from the old note keeps no made-up day", sl[0] == "Tên: Lan", sl)
+check("a dated line keeps its own day", sl[1] == "Quan tâm: áo khoác (01/12/2026)", sl)
+check("a new fact without a day gets the day it was learned", sl[2] == "Địa chỉ nhận hàng: 5 Trần Phú (08/12/2026)", sl)
+check("a line already holding a day is not stamped twice", sl[3].count("/2026") == 1, sl)
+check("a line without a label is left alone", sl[4] == "Ghi thêm không nhãn", sl)
+check("a fact restated without its old day is not counted as new",
+      cp.stamp_new_lines("Quan tâm: áo khoác", old_note, "08/12/2026") == "Quan tâm: áo khoác")
+check("a changed fact counts as new", cp.stamp_new_lines("Quan tâm: áo len", old_note, "08/12/2026")
+      == "Quan tâm: áo len (08/12/2026)")
+full = cp.stamp_new_lines("\n".join(f"Ý {i}: " + "z" * 60 for i in range(70)), "", "08/12/2026")
+check("stamping never pushes a profile past the ceiling", len(full) <= cp.MAX_PROFILE_CHARS and full.endswith(")"), len(full))
+day_msgs = [{"id": 1, "created_at": time.mktime((2026, 12, 3, 10, 0, 0, 0, 0, -1))},
+            {"id": 2, "created_at": time.mktime((2026, 12, 5, 10, 0, 0, 0, 0, -1))},
+            {"id": 3, "created_at": time.mktime((2026, 12, 7, 10, 0, 0, 0, 0, -1))}]
+check("the day is that of the newest message read, not of the run", cp.batch_day(day_msgs, 2) == "05/12/2026",
+      cp.batch_day(day_msgs, 2))
+
 # --- one real update ---
 record("c2", "customer", "Em là Minh, hỏi giá gói Zoom 3 tháng")
 record("c2", "ai", "Dạ anh Minh, gói 3 tháng 1.500.000đ ạ.")
@@ -236,6 +261,8 @@ res = run(cp.update(c2))
 check("an update writes the profile", res == "updated", res)
 check("the model was asked once, with the chat inside", len(asked) == 1 and "gói Zoom 3 tháng" in asked[0])
 check("the profile is what the model wrote", "hẹn chuyển khoản tối nay" in conversations.profile_of_chat("zalo", "acc1", "c2"))
+saved = conversations.profile_of_chat("zalo", "acc1", "c2").split("\n")
+check("every new fact of a real update is dated", all(cp._DATED.search(x) for x in saved), saved)
 check("a second update with nothing new asks nobody", run(cp.update(c2)) == "skipped:nothing_new" and len(asked) == 1)
 
 # New messages: the model sees the CURRENT profile and only the unread messages.

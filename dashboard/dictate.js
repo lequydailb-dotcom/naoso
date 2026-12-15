@@ -253,6 +253,7 @@
     var segments = [], parked = false, SRnow = null, planNow = null, mime = "audio/webm";
     var state = function (s) { if (opts.onState) opts.onState(s); };
     var reported = false;   // an error was already shown for this press: "nothing" would only hide it
+    var deaf = false;   // recognizer died, recorder on: a partial draft is not sent
     var err = function (c) {
       if (c === "nothing" && reported) return;
       reported = true;
@@ -281,7 +282,7 @@
       var ext = /mp4/.test(blob.type) ? "m4a" : /ogg/.test(blob.type) ? "ogg" : "webm";
       fd.append("file", blob, "voice." + ext);
       fd.append("lang", "auto");
-      fd.append("draft", spoken);
+      fd.append("draft", deaf ? "" : spoken);
       // The chat being dictated into: a partner's chat hears with the ear of that partner's own model.
       var sid = "";
       try { sid = typeof opts.session === "function" ? String(opts.session() || "") : ""; } catch (e) { sid = ""; }
@@ -402,17 +403,16 @@
       });
     }
 
-    // One recognizer run. Browsers end a continuous run on their own (silence, about a minute on Chrome, sooner on
-    // Safari); while the owner has not pressed stop, a new run starts and keeps the words heard so far.
+    // One recognizer run. Browsers end a run on their own (silence, about a minute); until stop, a new run starts
+    // and keeps the words heard so far.
     function runRecognizer(SR, kept, restarts) {
       var r = new SR();
       rec = r;
       r.lang = langTag();
-      // iOS cannot run a continuous session: it turns into an endless "recording" that never yields text (voice.js
-      // learned this in 0.59.x). One utterance per run there; onend below starts the next one.
+      // iOS cannot run a continuous session (an endless "recording", no text; 0.59.x): one utterance per run there.
       r.continuous = !isIOS();
       r.interimResults = true;
-      var fatal = false, android = isAndroid(), startedAt = Date.now(), interrupted = false;
+      var fatal = false, android = isAndroid(), startedAt = Date.now(), interrupted = false, quiet = false;
       r.onresult = function (e) {
         if (cancelled || rec !== r) return;
         if (debugOn()) {
@@ -435,11 +435,15 @@
         if (pageHidden() && !(e && e.error === "service-not-allowed")) { interrupted = true; return; }
         if (e && e.error === "service-not-allowed") { fatal = true; err("service"); }
         else if (e && e.error === "not-allowed") { fatal = true; err("denied"); }
-        else if (e && e.error !== "no-speech" && e.error !== "aborted") { fatal = true; err("failed"); }
+        else if (e && e.error !== "no-speech" && e.error !== "aborted") {
+          // A live recorder hears it all: record on, no live text, no draft.
+          fatal = true; quiet = deaf = !!(planNow && planNow.record && media); if (!quiet) err("failed");
+        }
       };
       r.onend = function () {
         if (rec !== r) return;
         rec = null;
+        if (quiet && on && !cancelled) return;
         if (on && !cancelled && !fatal) {
           // Cut off in the background, or ended at once: wait for the page to come back instead of looping.
           if (pageHidden() && (interrupted || Date.now() - startedAt < 1000)) { parked = true; return; }
@@ -455,7 +459,7 @@
 
     function start() {
       if (on || finishing || closing) return;
-      on = true; spoken = ""; cancelled = false; reported = false;
+      on = true; spoken = ""; cancelled = false; reported = false; deaf = false;
       segments = []; parked = false; planNow = null;
       early = null; busyShown = false; stopAt = 0; closing = false;
       var SR = recognizer();
