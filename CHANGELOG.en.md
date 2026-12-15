@@ -4,6 +4,14 @@
 
 NAOTA release history. Newest first.
 
+## [1.144.0] - 2026-12-16
+### Added
+- **Bot active hours have a Timezone box.** It follows the timezone in Settings by default. A bot selling to customers elsewhere can use their timezone, so 08:00 means 08:00 there.
+### Fixed
+- **Bots and the A.I. reply button no longer fail at once when ChatGPT is busy.** Naota retries a few times; a bot with "Model out of quota or overloaded" on moves to the next model. A bot's first reply after a restart no longer stalls the other bots.
+### Improved
+- **A.I. reply drafts faster.** The document lookup, the customer's photo and the profile-picture hint run at the same time, so a new customer no longer waits up to 12 extra seconds.
+
 ## [1.143.0] - 2026-12-16
 ### Added
 - **Pick a text size for the whole app: Small, Medium, Large, Extra large.** At the top of the General tab in Settings. It applies at once and each device keeps its own choice. On a computer the same spot explains zooming with Ctrl and +.
