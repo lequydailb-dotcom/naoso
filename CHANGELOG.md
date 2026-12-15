@@ -6,6 +6,11 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.147.0] - 2026-12-16
+### Thêm mới
+- **Báo cáo sáng một chạm.** Trang Chatbot, tab Thống kê có ô **Báo cáo sáng**. Tick một lần là mỗi sáng (7:00, đổi giờ được) Naota gửi về chuông và Telegram số khách nhắn, khách mới, tin khách, số tin A.I. và bạn trả lời của hôm qua, so với hôm kia.
+- Báo cáo kèm số khách **đang chờ bạn trả lời** và **đơn nháp chờ duyệt**, để mở máy là biết việc đầu ngày. Không tốn lượt model nào. Mặc định tắt; bấm **Gửi thử** để xem ngay một bản.
+
 ## [1.146.0] - 2026-12-16
 ### Bảo mật
 - **Mật khẩu nằm trong đường link được che.** Link dạng `https://tên:mật-khẩu@máy` (proxy, kho git, máy chủ nội bộ) hiện trong kết quả lệnh, lỗi hay nhật ký giờ chỉ còn `tên:***@máy`.

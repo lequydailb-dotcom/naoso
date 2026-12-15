@@ -19872,6 +19872,12 @@ async def _start_scheduler():
                                                                        label=localefmt.chu("Đơn nháp", "Draft order"),
                                                                        dedup=f"order-draft-{cid}"))
         order_draft.auto_start()
+        # 2026-12-16: the one-tap morning report (morning_report.py, radar weapon 3): yesterday's inbox numbers at the
+        # time the owner picked, to the bell and the owner's Telegram. Off until the owner ticks it on the Stats tab.
+        import morning_report
+        morning_report.wire(notify=lambda text, day: _notify_owner(
+            "", text, kind="system", source="reminder", label=localefmt.chu("Báo cáo sáng", "Morning report")))
+        morning_report.start()
         # A brain that can see looks once at a customer's profile picture (the borrowed-eyes brains), and
         # the inbox's "View profile" lookup finds the picture of a chat whose channel did not give it.
         customer_avatar.wire(look=_customer_avatar_look, profile=_customer_avatar_profile,

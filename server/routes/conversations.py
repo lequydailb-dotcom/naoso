@@ -31,6 +31,7 @@ import chatbot_store
 import conversations
 import inbox_state
 import localefmt
+import morning_report
 import routes.channels as channels_routes
 
 router = APIRouter()
@@ -731,6 +732,34 @@ def register(app, deps: ConversationsDeps):
     async def conversations_stats(bot_id: str = "", channel: str = "", account_id: str = ""):
         return {"ok": True, "stats": conversations.thong_ke(bot_id=bot_id, channel=channel,
                                                               account_id=account_id)}
+
+    # ---- one-tap morning report (morning_report.py, radar weapon 3). Declared before /conversations/{conv_id}.
+    def _needs_you_now() -> int:
+        """Chats where a customer waits for the owner right now, counted like the Stats tab's "Needs you" tile."""
+        ctx = _StateCtx(_hesitant())
+        return sum(1 for r in conversations.state_rows(hesitant=ctx.hesitant, hidden="exclude") if ctx.of(r)["who"] == "you")
+
+    morning_report.wire(needs_you=_needs_you_now)
+
+    @router.get("/conversations/morning-report")
+    async def conversations_morning_report():
+        """The morning report switch and its time (Stats tab). Off unless the owner turned it on."""
+        st = morning_report.settings()
+        return {"ok": True, "on": st["on"], "at": st["at"], "allowed": morning_report.allowed()}
+
+    @router.post("/conversations/morning-report")
+    async def conversations_morning_report_set(action: str = Form("save"), on: str = Form(""), at: str = Form("")):
+        """`action=save` keeps the switch (`on`: "1"/"0", empty leaves it) and the time (`at`, "HH:MM", empty leaves
+        it); `action=send` writes and sends today's report right now, whatever the switch, so the owner sees one."""
+        if action == "send":
+            r = await morning_report.send_now()
+            if not r["ok"] and r["error"] == "no_channel":
+                r["error"] = localefmt.chu("Chưa gửi được: Naota chưa sẵn sàng gửi thông báo",
+                                           "Not sent: Naota cannot send notices yet")
+            return r
+        flag = None if on == "" else on in ("1", "true", "on")
+        st = morning_report.save(on=flag, at=at or None)
+        return {"ok": True, "on": st["on"], "at": st["at"], "allowed": morning_report.allowed()}
 
     # ---- inbox tags. Declared before /conversations/{conv_id}, which would otherwise catch "tags".
     _TAG_ERR = {

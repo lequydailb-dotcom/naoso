@@ -10,6 +10,8 @@
  * hand replies were lowering another account's A.I. share. An account picker keeps one account (remembered in this
  * browser), and the per-channel list became a per-account one: A.I. and hand replies side by side with the A.I. share.
  *
+ * The bar also holds the one-tap morning report switch (`morningHtml`, morning_report.py).
+ *
  * Pure builders (`tilesHtml`, `barsHtml`, `fmtWait`) are exported so node can test them. Keys `ib.st_*`. */
 (function () {
   "use strict";
@@ -146,11 +148,51 @@
     }).join("");
   }
 
+  // The one-tap morning report (morning_report.py): a box to tick, the send time, "Send now", the explanation behind
+  // the (i). `st`: {on, at, allowed} from GET /conversations/morning-report.
+  function morningHtml(st) {
+    st = st || {};
+    var J = window.NaotaInfo;
+    var off = st.allowed === false;
+    return '<span class="st-mr"><label class="st-mr-on"' + (off ? ' title="' + esc(t("ib.st_mr_blocked")) + '"' : "") +
+      '><input type="checkbox" class="st-mr-cb"' + (st.on ? " checked" : "") + (off ? " disabled" : "") + '> <b>' +
+      esc(t("ib.st_mr_on")) + '</b></label><input type="time" class="st-mr-at" value="' + esc(st.at || "07:00") +
+      '" min="04:00" max="11:59" aria-label="' + esc(t("ib.st_mr_at")) + '"' + (st.on ? "" : " hidden") + '>' +
+      '<button type="button" class="st-mr-send">' + esc(t("ib.st_mr_send")) + '</button>' +
+      (J ? J.btn(t("info.more")) + J.body(esc(t("ib.mr_info"))) : '<span class="info-body">' + esc(t("ib.mr_info")) + '</span>') + '</span>';
+  }
+
+  async function loadMorning() {
+    var box = _body && _body.querySelector(".st-mr-box");
+    if (!box) return;
+    var st;
+    try { st = await C.api("/conversations/morning-report"); } catch (e) { box.innerHTML = ""; return; }
+    box.innerHTML = morningHtml(st);
+    var cb = box.querySelector(".st-mr-cb"), at = box.querySelector(".st-mr-at"), send = box.querySelector(".st-mr-send");
+    async function save(fields) {
+      try {
+        var r = await C.api("/conversations/morning-report", { method: "POST", body: C.fd(Object.assign({ action: "save" }, fields)) });
+        cb.checked = !!r.on; at.value = r.at || "07:00"; at.hidden = !r.on;
+        C.toast(r.on ? t("ib.st_mr_saved_on", { at: r.at }) : t("ib.st_mr_saved_off"));
+      } catch (e) { C.toast(e.message); }
+    }
+    cb.onchange = function () { save({ on: cb.checked ? "1" : "0", at: at.value }); };
+    at.onchange = function () { if (at.value) save({ at: at.value }); };
+    send.onclick = async function () {
+      send.disabled = true;
+      try {
+        await C.api("/conversations/morning-report", { method: "POST", body: C.fd({ action: "send" }) });
+        C.toast(t("ib.st_mr_sent"));
+      } catch (e) { C.toast(e.message); }
+      send.disabled = false;
+    };
+  }
+
   function render(body, ctx) {
     C = ctx; _body = body;
     body.innerHTML = '<div class="ib-v5 st-wrap"><div class="st-bar"><button type="button" class="st-range" aria-haspopup="dialog" aria-label="' +
       esc(t("ib.st_period")) + '"></button><select class="st-accsel" aria-label="' + esc(t("ib.st_acc_pick")) + '" hidden></select>' +
-      '<span class="st-dates"></span></div>' +
+      '<span class="st-dates"></span><span class="st-mr-box"></span></div>' +
       '<div class="st-body"><div class="ht-empty">' + esc(t("common.loading")) + '</div></div></div>';
     var rb = body.querySelector(".st-range");
     rb.onclick = function () {
@@ -173,6 +215,7 @@
       if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); C.goWho(g.dataset.go); }
     });
     load();
+    loadMorning();
   }
 
   async function load() {
@@ -215,5 +258,6 @@
   }
 
   window.NaotaInboxStats = { render: render, heroHtml: heroHtml, tilesHtml: tilesHtml, hoursHtml: hoursHtml, barsHtml: barsHtml, fmtWait: fmtWait,
-    delta: delta, savedText: savedText, accountsHtml: accountsHtml, accountPickerHtml: accountPickerHtml, shareOf: shareOf, vsText: vsText };
+    delta: delta, savedText: savedText, accountsHtml: accountsHtml, accountPickerHtml: accountPickerHtml, shareOf: shareOf, vsText: vsText,
+    morningHtml: morningHtml };
 })();

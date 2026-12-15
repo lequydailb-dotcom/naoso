@@ -2314,6 +2314,29 @@ def order_auto_candidates(since: float, bot_ids, limit: int = 500) -> List[dict]
     return out
 
 
+def order_draft_counts() -> dict:
+    """Draft orders kept on chats (`metadata.order_draft`, order_draft.py) by where they stand, for the morning report:
+    `{"draft": waiting for the owner to approve, "approved": approved but not pushed to the POS yet}`. Hidden chats
+    are left out, like the inbox list leaves them out."""
+    out = {"draft": 0, "approved": 0}
+    try:
+        with _lock:
+            rows = _conn().execute(
+                "SELECT json_extract(metadata_json, '$.order_draft.status') AS st,"
+                " json_extract(metadata_json, '$.order_draft.pos.order_id') AS oid"
+                " FROM conversations WHERE hidden=0 AND metadata_json LIKE '%\"order_draft\"%'"
+                " AND json_valid(metadata_json)").fetchall()
+    except Exception:      # noqa: BLE001 - a count for a report, never a reason to fail it
+        return out
+    for r in rows:
+        st = str(r["st"] or "")
+        if st == "draft":
+            out["draft"] += 1
+        elif st == "approved" and not r["oid"]:
+            out["approved"] += 1
+    return out
+
+
 def set_post_card(conversation_id: int, card: dict) -> bool:
     """Keep the post a comment thread sits under (`metadata.post`). An empty card leaves what is there."""
     if not isinstance(card, dict) or not card:
