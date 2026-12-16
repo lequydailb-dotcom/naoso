@@ -24430,11 +24430,15 @@ async def _chat_socket(ws):
                         if vision_input.supported(prov):
                             or_messages, _img_turn = vision_input.attach_upload_images(
                                 or_messages, mcp_hub._own_upload)
-                        for _attempt in (1, 2):
+                        # An image too BIG for the provider (413, "image too large") gets one smaller copy first, to the same
+                        # model; only when that fails too does the turn go on without it. That retry is the only way to a
+                        # third attempt.
+                        _img_shrunk = False
+                        for _attempt in (1, 2, 3):
                             final_text = ""
                             _limit_hit = None
                             _img_errors, _img_tool_ran = [], False
-                            _hold_img_errors = _img_turn and _attempt == 1
+                            _hold_img_errors = _img_turn and (_attempt == 1 or (_attempt == 2 and _img_shrunk))
                             gen = await _api_stream_mcp(
                                 prov, api_key, api_model, or_messages, reasoning, brain=brain,
                                 force_lazy=(_phase8_plan.action == "use" or _attempt > 1),
@@ -24496,8 +24500,15 @@ async def _chat_socket(ws):
                             if (_img_errors and not final_text and not _img_tool_ran and not _limit_hit
                                     and aux_engine.cooldown_for(_img_errors[0].get("content")) not in (
                                         aux_engine.COOLDOWN_QUOTA_S, aux_engine.COOLDOWN_DOWN_S)):
+                                _img_err = str(_img_errors[0].get('content') or '')
+                                if not _img_shrunk and vision_input.is_size_error(_img_err):
+                                    or_messages, _img_shrunk = vision_input.shrink_images(or_messages, _img_err)
+                                    if _img_shrunk:
+                                        print(f"[chat {prov}/{actual_model}] image too large, retrying it smaller: "
+                                              f"{_img_err[:200]}", file=sys.stderr)
+                                        continue
                                 print(f"[chat {prov}/{actual_model}] turn with image failed, retrying without it: "
-                                      f"{str(_img_errors[0].get('content') or '')[:200]}", file=sys.stderr)
+                                      f"{_img_err[:200]}", file=sys.stderr)
                                 or_messages = vision_input.drop_upload_images(or_messages)
                                 _img_turn = False
                                 continue
@@ -24508,7 +24519,7 @@ async def _chat_socket(ws):
                                             == aux_engine.COOLDOWN_QUOTA_S):
                                         _limit_state["quota"] = True
                                         _note_api_limit(mcfg, prov, api_key, _held["content"])
-                            if not _limit_hit or _attempt == 2:
+                            if not _limit_hit or _attempt >= 2:
                                 break
                             # Thử lại chỉ có nghĩa khi việc cần làm là CO NHỎ. Hết hạn mức
                             # theo NGÀY, hay bị chặn nhịp mà không rõ chiều nào, thì gửi lại
@@ -30421,6 +30432,20 @@ def _bot_gan_anh(messages, prov, text, images):
     return messages[:-1] + [last], bool(parts)
 
 
+def _bot_shrunk_images(gui, has_image, out, errors, prov, chat_id):
+    """The messages to send again with smaller photos, or None. Only for a turn that carried photos, got no answer, and
+    failed because the request was too BIG: that model can see photos, so borrowing another brain's eyes would cost a second
+    model and leave the owner a wrong warning that the bot's model takes no images."""
+    if out or not has_image or not errors or not vision_input.is_size_error(errors[0]):
+        return None
+    smaller, ok = vision_input.shrink_images(gui, errors[0])
+    if not ok:
+        return None
+    print(f"[bot {prov} chat {chat_id}] customer photo too large, retrying it smaller: {str(errors[0])[:200]}",
+          file=sys.stderr)
+    return smaller
+
+
 def _bot_bo_anh(messages, text):
     """Bản gửi lại khi model TỪ CHỐI ảnh (model chữ thuần trên Groq, Ollama...): bỏ ảnh, gắn nhãn thật thà."""
     import chatbot_runtime
@@ -30594,6 +30619,11 @@ async def _bot_tra_loi(text, *, sess, sysprompt, prov, api_key, api_model, reaso
     out, loi = await _bot_doc_stream(
         _api_stream(prov, api_key, api_model, gui, reasoning),
         progress=progress, runtime_trace=runtime_trace, prov=prov, api_model=api_model)
+    smaller = _bot_shrunk_images(gui, co_anh, out, loi, prov, chat_id)
+    if smaller is not None:
+        out, loi = await _bot_doc_stream(
+            _api_stream(prov, api_key, api_model, smaller, reasoning),
+            progress=progress, runtime_trace=runtime_trace, prov=prov, api_model=api_model)
     if not out and co_anh:
         # Model nhận ảnh mà trả rỗng hoặc lỗi: mượn mắt bộ não khác rồi trả lời lại. Lỗi GỐC đi vào cảnh báo, vì trước đây
         # mọi lỗi ở đây đều bị ghi chung là "từ chối ảnh" và không ai biết model thật sự nói gì.
@@ -30823,6 +30853,9 @@ async def _bot_tra_loi_co_tool(text, *, sess, sysprompt, prov, api_key, api_mode
     # Lần đầu GIỮ ẢNH cho cả đường không-tool. Trước đó vòng tool rỗng là ảnh bị đổ lỗi ngay: một bot trên gói
     # ChatGPT bị ghi "từ chối ảnh" ở những lượt mà thứ hỏng thật là vòng tool.
     out, loi, roi_tool = await _mot_lan(gui)
+    smaller = _bot_shrunk_images(gui, co_anh, out, loi, prov, chat_id)
+    if smaller is not None:
+        out, loi, roi_tool = await _mot_lan(smaller)
     if not out and co_anh:
         # Có ảnh mà vẫn rỗng cả khi bỏ tool: lỗi nằm ở ảnh. Mượn mắt bộ não khác, thử lại với ảnh đã thành chữ (không
         # ai xem hộ được thì chỉ chữ + nhãn thật thà). Mất ảnh gốc, không mất công cụ. Lỗi GỐC đi vào cảnh báo.

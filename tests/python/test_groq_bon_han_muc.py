@@ -142,7 +142,7 @@ check("KHÔNG dùng em dash", "—" not in _m)
 # 5. Không thử lại khi thử lại chắc chắn vô ích
 # ============================================================
 _src = (ROOT / "server" / "main.py").read_text(encoding="utf-8")
-_i = _src.find("if not _limit_hit or _attempt == 2:")
+_i = _src.find("if not _limit_hit or _attempt >= 2:")
 # Cắt tới HẾT vòng thử lại (dòng gọi _shrink_messages), không đếm ký tự bừa: đếm ký tự
 # thì thêm vài dòng là cửa sổ trượt khỏi chỗ cần soi và assertion đỏ vì lý do vô can.
 _khoi = _src[_i:_src.find("or_messages = _shrink_messages(or_messages, _target)", _i) + 60]

@@ -6,6 +6,10 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.151.0] - 2026-12-17
+### Sửa lỗi
+- **Ảnh nặng quá cũng được xem.** Ảnh dán vào chat hay ảnh khách gửi bot mà vượt cỡ nhà cung cấp cho phép thì Naota tự thu nhỏ rồi gửi lại cho đúng model đó, không còn báo nhầm "model không nhìn được ảnh" hay tốn thêm một bộ não khác xem hộ.
+
 ## [1.150.0] - 2026-12-17
 ### Sửa lỗi
 - **Dùng API key cũng xem được ảnh dán vào chat.** Với OpenRouter, Gemini API, Anthropic API..., ảnh kéo thả hay dán vào khung chat giờ tới thẳng model đang chạy. Model không nhận ảnh thì Naota nói rõ, không đoán.

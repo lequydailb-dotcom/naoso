@@ -4,6 +4,10 @@
 
 NAOTA release history. Newest first.
 
+## [1.151.0] - 2026-12-17
+### Fixed
+- **Oversized images still get seen.** When an image pasted into the chat, or one a customer sends a bot, is bigger than the provider accepts, Naota shrinks it and sends it again to the same model, instead of wrongly saying the model cannot see images or paying another brain to look.
+
 ## [1.150.0] - 2026-12-17
 ### Fixed
 - **Images pasted into the chat work on an API key.** With OpenRouter, Gemini API, Anthropic API and the like, a dropped or pasted image now reaches the model running the chat. A model that takes no images says so plainly instead of guessing.

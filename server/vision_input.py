@@ -276,3 +276,157 @@ def drop_upload_images(messages) -> list:
     if out and isinstance(out[-1], dict) and isinstance(out[-1].get("content"), str):
         out[-1] = dict(out[-1], content=out[-1]["content"].replace(UPLOAD_IMAGE_NOTE, UPLOAD_IMAGE_DROPPED))
     return out
+
+
+# ---- An image too big for the provider: shrink it and send the same turn again --------------------------------------
+# Adapted from Hermes Agent (MIT, Nous Research): agent/conversation_compression_image_shrink.py
+# (`parse_payload_limit_bytes`, `_water_fill_per_image_budget`, `compute_payload_image_target_bytes`).
+# A provider that rejects a request for its SIZE (HTTP 413, "image too large", "payload exceeds 10 MB") can see images; the
+# photo was only too heavy. Before, that error went down the same road as a model with no eyes: the owner's chat told the
+# model to say it cannot see images, and a customer bot paid another brain to look. One smaller copy, same model, first.
+_SIZE_ERROR = re.compile(
+    r"\b413\b|too[ _]large|too big|request_too_large|image_too_large|payload|"
+    r"exceed\w*[^.\n]{0,60}?(?:\d+(?:\.\d+)?\s*(?:bytes?|kib|kb|mib|mb)\b|\bsize\b)",
+    re.I)
+_BYTE_SIZE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(bytes?|kib|kb|mib|mb|gib|gb)\b", re.I)
+_BYTE_UNITS = {"byte": 1, "bytes": 1, "kb": 1024, "kib": 1024, "mb": 1024 ** 2, "mib": 1024 ** 2,
+               "gb": 1024 ** 3, "gib": 1024 ** 3}
+_LIMIT_MIN, _LIMIT_MAX = 64 * 1024, 512 * 1024 ** 2
+SHRINK_MIN_PER_IMAGE = 96 * 1024       # base64 chars; below this a photo stops being readable
+SHRINK_DEFAULT_RATIO = 0.45            # no cap in the error: aim the images at under half their size
+_SHRINK_SIDES = (1280, 1024, 768, 512)
+_SHRINK_QUALITIES = (80, 65, 50)
+
+
+def is_size_error(text) -> bool:
+    """Does a provider error say the request (or one image in it) was too BIG, as opposed to not taking images at all."""
+    return bool(_SIZE_ERROR.search(str(text or "")))
+
+
+def parse_payload_limit_bytes(text) -> Optional[int]:
+    """The byte cap a size error declares, or None. With two sizes ("18.5 MB exceeds 10 MB") the smaller is the cap, since
+    the error fires only when the sent size is over it."""
+    found = []
+    for num, unit in _BYTE_SIZE.findall(str(text or "")):
+        size = int(float(num) * _BYTE_UNITS.get(unit.lower(), 0))
+        if _LIMIT_MIN <= size <= _LIMIT_MAX:
+            found.append(size)
+    return min(found) if found else None
+
+
+def _water_fill(lengths: List[int], total_budget: int) -> Optional[int]:
+    """One per-image ceiling that brings `lengths` under `total_budget` without touching the small ones. None when nothing
+    is over it."""
+    remaining = total_budget
+    pending = sorted(lengths)
+    for i, size in enumerate(pending):
+        share = remaining // (len(pending) - i)
+        if size <= share:
+            remaining -= size
+            continue
+        target = max(SHRINK_MIN_PER_IMAGE, share)
+        return target if pending[-1] > target else None
+    return None
+
+
+def _image_parts(messages):
+    """(message index, part index, mime, base64) of every inline image."""
+    for mi, m in enumerate(messages or []):
+        c = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(c, list):
+            continue
+        for pi, p in enumerate(c):
+            if isinstance(p, dict) and p.get("type") == "image_url":
+                hit = _DATA_URL.match(str((p.get("image_url") or {}).get("url") or ""))
+                if hit:
+                    yield mi, pi, hit.group(1), hit.group(2)
+
+
+def _serialized_len(messages) -> int:
+    import json
+    try:
+        return len(json.dumps(messages, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return 0
+
+
+def shrink_target(messages, error_text: str = "") -> Optional[int]:
+    """Per-image base64 ceiling for the retry, or None when shrinking images cannot fix the request (no images, or the
+    text alone is already over the declared cap)."""
+    lengths = [len(b64) for _, _, _, b64 in _image_parts(messages)]
+    if not lengths:
+        return None
+    total_img = sum(lengths)
+    limit = parse_payload_limit_bytes(error_text)
+    if limit is not None:
+        non_image = max(0, _serialized_len(messages) - total_img)
+        if non_image >= limit:
+            return None
+        # 30% of the cap is left for the system prompt, tool schemas and JSON framing.
+        room = int(limit * 0.70) - non_image
+        if room <= 0:
+            room = int((limit - non_image) * 0.85)
+        budget = min(max(room, SHRINK_MIN_PER_IMAGE * len(lengths)), int(total_img * 0.65))
+    else:
+        budget = int(total_img * SHRINK_DEFAULT_RATIO)
+    return _water_fill(lengths, budget)
+
+
+def _reencode(b64: str, target: int) -> Optional[str]:
+    """A smaller JPEG of one image as base64, at most `target` chars when it can be done, else the smallest tried. None
+    without Pillow or for bytes Pillow cannot open."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(base64.b64decode(b64)))
+        im.load()
+        if getattr(im, "is_animated", False):
+            im.seek(0)
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[3])
+            im = bg
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+    except Exception:      # noqa: BLE001 - no Pillow, or not an image: nothing to shrink
+        return None
+    best = None
+    w, h = im.size
+    for side in _SHRINK_SIDES:
+        k = min(1.0, side / float(max(w, h)))
+        cur = im.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS) if k < 1.0 else im
+        for q in _SHRINK_QUALITIES:
+            buf = io.BytesIO()
+            cur.save(buf, "JPEG", quality=q, optimize=True)
+            out = base64.b64encode(buf.getvalue()).decode("ascii")
+            if best is None or len(out) < len(best):
+                best = out
+            if len(out) <= target:
+                return out
+    return best
+
+
+def shrink_images(messages, error_text: str = "") -> Tuple[list, bool]:
+    """(messages, True when the images were made materially smaller). Copy-on-write: the list given is never changed.
+    False means the retry would only meet the same error, so the caller goes on as before (drop the images, or borrow
+    another brain's eyes)."""
+    target = shrink_target(messages, error_text)
+    if target is None:
+        return list(messages or []), False
+    out = list(messages or [])
+    before = after = 0
+    for mi, pi, mime, b64 in list(_image_parts(out)):
+        before += len(b64)
+        new = _reencode(b64, target) if len(b64) > target else None
+        if not new or len(new) >= len(b64):
+            after += len(b64)
+            continue
+        after += len(new)
+        content = list(out[mi]["content"])
+        content[pi] = dict(content[pi], image_url=dict(content[pi].get("image_url") or {},
+                                                       url=f"data:image/jpeg;base64,{new}"))
+        out[mi] = dict(out[mi], content=content)
+    # Under 5% smaller is the same request again, and the same error.
+    if not before or after > before * 0.95:
+        return list(messages or []), False
+    return out, True
