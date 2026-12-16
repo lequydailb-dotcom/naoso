@@ -496,6 +496,8 @@ button.ib-post-go { border: 0; background: none; border-radius: 10px; cursor: po
 .st-wrap .st-mr-box { margin-left: auto; }
 .st-mr { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
 .st-mr-on { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.st-mr-pos { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; }
+.st-mr-pos[hidden] { display: none; }
 .st-mr-at { height: 32px; box-sizing: border-box; padding: 0 8px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg2); color: inherit; font: inherit; }
 .st-mr-send { height: 32px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg2); color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
 .st-mr-send:disabled { opacity: .6; cursor: default; }

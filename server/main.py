@@ -19927,7 +19927,11 @@ async def _start_scheduler():
         # time the owner picked, to the bell and the owner's Telegram. Off until the owner ticks it on the Stats tab.
         import morning_report
         morning_report.wire(notify=lambda text, day: _notify_owner(
-            "", text, kind="system", source="reminder", label=localefmt.chu("Báo cáo sáng", "Morning report")))
+            "", text, kind="system", source="reminder", label=localefmt.chu("Báo cáo sáng", "Morning report")),
+            # 2026-12-17 part B: yesterday's POS sales, read with the main brain's order-reading tool at the hub's
+            # read-only level (a writing tool is never even listed). Only when the owner ticked "with POS sales".
+            pos_specs=lambda: _webhook_list_tools("", "suggest"),
+            pos_call=lambda name, args: _webhook_call_tool("", "suggest", name, args))
         morning_report.start()
         # A brain that can see looks once at a customer's profile picture (the borrowed-eyes brains), and
         # the inbox's "View profile" lookup finds the picture of a chat whose channel did not give it.

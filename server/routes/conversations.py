@@ -745,12 +745,13 @@ def register(app, deps: ConversationsDeps):
     async def conversations_morning_report():
         """The morning report switch and its time (Stats tab). Off unless the owner turned it on."""
         st = morning_report.settings()
-        return {"ok": True, "on": st["on"], "at": st["at"], "allowed": morning_report.allowed()}
+        return {"ok": True, "on": st["on"], "at": st["at"], "pos": st["pos"], "allowed": morning_report.allowed()}
 
     @router.post("/conversations/morning-report")
-    async def conversations_morning_report_set(action: str = Form("save"), on: str = Form(""), at: str = Form("")):
-        """`action=save` keeps the switch (`on`: "1"/"0", empty leaves it) and the time (`at`, "HH:MM", empty leaves
-        it); `action=send` writes and sends today's report right now, whatever the switch, so the owner sees one."""
+    async def conversations_morning_report_set(action: str = Form("save"), on: str = Form(""), at: str = Form(""),
+                                               pos: str = Form("")):
+        """`action=save` keeps the switch (`on`: "1"/"0", empty leaves it), the time (`at`, "HH:MM", empty leaves
+        it) and the POS sales box (`pos`: "1"/"0", empty leaves it); `action=send` writes and sends today's report right now, whatever the switch, so the owner sees one."""
         if action == "send":
             r = await morning_report.send_now()
             if not r["ok"] and r["error"] == "no_channel":
@@ -758,8 +759,8 @@ def register(app, deps: ConversationsDeps):
                                            "Not sent: Naota cannot send notices yet")
             return r
         flag = None if on == "" else on in ("1", "true", "on")
-        st = morning_report.save(on=flag, at=at or None)
-        return {"ok": True, "on": st["on"], "at": st["at"], "allowed": morning_report.allowed()}
+        st = morning_report.save(on=flag, at=at or None, pos=None if pos == "" else pos in ("1", "true", "on"))
+        return {"ok": True, "on": st["on"], "at": st["at"], "pos": st["pos"], "allowed": morning_report.allowed()}
 
     # ---- inbox tags. Declared before /conversations/{conv_id}, which would otherwise catch "tags".
     _TAG_ERR = {

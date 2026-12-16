@@ -14,7 +14,10 @@ notice of Naota (`notify`, wired by main.py): the bell, and the owner's Telegram
 Off by default (a new message every morning is a change the owner opts into). Kept in the inbox store's `sync_state`
 under `morning_report`. `NAOTA_MORNING_REPORT=0` turns the sender off for the whole machine.
 
-Sales numbers from the POS (revenue, orders) are a later part: they need a call to the POS tools.
+Part B: yesterday's orders and revenue from the shop's POS, against the day before. A second box ("with POS sales"),
+also off by default, because it calls the POS: the brain's order-reading tool, listed at the hub's read-only level
+(pos_sales.py reads the tool's schema for the date range, counts the answer, never guesses). A POS that cannot be read
+is one plain line in the report with the reason; the inbox numbers still go.
 """
 from __future__ import annotations
 
@@ -37,14 +40,15 @@ TICK_S = 60
 
 _HM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
-_deps: dict = {"notify": None, "needs_you": None, "task": None}
+_deps: dict = {"notify": None, "needs_you": None, "pos_specs": None, "pos_call": None, "task": None}
 
 
 def wire(**kw) -> None:
-    """main.py gives `notify(text, day)` (async, sends one notice); the inbox routes give `needs_you()` (how many chats
-    wait for the owner now). Each call only sets what it passes."""
+    """main.py gives `notify(text, day)` (async, sends one notice), `pos_specs()` (async, the default brain's tools at
+    the read-only level) and `pos_call(name, args)` (async, one call through the hub); the inbox routes give
+    `needs_you()` (how many chats wait for the owner now). Each call only sets what it passes."""
     for k, v in kw.items():
-        if k in ("notify", "needs_you"):
+        if k in ("notify", "needs_you", "pos_specs", "pos_call"):
             _deps[k] = v
 
 
@@ -63,21 +67,24 @@ def clean_at(value) -> str:
 
 
 def settings() -> dict:
-    """`{"on": bool, "at": "HH:MM", "sent": "YYYY-MM-DD" or ""}`. Off unless the owner turned it on."""
+    """`{"on": bool, "at": "HH:MM", "sent": "YYYY-MM-DD" or "", "pos": bool}`. Off unless the owner turned it on;
+    `pos` (POS sales in the report) is off unless the owner ticked it too."""
     try:
         raw = json.loads(conversations.doc_trang_thai(STATE_KEY, "") or "{}")
     except ValueError:
         raw = {}
     raw = raw if isinstance(raw, dict) else {}
-    return {"on": raw.get("on") is True, "at": clean_at(raw.get("at")), "sent": str(raw.get("sent") or "")}
+    return {"on": raw.get("on") is True, "at": clean_at(raw.get("at")), "sent": str(raw.get("sent") or ""),
+            "pos": raw.get("pos") is True}
 
 
 def _store(st: dict) -> None:
     conversations.ghi_trang_thai(STATE_KEY, json.dumps(
-        {"on": bool(st.get("on")), "at": clean_at(st.get("at")), "sent": str(st.get("sent") or "")}))
+        {"on": bool(st.get("on")), "at": clean_at(st.get("at")), "sent": str(st.get("sent") or ""),
+         "pos": bool(st.get("pos"))}))
 
 
-def save(on=None, at=None, now: Optional[datetime] = None) -> dict:
+def save(on=None, at=None, now: Optional[datetime] = None, pos=None) -> dict:
     """Change the switch and/or the time. Turning it on after today's time has passed does not send a late report
     for today: the first one comes tomorrow morning (the owner can press "Send now" to see one)."""
     st = settings()
@@ -90,6 +97,8 @@ def save(on=None, at=None, now: Optional[datetime] = None) -> dict:
                 st["sent"] = now.date().isoformat()
     if at is not None:
         st["at"] = clean_at(at)
+    if pos is not None:
+        st["pos"] = bool(pos)
     _store(st)
     return settings()
 
@@ -124,6 +133,22 @@ def collect(now: Optional[datetime] = None) -> dict:
             "now": cur, "before": prev, "needs_you": needs, "drafts": conversations.order_draft_counts()}
 
 
+async def pos_sales_of(now: datetime) -> dict:
+    """Yesterday's and the day before's POS sales (pos_sales.read_days), or `{"ok": False, "error"}`. Never raises."""
+    specs_fn, call = _deps.get("pos_specs"), _deps.get("pos_call")
+    if not specs_fn or not call:
+        return {"ok": False, "error": "not_wired"}
+    import pos_sales
+    aware = now if now.tzinfo else now.astimezone()
+    today = aware.replace(hour=0, minute=0, second=0, microsecond=0)
+    y, yy = today - timedelta(days=1), today - timedelta(days=2)
+    try:
+        specs = await specs_fn()
+        return await pos_sales.read_days(specs, call, [(yy, y), (y, today)])
+    except Exception as e:      # noqa: BLE001 - one plain line in the report, the inbox numbers still go
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:160]}
+
+
 def _num(n) -> str:
     return f"{int(n or 0):,}".replace(",", ".")
 
@@ -148,6 +173,43 @@ def _ddmm(iso: str) -> str:
         return iso
 
 
+def _pos_lines(pos: dict) -> list:
+    """The report's POS lines: yesterday's orders and revenue against the day before, or why they are missing."""
+    head = localefmt.chu("Bán hàng hôm qua (POS):", "Sales yesterday (POS):")
+    if not pos.get("ok"):
+        err = str(pos.get("error") or "")
+        if err == "no_tool":
+            why = localefmt.chu("chưa thấy công cụ đọc đơn của POS trong bộ não chính",
+                                "no order-reading tool of a POS in the main brain")
+        elif err == "needs":
+            why = localefmt.chu("công cụ đọc đơn cần thêm ô Naota không tự điền được ({f})",
+                                "the order tool needs fields Naota cannot fill ({f})", f=", ".join(pos.get("needs") or []))
+        elif err == "no_dates":
+            why = localefmt.chu("đơn POS trả về không có ngày tạo", "the POS orders carry no creation date")
+        else:
+            why = localefmt.chu("POS trả lỗi: {e}", "the POS answered: {e}", e=err[:120])
+        return [localefmt.chu("Bán hàng (POS): chưa đọc được, {why}.", "Sales (POS): not read, {why}.", why=why)]
+    days = pos.get("days") or []
+    before, cur = (days[0], days[1]) if len(days) >= 2 else ({}, days[0] if days else {})
+    if not cur.get("ok"):
+        return [head, "- " + localefmt.chu("chưa đọc được số của hôm qua", "yesterday's numbers could not be read")]
+    some = localefmt.chu("ít nhất ", "at least ") if cur.get("partial") else ""
+    b_ok = bool(before.get("ok"))
+    lines = [head]
+    lines.append("- " + localefmt.chu("Đơn: {some}{n} {vs}", "Orders: {some}{n} {vs}", some=some, n=_num(cur.get("orders")),
+                                      vs=_vs(cur.get("orders"), before.get("orders")) if b_ok else ""))
+    lines.append("- " + localefmt.chu("Doanh thu: {some}{n} {vs}", "Revenue: {some}{n} {vs}", some=some,
+                                      n=_num(cur.get("revenue")),
+                                      vs=_vs(cur.get("revenue"), before.get("revenue")) if b_ok else ""))
+    if cur.get("no_total"):
+        lines.append("- " + localefmt.chu("{n} đơn không ghi tổng tiền, chưa tính vào doanh thu",
+                                          "{n} orders carry no total, left out of the revenue", n=_num(cur["no_total"])))
+    if cur.get("cancelled"):
+        lines.append("- " + localefmt.chu("{n} đơn huỷ hoặc hoàn, không tính", "{n} cancelled or returned orders, not counted",
+                                          n=_num(cur["cancelled"])))
+    return [x.rstrip() for x in lines]
+
+
 def compose(data: dict) -> str:
     """The message itself: plain lines that read well on a phone, in Telegram and in the bell."""
     n, b = data.get("now") or {}, data.get("before") or {}
@@ -162,6 +224,9 @@ def compose(data: dict) -> str:
     lines.append("- " + localefmt.chu("A.I. trả lời {ai} tin, bạn trả lời {you} tin",
                                       "AI answers: {ai}, your answers: {you}",
                                       ai=_num(n.get("ai")), you=_num(n.get("human"))))
+    if data.get("pos") is not None:
+        lines.append("")
+        lines += _pos_lines(data["pos"])
     now_lines = []
     needs = data.get("needs_you")
     if needs:
@@ -190,6 +255,8 @@ async def send_now(now: Optional[datetime] = None) -> dict:
         data = await asyncio.to_thread(collect, now)
     except Exception as e:      # noqa: BLE001
         return {"ok": False, "text": "", "error": f"{type(e).__name__}: {e}"[:200]}
+    if settings()["pos"]:
+        data["pos"] = await pos_sales_of(now or localefmt.now())
     text = compose(data)
     if not notify:
         return {"ok": False, "text": text, "error": "no_channel"}

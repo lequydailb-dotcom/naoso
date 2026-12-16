@@ -158,7 +158,7 @@ check("route pair declared before /conversations/{conv_id}",
 check("startup wires notify and starts", re.search(r"morning_report\.wire\(notify=", src("server/main.py"))
       and "morning_report.start()" in src("server/main.py"))
 js = src("dashboard/inbox-stats.js")
-check("Stats tab draws the switch and loads it, the explanation behind (i)", 'J.body(esc(t("ib.mr_info")))' in js and "morningHtml" in js and "loadMorning()" in js and "st-mr-box" in js)
+check("Stats tab draws the switch and loads it, the explanation behind (i)", 'J.body(esc(t("ib.mr_info"))' in js and "morningHtml" in js and "loadMorning()" in js and "st-mr-box" in js)
 VI = json.loads(src("dashboard/i18n/vi.json"))
 EN = json.loads(src("dashboard/i18n/en.json"))
 keys = [k for k in VI if k.startswith("ib.st_mr_")] + ["ib.mr_info"]

@@ -149,7 +149,8 @@
   }
 
   // The one-tap morning report (morning_report.py): a box to tick, the send time, "Send now", the explanation behind
-  // the (i). `st`: {on, at, allowed} from GET /conversations/morning-report.
+  // the (i). `st`: {on, at, pos, allowed} from GET /conversations/morning-report. `pos`: add yesterday's POS sales
+  // (a second box, off by default, shown once the report is on).
   function morningHtml(st) {
     st = st || {};
     var J = window.NaotaInfo;
@@ -158,8 +159,11 @@
       '><input type="checkbox" class="st-mr-cb"' + (st.on ? " checked" : "") + (off ? " disabled" : "") + '> <b>' +
       esc(t("ib.st_mr_on")) + '</b></label><input type="time" class="st-mr-at" value="' + esc(st.at || "07:00") +
       '" min="04:00" max="11:59" aria-label="' + esc(t("ib.st_mr_at")) + '"' + (st.on ? "" : " hidden") + '>' +
+      '<label class="st-mr-pos"' + (st.on ? "" : " hidden") + '><input type="checkbox" class="st-mr-pos-cb"' +
+      (st.pos ? " checked" : "") + '> ' + esc(t("ib.st_mr_pos")) + '</label>' +
       '<button type="button" class="st-mr-send">' + esc(t("ib.st_mr_send")) + '</button>' +
-      (J ? J.btn(t("info.more")) + J.body(esc(t("ib.mr_info"))) : '<span class="info-body">' + esc(t("ib.mr_info")) + '</span>') + '</span>';
+      (J ? J.btn(t("info.more")) + J.body(esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info"))) :
+        '<span class="info-body">' + esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info")) + '</span>') + '</span>';
   }
 
   async function loadMorning() {
@@ -169,15 +173,19 @@
     try { st = await C.api("/conversations/morning-report"); } catch (e) { box.innerHTML = ""; return; }
     box.innerHTML = morningHtml(st);
     var cb = box.querySelector(".st-mr-cb"), at = box.querySelector(".st-mr-at"), send = box.querySelector(".st-mr-send");
+    var posBox = box.querySelector(".st-mr-pos"), posCb = box.querySelector(".st-mr-pos-cb");
     async function save(fields) {
       try {
         var r = await C.api("/conversations/morning-report", { method: "POST", body: C.fd(Object.assign({ action: "save" }, fields)) });
         cb.checked = !!r.on; at.value = r.at || "07:00"; at.hidden = !r.on;
-        C.toast(r.on ? t("ib.st_mr_saved_on", { at: r.at }) : t("ib.st_mr_saved_off"));
+        posCb.checked = !!r.pos; posBox.hidden = !r.on;
+        if ("pos" in fields) C.toast(r.pos ? t("ib.st_mr_pos_on") : t("ib.st_mr_pos_off"));
+        else C.toast(r.on ? t("ib.st_mr_saved_on", { at: r.at }) : t("ib.st_mr_saved_off"));
       } catch (e) { C.toast(e.message); }
     }
     cb.onchange = function () { save({ on: cb.checked ? "1" : "0", at: at.value }); };
     at.onchange = function () { if (at.value) save({ at: at.value }); };
+    posCb.onchange = function () { save({ pos: posCb.checked ? "1" : "0" }); };
     send.onclick = async function () {
       send.disabled = true;
       try {
