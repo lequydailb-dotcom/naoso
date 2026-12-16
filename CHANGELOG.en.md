@@ -4,6 +4,12 @@
 
 NAOTA release history. Newest first.
 
+## [1.149.0] - 2026-12-17
+### Added
+- **Search in the connected Pages dialog.** With 5 or more Pages there is a search box: type a Page name (Vietnamese marks optional), Page ID, Instagram or bot name to filter at once.
+### Improved
+- **Each Page's actions are compact icon buttons** on one row. Connection dialogs no longer spill past a phone screen.
+
 ## [1.148.0] - 2026-12-17
 ### Fixed
 - **No more "Can not find script file" box every minute on Windows.** Uninstalling Naota now also removes its watchdog task; an old task is registered again at start.

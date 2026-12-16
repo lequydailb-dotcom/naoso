@@ -6,6 +6,12 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.149.0] - 2026-12-17
+### Thêm mới
+- **Tìm Fanpage trong hộp Fanpage đã kết nối.** Có từ 5 trang trở lên thì có ô tìm: gõ tên trang (không dấu cũng được), Page ID, Instagram hay tên bot là lọc ra ngay.
+### Cải thiện
+- **Nút trên mỗi Fanpage gọn thành biểu tượng** trên một hàng. Các hộp kết nối không còn tràn ra ngoài màn hình điện thoại.
+
 ## [1.148.0] - 2026-12-17
 ### Sửa lỗi
 - **Hết hộp lỗi "Can not find script file" bật lên mỗi phút trên Windows.** Gỡ Naota giờ xoá luôn tác vụ canh máy chủ; tác vụ cũ được tự đăng ký lại khi khởi động.
