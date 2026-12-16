@@ -30,6 +30,8 @@ html.replace(/<script (?:defer )?src="\/static\/([\w./-]+\.js)(?:\?v=[\w.]+)?"/g
 const MOVED = {
   congviec: ["improvement-candidates.css", "improvement-experiments.js", "improvement-candidates.js", "studio.js", "workspace.js"],
   packs: ["messenger-connect.js"],
+  // A folder download's measuring and its "zipping" note, fetched when a folder is downloaded.
+  folderdl: ["folder-download.js"],
 };
 Object.keys(MOVED).forEach(group => MOVED[group].forEach(f => {
   check(f + " loads with the group \"" + group + "\"", files(group).includes(f), files(group));

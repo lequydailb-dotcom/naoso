@@ -4,6 +4,12 @@
 
 NAOTA release history. Newest first.
 
+## [1.148.0] - 2026-12-17
+### Fixed
+- **No more "Can not find script file" box every minute on Windows.** Uninstalling Naota now also removes its watchdog task; an old task is registered again at start.
+### Improved
+- **Downloading a folder shows "Zipping" with a real percentage bar.** A large folder no longer looks like a lost tap; the note leaves when the download starts.
+
 ## [1.147.0] - 2026-12-16
 ### Added
 - **One-tap morning report.** The Stats tab of the Chatbot page has a **Morning report** box. Tick it once and every morning (07:00, the time can change) Naota sends yesterday's customers, new customers, customer messages and the answers by the AI and by you, against the day before, to the bell and Telegram.

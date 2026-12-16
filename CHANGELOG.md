@@ -6,6 +6,12 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.148.0] - 2026-12-17
+### Sửa lỗi
+- **Hết hộp lỗi "Can not find script file" bật lên mỗi phút trên Windows.** Gỡ Naota giờ xoá luôn tác vụ canh máy chủ; tác vụ cũ được tự đăng ký lại khi khởi động.
+### Cải thiện
+- **Tải cả thư mục có báo "Đang nén" kèm thanh phần trăm thật.** Không còn trông như bấm hụt khi thư mục lớn; dòng báo tự tắt khi file bắt đầu tải về.
+
 ## [1.147.0] - 2026-12-16
 ### Thêm mới
 - **Báo cáo sáng một chạm.** Trang Chatbot, tab Thống kê có ô **Báo cáo sáng**. Tick một lần là mỗi sáng (7:00, đổi giờ được) Naota gửi về chuông và Telegram số khách nhắn, khách mới, tin khách, số tin A.I. và bạn trả lời của hôm qua, so với hôm kia.

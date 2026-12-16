@@ -220,6 +220,7 @@ Có hai đường, dùng đường nào cũng ra kết quả như nhau:
 
 Naota đo thư mục trước, rồi nén toàn bộ bên trong (giữ nguyên cây thư mục con) thành một file .zip đặt theo tên thư mục, ví dụ `attachments.zip`. Vài điều nên biết:
 
+- Trong lúc nén, cuối màn hình hiện một dòng báo "Đang nén..." kèm số file và dung lượng, bên dưới là thanh tiến độ với số phần trăm đã nén xong. Đây là số thật Naota đếm trong lúc nén, không phải ước lượng. Thư mục lớn có thể mất vài chục giây tới vài phút, và trình duyệt chưa hiện thanh tải cho tới khi nén xong. Dòng báo tự tắt khi file bắt đầu tải về; chạm vào nó để tắt sớm.
 - Thư mục nặng hơn 200MB thì Naota hỏi lại trước khi nén, kèm số file và dung lượng ước tính, để bạn khỏi ngồi chờ oan.
 - Trần an toàn là 20.000 file hoặc 2GB. Vượt trần Naota báo thẳng và đề nghị bạn tải từng thư mục con - rào này để một cú bấm nhầm ở thư mục gốc ổ đĩa không kéo cả ổ đĩa vào file nén.
 - Thư mục rỗng thì Naota báo không có gì để tải thay vì đưa bạn một file .zip trống.
