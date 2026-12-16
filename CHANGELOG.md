@@ -6,6 +6,11 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.150.0] - 2026-12-17
+### Sửa lỗi
+- **Dùng API key cũng xem được ảnh dán vào chat.** Với OpenRouter, Gemini API, Anthropic API..., ảnh kéo thả hay dán vào khung chat giờ tới thẳng model đang chạy. Model không nhận ảnh thì Naota nói rõ, không đoán.
+- **Thẻ Claude Code trên Windows báo khi chưa có token dài hạn**, bằng dòng vàng cạnh nút Dán token.
+
 ## [1.149.0] - 2026-12-17
 ### Thêm mới
 - **Tìm Fanpage trong hộp Fanpage đã kết nối.** Có từ 5 trang trở lên thì có ô tìm: gõ tên trang (không dấu cũng được), Page ID, Instagram hay tên bot là lọc ra ngay.

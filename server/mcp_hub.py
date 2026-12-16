@@ -953,6 +953,30 @@ def _vung_nhan_file():
         return None
 
 
+def _own_upload(path) -> bool:
+    """Is `path` a file of the chat upload area (`_vung_nhan_file`)."""
+    stage = _vung_nhan_file()
+    if not stage or not path:
+        return False
+    try:
+        t = Path(str(path)).resolve()
+    except (OSError, ValueError):
+        return False
+    return (stage in t.parents) and t.is_file()
+
+
+def owner_upload(path) -> bool:
+    """`_own_upload`, and only on the owner's own turn (dashboard, the owner's Telegram): a tool that is not built per
+    chat (a plugin such as naota_describe_image) asks here before it opens a file of the chat upload area. A customer
+    bot's turn, a background job and a call with no turn behind it get False, as `_safe_read_path` without
+    `cho_phep_staging` does."""
+    try:
+        turn = turn_context.current() or {}
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(turn.get("la_chu")) and _own_upload(path)
+
+
 def _safe_read_path(vault_root, p, cho_phep_staging=False, workspace_root=None):
     """Như `_safe_path` nhưng cho ĐỌC, và biết thêm vùng nhận file của khung chat.
 

@@ -4,6 +4,11 @@
 
 NAOTA release history. Newest first.
 
+## [1.150.0] - 2026-12-17
+### Fixed
+- **Images pasted into the chat work on an API key.** With OpenRouter, Gemini API, Anthropic API and the like, a dropped or pasted image now reaches the model running the chat. A model that takes no images says so plainly instead of guessing.
+- **The Claude Code card on Windows says when there is no long-lived token**, with an amber row next to Paste token.
+
 ## [1.149.0] - 2026-12-17
 ### Added
 - **Search in the connected Pages dialog.** With 5 or more Pages there is a search box: type a Page name (Vietnamese marks optional), Page ID, Instagram or bot name to filter at once.
