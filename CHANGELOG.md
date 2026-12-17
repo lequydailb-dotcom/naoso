@@ -6,6 +6,12 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.155.0] - 2026-12-18
+### Thêm mới
+- **Naota tự dọn nhật ký phiên Codex cũ.** Mỗi ngày một lần, nhật ký không dùng quá 7 ngày bị xoá, mỗi tài khoản ChatGPT giữ dưới 3 GB. Máy chủ không còn đầy ổ vì thư mục Codex phình lên hàng chục GB.
+- **Chat cũ vẫn dùng tiếp được**, Naota tự nạp lại từ lịch sử của mình. Thống kê token được cập nhật trước mỗi lần dọn nên không mất số liệu.
+- Muốn tắt thì đặt `NAOTA_CODEX_LOG_CLEANUP=0`.
+
 ## [1.154.0] - 2026-12-18
 ### Cải thiện
 - **Trang Công việc mở nhanh dù đã có rất nhiều việc cũ.** Thử với 200.000 việc: mở bảng từ gần 2 giây còn dưới 0,1 giây. Tốc độ không còn phụ thuộc số việc đã lưu.

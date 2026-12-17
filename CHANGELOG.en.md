@@ -4,6 +4,12 @@
 
 NAOTA release history. Newest first.
 
+## [1.155.0] - 2026-12-18
+### Added
+- **Naota cleans up old Codex session logs.** Once a day, logs unused for 7 days are deleted and each ChatGPT account stays under 3 GB. The server disk no longer fills up with tens of GB of Codex logs.
+- **Old chats still carry on**: Naota re-seeds them from its own history. Token statistics are refreshed before each cleanup, so no figures are lost.
+- To turn it off, set `NAOTA_CODEX_LOG_CLEANUP=0`.
+
 ## [1.154.0] - 2026-12-18
 ### Improved
 - **The Work page opens fast however many old jobs there are.** Tested with 200,000 jobs: opening the board went from about 2 seconds to under 0.1. Speed no longer depends on the number of stored jobs.
