@@ -144,6 +144,25 @@ thành bốn mục cho một thứ chủ coi là một. Gói `naota.zalo` 2.0.0 
 - Không thuộc luật này: phần lõi của kênh Zalo (đăng nhập QR, vòng đọc Hộp thư, bot trả lời) vẫn nằm trong
   `server/zalo_*.py` như trước. Luật chỉ nói về tool mới cho model gọi.
 
+## Lỗi quyền của một bộ não: siết quyền ngay trên bộ não đó, không đổi model
+
+Khi một bộ não có lỗ về quyền hay cách ly (ví dụ bot khách chạy Antigravity CLI chạm được hub của chủ), cách sửa là
+giới hạn quyền của CHÍNH bộ não đó trên đúng đường đó, để nó vẫn chạy được với quyền đúng mức.
+
+- **Không làm:** từ chối bộ não người dùng đã chọn, hay tự chuyển lượt sang model khác để né lỗi. Người dùng chọn
+  model là chọn có chủ ý.
+- **Làm:** tìm lớp chặn có thật của chính bộ não đó và dựng rào ở đó. Thứ tự nên thử:
+  1. Cấu hình riêng cho từng lượt mà engine nhận (cờ, file cấu hình riêng, tham số phiên như `mcpServers` của
+     `agy acp`), thay vì file dùng chung của máy.
+  2. Cổng duyệt từng lần gọi công cụ do Naota trả lời (`can_use_tool` của Claude, `session/request_permission` của
+     ACP), từ chối mọi thứ ngoài mức quyền.
+  3. Thư mục làm việc trống riêng, HOME riêng, môi trường không mang bí mật.
+  4. Lưới cuối (tripwire): thấy công cụ ngoài phạm vi trong luồng sự kiện thì cắt lượt ngay, bỏ chữ đã sinh, báo
+     chủ; vẫn trên cùng model.
+- **Chỗ nào chưa đo được trên CLI thật** thì ghi rõ là chưa đo trong chú thích và mô tả PR, chứ không lấy đó làm lý do
+  chặn bộ não.
+- **Không thuộc luật này:** đường dự phòng khi hết hạn mức hay quá tải mà CHỦ đã bật (`quota_fallback` của bot).
+
 ## Viết CHANGELOG.md
 
 Nhật ký cập nhật được đọc trên màn hình dọc, nên viết CHO NGƯỜI ĐỌC TRÊN ĐIỆN

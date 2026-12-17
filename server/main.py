@@ -23,6 +23,8 @@ import os
 import json
 import math
 import asyncio
+import contextlib
+import contextvars
 import dataclasses
 import glob
 import hashlib
@@ -5338,6 +5340,126 @@ def _antigravity_sub_stream(model, messages, reasoning="off", *, brain=None, tag
     return _cli_sub_doc(g, _cli_do_sau_khac(g, antigravity_cli, reasoning, prompt), model)
 
 
+# A customer bot answers on Antigravity CLI like on any other brain, held to the bot's own
+# access ON THAT SAME MODEL. Rule: a permission gap in one brain is closed on that brain; the
+# bot is never refused, nor moved to another model (docs/quy-uoc-dev.md). The layers, in agy_acp's docstring: only
+# `agy acp` (its MCP servers are set per session), the bot's own hub entry as "naota" and an empty server over every
+# server of agy's shared HOME config, permission requests rejected unless they call "naota", `--sandbox` in an empty
+# folder, and a tripwire that ends the turn on any native step. Set for the length of one narrow bot turn
+# (`_bot_turn_scope`), so every `_api_stream` call of that turn, borrowed eyes included, takes this path.
+_AGY_BOT_TURN: contextvars.ContextVar = contextvars.ContextVar("agy_bot_turn", default=None)
+
+
+@contextlib.contextmanager
+def _bot_turn_scope(brain, chat_id):
+    """Marks the code inside as one customer bot turn of `brain` (see `_AGY_BOT_TURN`)."""
+    token = _AGY_BOT_TURN.set({"brain": brain, "tag": f"bot:{chat_id}"})
+    try:
+        yield
+    finally:
+        _AGY_BOT_TURN.reset(token)
+
+
+def _agy_bot_cwd(tag) -> str:
+    """An empty folder of its own for one bot chat's Antigravity turn, emptied before each turn: no brain, no
+    `.agents` config, nothing a native step could read. Stable per chat, so agy does not collect a workspace per turn."""
+    p = Path(cfgmod.STATE_DIR) / "agy_bot_cwd" / hashlib.sha1(str(tag).encode("utf-8")).hexdigest()[:12]
+    try:
+        if p.exists():
+            shutil.rmtree(p, ignore_errors=True)
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"[antigravity bot] {p}: {type(e).__name__}: {e}", file=sys.stderr)
+    return str(p)
+
+
+def _agy_bot_hub_entry(brain, muc_quyen):
+    """The bot's own hub entry for agy_acp ("naota"): the bot's brain, its access level, X-Naota-Bot. None when the
+    bot has no tools this turn (no level, no brain, or the hub is off): agy_acp then passes a server with none."""
+    if not muc_quyen or muc_quyen not in chatbot_store.MUC_CO_TOOL or not brain or not _hub_enabled():
+        return None
+    headers = {"Authorization": f"Bearer {mcp_hub.hub_token()}", "X-Naota-Mode": muc_quyen,
+               "X-Naota-Vault": mcp_hub.vault_header_value(_brain_root(brain)), "X-Naota-Bot": "1"}
+    return antigravity_cli.hub_entry(mcp_hub.hub_url(), headers)
+
+
+def _agy_bot_rule(tools: bool, again: bool) -> str:
+    """Appended to a bot's instructions on Antigravity: the CLI's own tools are off and reaching for one ends the turn."""
+    head = ("Your previous attempt at this message reached for a tool you do not have here, so it was stopped and the "
+            "customer got nothing. " if again else "")
+    have = ("The only tools you may call are the ones of the MCP server named \"naota\"."
+            if tools else "You have no tools in this chat.")
+    return ("\n\n# === TOOLS IN THIS CHAT ===\n" + head + "You are answering a customer. Do not use any file, "
+            "terminal, browser, search or web tool of your own: they are switched off here, and reaching for one "
+            "ends the turn without an answer. " + have + " Answer from the documents and the conversation above.")
+
+
+# How the owner's notice of a tripped Antigravity bot turn starts (`_agy_bot_tripped`), in both languages.
+_AGY_TRIP_HEAD = ("Antigravity CLI dừng lượt này", "Antigravity CLI stopped this turn")
+
+
+def _agy_bot_tripped_notice(step: str, twice: bool = True) -> str:
+    """The owner's line when a bot turn on Antigravity reached for the CLI's own tools: on both tries, or on the only
+    one when the bot's own tools had already run (asking again would run them twice)."""
+    if twice:
+        return localefmt.chu(
+            f"{_AGY_TRIP_HEAD[0]} hai lần vì model cố dùng công cụ riêng của CLI ({step[:60]}), thứ bot không được "
+            "dùng. Khách chưa nhận câu trả lời nào. Ghi rõ trong vai trò của Agent là chỉ trả lời từ tài liệu, rồi "
+            "nhắn thử lại.",
+            f"{_AGY_TRIP_HEAD[1]} twice because the model reached for the CLI's own tools ({step[:60]}), which the "
+            "bot may not use. The customer got no answer. Say in the Agent's role to answer only from its documents, "
+            "then try again.")
+    return localefmt.chu(
+        f"{_AGY_TRIP_HEAD[0]} vì model cố dùng công cụ riêng của CLI ({step[:60]}), thứ bot không được dùng, sau khi "
+        "đã dùng công cụ của bot. Naota không hỏi lại để công cụ đó không chạy hai lần. Khách chưa nhận câu trả lời "
+        "nào. Ghi rõ trong vai trò của Agent là chỉ trả lời từ tài liệu, rồi nhắn thử lại.",
+        f"{_AGY_TRIP_HEAD[1]} because the model reached for the CLI's own tools ({step[:60]}), which the bot may not "
+        "use, after the bot's own tools had run. Naota does not ask again, so those tools do not run twice. The "
+        "customer got no answer. Say in the Agent's role to answer only from its documents, then try again.")
+
+
+def _agy_bot_tripped(err) -> bool:
+    """`err` is the owner's notice of a tripped Antigravity bot turn (`_agy_bot_tripped_notice`)."""
+    t = str(err or "").lstrip("⚠ ").strip()
+    return t.startswith(_AGY_TRIP_HEAD)
+
+
+async def _antigravity_bot_stream(model, messages, reasoning="off", *, brain=None, tag="bot", muc_quyen=None):
+    """A customer bot's turn on Antigravity CLI, the `_api_stream` contract.
+
+    Same model the owner picked, held to the bot's access (`_AGY_BOT_TURN`). `muc_quyen` set: the bot's hub tools at
+    that level; None: no tools. The answer is held until the turn ends: a turn the tripwire stopped is dropped, text
+    and all, and asked again once on the same model with a firmer line. Stopped again, or stopped after a hub tool
+    already ran (asking again would run it twice, the rule of `engine.thu_lai_khi_tam_thoi`): the owner's notice.
+    """
+    sys_txt, prompt = _claude_sub_tach(messages)
+    hub = _agy_bot_hub_entry(brain, muc_quyen)
+    tripped = ""
+    for again in (False, True):
+        g = antigravity_cli.AntigravityCLI(cwd=_agy_bot_cwd(tag), tag=tag, model=model or None,
+                                           instructions=str(sys_txt or "") + _agy_bot_rule(hub is not None, again))
+        g.mode = "suggest"
+        g.bot_turn = True
+        g.hub_entry = hub
+        held = []
+        ran_tool = False
+        async for ev in _cli_sub_doc(g, _cli_do_sau_khac(g, antigravity_cli, reasoning, prompt), model):
+            if ev.get("type") in ("tool_call", "usage", "meta"):
+                ran_tool = ran_tool or ev.get("type") == "tool_call"
+                yield ev
+            else:
+                held.append(ev)
+        tripped = str(getattr(g, "bot_tripped", "") or "")
+        if not tripped:
+            for ev in held:
+                yield ev
+            return
+        if ran_tool:
+            yield {"type": "error", "content": _agy_bot_tripped_notice(tripped, twice=False)}
+            return
+    yield {"type": "error", "content": _agy_bot_tripped_notice(tripped)}
+
+
 def _grok_sub_stream(model, messages, reasoning="off", *, brain=None, tag="chat",
                      mode="suggest"):
     """Gói SuperGrok / X Premium+ (Grok Build CLI) cho đường CHAT-THUẦN của `_api_stream`.
@@ -5499,6 +5621,10 @@ def _api_stream_goc(prov, key, model, messages, reasoning="off"):
         return engine.openai_responses_stream(creds.get("access_token", ""), creds.get("account_id", ""),
                                               _codex_safe_model(model), messages, reasoning)
     if prov == "antigravity-cli":
+        bot = _AGY_BOT_TURN.get()
+        if bot is not None:
+            # Inside a customer bot's turn, Antigravity answers in its isolated ACP session, with no tools.
+            return _antigravity_bot_stream(model, messages, reasoning, **bot)
         return _antigravity_sub_stream(model, messages, reasoning)
     if prov == "grok-cli":
         return _grok_sub_stream(model, messages, reasoning)
@@ -30715,6 +30841,9 @@ def _bot_stream_co_tool(prov, key, model, messages, reasoning, tools, route,
             # Bốn lớp rào giữ đúng hợp đồng cách ly: xem `_claude_sub_stream_tools`.
             return _claude_sub_stream_tools(model, messages, reasoning, brain=brain,
                                             tag=tag_bot, mode=muc_quyen)
+        if prov == "antigravity-cli":
+            # The bot's own hub entry in an isolated ACP session; the CLI's own tools stay off.
+            return _antigravity_bot_stream(model, messages, reasoning, brain=brain, tag=tag_bot, muc_quyen=muc_quyen)
         return engine.anthropic_chat_with_mcp(key, model, messages, reasoning, tools, route)
 
     # Nhà cung cấp gãy tạm thời thì thử lại - nhưng dừng ngay khi tool đầu tiên đã chạy, vì từ
@@ -30807,11 +30936,12 @@ async def _bot_tra_loi_co_tool(text, *, sess, sysprompt, prov, api_key, api_mode
     # vault_root = brain CỦA BOT. Đây là một tham số, không phải một quy ước - truyền nhầm brain
     # của chủ vào đây là mở toang đúng thứ cả tính năng này đang giữ.
     tools, route = [], {}
-    # Grok Build và Antigravity là CLI có lệnh máy riêng, chưa có đường công cụ HẸP nào giữ được rào của
-    # hai mức này (chỉ brain của bot, không lệnh máy). Trước đây chúng không có nhánh nào ở
-    # `_bot_stream_co_tool` và rơi vào lời gọi Anthropic API với khoá sai: lượt nào cũng hỏng rồi mới
-    # lùi về chỉ chat. Giờ nói thẳng ngay từ đầu: lượt này không công cụ, và chủ biết đường ra.
-    cli_khong_tool = prov in ("grok-cli", "antigravity-cli")
+    # Grok Build là CLI có lệnh máy riêng, chưa có đường công cụ HẸP nào giữ được rào của hai mức này (chỉ
+    # brain của bot, không lệnh máy). Trước đây nó không có nhánh nào ở `_bot_stream_co_tool` và rơi vào
+    # lời gọi Anthropic API với khoá sai: lượt nào cũng hỏng rồi mới lùi về chỉ chat. Giờ nói thẳng ngay từ
+    # đầu: lượt này không công cụ, và chủ biết đường ra. Antigravity has that narrow path
+    # (`_antigravity_bot_stream`): the bot's hub tools in an isolated ACP session.
+    cli_khong_tool = prov == "grok-cli"
     try:
         if not cli_khong_tool:
             # for_bot=True: khách lạ đang lái model, nên tool chỉ-của-chủ (bộ phán xử) bị bỏ khỏi danh sách.
@@ -30841,6 +30971,10 @@ async def _bot_tra_loi_co_tool(text, *, sess, sysprompt, prov, api_key, api_mode
             progress=progress, runtime_trace=runtime_trace, prov=prov, api_model=api_model)
         if out_ or not tools:
             return out_, loi_, False
+        if any(_agy_bot_tripped(x) for x in loi_):
+            # The model reached for Antigravity's own tools: a run without the hub would not change that, and the
+            # warning below would send the owner to another model.
+            return "", loi_, False
         print(f"[bot {prov} chat {chat_id}] vòng tool rỗng ({loi_[0] if loi_ else '?'}), "
               f"trả lời lại KHÔNG tool", file=__import__('sys').stderr)
         out2, loi2 = await _bot_doc_stream(
@@ -31052,15 +31186,18 @@ async def _tg_answer_engine(text, meta, progress, *, chat_id, sess, brain, mcfg,
                     if _mo_ta:
                         text = borrowed_eyes.turn_text(text, _mo_ta, len(_anh))
         elif _muc in chatbot_store.MUC_CO_TOOL:
-            return await _bot_tra_loi_co_tool(
-                text, sess=sess, sysprompt=_sys_bot, prov=prov, api_key=api_key,
-                api_model=api_model, reasoning=reasoning, progress=_p,
-                runtime_trace=runtime_trace, brain=brain, chat_id=chat_id, muc_quyen=_muc, images=_anh, clock=_clock)
+            with _bot_turn_scope(brain, chat_id):   # Antigravity answers isolated (`_AGY_BOT_TURN`)
+                return await _bot_tra_loi_co_tool(
+                    text, sess=sess, sysprompt=_sys_bot, prov=prov, api_key=api_key,
+                    api_model=api_model, reasoning=reasoning, progress=_p,
+                    runtime_trace=runtime_trace, brain=brain, chat_id=chat_id,
+                    muc_quyen=_muc, images=_anh, clock=_clock)
         else:
-            return await _bot_tra_loi(text, sess=sess, sysprompt=_sys_bot,
-                                      prov=prov, api_key=api_key, api_model=api_model,
-                                      reasoning=reasoning, progress=_p, runtime_trace=runtime_trace,
-                                      brain=brain, chat_id=chat_id, images=_anh, clock=_clock)
+            with _bot_turn_scope(brain, chat_id):
+                return await _bot_tra_loi(text, sess=sess, sysprompt=_sys_bot,
+                                          prov=prov, api_key=api_key, api_model=api_model,
+                                          reasoning=reasoning, progress=_p, runtime_trace=runtime_trace,
+                                          brain=brain, chat_id=chat_id, images=_anh, clock=_clock)
     # ===== Hệ Tiết kiệm cho kênh NGOÀI dashboard =====
     #
     # Trước đây, cả Tối ưu lẫn Siêu tiết kiệm chỉ được nối vào đúng handler WebSocket của
