@@ -4,6 +4,13 @@
 
 NAOTA release history. Newest first.
 
+## [1.154.0] - 2026-12-18
+### Improved
+- **The Work page opens fast however many old jobs there are.** Tested with 200,000 jobs: opening the board went from about 2 seconds to under 0.1. Speed no longer depends on the number of stored jobs.
+- **Task stats and the job counts on each assistant's card load many times faster** with many teams and a long history.
+- **Search in a team chat is about 10 times faster** in a busy team. A team's queue and job detail open faster too.
+- The file `Naota/kanban.json` always keeps the work in hand, even on a board with more than 5,000 jobs.
+
 ## [1.153.0] - 2026-12-18
 ### Security
 - **Customer bots on Antigravity CLI now get only the bot's own rights.** This CLI used to load the machine's shared config, so a stranger could reach the owner's tools. A bot now keeps the model you picked but sees only its own tools; the CLI's own file and terminal tools are refused. If the model still reaches for one, the turn is cut before the customer gets anything and asked again once.

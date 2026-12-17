@@ -588,6 +588,11 @@ def _sach_icon(icon: Optional[str]) -> Optional[str]:
 AGY_THREAD_COLUMN = "gemini_session_id"
 
 
+# Pattern of the combining marks dropped when folding text for a search (SessionStore.fold_text), built on first use.
+_MARKS: Optional["re.Pattern"] = None
+# The combining marks of written Vietnamese: grave, acute, tilde, hook above, dot below, circumflex, breve, horn.
+_VI_MARKS = ("\u0300", "\u0301", "\u0303", "\u0309", "\u0323", "\u0302", "\u0306", "\u031b")
+
 class SessionStore:
     """Kho hội thoại SQLite thread-safe (1 connection + app-lock, WAL)."""
 
@@ -723,6 +728,11 @@ class SessionStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_team_decision "
                 f"ON messages(session_id, id) WHERE meta_json LIKE '{TEAM_DECISION_LIKE}'")
+            # The messages of one team job (the job's detail, the chat filtered to a job) by a seek.
+            # Without it they were found by reading the whole team chat. Partial: only messages tied to a job.
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_team_task "
+                "ON messages(session_id, task_id, id) WHERE task_id IS NOT NULL")
             # Hướng dẫn riêng của project, ghép vào system prompt mỗi lượt chat trong đó.
             cols_p = {r[1] for r in self._conn.execute(
                 "PRAGMA table_info(projects)").fetchall()}
@@ -988,9 +998,31 @@ class SessionStore:
     def fold_text(text: str) -> str:
         """Chữ để so khi tìm: bỏ dấu tiếng Việt (cả đ), không phân biệt hoa thường. "Việt" khớp "viet", "VIỆT"."""
         import unicodedata
-        s = unicodedata.normalize("NFD", str(text or ""))
-        s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-        return s.replace("đ", "d").replace("Đ", "D").casefold()
+        s = str(text or "")
+        if s.isascii():      # nothing to decompose and no mark to drop
+            return s.casefold()
+        # The marks are dropped by one compiled pattern built once, instead of a Python loop asking the
+        # category of every character. A search of a long team chat folds every message it walks. The pattern holds
+        # the marks of the Basic Multilingual Plane only (one fast lookup table); a text with characters past it (an
+        # emoji, a rare script) goes through the character loop as before, so the result is the same for any text.
+        s = unicodedata.normalize("NFD", s)
+        # Vietnamese first. Its eight marks (five tones, circumflex, breve, horn) and its đ go by plain
+        # replaces, which run about ten times faster than the pattern; a text that is plain ASCII after that has no
+        # mark left of any kind and is done. Any other text goes on through the pattern, which drops every mark.
+        for mark in _VI_MARKS:
+            if mark in s:
+                s = s.replace(mark, "")
+        s = s.replace("đ", "d").replace("Đ", "D")
+        if s.isascii():
+            return s.casefold()
+        global _MARKS
+        if _MARKS is None:
+            _MARKS = re.compile("[" + "".join(
+                chr(i) for i in range(0x10000) if unicodedata.category(chr(i)) == "Mn") + "]+")
+        s = _MARKS.sub("", s)
+        if len(s.encode("utf-16-le", "surrogatepass")) != 2 * len(s):
+            s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+        return s.casefold()
 
     def team_search(self, session_id: str, query: str, limit: int = 50, scan_max: int = 20000,
                     batch: int = 2000) -> List[Dict[str, Any]]:
@@ -1006,23 +1038,29 @@ class SessionStore:
         want = max(1, min(int(limit), 200))
         hits: List[int] = []
         cursor, scanned = None, 0
+        # The walk follows the chat's own order, time then id (`get_team_messages_page`), which the index
+        # on (session_id, ts) serves a batch at a time. Walking by id alone had no index to follow: every batch read
+        # and sorted the whole chat, so a search with no match in a 100,000-message team took 15 s. Each message is
+        # folded once, not once per word of the query.
         while len(hits) < want and scanned < scan_max:
             n = max(1, min(int(batch), int(scan_max) - scanned))
             if cursor is None:
-                rows = self._read("SELECT id, content FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                                  (session_id, n))
+                rows = self._read("SELECT id, content, ts FROM messages WHERE session_id = ? "
+                                  "ORDER BY ts DESC, id DESC LIMIT ?", (session_id, n))
             else:
-                rows = self._read("SELECT id, content FROM messages WHERE session_id = ? AND id < ? "
-                                  "ORDER BY id DESC LIMIT ?", (session_id, cursor, n))
+                rows = self._read("SELECT id, content, ts FROM messages WHERE session_id = ? "
+                                  "AND (ts < ? OR (ts = ? AND id < ?)) ORDER BY ts DESC, id DESC LIMIT ?",
+                                  (session_id, cursor[0], cursor[0], cursor[1], n))
             if not rows:
                 break
             for r in rows:
-                if all(w in self.fold_text(r[1] or "") for w in words):
+                text = self.fold_text(r[1] or "")
+                if all(w in text for w in words):
                     hits.append(int(r[0]))
                     if len(hits) >= want:
                         break
             scanned += len(rows)
-            cursor = int(rows[-1][0])
+            cursor = (float(rows[-1][2]), int(rows[-1][0]))
         return [m for m in (self.team_message(session_id, i) for i in hits) if m]
 
     def last_message_id_by(self, session_id: str, author_ref: str) -> int:

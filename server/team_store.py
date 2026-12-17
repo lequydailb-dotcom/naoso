@@ -699,6 +699,12 @@ class TeamStore:
         m = self.member(team_id, agent_key)
         return bool(m and m["status"] == "active")
 
+    def active_team_ids(self, agent_key: str) -> set:
+        """The teams `agent_key` is an active member of: `is_active_member` for every team at once, in one read."""
+        with closing(self._conn()) as c:
+            return {r["team_id"] for r in c.execute(
+                "SELECT team_id FROM team_members WHERE agent_key=? AND status='active'", (str(agent_key or ""),)).fetchall()}
+
     def teams_of_agent(self, agent_key: str) -> list:
         with closing(self._conn()) as c:
             return [r["team_id"] for r in c.execute(
@@ -783,6 +789,20 @@ class TeamStore:
         with closing(self._conn()) as c:
             return [self._step(r) for r in c.execute(
                 "SELECT * FROM team_steps WHERE team_id=? AND status='running' ORDER BY created_at", (team_id,)).fetchall()]
+
+    def steps_of(self, task_ids: list) -> dict:
+        """{task_id: [step, ...]} in step order, for many jobs on one connection, one query per 400 jobs (before,
+        a list of jobs asked `steps` once per job, and each of those opened the store again)."""
+        ids = list(dict.fromkeys(str(i) for i in task_ids if i))
+        out: dict = {i: [] for i in ids}
+        with closing(self._conn()) as c:
+            for i in range(0, len(ids), 400):
+                part = ids[i:i + 400]
+                for r in c.execute(f"SELECT * FROM team_steps WHERE task_id IN ({','.join('?' * len(part))}) "
+                                   "ORDER BY task_id, seq", part).fetchall():
+                    out[r["task_id"]].append(self._step(r))
+        return out
+
     def step_agents(self, task_ids: list) -> dict:
         """{task_id: [agent_key, ...]} in step order, each member once: who worked on each of these jobs. One query
         per 400 jobs, for lists that show many jobs without their steps (the team's archive)."""
@@ -1553,4 +1573,22 @@ class TeamStore:
                              "WHERE m.agent_key=? AND t.status != 'archived' ORDER BY t.updated_at DESC",
                              (str(agent_key or ""),)).fetchall()
         return [self._team(r) for r in rows]
+
+    def teams_of_agents(self, agent_keys: list) -> dict:
+        """{agent_key: teams_of_agent(agent_key)} for several members in one read, each team built once however many
+        of them are in it (before this, the job counts of every assistant asked once per assistant)."""
+        keys = list(dict.fromkeys(str(k) for k in agent_keys if k))
+        out: dict = {k: [] for k in keys}
+        built: dict = {}
+        with closing(self._conn()) as c:
+            for i in range(0, len(keys), 400):
+                part = keys[i:i + 400]
+                for r in c.execute(
+                        "SELECT m.agent_key AS _member, t.* FROM teams t JOIN team_members m ON m.team_id=t.team_id "
+                        f"WHERE m.agent_key IN ({','.join('?' * len(part))}) AND t.status != 'archived' "
+                        "ORDER BY t.updated_at DESC", part).fetchall():
+                    if r["team_id"] not in built:
+                        built[r["team_id"]] = self._team(r)
+                    out[r["_member"]].append(dict(built[r["team_id"]]))
+        return out
 

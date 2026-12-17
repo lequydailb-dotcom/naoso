@@ -6,6 +6,8 @@ brain that may be synchronized by Git. A JSON snapshot is still exported by
 """
 from __future__ import annotations
 
+import heapq
+import itertools
 import json
 import sqlite3
 import threading
@@ -62,6 +64,77 @@ class QueueConflict(Exception):
     def __init__(self, queue: dict):
         super().__init__("queue_version_conflict")
         self.queue = queue
+
+
+# What the Work page asks for on every poll, held ready so no read counts the board again. Before this the
+# board's fingerprint, its totals and its health were each a pass over every job the brain ever had (a brain with
+# 200,000 jobs: a quarter of a second each, behind the store lock, every three seconds while the page was open).
+#   board_counts       jobs per brain and status, team lane left out, as every board read leaves it out
+#   board_done_events  `completed` events of those jobs per brain (the all-time "time saved" total, task_stats)
+# Both are kept by triggers, so every writer keeps them right: this file, an older build after a downgrade, a script.
+# A trigger body uses plain INSERT and UPDATE only: a conflict clause there is overridden by the statement that fired it.
+_BOARD_COUNT_TABLES = {
+    "board_counts": ("CREATE TABLE board_counts(brain_root TEXT NOT NULL, status TEXT NOT NULL, "
+                     "n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(brain_root, status))"),
+    "board_done_events": "CREATE TABLE board_done_events(brain_root TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)",
+}
+_DONE_EVENT = "completed"
+
+
+def _board_count_triggers() -> dict:
+    """name -> CREATE TRIGGER statement of the triggers behind `board_counts` and `board_done_events`."""
+    def add(p: str) -> str:
+        return (f"INSERT INTO board_counts(brain_root, status, n) SELECT {p}.brain_root, {p}.status, 0 "
+                f"WHERE {p}.lane<>'team' AND NOT EXISTS (SELECT 1 FROM board_counts WHERE brain_root={p}.brain_root "
+                f"AND status={p}.status); "
+                f"UPDATE board_counts SET n=n+1 WHERE brain_root={p}.brain_root AND status={p}.status "
+                f"AND {p}.lane<>'team';")
+
+    def drop(p: str) -> str:
+        return (f"UPDATE board_counts SET n=n-1 WHERE brain_root={p}.brain_root AND status={p}.status "
+                f"AND {p}.lane<>'team'; "
+                f"DELETE FROM board_counts WHERE brain_root={p}.brain_root AND status={p}.status AND n<=0;")
+
+    def filed(p: str) -> str:
+        # `completed` events already stored under this job's id. The unary plus keeps the planner on the per-job index
+        # (idx_events_task): with a bare `event_type=` it walked every completed event of the store for each new job.
+        return f"(SELECT COUNT(*) FROM task_events WHERE task_id={p}.id AND +event_type='{_DONE_EVENT}')"
+
+    def job_in(p: str) -> str:
+        return (f"INSERT INTO board_done_events(brain_root, n) SELECT {p}.brain_root, 0 WHERE {p}.lane<>'team' "
+                f"AND NOT EXISTS (SELECT 1 FROM board_done_events WHERE brain_root={p}.brain_root); "
+                f"UPDATE board_done_events SET n=n+{filed(p)} WHERE brain_root={p}.brain_root AND {p}.lane<>'team';")
+
+    def job_out(p: str) -> str:
+        return f"UPDATE board_done_events SET n=n-{filed(p)} WHERE brain_root={p}.brain_root AND {p}.lane<>'team';"
+
+    def owner(p: str) -> str:   # the brain of the job an event belongs to; no row for a team job or a job that is gone
+        return f"(SELECT brain_root FROM tasks WHERE id={p}.task_id AND lane<>'team')"
+
+    def event_in(p: str) -> str:
+        return (f"INSERT INTO board_done_events(brain_root, n) SELECT t.brain_root, 0 FROM tasks t "
+                f"WHERE t.id={p}.task_id AND t.lane<>'team' AND {p}.event_type='{_DONE_EVENT}' AND NOT EXISTS "
+                f"(SELECT 1 FROM board_done_events WHERE brain_root=t.brain_root); "
+                f"UPDATE board_done_events SET n=n+1 WHERE {p}.event_type='{_DONE_EVENT}' AND brain_root={owner(p)};")
+
+    def event_out(p: str) -> str:
+        return f"UPDATE board_done_events SET n=n-1 WHERE {p}.event_type='{_DONE_EVENT}' AND brain_root={owner(p)};"
+
+    t = {
+        "board_counts_ins": f"AFTER INSERT ON tasks BEGIN {add('NEW')} {job_in('NEW')} END",
+        "board_counts_del": f"AFTER DELETE ON tasks BEGIN {drop('OLD')} {job_out('OLD')} END",
+        "board_counts_upd": ("AFTER UPDATE OF brain_root, status, lane ON tasks WHEN OLD.brain_root IS NOT NEW.brain_root "
+                             "OR OLD.status IS NOT NEW.status OR OLD.lane IS NOT NEW.lane "
+                             f"BEGIN {drop('OLD')} {add('NEW')} END"),
+        "board_done_job_upd": ("AFTER UPDATE OF id, brain_root, lane ON tasks WHEN OLD.id IS NOT NEW.id "
+                               "OR OLD.brain_root IS NOT NEW.brain_root OR OLD.lane IS NOT NEW.lane "
+                               f"BEGIN {job_out('OLD')} {job_in('NEW')} END"),
+        "board_done_event_ins": f"AFTER INSERT ON task_events WHEN NEW.event_type='{_DONE_EVENT}' BEGIN {event_in('NEW')} END",
+        "board_done_event_del": f"AFTER DELETE ON task_events WHEN OLD.event_type='{_DONE_EVENT}' BEGIN {event_out('OLD')} END",
+        "board_done_event_upd": ("AFTER UPDATE OF task_id, event_type ON task_events WHEN OLD.task_id IS NOT NEW.task_id "
+                                 f"OR OLD.event_type IS NOT NEW.event_type BEGIN {event_out('OLD')} {event_in('NEW')} END"),
+    }
+    return {name: f"CREATE TRIGGER {name} {body}" for name, body in t.items()}
 
 
 class QueueError(ValueError):
@@ -261,6 +334,25 @@ class TaskStore:
                     PRIMARY KEY(brain_root, hint_key));
                 """
             )
+            # The board's newest-first reads by seeks. `idx_tasks_board_updated`: the newest finished jobs,
+            # jobs done in the last day, jobs old enough to archive and the newest change of the board.
+            # `idx_tasks_board_created`: the newest jobs by who made them (repeat_hints). Both leave the team lane out.
+            self._db.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_board_updated
+                    ON tasks(brain_root, status, updated_at) WHERE lane<>'team';
+                CREATE INDEX IF NOT EXISTS idx_tasks_board_created
+                    ON tasks(brain_root, created_at, created_by) WHERE lane<>'team';
+                """
+            )
+            # The same for the team lane: a team's newest finished jobs and the jobs finished since a given time, by
+            # one walk. Without it each of those read every job the team ever finished and sorted them. It holds
+            # finished jobs only, so no read of a team's open queue (idx_tasks_team_queue) can be planned onto it; a
+            # query uses it only when it spells out the same two conditions.
+            self._db.execute(
+                """CREATE INDEX IF NOT EXISTS idx_tasks_team_done
+                       ON tasks(team_id, updated_at) WHERE lane='team' AND status IN ('done','cancelled')""")
+            self._board_count_schema()
             # Before the acceptance_failed state, a failed check parked the job as a question with no question in it.
             # Move those cards to the new state so they get the two buttons instead of an empty reply box.
             self._db.execute(
@@ -269,6 +361,40 @@ class TaskStore:
                 (ACCEPTANCE_FAILED,),
             )
             self._db.commit()
+
+    def _board_count_schema(self) -> bool:
+        """`board_counts`, `board_done_events` and their triggers. Left alone when they already match this file and
+        `board_counts` still adds up to the number of jobs; otherwise (the first start after the update, a definition
+        changed here, rows written while the triggers were away) dropped and filled again from the jobs, once. True
+        when they were rebuilt."""
+        db = self._db
+        want = _board_count_triggers()
+        have = {r[0]: r[1] for r in db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'board!_%' ESCAPE '!'").fetchall()}
+        tables = {r[0]: r[1] for r in db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ('board_counts', 'board_done_events')"
+        ).fetchall()}
+        if have == want and tables == _BOARD_COUNT_TABLES:
+            held = db.execute("SELECT COALESCE(SUM(n), 0) FROM board_counts").fetchone()[0]
+            real = db.execute(
+                "SELECT COUNT(*) FROM tasks INDEXED BY idx_tasks_board_updated WHERE lane<>'team'").fetchone()[0]
+            if int(held or 0) == int(real or 0):
+                return False
+        db.execute("BEGIN IMMEDIATE")   # one step: no job can be written between the fill and the triggers
+        for name in have:
+            db.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+        for name, sql in _BOARD_COUNT_TABLES.items():
+            db.execute(f"DROP TABLE IF EXISTS {name}")
+            db.execute(sql)
+        db.execute("INSERT INTO board_counts(brain_root, status, n) SELECT brain_root, status, COUNT(*) FROM tasks "
+                   "WHERE lane<>'team' GROUP BY brain_root, status")
+        db.execute("INSERT INTO board_done_events(brain_root, n) SELECT t.brain_root, COUNT(*) FROM task_events e "
+                   "JOIN tasks t ON t.id=e.task_id WHERE e.event_type=? AND t.lane<>'team' GROUP BY t.brain_root",
+                   (_DONE_EVENT,))
+        for sql in want.values():
+            db.execute(sql)
+        db.commit()
+        return True
 
     def _tx(self) -> None:
         self._db.execute("BEGIN IMMEDIATE")
@@ -362,7 +488,9 @@ class TaskStore:
                         return str(row["id"])
                 if normalized and dedupe_title:
                     row = self._db.execute(
-                        f"""SELECT id FROM tasks
+                        # The index is named: with `idx_tasks_board_created` in the store the planner walked every job
+                        # of the brain in age order looking for the title, instead of the few unfinished ones.
+                        f"""SELECT id FROM tasks INDEXED BY idx_tasks_board_status
                             WHERE brain_root=? AND normalized_title=? AND lane<>'team'
                               AND status IN ({','.join('?' for _ in ACTIVE_STATUS)})
                             ORDER BY created_at LIMIT 1""",
@@ -428,9 +556,17 @@ class TaskStore:
         """Title, intent and metadata of every task not finished yet, in every brain (a chat being deleted
         keeps a sent file that one of these still names)."""
         with self._lock:
+            # The statuses in use are read off the status index one seek each, then only the unfinished
+            # jobs are read; the old `NOT IN` read every job ever stored, finished or not.
+            used = [r[0] for r in self._db.execute(
+                """WITH RECURSIVE s(v) AS (
+                       SELECT MIN(status) FROM tasks
+                       UNION ALL SELECT (SELECT MIN(status) FROM tasks WHERE status > s.v) FROM s WHERE s.v IS NOT NULL)
+                   SELECT v FROM s WHERE v IS NOT NULL""").fetchall()]
+            live = [v for v in used if v not in TERMINAL_STATUS]
             rows = self._db.execute(
-                "SELECT title, intent, metadata_json FROM tasks "
-                "WHERE status NOT IN ('done', 'cancelled', 'archived')").fetchall()
+                "SELECT title, intent, metadata_json FROM tasks INDEXED BY idx_tasks_claim "
+                f"WHERE status IN ({','.join('?' for _ in live)})", live).fetchall() if live else []
         return [" ".join(str(x or "") for x in r) for r in rows]
 
     def list_tasks(
@@ -439,15 +575,95 @@ class TaskStore:
         include_archived: bool = False,
         limit: int = 500,
     ) -> list[dict]:
-        sql = "SELECT * FROM tasks WHERE brain_root=? AND lane<>'team'"
-        args: list[Any] = [brain_root]
-        if not include_archived:
-            sql += " AND status <> 'archived'"
-        sql += " ORDER BY priority, created_at LIMIT ?"
-        args.append(max(1, min(5000, int(limit))))
+        """The brain's jobs by priority then age, at most `limit`.
+
+        Read as one walk per status along `idx_tasks_board_status` (already in priority-then-age order
+        inside a status), merged, and stopped at `limit`. One query over the brain sorted every job it ever had to keep
+        the first few thousand, and then asked for each job's dependencies in a query of its own."""
+        root = str(brain_root)
+        lim = max(1, min(5000, int(limit)))
         with self._lock:
-            rows = self._db.execute(sql, args).fetchall()
-        return [self._task_from_row(r) for r in rows]
+            statuses = [r[0] for r in self._db.execute(
+                "SELECT status FROM board_counts WHERE brain_root=?", (root,)).fetchall()]
+            walks = [self._db.execute(
+                """SELECT * FROM tasks INDEXED BY idx_tasks_board_status
+                   WHERE brain_root=? AND status=? AND lane<>'team' ORDER BY priority, created_at LIMIT ?""",
+                (root, status, lim)) for status in statuses if include_archived or status != "archived"]
+            try:
+                rows = list(itertools.islice(
+                    heapq.merge(*walks, key=lambda r: (r["priority"], r["created_at"])), lim))
+            finally:
+                for walk in walks:
+                    walk.close()
+            deps = self._deps_of([r["id"] for r in rows])
+        return [self._task_from_row(r, deps[r["id"]]) for r in rows]
+
+    def _deps_of(self, ids: list) -> dict:
+        """{task id: [ids it waits for]} for many jobs, 500 ids to a query. The caller holds the lock."""
+        deps: dict[str, list] = {i: [] for i in ids}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            for d in self._db.execute(
+                f"""SELECT task_id, depends_on_id FROM task_dependencies
+                    WHERE task_id IN ({','.join('?' for _ in chunk)}) ORDER BY depends_on_id""",
+                chunk,
+            ).fetchall():
+                deps[d["task_id"]].append(str(d["depends_on_id"]))
+        return deps
+
+    def live_tasks(self, brain_root: str, done_since: float, marker: str, limit: int = 5000) -> list[dict]:
+        """The jobs of `list_tasks(brain_root, False, limit)` that still matter to a count of work in hand: the ones
+        not finished, the finished ones whose result holds `marker` (a question left for the owner), and the ones done
+        since `done_since`. Same jobs, same order, same fields as filtering that list.
+
+        The badge on every assistant's card built the whole list (thousands of jobs, each with its JSON
+        parsed) to keep a handful. A board with more than `limit` jobs not archived is still read through the list,
+        so the cut at `limit` falls on the same jobs as before."""
+        root, lim = str(brain_root), max(1, min(5000, int(limit)))
+        with self._lock:
+            counts = {r[0]: int(r[1]) for r in self._db.execute(
+                "SELECT status, n FROM board_counts WHERE brain_root=?", (root,)).fetchall()}
+            statuses = [s for s in counts if s != "archived"]
+            rows = None
+            if sum(counts[s] for s in statuses) <= lim:
+                rows = self._db.execute(
+                    f"""SELECT * FROM tasks INDEXED BY idx_tasks_board_status
+                        WHERE brain_root=? AND lane<>'team' AND status IN ({','.join('?' for _ in statuses)})
+                          AND (status NOT IN ('done', 'cancelled') OR instr(COALESCE(result, ''), ?) > 0
+                               OR (status='done' AND updated_at >= ?))
+                        ORDER BY priority, created_at""",
+                    (root, *statuses, str(marker), float(done_since))).fetchall() if statuses else []
+                deps = self._deps_of([r["id"] for r in rows])
+        if rows is not None:
+            return [self._task_from_row(r, deps[r["id"]]) for r in rows]
+        return [t for t in self.list_tasks(root, include_archived=False, limit=lim)
+                if t.get("status") not in ("done", "cancelled", "archived") or marker in str(t.get("result") or "")
+                or (t.get("status") == "done" and float(t.get("updated_at") or 0) >= done_since)]
+
+    def mirror_tasks(self, brain_root: str, limit: int = 5000) -> list[dict]:
+        """The jobs the JSON mirror of a board holds, by priority then age, at most `limit`: every job while the board
+        has no more than that, as `list_tasks(brain_root, True, limit)` gives them.
+
+        Past `limit` that list is the OLDEST jobs of the board, so a brain with a long history mirrored
+        thousands of archived jobs and none of the work in hand. A board that large now mirrors the jobs not archived
+        first and fills what is left with the most recently archived ones."""
+        root, lim = str(brain_root), max(1, min(5000, int(limit)))
+        with self._lock:
+            total = int(self._db.execute(
+                "SELECT COALESCE(SUM(n), 0) FROM board_counts WHERE brain_root=?", (root,)).fetchone()[0] or 0)
+        if total <= lim:
+            return self.list_tasks(root, include_archived=True, limit=lim)
+        tasks = self.list_tasks(root, include_archived=False, limit=lim)
+        if len(tasks) < lim:
+            with self._lock:
+                rows = self._db.execute(
+                    """SELECT * FROM tasks INDEXED BY idx_tasks_board_updated
+                       WHERE brain_root=? AND status='archived' AND lane<>'team' ORDER BY updated_at DESC LIMIT ?""",
+                    (root, lim - len(tasks))).fetchall()
+                deps = self._deps_of([r["id"] for r in rows])
+            tasks += [self._task_from_row(r, deps[r["id"]]) for r in rows]
+            tasks.sort(key=lambda t: (t["priority"], t["created_at"]))
+        return tasks
 
     def board_lists(self, brain_root: str, history_limit: int = 20, cap: int = 500) -> dict:
         """What the Work page shows, in a handful of queries.
@@ -466,25 +682,17 @@ class TaskStore:
                     ORDER BY priority, created_at LIMIT ?""",
                 (root, *open_status, max(1, int(cap))),
             ).fetchall()
-            hist_rows = self._db.execute(
-                """SELECT * FROM tasks WHERE brain_root=? AND lane<>'team'
-                   AND status IN ('done', 'cancelled')
-                   ORDER BY updated_at DESC LIMIT ?""",
-                (root, hist + 1),
-            ).fetchall()
+            # The newest finished jobs of each of the two statuses come straight off
+            # `idx_tasks_board_updated`, and the totals from `board_counts`; neither reads the rest of the board.
+            hist_rows = sorted(
+                (r for status in ("done", "cancelled") for r in self._db.execute(
+                    """SELECT * FROM tasks INDEXED BY idx_tasks_board_updated
+                       WHERE brain_root=? AND status=? AND lane<>'team' ORDER BY updated_at DESC LIMIT ?""",
+                    (root, status, hist + 1)).fetchall()),
+                key=lambda r: -float(r["updated_at"]))[:hist + 1]
             counts = {r["status"]: int(r["n"]) for r in self._db.execute(
-                """SELECT status, COUNT(*) AS n FROM tasks WHERE brain_root=? AND lane<>'team'
-                   GROUP BY status""", (root,)).fetchall()}
-            ids = [r["id"] for r in open_rows] + [r["id"] for r in hist_rows[:hist]]
-            deps: dict[str, list] = {i: [] for i in ids}
-            for start in range(0, len(ids), 500):
-                chunk = ids[start:start + 500]
-                for d in self._db.execute(
-                    f"""SELECT task_id, depends_on_id FROM task_dependencies
-                        WHERE task_id IN ({','.join('?' for _ in chunk)}) ORDER BY depends_on_id""",
-                    chunk,
-                ).fetchall():
-                    deps[d["task_id"]].append(str(d["depends_on_id"]))
+                "SELECT status, n FROM board_counts WHERE brain_root=?", (root,)).fetchall()}
+            deps = self._deps_of([r["id"] for r in open_rows] + [r["id"] for r in hist_rows[:hist]])
         return {
             "open": [self._task_from_row(r, deps[r["id"]]) for r in open_rows],
             "history": [self._task_from_row(r, deps[r["id"]]) for r in hist_rows[:hist]],
@@ -496,9 +704,13 @@ class TaskStore:
         """A cheap fingerprint of a brain's board: any added, removed or changed job, or a mode switch, changes it."""
         root = str(brain_root)
         with self._lock:
+            # The page asks for this every three seconds. The number of jobs comes from `board_counts` and
+            # the newest change from one seek per status in use; it was a pass over every job of the brain.
             row = self._db.execute(
-                """SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), 0) AS u FROM tasks
-                   WHERE brain_root=? AND lane<>'team'""", (root,)).fetchone()
+                """SELECT COALESCE(SUM(c.n), 0) AS n,
+                          COALESCE(MAX((SELECT MAX(updated_at) FROM tasks INDEXED BY idx_tasks_board_updated
+                                        WHERE brain_root=c.brain_root AND status=c.status AND lane<>'team')), 0) AS u
+                   FROM board_counts c WHERE c.brain_root=?""", (root,)).fetchone()
             board = self._db.execute(
                 "SELECT orchestration, updated_at FROM boards WHERE brain_root=?", (root,)).fetchone()
         b = f"{board['orchestration']}:{board['updated_at']}" if board else ""
@@ -516,6 +728,30 @@ class TaskStore:
             value = dict(row)
             value["metadata"] = _loads(value.pop("metadata_json", "{}"), {})
             out.append(value)
+        return out
+
+    def event_lines_bulk(self, task_ids: list[str], limit: int = 20) -> dict[str, list[tuple]]:
+        """{task_id: [(created_at, message, event_type), ...]}: the newest `limit` events of each job, oldest first,
+        as `list_events_bulk` orders them, without the rest of the row. The JSON mirror prints one line
+        per event from these three fields, and parsing the metadata of every event of 5,000 jobs was a third of the
+        time of each write."""
+        out: dict[str, list[tuple]] = {tid: [] for tid in task_ids}
+        if not task_ids:
+            return out
+        lim = max(1, min(500, int(limit)))
+        with self._lock:
+            for i in range(0, len(task_ids), 500):
+                lo = task_ids[i:i + 500]
+                for row in self._db.execute(
+                    f"""SELECT task_id, created_at, message, event_type FROM (
+                            SELECT task_id, created_at, message, event_type, id,
+                                   ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY id DESC) AS _rn
+                            FROM task_events WHERE task_id IN ({",".join("?" * len(lo))})
+                        ) WHERE _rn <= ?
+                        ORDER BY task_id, id ASC""",
+                    (*lo, lim),
+                ).fetchall():
+                    out.setdefault(row[0], []).append((row[1], row[2], row[3]))
         return out
 
     def list_events_bulk(self, task_ids: list[str], limit: int = 20) -> dict[str, list[dict]]:
@@ -717,8 +953,10 @@ class TaskStore:
         with self._lock:
             self._tx()
             try:
+                # Runs every dispatch pass: only the jobs past the cutoff are read (idx_tasks_board_updated), not every
+                # finished job still on the board.
                 rows = self._db.execute(
-                    """SELECT id, status FROM tasks
+                    """SELECT id, status FROM tasks INDEXED BY idx_tasks_board_updated
                        WHERE brain_root=? AND status IN ('done','cancelled')
                          AND updated_at < ? AND lane<>'team'""",
                     (brain_root, cutoff),
@@ -1523,7 +1761,7 @@ class TaskStore:
         since = now() - self.HINT_WINDOW_DAYS * 86400
         with self._lock:
             rows = self._db.execute(
-                f"""SELECT id, title, intent, created_at FROM tasks
+                f"""SELECT id, title, intent, created_at FROM tasks INDEXED BY idx_tasks_board_created
                     WHERE brain_root=? AND lane<>'team' AND created_at>=?
                       AND (created_by IN ({','.join('?' for _ in self.HINT_SOURCES)}) OR created_by LIKE 'bot:%')
                     ORDER BY created_at DESC LIMIT ?""",
@@ -2178,12 +2416,62 @@ class TaskStore:
 
     def team_history(self, team_id: str, limit: int = 50) -> list[dict]:
         with self._lock:
-            rows = self._db.execute(
-                """SELECT * FROM tasks WHERE lane='team' AND team_id=? AND status IN ('done','cancelled')
-                   ORDER BY updated_at DESC LIMIT ?""",
-                (str(team_id), max(1, min(500, int(limit)))),
-            ).fetchall()
+            rows = self._team_history_rows(str(team_id), max(1, min(500, int(limit))))
         return [self._task_from_row(r) for r in rows]
+
+    def _team_history_rows(self, team_id: str, limit: int, since: Optional[float] = None) -> list:
+        """A team's newest finished jobs, newest first, at most `limit`; with `since`, only the ones finished from that
+        time on. Read straight off `idx_tasks_team_done`, newest first; without that index the query read
+        and sorted every job the team ever finished. The caller holds the lock."""
+        when, args = (" AND updated_at >= ?", (float(since),)) if since is not None else ("", ())
+        return self._db.execute(
+            f"""SELECT * FROM tasks INDEXED BY idx_tasks_team_done
+                WHERE lane='team' AND team_id=? AND status IN ('done','cancelled'){when}
+                ORDER BY updated_at DESC LIMIT ?""", (team_id, *args, limit)).fetchall()
+
+    def team_live_rows(self, team_ids: list, done_since: float, per_team: int) -> dict:
+        """{team_id: {"queue": <as team_queue>, "history": [job, ...]}} for the teams among `team_ids` that have a job
+        still open or one finished since `done_since`; a team with neither is left out. "history" is the team's
+        newest `per_team` finished jobs, cut to the ones finished since `done_since`, as `team_history` gives them.
+
+        For a count of the work in hand across many teams (the badges on the assistants' cards), which
+        drops older finished jobs anyway. Reading every team's queue and history one team at a time grew with the
+        number of teams, most of which have nothing going on."""
+        ids = list(dict.fromkeys(str(t) for t in team_ids if t))
+        out: dict[str, dict] = {}
+        lim = max(1, min(500, int(per_team)))
+        bucket = {"team_running": "running", "team_queued": "waiting", "team_blocked": "blocked"}
+
+        def entry(team_id: str) -> dict:
+            return out.setdefault(team_id, {"queue": {"team_id": team_id, "version": 0, "running": [], "waiting": [],
+                                                      "blocked": []}, "history": []})
+        with self._lock:
+            for i in range(0, len(ids), 300):
+                part = ids[i:i + 300]
+                marks = ",".join("?" * len(part))
+                for row in self._db.execute(
+                    f"""SELECT * FROM tasks INDEXED BY idx_tasks_team_queue WHERE lane='team' AND team_id IN ({marks})
+                          AND status IN ('team_queued','team_running','team_blocked')
+                        ORDER BY {_TEAM_ORDER}""", part).fetchall():
+                    task = dict(row)
+                    task["metadata"] = _loads(task.pop("metadata_json", "{}"), {})
+                    task["artifacts"] = _loads(task.pop("artifacts_json", "[]"), [])
+                    entry(str(row["team_id"]))["queue"][bucket[str(row["status"])]].append(task)
+                fresh = [r[0] for r in self._db.execute(
+                    f"""SELECT DISTINCT team_id FROM tasks INDEXED BY idx_tasks_team_done
+                        WHERE lane='team' AND team_id IN ({marks}) AND status IN ('done','cancelled')
+                          AND updated_at >= ?""", (*part, float(done_since))).fetchall()]
+                for team_id in fresh:
+                    entry(str(team_id))["history"] = [
+                        self._task_from_row(r) for r in self._team_history_rows(str(team_id), lim, done_since)]
+            found = list(out)
+            for i in range(0, len(found), 300):
+                part = found[i:i + 300]
+                for row in self._db.execute(
+                    f"SELECT team_id, version FROM team_queues WHERE team_id IN ({','.join('?' * len(part))})",
+                    part).fetchall():
+                    out[str(row["team_id"])]["queue"]["version"] = int(row["version"])
+        return out
 
     def team_open_brief(self, team_id: str, limit: int = 8) -> list[dict]:
         """Việc đang mở của một nhóm cho khối lịch sử dài (T4): chỉ các cột cần, một truy vấn theo chỉ mục
@@ -2209,20 +2497,30 @@ class TaskStore:
         return dict(row) if row else None
 
     def health(self, brain_root: Optional[str] = None) -> dict:
-        where = " WHERE lane<>'team'" + (" AND brain_root=?" if brain_root else "")
-        args = (brain_root,) if brain_root else ()
+        """Jobs per status and how many finished in the last day, of one brain or of all of them. From
+        `board_counts` and a short range of `idx_tasks_board_updated`; it counted every job on each board load."""
+        where, args = (" WHERE brain_root=?", (str(brain_root),)) if brain_root else ("", ())
         with self._lock:
             rows = self._db.execute(
-                f"SELECT status, COUNT(*) AS n FROM tasks{where} GROUP BY status", args
+                f"SELECT status, SUM(n) AS n FROM board_counts{where} GROUP BY status", args
             ).fetchall()
-            recent = self._db.execute(
-                f"""SELECT COUNT(*) AS n FROM tasks{where}
-                    AND status='done' AND updated_at>=?""",
-                (*args, now() - 86400),
-            ).fetchone()
+            roots = [str(brain_root)] if brain_root else [r[0] for r in self._db.execute(
+                "SELECT brain_root FROM board_counts WHERE status='done'").fetchall()]
+            since = now() - 86400
+            recent = sum(int(self._db.execute(
+                """SELECT COUNT(*) FROM tasks INDEXED BY idx_tasks_board_updated
+                   WHERE brain_root=? AND status='done' AND lane<>'team' AND updated_at>=?""",
+                (root, since)).fetchone()[0] or 0) for root in roots)
         counts = {s: 0 for s in VALID_STATUS}
         counts.update({str(r["status"]): int(r["n"]) for r in rows})
-        return {"counts": counts, "completed_24h": int(recent["n"] if recent else 0)}
+        return {"counts": counts, "completed_24h": recent}
+
+    def done_event_count(self, brain_root: str) -> int:
+        """How many `completed` events the brain's jobs have, team lane left out (`board_done_events`)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT n FROM board_done_events WHERE brain_root=?", (str(brain_root),)).fetchone()
+        return int(row[0] or 0) if row else 0
 
     def import_legacy(self, brain_root: str, json_path: Path) -> int:
         """Import a legacy board once, preserving ids and terminal state."""
