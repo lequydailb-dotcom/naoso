@@ -298,9 +298,32 @@ _SHRINK_SIDES = (1280, 1024, 768, 512)
 _SHRINK_QUALITIES = (80, 65, 50)
 
 
+# Adapted from Hermes Agent (MIT, Nous Research): agent/error_classifier.py (`_TOKEN_COUNT`, `_BYTE_QUANTITY`, the 413
+# handler). A 413 or "too large" names A size, not which one. Groq answers a request over its tokens-per-minute budget with
+# "413 Request too large ... on tokens per minute (TPM)", and a context overflow says "exceeds the available context size":
+# a smaller photo fixes neither, so the shrink retry only spent another request (and hit the same per-minute wall).
+# A byte quantity or a body-too-large phrase keeps it a byte cap even when token or throttle words ride along
+# ("Max body size is 20MB (about 1,000,000 tokens)").
+_BYTE_QUANTITY = re.compile(r"\b\d+(?:\.\d+)?\s*(?:bytes?|kib|kb|mib|mb|gib|gb)\b", re.I)
+_BODY_TOO_LARGE = re.compile(
+    r"request entity too large|payload too large|request_too_large|image_too_large|request exceeds the maximum size|"
+    r"(?:image|media|request body|body size|payload size|request size)(?: is)? (?:too large|too big)|"
+    r"image (?:size |dimensions )?exceed|make sure your payload is below", re.I)
+_TOKEN_CAP = re.compile(
+    r"\(tpm\)|\b(?:\d[\d,]*[km]?\s*tokens?|tokens?\s*(?:per minute|/min|limit)|too many tokens|prompt is too long|"
+    r"(?:maximum )?context (?:length|size|window)|maximum context)\b", re.I)
+_THROTTLE = re.compile(r"rate[ _]limit|too many requests|requests per minute|\(rpm\)|try again in", re.I)
+
+
 def is_size_error(text) -> bool:
-    """Does a provider error say the request (or one image in it) was too BIG, as opposed to not taking images at all."""
-    return bool(_SIZE_ERROR.search(str(text or "")))
+    """Does a provider error say the request (or one image in it) was too BIG in bytes, as opposed to not taking images at
+    all, or being over a token or rate limit that a smaller photo would not fix."""
+    s = str(text or "")
+    if not _SIZE_ERROR.search(s):
+        return False
+    if _BYTE_QUANTITY.search(s) or _BODY_TOO_LARGE.search(s):
+        return True
+    return not (_TOKEN_CAP.search(s) or _THROTTLE.search(s))
 
 
 def parse_payload_limit_bytes(text) -> Optional[int]:

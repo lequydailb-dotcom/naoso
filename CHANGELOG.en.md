@@ -4,6 +4,11 @@
 
 NAOTA release history. Newest first.
 
+## [1.156.0] - 2026-12-18
+### Fixed
+- **Bots no longer waste a request when they hit a tokens-per-minute limit.** A Groq rate-limit error or a "too long" error used to be taken for a customer photo that was too heavy, so Naota shrank the photo, sent it again at once and hit the same error.
+- A photo that really is too heavy is still shrunk and sent again, as in 1.151.0.
+
 ## [1.155.0] - 2026-12-18
 ### Added
 - **Naota cleans up old Codex session logs.** Once a day, logs unused for 7 days are deleted and each ChatGPT account stays under 3 GB. The server disk no longer fills up with tens of GB of Codex logs.
