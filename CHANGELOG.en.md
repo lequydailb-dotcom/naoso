@@ -4,6 +4,11 @@
 
 NAOTA release history. Newest first.
 
+## [1.157.0] - 2026-12-18
+### Added
+- **The morning report can go to your Zalo.** On the Stats tab of the Chatbot page, once the morning report is on, tick "Also send to Zalo" and every morning the report reaches your Zalo through your Zalo bot (Channels page), together with the bell and Telegram.
+- The box is off by default. When the Zalo bot is off, or its allow list holds more than one person, Naota says why and sends to nobody else.
+
 ## [1.156.0] - 2026-12-18
 ### Fixed
 - **Bots no longer waste a request when they hit a tokens-per-minute limit.** A Groq rate-limit error or a "too long" error used to be taken for a customer photo that was too heavy, so Naota shrank the photo, sent it again at once and hit the same error.

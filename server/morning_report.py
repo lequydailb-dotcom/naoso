@@ -18,6 +18,12 @@ Part B: yesterday's orders and revenue from the shop's POS, against the day befo
 also off by default, because it calls the POS: the brain's order-reading tool, listed at the hub's read-only level
 (pos_sales.py reads the tool's schema for the date range, counts the answer, never guesses). A POS that cannot be read
 is one plain line in the report with the reason; the inbox numbers still go.
+
+Part C: a third box ("also send to Zalo"), off by default because it sends a message out of Naota. Ticked, the same
+text also goes to the owner's own Zalo through the owner's Zalo bot (Channels page), the one chat main.py can name
+beyond doubt (`zalo_target`: the bot is on and its allow list holds exactly one id, like the owner's Telegram). Several
+ids, or none, is never guessed: nothing goes to Zalo and the reason is shown next to the box. The bell and Telegram
+copies go either way, and a Zalo failure never stops them.
 """
 from __future__ import annotations
 
@@ -40,15 +46,21 @@ TICK_S = 60
 
 _HM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
-_deps: dict = {"notify": None, "needs_you": None, "pos_specs": None, "pos_call": None, "task": None}
+_deps: dict = {"notify": None, "needs_you": None, "pos_specs": None, "pos_call": None, "zalo_target": None,
+               "zalo_send": None, "task": None}
+
+# Why the owner's Zalo cannot be reached (`zalo_status`): "" means ready.
+ZALO_REASONS = ("off", "none", "several", "not_wired")
 
 
 def wire(**kw) -> None:
     """main.py gives `notify(text, day)` (async, sends one notice), `pos_specs()` (async, the default brain's tools at
-    the read-only level) and `pos_call(name, args)` (async, one call through the hub); the inbox routes give
-    `needs_you()` (how many chats wait for the owner now). Each call only sets what it passes."""
+    the read-only level) and `pos_call(name, args)` (async, one call through the hub), `zalo_target()` (`(chat_id,
+    reason)` of the owner's own Zalo: an id and "", or "" and one of ZALO_REASONS) and `zalo_send(chat_id, text)`
+    (async, `(ok, error)`); the inbox routes give `needs_you()` (how many chats wait for the owner now). Each call only
+    sets what it passes."""
     for k, v in kw.items():
-        if k in ("notify", "needs_you", "pos_specs", "pos_call"):
+        if k in ("notify", "needs_you", "pos_specs", "pos_call", "zalo_target", "zalo_send"):
             _deps[k] = v
 
 
@@ -67,24 +79,24 @@ def clean_at(value) -> str:
 
 
 def settings() -> dict:
-    """`{"on": bool, "at": "HH:MM", "sent": "YYYY-MM-DD" or "", "pos": bool}`. Off unless the owner turned it on;
-    `pos` (POS sales in the report) is off unless the owner ticked it too."""
+    """`{"on": bool, "at": "HH:MM", "sent": "YYYY-MM-DD" or "", "pos": bool, "zalo": bool}`. Off unless the owner
+    turned it on; `pos` (POS sales in the report) and `zalo` (a copy to the owner's Zalo) are off unless ticked too."""
     try:
         raw = json.loads(conversations.doc_trang_thai(STATE_KEY, "") or "{}")
     except ValueError:
         raw = {}
     raw = raw if isinstance(raw, dict) else {}
     return {"on": raw.get("on") is True, "at": clean_at(raw.get("at")), "sent": str(raw.get("sent") or ""),
-            "pos": raw.get("pos") is True}
+            "pos": raw.get("pos") is True, "zalo": raw.get("zalo") is True}
 
 
 def _store(st: dict) -> None:
     conversations.ghi_trang_thai(STATE_KEY, json.dumps(
         {"on": bool(st.get("on")), "at": clean_at(st.get("at")), "sent": str(st.get("sent") or ""),
-         "pos": bool(st.get("pos"))}))
+         "pos": bool(st.get("pos")), "zalo": bool(st.get("zalo"))}))
 
 
-def save(on=None, at=None, now: Optional[datetime] = None, pos=None) -> dict:
+def save(on=None, at=None, now: Optional[datetime] = None, pos=None, zalo=None) -> dict:
     """Change the switch and/or the time. Turning it on after today's time has passed does not send a late report
     for today: the first one comes tomorrow morning (the owner can press "Send now" to see one)."""
     st = settings()
@@ -99,6 +111,8 @@ def save(on=None, at=None, now: Optional[datetime] = None, pos=None) -> dict:
         st["at"] = clean_at(at)
     if pos is not None:
         st["pos"] = bool(pos)
+    if zalo is not None:
+        st["zalo"] = bool(zalo)
     _store(st)
     return settings()
 
@@ -248,8 +262,58 @@ def compose(data: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
+def zalo_target() -> tuple:
+    """`(chat_id, reason)` of the owner's own Zalo: an id and "", or "" and one of ZALO_REASONS. Never raises."""
+    fn = _deps.get("zalo_target")
+    if not fn:
+        return "", "not_wired"
+    try:
+        cid, why = fn()
+    except Exception:      # noqa: BLE001 - a broken settings read means "not ready", never a guess
+        return "", "not_wired"
+    cid = str(cid or "").strip()
+    if cid:
+        return cid, ""
+    return "", (why if why in ZALO_REASONS else "none")
+
+
+def zalo_status() -> str:
+    """"" when the report can reach the owner's Zalo now, else why not (one of ZALO_REASONS)."""
+    return zalo_target()[1]
+
+
+def zalo_why(reason: str) -> str:
+    """One short line for the owner on why the Zalo copy cannot go."""
+    if not reason:
+        return ""
+    if reason == "off":
+        return localefmt.chu("Bot Zalo của bạn chưa bật (trang Kênh)", "Your Zalo bot is not on (Channels page)")
+    if reason == "several":
+        return localefmt.chu("Bot Zalo cho phép nhiều người, Naota chưa biết ai là bạn",
+                             "Your Zalo bot allows several people, Naota cannot tell which one is you")
+    if reason == "none":
+        return localefmt.chu("Bot Zalo chưa cho phép ai, hãy nhắn bot rồi duyệt mã ở trang Kênh",
+                             "Your Zalo bot allows nobody yet: message it, then approve the code on the Channels page")
+    return localefmt.chu("Naota chưa sẵn sàng gửi Zalo", "Naota cannot send to Zalo yet")
+
+
+async def send_zalo(text: str) -> dict:
+    """The Zalo copy: `{"sent": bool, "error": str}`. Only to the owner's own chat (`zalo_target`). Never raises."""
+    cid, why = zalo_target()
+    send = _deps.get("zalo_send")
+    if not cid or not send:
+        return {"sent": False, "error": zalo_why(why or "not_wired")}
+    try:
+        ok, err = await send(cid, text)
+    except Exception as e:      # noqa: BLE001
+        return {"sent": False, "error": f"{type(e).__name__}: {e}"[:200]}
+    return {"sent": bool(ok), "error": "" if ok else str(err or "")[:200]}
+
+
 async def send_now(now: Optional[datetime] = None) -> dict:
-    """Count, write and send the report once (the "Send now" button and the morning tick). `{ok, text, error}`."""
+    """Count, write and send the report once (the "Send now" button and the morning tick). `{ok, text, error, zalo}`:
+    `zalo` is None when the Zalo box is off, else `{"sent", "error"}` of the copy to the owner's Zalo. `ok` is the
+    bell and Telegram notice; the Zalo copy goes on its own, so one failing never stops the other."""
     notify = _deps.get("notify")
     try:
         data = await asyncio.to_thread(collect, now)
@@ -258,13 +322,14 @@ async def send_now(now: Optional[datetime] = None) -> dict:
     if settings()["pos"]:
         data["pos"] = await pos_sales_of(now or localefmt.now())
     text = compose(data)
+    zalo = await send_zalo(text) if settings()["zalo"] else None
     if not notify:
-        return {"ok": False, "text": text, "error": "no_channel"}
+        return {"ok": False, "text": text, "error": "no_channel", "zalo": zalo}
     try:
         await notify(text, data["today"])
     except Exception as e:      # noqa: BLE001
-        return {"ok": False, "text": text, "error": f"{type(e).__name__}: {e}"[:200]}
-    return {"ok": True, "text": text, "error": ""}
+        return {"ok": False, "text": text, "error": f"{type(e).__name__}: {e}"[:200], "zalo": zalo}
+    return {"ok": True, "text": text, "error": "", "zalo": zalo}
 
 
 async def tick(now: Optional[datetime] = None) -> bool:
@@ -281,6 +346,9 @@ async def tick(now: Optional[datetime] = None) -> bool:
     r = await send_now(now)
     if not r["ok"]:
         print(f"[morning-report] not sent: {r['error']}")
+    z = r.get("zalo")
+    if z and not z.get("sent"):
+        print(f"[morning-report] Zalo copy not sent: {z.get('error')}")
     return bool(r["ok"])
 
 

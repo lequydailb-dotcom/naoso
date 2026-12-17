@@ -150,7 +150,8 @@
 
   // The one-tap morning report (morning_report.py): a box to tick, the send time, "Send now", the explanation behind
   // the (i). `st`: {on, at, pos, allowed} from GET /conversations/morning-report. `pos`: add yesterday's POS sales
-  // (a second box, off by default, shown once the report is on).
+  // (a second box, off by default, shown once the report is on). `zalo`: a copy to the owner's own Zalo (a third box,
+  // off by default; `zalo_ready`/`zalo_why` say whether the owner's Zalo bot can reach them, the reason as its title).
   function morningHtml(st) {
     st = st || {};
     var J = window.NaotaInfo;
@@ -161,9 +162,14 @@
       '" min="04:00" max="11:59" aria-label="' + esc(t("ib.st_mr_at")) + '"' + (st.on ? "" : " hidden") + '>' +
       '<label class="st-mr-pos"' + (st.on ? "" : " hidden") + '><input type="checkbox" class="st-mr-pos-cb"' +
       (st.pos ? " checked" : "") + '> ' + esc(t("ib.st_mr_pos")) + '</label>' +
+      '<label class="st-mr-zalo"' + (st.on ? "" : " hidden") + (st.zalo_why ? ' title="' + esc(st.zalo_why) + '"' : "") +
+      '><input type="checkbox" class="st-mr-zalo-cb"' + (st.zalo ? " checked" : "") +
+      (st.zalo_ready === false && !st.zalo ? " disabled" : "") + '> ' + esc(t("ib.st_mr_zalo")) + '</label>' +
       '<button type="button" class="st-mr-send">' + esc(t("ib.st_mr_send")) + '</button>' +
-      (J ? J.btn(t("info.more")) + J.body(esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info"))) :
-        '<span class="info-body">' + esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info")) + '</span>') + '</span>';
+      (J ? J.btn(t("info.more")) + J.body(esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info")) +
+        "<br><br>" + esc(t("ib.mr_zalo_info"))) :
+        '<span class="info-body">' + esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info")) + "<br><br>" +
+        esc(t("ib.mr_zalo_info")) + '</span>') + '</span>';
   }
 
   async function loadMorning() {
@@ -174,23 +180,29 @@
     box.innerHTML = morningHtml(st);
     var cb = box.querySelector(".st-mr-cb"), at = box.querySelector(".st-mr-at"), send = box.querySelector(".st-mr-send");
     var posBox = box.querySelector(".st-mr-pos"), posCb = box.querySelector(".st-mr-pos-cb");
+    var zBox = box.querySelector(".st-mr-zalo"), zCb = box.querySelector(".st-mr-zalo-cb");
     async function save(fields) {
       try {
         var r = await C.api("/conversations/morning-report", { method: "POST", body: C.fd(Object.assign({ action: "save" }, fields)) });
         cb.checked = !!r.on; at.value = r.at || "07:00"; at.hidden = !r.on;
         posCb.checked = !!r.pos; posBox.hidden = !r.on;
-        if ("pos" in fields) C.toast(r.pos ? t("ib.st_mr_pos_on") : t("ib.st_mr_pos_off"));
+        zCb.checked = !!r.zalo; zBox.hidden = !r.on; zCb.disabled = r.zalo_ready === false && !r.zalo;
+        if (r.zalo_why) zBox.title = r.zalo_why; else zBox.removeAttribute("title");
+        if ("zalo" in fields) C.toast(!r.zalo ? t("ib.st_mr_zalo_off") : r.zalo_ready === false ? r.zalo_why : t("ib.st_mr_zalo_on"));
+        else if ("pos" in fields) C.toast(r.pos ? t("ib.st_mr_pos_on") : t("ib.st_mr_pos_off"));
         else C.toast(r.on ? t("ib.st_mr_saved_on", { at: r.at }) : t("ib.st_mr_saved_off"));
       } catch (e) { C.toast(e.message); }
     }
     cb.onchange = function () { save({ on: cb.checked ? "1" : "0", at: at.value }); };
     at.onchange = function () { if (at.value) save({ at: at.value }); };
     posCb.onchange = function () { save({ pos: posCb.checked ? "1" : "0" }); };
+    zCb.onchange = function () { save({ zalo: zCb.checked ? "1" : "0" }); };
     send.onclick = async function () {
       send.disabled = true;
       try {
-        await C.api("/conversations/morning-report", { method: "POST", body: C.fd({ action: "send" }) });
-        C.toast(t("ib.st_mr_sent"));
+        var r = await C.api("/conversations/morning-report", { method: "POST", body: C.fd({ action: "send" }) });
+        var z = r && r.zalo;
+        C.toast(!z ? t("ib.st_mr_sent") : z.sent ? t("ib.st_mr_sent_zalo") : t("ib.st_mr_sent_nozalo", { why: z.error || "" }));
       } catch (e) { C.toast(e.message); }
       send.disabled = false;
     };

@@ -17626,6 +17626,20 @@ def _owner_telegram_id() -> str:
     return ids[0] if len(ids) == 1 else ""
 
 
+def _owner_zalo_target() -> tuple:
+    """`(chat_id, reason)` of the owner's own chat on the owner's Zalo bot, for a notice meant for the owner only
+    (the morning report's Zalo copy). Same rule as `_owner_telegram_id`, without the explicit link Zalo has no card
+    for: the bot must be on with a token and its allow list must hold exactly one id. Several ids or none: no id and
+    the reason ("off", "none", "several"), never "the first id", which may be a colleague who shares the bot."""
+    z = cfgmod.read_settings().get("zalo_bot", {}) or {}
+    if not (z.get("enabled") and z.get("token")):
+        return "", "off"
+    ids = tg_parse_ids(z.get("chat_id"))
+    if len(ids) == 1:
+        return ids[0], ""
+    return "", ("several" if ids else "none")
+
+
 async def _alert_owner_telegram(text: str, *, source: str, level: str = "urgent", group: str = "") -> tuple:
     """One copy of a "needs you" notice to the owner's own Telegram, for notices whose main route never goes there
     (a web chat that made the job, a Team notice kept in the bell). A failure must reach the phone even when nobody
@@ -20105,7 +20119,10 @@ async def _start_scheduler():
             # 2026-12-17 part B: yesterday's POS sales, read with the main brain's order-reading tool at the hub's
             # read-only level (a writing tool is never even listed). Only when the owner ticked "with POS sales".
             pos_specs=lambda: _webhook_list_tools("", "suggest"),
-            pos_call=lambda name, args: _webhook_call_tool("", "suggest", name, args))
+            pos_call=lambda name, args: _webhook_call_tool("", "suggest", name, args),
+            # 2026-12-18 part C: a copy to the owner's own Zalo through the owner's Zalo bot, only when "also send to
+            # Zalo" is ticked and the bot's allow list names exactly one person.
+            zalo_target=_owner_zalo_target, zalo_send=_zalo_send_to)
         morning_report.start()
         # A brain that can see looks once at a customer's profile picture (the borrowed-eyes brains), and
         # the inbox's "View profile" lookup finds the picture of a chat whose channel did not give it.

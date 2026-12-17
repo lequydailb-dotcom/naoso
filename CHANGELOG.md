@@ -6,6 +6,11 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.157.0] - 2026-12-18
+### Thêm mới
+- **Báo cáo sáng gửi được về Zalo của bạn.** Ở tab Thống kê trang Chatbot, khi đã bật Báo cáo sáng, tick thêm ô "Gửi cả về Zalo" là mỗi sáng báo cáo tới Zalo qua bot Zalo của bạn (trang Kênh), cùng lúc với chuông và Telegram.
+- Ô này tắt sẵn. Bot Zalo chưa bật, hoặc danh sách người được phép có nhiều hơn một người, thì Naota nói rõ lý do và không gửi cho ai khác.
+
 ## [1.156.0] - 2026-12-18
 ### Sửa lỗi
 - **Bot không còn tốn thêm một lượt vô ích khi chạm hạn mức token mỗi phút.** Trước đây lỗi "quá hạn mức" của Groq hay lỗi "quá dài" bị hiểu nhầm là ảnh khách gửi quá nặng, Naota thu nhỏ ảnh rồi gửi lại ngay và lại dính đúng lỗi đó.
