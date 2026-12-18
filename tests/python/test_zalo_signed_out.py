@@ -237,16 +237,17 @@ if os.name == 'posix':
 # ---- 5. the card -----------------------------------------------------------------------------------------
 js = open(os.path.join(ROOT, 'dashboard', 'console.js'), encoding='utf-8').read()
 fn = js[js.index('function reconnectAccount(') :]
-fn = fn[: fn.index('\n  }\n')]
+fn = fn[: fn.index('\n\t}\n')]
 check(
     'Reconnect on a Zalo card opens the QR for that connection',
-    'con.auth_type === "qr" && !con.qr_login' in fn and 'openQrFlow(el, con, false, c)' in fn,
+    "connector.auth_type === 'qr' && !connector.qr_login" in fn and 'openQrFlow(node, connector, false, conn)' in fn,
 )
 qr = js[js.index('function openQrFlow(') :]
-qr = qr[: qr.index('\n  function ')]
-check('the QR dialog sends the connection id', '{ conn_id: again.id }' in qr)
+qr = qr[: qr.index('\n\tfunction ')]
+check('the QR dialog sends the connection id', '{ conn_id: retry.id }' in qr)
 check(
-    'a renewed connection is not offered its store pack again', 'if (!st.renewed) moiGoiDiKem' in qr
+    'a renewed connection is not offered its store pack again',
+    'if (!status.renewed) moiGoiDiKem' in qr,
 )
 for lang in ('vi', 'en'):
     d = json.load(open(os.path.join(ROOT, 'dashboard', 'i18n', f'{lang}.json'), encoding='utf-8'))

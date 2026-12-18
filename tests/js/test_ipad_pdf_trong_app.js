@@ -27,21 +27,26 @@ const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'chat-render.js'), 'utf
 const fe = fs.readFileSync(path.join(ROOT, 'dashboard', 'file-editor.js'), 'utf8');
 
 // ---- 1. Bộ chặn iOS: PDF vào khung xem trong app, TRƯỚC nhánh target="_blank" và window.open ----
-const chan = src.slice(src.indexOf('// TAI FILE TREN IPHONE'), src.indexOf('// Checkbox task'));
-const iPdf = chan.indexOf('moPdf(xem, ten)');
+const chan = src.slice(
+  src.indexOf('const appleDownload = (event) => {'),
+  src.indexOf('const taskBoxClicked'),
+);
+const iPdf = chan.indexOf('pdfViewer(viewUrl, fileName)');
 check('PDF mở bằng khung xem trong app', iPdf > 0 && /NaotaFileEditor\.openPdf/.test(chan));
 check(
   'nhánh PDF chạy TRƯỚC khi bỏ qua link target=_blank',
-  iPdf > 0 && iPdf < chan.indexOf('if (a.target === "_blank") return;'),
+  iPdf > 0 && iPdf < chan.indexOf("if (link.target === '_blank') return;"),
 );
 check('nhánh PDF chạy TRƯỚC window.open', iPdf < chan.lastIndexOf('window.open('));
 check(
   'nhánh PDF chặn điều hướng của trình duyệt',
-  /e\.preventDefault\(\);\s*e\.stopPropagation\(\);\s*moPdf\(xem, ten\);/.test(chan),
+  /event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*pdfViewer\(viewUrl, fileName\);/.test(
+    chan,
+  ),
 );
 check(
   'xem bản không dl=1 (khung xem hiện PDF, không ép tải)',
-  chan.indexOf('var xem = href.replace(/([?&])dl=1') < iPdf,
+  chan.indexOf('var viewUrl = url.replace(/([?&])dl=1') < iPdf,
 );
 
 // ---- 2. Khung xem PDF ----

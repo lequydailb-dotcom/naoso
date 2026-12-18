@@ -1,6714 +1,12848 @@
-/* Trang Nhóm: nhóm chat team (T1 tới T5).
-
-   Thiết kế: team-chat mục 16; bố cục gọn kiểu app chat ở T5
-   (team-chat-t5). Hai phần chính: danh sách nhóm (trái) và khung chat. Mọi thứ ít dùng nằm trong một
-   ngăn "Việc | Nhóm" mở từ đầu khung chat (cột phải trên máy tính, trang trượt lên trên điện thoại).
-
-   Gửi tin bằng POST /teams/{id}/messages kèm `client_msg_id`: rớt mạng thì gửi lại ĐÚNG mã cũ, server trả tin cũ, không
-   thêm lượt hay việc. Câu trả lời và trạng thái về qua WebSocket chung (app.js đổi gói `team_message` / `team_state`
-   thành sự kiện `naota:team-event`).
-
-   @: chọn từ gợi ý chèn "@Tên " vào chữ; lúc gửi, người được gọi là các "@Tên" CÒN trong chữ (xoá chữ là bỏ gọi).
-
-   Các hàm *Html, mentionMatches, mentionsFromText, composerHint, levelOf, grantFor thuần (không DOM, không mạng) để test
-   chạy dưới node. */
+// Teams page: group chats between the owner and assistants. Left: the team list; right: the conversation,
+// with a side panel (Jobs / Info / Team) that docks on a wide screen and slides up as a sheet on a phone.
+// Sending posts to /teams/{id}/messages with a client_msg_id, so a retry after a network drop reuses the
+// same id and the server answers with the stored message instead of starting new work. Replies and state
+// changes arrive over the shared socket as the `naota:team-event` window event (app.js translates
+// team_message / team_state). Mentions: picking a suggestion inserts "@Name "; at send time only the
+// "@Name" still present in the text is called. The *Html builders and the mention/level helpers stay free
+// of DOM and network so node tests can run them.
 (function () {
-  "use strict";
-
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var s = require("./i18n/vi.json")[khoa] || khoa;
-      return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
-
-  function esc(t) {
-    return String(t == null ? "" : t)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  // the (i) button and its hidden block (info-tip.js); in Node tests (no NaotaInfo) the text is drawn open.
-  function infoBtn() { var J = typeof window !== "undefined" && window.NaotaInfo; return J ? J.btn(tw("info.more")) : ""; }
-  function infoBody(html) {
-    var J = typeof window !== "undefined" && window.NaotaInfo;
-    return J ? J.body(html) : '<div class="info-body">' + html + "</div>";
-  }
-  // Icon lấy từ bộ Lucide của dashboard; chạy trong Node (test) thì không có, trả chuỗi rỗng.
-  var ic = function (n, o) { return (typeof window !== "undefined" && window.ic) ? window.ic(n, o) : ""; };
-
-  // Vai chỉ hiện cho bước của việc; câu trả lời trò chuyện thường không cần nhãn.
-  var ROLE_KEY = { plan: "teams.role.plan", work: "teams.role.work", help: "teams.role.help",
-    synthesize: "teams.role.synthesize" };
-  var TURN_ROLE_KEY = { leader_reply: "teams.role.reply", member_reply: "teams.role.reply", plan: "teams.role.plan",
-    work: "teams.role.work", help: "teams.role.help", synthesize: "teams.role.synthesize" };
-  // Khoá viết TRỌN (không ghép chuỗi) để bộ kiểm i18n đọc được từng khoá đang dùng.
-  var STATUS_KEY = { done: "teams.status.done", late_cancelled: "teams.status.late_cancelled", late: "teams.status.late",
-    old_revision: "teams.status.old_revision", member_left: "teams.status.member_left", leader_changed: "teams.status.leader_changed",
-    lease_lost: "teams.status.lease_lost" };
-  var TEAM_STATUS_KEY = { active: "teams.status_active", paused: "teams.status_paused", archived: "teams.status_archived" };
-  var BLOCK_KEY = { failed: "teams.block.failed", interrupted: "teams.block.interrupted", no_leader: "teams.block.no_leader",
-    assignee_removed: "teams.block.assignee_removed", no_progress: "teams.block.no_progress", cap_reached: "teams.block.cap_reached",
-    agent_busy_long: "teams.block.agent_busy_long", waiting_user: "teams.block.waiting_user", cancelled: "teams.block.cancelled",
-    rejected: "teams.block.rejected", approval_expired: "teams.block.approval_expired",
-    acceptance_review: "teams.block.acceptance_review", acceptance_failed: "teams.block.acceptance_failed",
-    acceptance_checking: "teams.block.acceptance_checking",
-    server_ceiling: "teams.block.server_ceiling" };
-  var CAP_KEY = { task_turns: "teams.cap.task_turns", task_steps: "teams.cap.task_steps", daily_turns: "teams.cap.daily_turns",
-    mentions: "teams.cap.mentions", help_depth: "teams.cap.help_depth", busy_wait_s: "teams.cap.busy_wait_s",
-    judge_daily: "teams.cap.judge_daily", volunteer_k: "teams.cap.volunteer_k", judge_off_batch: "teams.cap.judge_off_batch",
-    reply_parallel: "teams.cap.reply_parallel", auto_jobs: "teams.cap.auto_jobs", react_k: "teams.cap.react_k" };
-  var TAB_KEY = { info: "teams.tab_info", jobs: "teams.tab_jobs", team: "teams.tab_team" };
-  var LATE = ["late_cancelled", "late", "old_revision", "member_left", "leader_changed", "lease_lost"];
-  // Trần chủ nhóm chỉnh được (team_store.OWNER_CAPS). Bốn trần đầu có "Không giới hạn" (lưu null, GOAL T1 mục 9).
-  var CAP_FIELDS = ["task_turns", "task_steps", "help_depth", "mentions", "busy_wait_s", "judge_daily",
-    "volunteer_k", "react_k", "auto_jobs"];
-  var OWNER_UNL = ["task_turns", "task_steps", "help_depth", "judge_daily"];
-  // Ô chọn chế độ (T3 phần J): phán xử khi Cộng hưởng của trợ lý tắt, 1 = lọc code + lô, 0 = chỉ lọc code. Chỉ chủ chỉnh.
-  // reply_parallel, 1 = mọi người được @ trả lời cùng lúc, 0 = lần lượt theo thứ tự @.
-  var CAP_MODES = ["judge_off_batch", "reply_parallel"];
-  // Nhãn hai lựa chọn của từng ô chế độ: [nhãn của 1, nhãn của 0]. Khoá viết trọn cho bộ kiểm i18n.
-  var MODE_LABELS = { judge_off_batch: ["teams.limits.mode_batch", "teams.limits.mode_code"],
-    reply_parallel: ["teams.limits.mode_parallel", "teams.limits.mode_sequential"] };
-  // Bảng giới hạn (GOAL T1 mục 9): bốn nhóm theo ai đổi được, nhãn từng dòng. Khoá viết trọn cho bộ kiểm i18n.
-  var LIMIT_CATS = [{ id: "owner", key: "teams.limits.owner" }, { id: "leader", key: "teams.limits.leader" },
-    { id: "server", key: "teams.limits.server" }, { id: "provider", key: "teams.limits.provider" }];
-  // Nhãn bậc nhịp (T3) viết trọn khoá để bộ kiểm i18n đọc được.
-  var PULSE_TIER_KEY = ["pulse.tier_0", "pulse.tier_1", "pulse.tier_2", "pulse.tier_3", "pulse.tier_4", "pulse.tier_5",
-    "pulse.tier_6", "pulse.tier_7", "pulse.tier_8"];
-  var LIMIT_KEY = { running_jobs: "teams.limits.running_jobs", max_parallel_teams: "teams.limits.max_parallel_teams",
-    agent_one_turn: "teams.limits.agent_one_turn",
-    engine_slots_cli: "teams.limits.engine_slots_cli", engine_slots_api: "teams.limits.engine_slots_api",
-    job_parallel: "teams.limits.job_parallel", tool_slots: "teams.limits.tool_slots", busy_lease: "teams.limits.busy_lease", no_progress: "teams.limits.no_progress",
-    turn_timeout: "teams.limits.turn_timeout", step_timeout: "teams.limits.step_timeout",
-    admin_ops_per_turn: "teams.limits.admin_ops_per_turn", history_window: "teams.limits.history_window",
-    text_only: "teams.limits.text_only", server_call_ceiling: "teams.limits.server_call_ceiling",
-    max_tier: "teams.limits.max_tier", autonomous_reserve: "teams.limits.autonomous_reserve",
-    agent_daily_calls: "teams.limits.agent_daily_calls",
-    provider_quota: "teams.limits.provider_quota", account: "teams.limits.account" };
-  // Toàn quyền (T3, spec 13): trần trưởng nhóm đổi được trong trần trần của chủ.
-  // 17/11/2026: no daily reply cap any more (team_store.FIXED_CAPS), so it is not a row to set.
-  var AUTH_CAPS = ["task_turns", "task_steps", "help_depth"];
-  var AUTH_CAP_KEY = { task_turns: "teams.cap.task_turns", task_steps: "teams.cap.task_steps",
-    help_depth: "teams.cap.help_depth", daily_turns: "teams.cap.daily_turns", judge_daily: "teams.cap.judge_daily",
-    volunteer_k: "teams.cap.volunteer_k" };
-  // T3 phần J: trần phán xử trưởng nhóm Toàn quyền chỉnh được trong trần tối đa của chủ. Nằm ngoài AUTH_CAPS để ba mức tự
-  // quyết (levelOf, grantFor) giữ nguyên nghĩa; hộp cấp quyền chi tiết có thêm hai dòng này.
-  var AUTH_JUDGE_CAPS = ["judge_daily", "volunteer_k"];
-  // Provider được "Không giới hạn" lượt (D6). Lượt nhóm chạy model của trợ lý hay model chính, không còn model
-  // việc nền, nên nhãn là provider thật của lượt (gói đăng ký). Quyền cũ ghi "aux" không còn khớp lượt nào: trần về mức
-  // của nhóm, tức chặt hơn, không bao giờ rộng hơn.
-  var PROVIDERS = [{ id: "anthropic-cli", key: "teams.auth.provider_claude" }, { id: "openai-oauth", key: "teams.auth.provider_codex" }];
-  var FIXED_KEYS = ["teams.auth.fixed_server", "teams.auth.fixed_provider", "teams.auth.fixed_account",
-    "teams.auth.fixed_technical"];
-  // Ba mức tự quyết của trưởng nhóm (T5), đặt lên Toàn quyền của T3. Mức 2: trần tối đa vừa phải, không ngắt việc.
-  // Mức 3: trần tối đa không giới hạn và được ngắt việc; lượt model vẫn theo trần của nhóm vì không provider nào được
-  // Không giới hạn (D6), nên vẫn trong hạn mức gói của chủ.
-  var LEVEL2_CEILINGS = { task_turns: 24, task_steps: 12, help_depth: 3 };
-  var LEVELS = [{ n: 1, key: "teams.level_1", desc: "teams.level_1_desc" },
-    { n: 2, key: "teams.level_2", desc: "teams.level_2_desc" },
-    { n: 3, key: "teams.level_3", desc: "teams.level_3_desc" }];
-  // Sáu reaction, lý do, trục nói/im, chip, bộ chọn và trạng thái nằm ở reactions.js (bảng sáu emoji duy nhất của repo,
-  // dùng chung với chat riêng; hợp đồng T2 mục 6). File này chỉ giữ tên hàm cũ làm lớp mỏng với họ class "tm".
-  var JR = (typeof window !== "undefined" && window.NaotaReactions) || require("./reactions.js");
-  var REACTIONS = JR.EMOJI;
-  var COMMENT_MAX = JR.COMMENT_MAX;
-  var INPUT_MAX_PX = 132;   // khung soạn tự cao theo chữ, tối đa khoảng năm dòng
-  var nextReaction = JR.nextReaction;
-  // Nonce theo thao tác: thử lại sau lỗi mạng gửi đúng nonce cũ, thành công hay lỗi 4xx thì lần sau nonce mới.
-  var reactNonces = JR.nonceKeeper(newClientId);
-
-  // Reactions are plain emoji, like Zalo or Messenger. No reasons, no talk/silent axis,
-  // no comment box: to correct an answer the owner REPLIES to that message, which reaches the assistant directly.
-  // The server route still takes reasons/axis/comment (private chat uses them); this page always sends them empty.
-
-  // Six emoji pill and the Zalo-style reaction corner come from reactions.js (shared with the main chat).
-  function reactBarHtml(m, cur) { return JR.barHtml(m.id, cur, { prefix: "tm" }); }
-
-  // The latest assistant message keeps its corner visible (`last`); older ones show it on hover.
-  function reactCornerHtml(m, last) {
-    return JR.cornerHtml(m.id, m.reaction, { prefix: "tm", last: last, icon: ic("thumbs-up") });
-  }
-
-  // Time, reply (quote), copy and pin in one row UNDER the bubble, like the main chat (beside the
-  // bubble it looked cluttered). Shown on hover (mouse); touch screens use swipe left (reply) and long press.
-  function actsApi() {
-    if (typeof window !== "undefined" && window.NaotaActs) return window.NaotaActs;
-    try { return require("./chat-acts.js"); } catch (e) { return null; }
-  }
-
-  function timeHtml(m) {
-    var A = actsApi();
-    // Team messages carry epoch seconds; the main chat's formatter takes what `new Date` takes.
-    var ms = Number(m.ts) > 0 ? (Number(m.ts) < 1e12 ? Number(m.ts) * 1000 : Number(m.ts)) : 0;
-    var t = A && ms ? A.fmtTime(ms) : "";
-    return t ? '<span class="tm-time" title="' + esc(A.fmtTimeFull(ms)) + '">' + esc(t) + "</span>" : "";
-  }
-
-  function hoverActsHtml(m) {
-    var id = esc(m.id);
-    return '<div class="tm-hacts">' + timeHtml(m) +
-      '<button type="button" class="tm-hact" data-reply="' + id + '" aria-label="' + esc(tw("teams.msg_reply")) + '" title="' +
-      esc(tw("teams.msg_reply")) + '">' + ic("quote") + "</button>" +
-      '<button type="button" class="tm-hact" data-copy="' + id + '" aria-label="' + esc(tw("teams.copy")) + '" title="' +
-      esc(tw("teams.copy")) + '">' + ic("copy") + "</button>" +
-      ((m.meta || {}).decision ? "" : '<button type="button" class="tm-hact" data-decision="' + id + '" data-on="1" aria-label="' +
-        esc(tw("teams.decision_pin")) + '" title="' + esc(tw("teams.decision_pin")) + '">' + ic("pin") + "</button>") + "</div>";
-  }
-
-  // Long press on a touch screen: emoji row (assistant messages) and Reply / Copy / Pin, right under the message.
-  function sheetHtml(m, mine) {
-    var id = esc(m.id);
-    var cur = m.reaction && m.reaction.value !== "none" ? m.reaction.value : "";
-    var btn = function (attr, icon, key) {
-      return '<button type="button" class="tm-sheet-act" ' + attr + ">" + ic(icon) + "<span>" + esc(tw(key)) + "</span></button>";
-    };
-    return '<div class="tm-sheet" data-panel="' + id + '" role="dialog" aria-label="' + esc(tw("teams.msg_more")) + '">' +
-      (mine ? "" : reactBarHtml(m, cur)) + '<div class="tm-sheet-acts">' +
-      btn('data-reply="' + id + '"', "reply", "teams.msg_reply") + btn('data-copy="' + id + '"', "copy", "teams.copy") +
-      ((m.meta || {}).decision ? "" : btn('data-decision="' + id + '" data-on="1"', "pin", "teams.decision_pin")) +
-      btn('data-react-close="' + id + '"', "x", "teams.close") + "</div></div>";
-  }
-
-  // Message body. Assistant text goes through the main chat's markdown renderer and inherits its look (bold in the
-  // accent colour, lists, code, tables), so the two chats read the same. Owner text stays plain like the main chat's
-  // user bubble, with a reply quote block on top when the message quotes an earlier one.
-  function quoteApi() {
-    if (typeof window !== "undefined" && window.NaotaQuote) return window.NaotaQuote;
-    try { return require("./chat-quote.js"); } catch (e) { return null; }
-  }
-
-  // A reply quote is "Name: words" (replyTarget). Returns {who, words}; who is "" when there is no name in front.
-  var QUOTE_WHO = /^([^:\n]{1,60}):\s+([\s\S]*)$/;
-  function quoteParts(q) {
-    var mm = QUOTE_WHO.exec(String(q == null ? "" : q));
-    return mm ? { who: mm[1], words: mm[2] } : { who: "", words: String(q == null ? "" : q) };
-  }
-
-  function quoteHtml(q) {
-    var p = quoteParts(q);
-    // the quote carries the same quote mark as the main chat's quote chip.
-    // 2026-11-14: it is a button. A tap scrolls back to the words it quotes, like the main chat (jumpToQuoted).
-    return '<button type="button" class="tm-quote tm-quote-src" data-quote-src="1" title="' + esc(tw("cact.quote_jump")) + '">' +
-      '<span class="tm-quote-ico" aria-hidden="true">' + ic("quote") + "</span><span class=\"tm-quote-body\">" +
-      (p.who ? "<b>" + esc(p.who) + "</b>" + esc(p.words) : esc(p.words)).replace(/\n/g, "<br>") + "</span></button>";
-  }
-
-  // An assistant's message that answers
-  // another one shows that message on top, like a reply in a group chat. Tapping it goes to the message.
-  function replyRefHtml(m, ctx) {
-    var to = m.reply_to != null ? Number(m.reply_to) : 0;
-    var t = to && ctx && ctx.byId ? ctx.byId[to] : null;
-    if (!t) return "";
-    var mine = t.author_kind === "owner";
-    var a = mine ? null : (memberOf(ctx.members, t.author_ref) || (ctx.authors || {})[t.author_ref] || null);
-    var who = mine ? tw("teams.owner") : t.author_kind === "agent" ? (a ? (a.name || a.slug) : t.author_ref) : tw("teams.system");
-    return '<button type="button" class="tm-quote tm-quote-ref" data-jump="' + esc(t.id) + '" data-ts="' + esc(t.ts) + '" title="' +
-      esc(tw("teams.quote_open")) + '"><span class="tm-quote-ico" aria-hidden="true">' + ic("quote") + "</span>" +
-      '<span class="tm-quote-body"><b>' + esc(who) + "</b>" + esc(plainPreview(t.content, 140)) + "</span></button>";
-  }
-
-  // "@Chủ nhóm" and "@Name" written by an assistant are drawn as mentions; calling the owner flags the message.
-  // The words an assistant may use to call the owner ("@Chủ nhóm", "@Owner", the owner label): teams.owner_tags.
-  function ownerTags() {
-    return String(tw("teams.owner_tags") || "").split(",").concat([tw("teams.owner")]).map(function (x) {
-      return String(x || "").trim();
-    }).filter(function (x) { return x && x !== "teams.owner_tags" && x !== "teams.owner"; });
-  }
-  function markMentions(html, members) {
-    var names = [];
-    ownerTags().forEach(function (n) { names.push({ n: n, me: true }); });
-    (members || []).forEach(function (m) {
-      [m.name, m.slug].forEach(function (n) { n = String(n || "").trim(); if (n) names.push({ n: n, me: false }); });
-    });
-    names.sort(function (a, b) { return b.n.length - a.n.length; });
-    var me = false;
-    var rx = new RegExp("@(" + names.map(function (x) {
-      return esc(x.n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    }).join("|") + ")(?![\\p{L}\\p{M}\\p{N}_])", "giu");
-    // Only text between tags is touched, never an attribute or a link target.
-    var out = String(html).split(/(<[^>]*>)/).map(function (part) {
-      if (!part || part.charAt(0) === "<") return part;
-      return part.replace(rx, function (all, name) {
-        var low = name.toLowerCase();
-        var isMe = names.some(function (x) { return x.me && esc(x.n).toLowerCase() === low; });
-        if (isMe) me = true;
-        return '<span class="tm-at' + (isMe ? " tm-at-me" : "") + '">' + all + "</span>";
-      });
-    }).join("");
-    return { html: out, me: me };
-  }
-
-  // `open`: the owner opened this long message with "Show more" (kept across redraws of the list).
-  function bodyHtml(m, mine, open) {
-    var text = String(m.content == null ? "" : m.content);
-    if (mine) {
-      var Q = quoteApi();
-      var sk = skillSplit(text);
-      var t = Q ? Q.tach(sk.rest) : { quote: "", rest: sk.rest };
-      // files sent with the message show as chips; the paperclip names line stored for the team turns is not repeated.
-      var files = ((m.meta || {}).files || []).filter(function (f) { return f && f.path; });
-      var rest = files.length ? t.rest.replace(/(?:\n\n)?\uD83D\uDCCE [^\n]*$/, "") : t.rest;
-      // A long message collapses to ten lines with "Show more", like the main chat (chat-acts.js).
-      var A = actsApi();
-      var long = !!(A && A.isLongText && A.isLongText(rest));
-      return skillChipHtml(sk.slug) + (t.quote ? quoteHtml(t.quote) : "") + (rest ? '<div class="tm-text utext' + (long && !open ? " clamped" : "") + '">' +
-        esc(rest).replace(/\n/g, "<br>") + "</div>" + (long ? A.clampButtonHtml(!!open) : "") : "") +
-        (files.length ? '<div class="tm-files">' + files.map(function (f) { return fileChipHtml(f, m.ts); }).join("") + "</div>" : "");
-    }
-    var md = typeof window !== "undefined" && window.mdToHtml;
-    if (md) {
-      // anhV: the message's own time is the version of the pictures it shows, like the main chat, so a picture the AI
-      // overwrote under the same name shows the new one in a newer message instead of the browser's cached copy.
-      try {
-        return '<div class="tm-text msg-naota tm-mdwrap"><div class="bubble">' + md(text, brain(), m.ts ? { anhV: String(m.ts) } : undefined) +
-          "</div></div>";
-      }
-      catch (e) { /* fall through to plain text */ }
-    }
-    return '<div class="tm-text">' + esc(text).replace(/\n/g, "<br>") + "</div>";
-  }
-
-  function rawUrl(path) { return "/files/raw?brain=" + q(brain()) + "&path=" + q(path); }
-  // A file sent with an owner's message. A picture opens in the in-app viewer (chat-render.js lightbox, a.nt-img-link,
-  // named by data-img-ten) like every other picture in the chats, and a picture that cannot load any more becomes the
-  // main chat's "not available" box (ntImgGone) instead of a broken icon. `ver` (the message time) is the picture's
-  // version, so a file overwritten under the same name is not served from the browser cache.
-  function fileChipHtml(f, ver) {
-    var img = !!f.image || /\.(png|jpe?g|gif|webp)$/i.test(String(f.path || ""));
-    var url = rawUrl(f.path) + (ver ? "&v=" + q(String(ver)) : "");
-    var name = f.name || f.path;
-    if (img) {
-      return '<a class="tm-file is-img nt-img-link" href="' + esc(url) + '" data-img-ten="' + esc(name) +
-        '" target="_blank" rel="noopener" title="' + esc(tw("chat.att_zoom")) + '"><img src="' + esc(url) + '" alt="' + esc(name) +
-        '" loading="lazy" onerror="ntImgGone(this)"><span>' + esc(name) + "</span></a>";
-    }
-    return '<a class="tm-file" href="' + esc(url) + '" target="_blank" rel="noopener" title="' + esc(name) + '">' + ic("file-text") +
-      "<span>" + esc(name) + "</span></a>";
-  }
-
-  // One-line plain preview of a message for the reply bar and the quote: markdown marks and an earlier quote dropped.
-  // /skill in the team composer. The message carries the main chat's block (chat-slash.js buildSkillInvocation):
-  // "[SKILL: slug\n...]\n\n" before the owner's words. The server reads the skill into every member turn of that message
-  // or job (team_runner._skills); the chat shows the owner's own words and a small "/slug" chip.
-  var SKILL_HEAD = /^\[SKILL: ([A-Za-z0-9_-]+)\n[^\]]*\]\n\n/;
-  function skillSplit(text) {
-    var s = String(text == null ? "" : text), m = s.match(SKILL_HEAD);
-    return m ? { slug: m[1], rest: s.slice(m[0].length) } : { slug: "", rest: s };
-  }
-  // The skill a typed message calls: "/slug words" at the start, or a known "/slug" inside the sentence (the last one,
-  // like the main chat). `known` is the brain's skill slugs. Returns {cmd, rest, mid} or null. Inside a sentence the name
-  // stays in the words ("make /viet-email the main skill" still reads right); at the start it is an address and goes.
-  function skillCall(typed, known) {
-    var list = (known || []).map(function (x) { return String(x || "").toLowerCase(); });
-    var t = String(typed || "");
-    var head = t.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
-    if (head && list.indexOf(head[1].toLowerCase()) >= 0) return { cmd: head[1].toLowerCase(), rest: (head[2] || "").trim(), mid: false };
-    // Punctuation right after the name ("/viet-email," "/viet-email.") still counts, as in the main chat.
-    var re = /(^|\s)\/([a-zA-Z0-9_-]+)(?=[.,!?;:\u2026)\]"'\u201d]*(?:\s|$))/g, m, hit = null;
-    while ((m = re.exec(t)) !== null) { if (list.indexOf(m[2].toLowerCase()) >= 0) hit = m; }
-    if (!hit) return null;
-    var start = hit.index + hit[1].length;
-    var rest = (t.slice(0, start) + hit[2] + t.slice(start + 1 + hit[2].length)).trim().replace(/\s{2,}/g, " ");
-    return { cmd: hit[2].toLowerCase(), rest: rest, mid: true };
-  }
-  function skillChipHtml(slug) {
-    return slug ? '<span class="tm-skill-chip" title="' + esc(tw("teams.skill_used", { name: slug })) + '">' + ic("sparkles") +
-      "<span>/" + esc(slug) + "</span></span>" : "";
-  }
-
-  function plainPreview(text, n) {
-    var Q = quoteApi();
-    var s = skillSplit(text).rest;
-    if (Q) s = Q.tach(s).rest;
-    // Hidden blocks (NAOTA_CARD, NAOTA_ASK... are HTML comments) never show in a preview or a quote.
-    s = s.replace(/<!--[\s\S]*?-->/g, " ").replace(/<!--[\s\S]*$/, " ");
-    // a preview reads as text: pictures dropped, [label](path) and [[note|label]] become their label.
-    s = s.replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/!\[\[[^\]]*\]\]/g, " ")
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-      .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, function (a, t, l) { return l || t; });
-    return Q ? Q.xemTruoc(s, n || 160) : s.replace(/\s+/g, " ").trim().slice(0, n || 160);
-  }
-
-  function initial(name) {
-    var s = String(name || "?").trim();
-    return s ? s.charAt(0).toUpperCase() : "?";
-  }
-
-  // Màu ảnh đại diện cố định theo tên (8 màu), để nhận ra người trong khung chat mà không cần đọc tên.
-  function avaClass(name) {
-    var s = String(name || ""), h = 0;
-    for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 997;
-    return "tm-ava tm-ava-c" + (h % 8);
-  }
-
-  function avaHtml(name) {
-    return '<span class="' + avaClass(name) + '" aria-hidden="true">' + esc(initial(name)) + "</span>";
-  }
-
-  // Ảnh trợ lý: ĐÚNG ảnh trợ lý đang dùng (bộ vẽ NaotaAvatar của trang Cộng sự, theo slug và `avatar` trong file trợ
-  // lý; trợ lý chưa chọn ảnh thì bộ vẽ tự suy từ slug, giống mọi trang khác). Chưa có bộ vẽ (test dưới node) thì về chữ
-  // đầu trên nền màu.
-  function agentAva(m, size) {
-    m = m || {};
-    var A = typeof window !== "undefined" && window.NaotaAvatar;
-    // `avatar_seed`: tác giả cũ không còn xác nhận được nhân dạng thì ảnh suy từ chính mã của họ, không suy từ slug (slug
-    // có thể đã thuộc trợ lý mới; review 4f6268bd #1).
-    if (A && A.html && m.slug) {
-      return '<span class="tm-face" aria-hidden="true">' + A.html({ slug: m.avatar_seed || m.slug, avatar: m.avatar || undefined },
-        size || 28) +
-        "</span>";
-    }
-    return avaHtml(m.name || m.slug);
-  }
-
-  // Gương mặt cho ảnh nhóm: dòng danh sách đã kèm `faces` và `member_count` từ server; đầu khung chat thì suy từ thành
-  // viên (đang hoạt động, trưởng nhóm trước).
-  function facesOf(t) {
-    if (t.faces) return { faces: t.faces, count: t.member_count != null ? Number(t.member_count) : t.faces.length };
-    var act = (t.members || []).filter(function (m) { return !m.status || m.status === "active"; });
-    var lead = act.filter(function (m) { return m.agent_key === t.leader_key; });
-    act = lead.concat(act.filter(function (m) { return m.agent_key !== t.leader_key; }));
-    return { faces: act.slice(0, 4), count: act.length };
-  }
-
-  // Ảnh nhóm ghép từ ảnh thành viên: 1 người một ảnh, 2 người hai ảnh chéo, 3 người ba ảnh tam giác, từ 4 người lưới 2x2;
-  // hơn 4 người thì ba ảnh và ô đếm "+N" (quá 99 ghi "99+"), như nhóm Zalo. Chưa có ai thì chữ đầu của tên nhóm.
-  // Ảnh nhóm tự tải lên: tên ảnh do máy chủ đặt (băm + đuôi); có thì thay ảnh ghép.
-  var TEN_ANH = /^[0-9a-f]{20}\.(png|jpg|webp|gif)$/;
-  function teamAvatarHtml(t, box) {
-    t = t || {};
-    box = box || 44;
-    if (typeof t.avatar_image === "string" && TEN_ANH.test(t.avatar_image)) {
-      return '<span class="tm-gava tm-gava-img" style="--gava:' + box + 'px" aria-hidden="true"><img src="/avatars/' +
-        esc(t.avatar_image) + '" alt="" loading="lazy" decoding="async" draggable="false"></span>';
-    }
-    var f = facesOf(t);
-    if (!f.faces.length) return avaHtml(t.name);
-    var more = f.count > 4 ? f.count - 3 : 0;
-    var shown = more ? f.faces.slice(0, 3) : f.faces.slice(0, 4);
-    var n = more ? 4 : shown.length;
-    var size = Math.round(box * [1, 1, 0.64, 0.56, 0.5][n]);
-    return '<span class="tm-gava tm-gava-' + n + '" style="--gava:' + box + 'px;--face:' + size + 'px" aria-hidden="true">' +
-      shown.map(function (x) { return agentAva(x, size); }).join("") +
-      (more ? '<span class="tm-gava-more">' + (more > 99 ? "99+" : "+" + more) + "</span>" : "") + "</span>";
-  }
-
-  function memberOf(members, key) {
-    for (var i = 0; i < (members || []).length; i++) if (members[i].agent_key === key) return members[i];
-    return null;
-  }
-
-  function nameOf(members, key) {
-    var m = memberOf(members, key);
-    return m ? (m.name || m.slug || key) : key;
-  }
-
-  function pad2(n) { return (n < 10 ? "0" : "") + n; }
-
-  // Giờ ngắn cho danh sách nhóm: hôm nay "14:05", ngày khác "13/10".
-  function timeShort(ts, now) {
-    if (!ts) return "";
-    var d = new Date(Number(ts) * 1000), n = new Date(now === undefined ? Date.now() : Number(now) * 1000);
-    if (d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate()) {
-      return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
-    }
-    return pad2(d.getDate()) + "/" + pad2(d.getMonth() + 1);
-  }
-
-  // ───────────── danh sách nhóm ─────────────
-
-  function guideHtml() {
-    return '<div class="tm-guide"><strong>' + esc(tw("teams.guide_title")) + "</strong><ol>" +
-      ["teams.guide_1", "teams.guide_2", "teams.guide_3"].map(function (k) { return "<li>" + esc(tw(k)) + "</li>"; }).join("") +
-      '</ol><button type="button" class="ws-btn tm-primary tm-new">' + ic("plus") + esc(tw("teams.create_title")) +
-      "</button></div>";
-  }
-
-  function teamBadge(t) {
-    var c = t.counts || {};
-    if (t.status === "archived") return '<span class="tm-badge">' + esc(tw("teams.status_archived")) + "</span>";
-    if (c.blocked) return '<span class="tm-badge tm-badge-owner">' + esc(tw("teams.needs_you")) + "</span>";
-    if (t.status === "paused") return '<span class="tm-badge">' + esc(tw("teams.status_paused")) + "</span>";
-    if (c.running) return '<span class="tm-badge tm-badge-run">' + esc(tw("teams.badge_running")) + "</span>";
-    return "";
-  }
-
-  // The unread count of a team
-  // (assistant and system messages since the owner last read it) and an @ mark when one of them calls the owner. The
-  // team open on screen shows none: the owner is reading it. A muted team keeps its count, drawn grey.
-  function seeing(t, activeId) {
-    return t.team_id === activeId && (typeof document === "undefined" || document.visibilityState !== "hidden");
-  }
-  function unreadOf(t, activeId) {
-    var u = t.unread || {};
-    return seeing(t, activeId) ? { n: 0, at: 0 } : { n: Number(u.n) || 0, at: Number(u.at) || 0 };
-  }
-  function unreadHtml(t, activeId) {
-    var u = unreadOf(t, activeId);
-    // its own class. It shared "tm-at" with the @mentions inside messages, and this round 20px badge rule
-    // squeezed every mention into a circle, one letter per line.
-    return (u.at ? '<span class="tm-at-badge" title="' + esc(tw("teams.calls_you")) + '" aria-label="' + esc(tw("teams.calls_you")) +
-        '">@</span>' : "") +
-      (u.n ? '<span class="notification-badge tm-unread' + (t.muted ? " is-muted" : "") + '" title="' +
-        esc(tw("teams.unread_n", { n: u.n })) + '">' + (u.n > 99 ? "99+" : String(u.n)) + "</span>" : "");
-  }
-
-  // Dòng phụ ở đầu khung chat: "Bạn + N trợ lý · X điều phối". Bạn là người tạo, quản lý (người thật); điều
-  // phối là một trợ lý AI. Chỉ đếm trợ lý đang hoạt động.
-  function headLine(t) {
-    var n = (t.members || []).filter(function (m) { return !m.status || m.status === "active"; }).length;
-    var who = tw("teams.head_people", { n: n });
-    return who + " · " + (t.leader_key ? tw("teams.head_leader", { name: nameOf(t.members, t.leader_key) })
-      : tw("teams.no_leader_short"));
-  }
-
-  function previewText(t, members) {
-    var last = t.last;
-    if (!last || !last.text) return tw("teams.no_messages");
-    var who = last.author_kind === "owner" ? tw("teams.you") : last.author_kind === "agent" ? (last.author || "") : "";
-    return (who ? who + ": " : "") + plainPreview(last.text, 120);
-  }
-
-  // Inline name editor (list row and chat header). Enter saves, Escape cancels, leaving the box saves.
-  function renameInputHtml(t) {
-    return '<input class="tm-rename-input" data-rename-for="' + esc(t.team_id) + '" value="' + esc(t.name) + '" maxlength="80" ' +
-      'aria-label="' + esc(tw("teams.rename")) + '" enterkeyhint="done">';
-  }
-
-  // ───────────── tag ─────────────
-  // Several teams working on one project can share a tag, and the tag UI reuses what already exists:
-  // so the filter is the Partners page's bar and dropdown, and
-  // tags are set from the row menu with the Partners page's picker (both from tag-picker.js); tags on a row show in its
-  // tooltip, as on a partner card. Tags live on the team (server cleans them: team_store.clean_tags).
-  var TAG_NONE = "\u0001none";   // filter value "no tag yet", like the Partners page's TAG_NONE
-
-  function tagKey(s) { var v = String(s == null ? "" : s); try { v = v.normalize("NFC"); } catch (e) {} return v.toLowerCase(); }
-
-  // Every tag the listed teams carry, once (case folded), with how many teams carry it, sorted by name.
-  function allTags(teams) {
-    var seen = {}, out = [];
-    (teams || []).forEach(function (t) {
-      (t.tags || []).forEach(function (g) {
-        var k = tagKey(g);
-        if (!Object.prototype.hasOwnProperty.call(seen, k)) { seen[k] = { ten: g, key: k, n: 0 }; out.push(seen[k]); }
-        seen[k].n++;
-      });
-    });
-    return tagOrder(out);
-  }
-  // The owner's own tag order (reorder-dialog.js, saved per page), else by name.
-  function tagOrder(list) {
-    var R = typeof window !== "undefined" && window.NaotaReorder;
-    return R ? R.sortTags(list, "tags_teams", function (g) { return g.key; }, function (g) { return g.ten; })
-      : list.sort(function (a, b) { return a.ten.localeCompare(b.ten, "vi"); });
-  }
-  function reorderTags(tags) {
-    var R = window.NaotaReorder;
-    R.open({ title: tw("reorder.title_tags"), items: tags.map(function (g) { return { id: g.key, label: g.ten, icon: "tag" }; }),
-      save: function (keys) { return R.saveTags("tags_teams", keys); } });
-  }
-
-  function hasTag(t, key) {
-    return (t.tags || []).some(function (g) { return tagKey(g) === key; });
-  }
-
-  function filterTeams(teams, key) {
-    if (!key) return teams || [];
-    if (key === TAG_NONE) return (teams || []).filter(function (t) { return !(t.tags || []).length; });
-    return (teams || []).filter(function (t) { return hasTag(t, key); });
-  }
-
-  function tagLabel(teams, key) {
-    if (!key) return tw("teams.tags_all");
-    if (key === TAG_NONE) return tw("ws.tag_none");
-    var g = allTags(teams).filter(function (x) { return x.key === key; })[0];
-    return g ? g.ten : key;
-  }
-
-  // The filter bar on top of the list: the Partners page's bar (NaotaTagPicker.barHtml).
-  function tagBarHtml(teams, key) {
-    var TP = tagPicker();
-    if (!TP) return "";
-    return TP.barHtml({ label: tagLabel(teams, key), icon: !key ? "layers" : key === TAG_NONE ? "circle" : "tag",
-                        canClear: !!key, pickTitle: tw("teams.tag_pick_title"), clearTitle: tw("ws.tag_clear_title") });
-  }
-
-  // Rows of the filter dropdown (NaotaChatSide.menu, the same dropdown the Partners page opens).
-  function tagMenuRows(teams, key, pick) {
-    var tags = allTags(teams);
-    var none = (teams || []).filter(function (t) { return !(t.tags || []).length; }).length;
-    var rows = [
-      { label: tw("teams.tags_all"), icon: "layers", right: String((teams || []).length), on: !key, run: function () { pick(""); } },
-      { label: tw("ws.tag_none"), icon: "circle", right: String(none), on: key === TAG_NONE, run: function () { pick(TAG_NONE); } },
-    ];
-    if (tags.length) rows.push({ sep: true });
-    tags.forEach(function (g) {
-      rows.push({ label: g.ten, icon: "tag", right: String(g.n), on: key === g.key, run: function () { pick(g.key); } });
-    });
-    if (tags.length > 1 && typeof window !== "undefined" && window.NaotaReorder) {
-      rows.push({ sep: true });
-      rows.push({ label: tw("reorder.menu_tags"), icon: "arrow-up-down", run: function () { reorderTags(tags); } });
-    }
-    return rows;
-  }
-
-  // Rows of the "Tag" picker in a team's row menu: every tag in the list plus the team's own, checked when it has it.
-  function tagPickRows(team, teams) {
-    var mine = {}, out = [];
-    (team.tags || []).forEach(function (g) { mine[tagKey(g)] = g; });
-    var seen = {};
-    allTags(teams).forEach(function (g) { seen[g.key] = 1; out.push({ ten: g.ten, key: g.key, on: !!mine[g.key] }); });
-    Object.keys(mine).forEach(function (k) { if (!seen[k]) out.push({ ten: mine[k], key: k, on: true }); });
-    return tagOrder(out);
-  }
-
-  function tagPicker() {
-    if (typeof window !== "undefined" && window.NaotaTagPicker) return window.NaotaTagPicker;
-    try { return require("./tag-picker.js"); } catch (e) { return null; }
-  }
-
-  // The team the owner worked in last: the highest `owner_at` (sent a message or opened it, on any device).
-  // Teams never touched since this version fall back to their latest message, then their last update.
-  function lastWorkedTeam(teams) {
-    var best = null, bestAt = -1;
-    (teams || []).forEach(function (t) {
-      var at = Number(t.owner_at) || 0;
-      var rank = at ? 2e12 + at : Number((t.last || {}).ts || t.updated_at || 0);
-      if (rank > bestAt) { bestAt = rank; best = t; }
-    });
-    return best;
-  }
-
-  // `menuId`: the team whose menu is open (the "..." button, long press on a phone, right click on a computer): Pin or
-  // Unpin, Rename, Delete. `renaming`: the team whose name is being edited in place.
-  function teamListHtml(teams, activeId, now, menuId, renaming, tagMode) {
-    if (!teams || !teams.length) return guideHtml();
-    return teams.map(function (t) {
-      var on = t.team_id === activeId;
-      var last = t.last || {};
-      var pinned = !!t.pinned_at;
-      var id = esc(t.team_id);
-      if (renaming === t.team_id) {
-        return '<div class="tm-team-wrap"><div class="tm-team tm-team-edit">' + teamAvatarHtml(t, 44) + renameInputHtml(t) +
-          "</div></div>";
-      }
-      var pin = pinned ? '<span class="tm-pinned" title="' + esc(tw("teams.pinned")) + '" aria-label="' +
-        esc(tw("teams.pinned")) + '">' + ic("pin") + "</span>" : "";
-      var mute = t.muted ? '<span class="tm-muted" title="' + esc(tw("teams.muted")) + '" aria-label="' +
-        esc(tw("teams.muted")) + '">' + ic("bell-off") + "</span>" : "";
-      var unread = unreadHtml(t, activeId);
-      var open = menuId === t.team_id;
-      // "Tag" opens the Partners page's tag picker right in this menu (tagMode), like a partner's row menu.
-      var picker = open && tagMode === t.team_id && tagPicker();
-      var menu = !open ? "" : picker ? '<div class="tm-row-menu tm-tag-menu" role="menu" aria-label="' + esc(tw("ws.tag_menu")) + '">' +
-        // Suggestions come from EVERY team, not only those the filter shows.
-        picker.pickerHtml(tagPickRows(t, (S && S.teams && S.teams.length ? S.teams : teams))) + "</div>" : '<div class="tm-row-menu" role="menu" aria-label="' + esc(tw("teams.row_menu")) + '">' +
-        '<button type="button" role="menuitem" data-pin-team="' + id + '" data-on="' + (pinned ? "0" : "1") + '">' + ic("pin") +
-        esc(tw(pinned ? "teams.unpin_team" : "teams.pin_team")) + "</button>" +
-        '<button type="button" role="menuitem" data-tag-team="' + id + '">' + ic("tag") + esc(tw("ws.tag_menu")) + "</button>" +
-        // notifications per team, so the owner follows only the teams they choose.
-        '<button type="button" role="menuitem" data-mute-team="' + id + '" data-on="' + (t.muted ? "0" : "1") + '">' +
-        ic(t.muted ? "bell" : "bell-off") + esc(tw(t.muted ? "teams.unmute_team" : "teams.mute_team")) + "</button>" +
-        '<button type="button" role="menuitem" data-rename-team="' + id + '">' + ic("pencil") + esc(tw("teams.rename")) + "</button>" +
-        // the whole team as one file (server/team_bundle.py).
-        '<button type="button" role="menuitem" data-share-team="' + id + '">' + ic("share-2") + esc(tw("teams.share_team")) + "</button>" +
-        '<button type="button" role="menuitem" class="tm-danger" data-delete-team="' + id + '">' + ic("trash-2") +
-        esc(tw("teams.delete_team")) + "</button></div>";
-      var tagTip = (t.tags || []).length ? ' title="' + esc(t.name + "\n" + tw("teams.tags_title") + ": " + t.tags.join(", ")) + '"' : "";
-      return '<div class="tm-team-wrap' + (open ? " is-menu" : "") + '"><button type="button" class="tm-team' +
-        (unread ? " has-unread" : "") + '" data-team="' + id + '"' + (on ? ' aria-current="true"' : "") + tagTip + ">" +
-        teamAvatarHtml(t, 44) + (unread ? '<span class="tm-mini-unread">' + unread + "</span>" : "") +
-        '<span class="tm-team-main"><span class="tm-team-top"><span class="tm-team-name">' + esc(t.name) +
-        "</span>" + pin + mute + '<span class="tm-team-time">' + esc(timeShort(last.ts || t.updated_at, now)) + "</span></span>" +
-        '<span class="tm-team-bottom"><span class="tm-team-sub">' + esc(previewText(t)) + "</span>" + teamBadge(t) + unread +
-        "</span></span></button>" +
-        '<button type="button" class="tm-row-more" data-row-menu="' + id + '" aria-haspopup="menu" aria-expanded="' +
-        (open ? "true" : "false") + '" aria-label="' + esc(tw("teams.row_menu")) + '" title="' + esc(tw("teams.row_menu")) + '">' +
-        ic("ellipsis") + "</button>" + menu + "</div>";
-    }).join("");
-  }
-
-  // ───────────── tin ─────────────
-
-  // Kết cục từng lượt trả lời của một tin chủ nhóm: chờ, đang trả lời, lỗi kèm lý do và Thử lại. "Đã trả lời"
-  // không hiện (câu trả lời đã nằm ngay dưới); chỉ báo khi còn chờ hay khi hỏng, để không có tin nào im lặng.
-  var REPLY_WHY = { engine_unavailable: "teams.reply.why.engine_unavailable", engine: "teams.reply.why.engine",
-    cap: "teams.reply.why.cap", busy: "teams.reply.why.busy", team_paused: "teams.reply.why.team_paused",
-    member_left: "teams.reply.why.member_left", restart: "teams.reply.why.restart",
-    interrupted: "teams.reply.why.interrupted", internal: "teams.reply.why.internal",
-    leader_changed: "teams.reply.why.leader_changed", superseded: "teams.reply.why.superseded",
-    lease_lost: "teams.reply.why.lease_lost",
-    timeout: "teams.reply.why.timeout", auth: "teams.reply.why.auth", no_leader: "teams.reply.why.no_leader",
-    server_ceiling: "teams.reply.why.server_ceiling" };
-  var STUCK_QUEUED_S = 600;   // khớp team_store.STUCK_QUEUED_S: chờ lâu hơn thì cho Thử lại
-  var LEADER_SLOT = "__leader__";   // khớp team_runner.LEADER_SLOT: tin thường gửi lúc nhóm chưa có điều phối
-
-  // Thao tác xử lý theo từng loại lỗi, ngoài nút Thử lại: lỗi model hay đăng nhập thì mở trợ lý để đổi model
-  // hoặc mở trang Models; hết lượt thì mở giới hạn của nhóm; chưa có hay mất điều phối thì mở danh sách thành viên.
-  function replyActions(x, ctx) {
-    var out = [];
-    var slug = (memberOf(ctx.members, x.agent_key) || {}).slug || "";
-    if (x.reason === "auth") out.push({ act: "models", key: "teams.reply.act.models" });
-    if ((x.reason === "engine" || x.reason === "engine_unavailable" || x.reason === "timeout" || x.reason === "auth") && slug) {
-      out.push({ act: "agent", key: "teams.reply.act.agent", slug: slug });
-    }
-    // 17/11/2026: no limit numbers to open any more (Advanced is gone, the daily reply cap too): Try again is the way on.
-    if (x.reason === "no_leader" || (x.reason === "member_left" && ctx.leaderKey === x.agent_key) ||
-        x.reason === "leader_changed") {
-      out.push({ act: "leader", key: "teams.reply.act.leader" });
-    }
-    if (x.reason === "team_paused") out.push({ act: "resume", key: "teams.reply.act.resume" });
-    return out.map(function (a) {
-      return '<button type="button" class="ws-btn tm-reply-act" data-reply-act="' + esc(a.act) + '"' +
-        (a.slug ? ' data-slug="' + esc(a.slug) + '"' : "") + ">" + esc(tw(a.key)) + "</button>";
-    }).join("");
-  }
-
-  function replyStatusHtml(m, ctx) {
-    // A reply folded into the answer of a later message (18/11/2026) keeps one quiet line, so the owner sees it was read.
-    var rows = (m.replies || []).filter(function (x) { return x.status !== "done" || x.reason === "merged"; });
-    if (!rows.length) return "";
-    var retrying = (ctx && ctx.retrying) || {};
-    return '<div class="tm-replies">' + rows.map(function (x) {
-      var slot = x.agent_key === LEADER_SLOT;
-      // Người đã rời nhóm không còn trong `members`: tra sổ tác giả (giữ tên theo agent_key) trước khi rơi về mã.
-      var mm = memberOf(ctx.members, x.agent_key) || (ctx.authors || {})[x.agent_key];
-      var who = slot ? tw("teams.reply.leader_slot") : (mm && (mm.name || mm.slug)) || x.agent_key;
-      var face = slot ? "" : agentAva(memberOf(ctx.members, x.agent_key) || (ctx.authors || {})[x.agent_key] || { name: who }, 20);
-      var busy = retrying[m.id + "|" + x.agent_key];
-      var retryBtn = '<button type="button" class="ws-btn tm-reply-retry" data-retry="' + esc(m.id) + '" data-retry-key="' +
-        esc(x.agent_key) + '"' + (busy ? " disabled" : "") + ">" + ic("rotate-cw") +
-        esc(tw(busy ? "teams.reply.retrying" : "teams.reply.retry")) + "</button>";
-      if (x.status === "error") {
-        var why = REPLY_WHY[x.reason] || "teams.reply.why.unknown";
-        var detail = x.detail && x.reason !== "timeout" && x.reason !== "no_leader"
-          ? '<span class="tm-reply-detail">' + esc(String(x.detail).slice(0, 200)) + "</span>" : "";
-        var whyText = x.reason === "timeout" ? tw(why, { n: x.detail || "?" }) : tw(why);
-        // Rời nhóm thì không thử lại được; hết lượt hôm nay thì Thử lại chỉ chạy được sau khi mở thêm giới hạn.
-        var canRetry = x.reason !== "member_left";
-        return '<div class="tm-reply tm-reply-error" role="status">' + face + '<span class="tm-reply-main"><b>' + esc(who) +
-          "</b> " + esc(tw(slot ? "teams.reply.error_slot" : "teams.reply.error")) + ": " + esc(whyText) + detail + "</span>" +
-          '<span class="tm-reply-acts">' + replyActions(x, ctx) + (canRetry ? retryBtn : "") + "</span></div>";
-      }
-      if (x.status === "done") {
-        return '<div class="tm-reply tm-reply-merged" role="status">' + face + '<span class="tm-reply-main"><b>' + esc(who) +
-          "</b> " + esc(tw("teams.reply.merged")) + "</span></div>";
-      }
-      var answering = x.status === "running" && x.reason === "answering";
-      var steered = x.status === "running" && x.reason === "steered";
-      var waiting = x.status === "running" && x.reason === "waiting_busy";
-      var stuck = x.status === "queued" && x.updated_at && (Date.now() / 1000 - Number(x.updated_at)) > STUCK_QUEUED_S;
-      if (stuck) {
-        return '<div class="tm-reply tm-reply-error" role="status">' + face + '<span class="tm-reply-main"><b>' + esc(who) +
-          "</b> " + esc(tw("teams.reply.stuck")) + '</span><span class="tm-reply-acts">' + retryBtn + "</span></div>";
-      }
-      var label = answering ? tw("teams.reply.answering") : steered ? tw("teams.reply.steered") :
-        waiting ? (x.detail ? tw("teams.reply.waiting_busy_in",
-        { team: x.detail }) : tw("teams.reply.waiting_busy")) : tw("teams.reply.queued");
-      return '<div class="tm-reply tm-reply-' + (answering ? "answering" : "queued") + '" role="status">' + face +
-        '<span class="tm-reply-main"><b>' + esc(who) + "</b> " + esc(label) +
-        '<span class="tm-dots" aria-hidden="true"><i></i><i></i><i></i></span></span></div>';
-    }).join("") + "</div>";
-  }
-
-  function messageHtml(m, ctx) {
-    ctx = ctx || {};
-    var meta = m.meta || {};
-    var open = ctx.picker !== undefined && ctx.picker !== null && Number(ctx.picker) === Number(m.id);
-    var hit = ctx.jumped !== undefined && ctx.jumped !== null && Number(ctx.jumped) === Number(m.id);
-    if (m.author_kind !== "owner" && m.author_kind !== "agent" && meta.kind === "approval_request" && meta.approval) {
-      return approvalCardHtml(m);
-    }
-    if (m.author_kind !== "owner" && m.author_kind !== "agent" && meta.kind === "mandate_opportunity" && meta.opportunity) {
-      return opportunityCardHtml(m);
-    }
-    if (m.author_kind !== "owner" && m.author_kind !== "agent" && meta.kind === "acceptance_review" && meta.acceptance) {
-      return acceptanceCardHtml(m);
-    }
-    if (m.author_kind !== "owner" && m.author_kind !== "agent") {
-      return '<div class="tm-sys' + (hit ? " tm-msg-hit" : "") + '" data-mid="' + esc(m.id) + '">' +
-        esc(m.content).replace(/\n/g, "<br>") + "</div>";
-    }
-    var mine = m.author_kind === "owner";
-    // Tác giả tra theo thành viên đang hoạt động rồi tới sổ tác giả (cả người đã rời): tin cũ giữ đúng tên và ảnh.
-    var author = mine ? null : (memberOf(ctx.members, m.author_ref) || (ctx.authors || {})[m.author_ref] || null);
-    var who = mine ? tw("teams.owner") : author ? (author.name || author.slug || m.author_ref) : m.author_ref;
-    var head = [];
-    if (!mine) head.push('<span class="tm-who">' + esc(who) + "</span>");
-    if (!mine && meta.role && ROLE_KEY[meta.role]) head.push('<span class="tm-role">' + esc(tw(ROLE_KEY[meta.role])) + "</span>");
-    if (m.task_id) {
-      var title = (ctx.taskTitles || {})[m.task_id] || m.task_title || m.task_id;
-      head.push('<button type="button" class="tm-tag" data-task="' + esc(m.task_id) + '">' + ic("list-todo") +
-        '<span class="tm-tag-text">' + esc(tw("teams.job_tag", { title: title })) + "</span></button>");
-    } else if (mine && meta.as_job) {
-      head.push('<span class="tm-tag tm-tag-new">' + ic("list-todo") + esc(tw("teams.as_job")) + "</span>");
-    }
-    // a job Naota Core gave the team on the owner's behalf (naota_team op=dispatch).
-    if (mine && meta.via_core) head.push('<span class="tm-role">' + esc(tw("teams.via_core")) + "</span>");
-    if (meta.job_result) head.push('<span class="tm-result">' + esc(tw("teams.job_result")) + "</span>");
-    var late = !mine && LATE.indexOf(meta.status) >= 0;
-    var body = bodyHtml(m, mine, !!(ctx.unclamped && ctx.unclamped[m.id]));
-    var asksMe = false;
-    if (!mine && m.author_kind === "agent") {
-      var mk = markMentions(body, ctx.members);
-      body = replyRefHtml(m, ctx) + mk.html;
-      asksMe = mk.me || !!meta.asks_owner;
-      if (asksMe) head.push('<span class="tm-asks">' + ic("at-sign") + esc(tw("teams.asks_you")) + "</span>");
-    }
-    // "Xong" là bình thường nên không hiện; chỉ báo khi câu trả lời KHÔNG được áp dụng.
-    var lateLine = late ? '<div class="tm-late">' + ic("triangle-alert") + esc(tw(STATUS_KEY[meta.status])) + "</div>" : "";
-    var notes = (meta.notes || []).map(function (n) { return '<div class="tm-note-line">' + esc(n) + "</div>"; }).join("");
-    // "Sao em không trả lời?": máy chủ chỉ GỢI Ý quyết định im gần nhất (T3 phần J); bấm mở lịch sử quyết định để sửa.
-    if (mine && meta.judge_hint && meta.judge_hint.agent_key) {
-      var hm = memberOf(ctx.members, meta.judge_hint.agent_key);
-      notes += '<button type="button" class="tm-note-line tm-judge-hint" data-judge-hint="' + esc(meta.judge_hint.agent_key) +
-        '">' + esc(tw("judge.hint", { name: hm ? (hm.name || hm.slug) : meta.judge_hint.agent_key })) + "</button>";
-    }
-    var prop = "";
-    if (meta.proposal && meta.proposal.title) {
-      // T3: trạng thái thẻ do máy chủ ghi (mọi tab thấy). Bỏ qua là bác đề xuất (-0.4 cho trợ lý đề xuất), chỉ hiện sau 200.
-      var pst = meta.proposal_status === "accepted" ? tw("teams.proposal_accepted")
-        : meta.proposal_status === "rejected" ? tw("teams.proposal_rejected") : "";
-      prop = '<div class="tm-proposal"><div>' + esc(tw("teams.proposal", { name: who, title: meta.proposal.title })) + "</div>" +
-        (pst ? '<div class="tm-proposal-state">' + esc(pst) + "</div>"
-          : '<div class="tm-actions"><button type="button" class="ws-btn tm-primary" data-accept="' + esc(m.id) + '">' +
-            esc(tw("teams.proposal_create")) + '</button><button type="button" class="ws-btn" data-skip="' + esc(m.id) + '">' +
-            esc(tw("teams.proposal_skip")) + "</button></div>") + "</div>";
-    }
-    // Pinned decision: the label is the unpin button. Not pinned yet: Pin sits in the hover actions and the long-press sheet.
-    var decision = meta.decision ? '<button type="button" class="tm-decision" data-decision="' + esc(m.id) + '" data-on="0" title="' +
-      esc(tw("teams.decision_unpin")) + '">' + ic("pin") + esc(tw("teams.decision_pinned")) + "</button>" : "";
-    var foot = decision;
-    // Reactions of the leader and members (T2 contract 5): one read-only pill on the bubble's bottom edge, like Zalo;
-    // hover or tap it for who reacted. On an assistant bubble it sits left of the owner's like corner.
-    var agentRx = JR.agentChipsHtml(m.agent_reactions, { prefix: "tm" });
-    var corner = mine ? "" : reactCornerHtml(m, ctx.lastAgent !== undefined && ctx.lastAgent !== null &&
-      Number(ctx.lastAgent) === Number(m.id));
-    var cls = "tm-msg" + (mine ? " tm-msg-owner" : " tm-msg-agent") + (late ? " tm-msg-late" : "") + (asksMe ? " tm-msg-asks" : "") +
-      (meta.job_result ? " tm-msg-result" : "") + (hit ? " tm-msg-hit" : "") + (open ? " is-sheet" : "");
-    var bubble = '<div class="tm-bubble">' + (head.length ? '<div class="tm-head">' + head.join("") + "</div>" : "") +
-      body + lateLine + notes + prop + (foot ? '<div class="tm-foot">' + foot + "</div>" : "") + agentRx + corner + "</div>";
-    // The assistant's picture opens that assistant's settings right here (name, role, model, prompt, skills).
-    var face = "";
-    if (!mine) {
-      var slug = author && !author.avatar_seed ? author.slug : "";
-      face = slug ? '<button type="button" class="tm-face-btn" data-agent-edit="' + esc(slug) + '" aria-label="' +
-        esc(tw("teams.agent_settings", { name: who })) + '" title="' + esc(tw("teams.agent_settings", { name: who })) + '">' +
-        agentAva(author, 28) + "</button>" : agentAva(author || { name: who }, 28);
-    }
-    // The bubble and its action row stack in one column, so the row sits right under the bubble on its side.
-    var col = '<div class="tm-col">' + bubble + hoverActsHtml(m) + "</div>";
-    return '<div class="' + cls + '" data-mid="' + esc(m.id) + '">' +
-      (mine ? col : face + col) + (open ? sheetHtml(m, mine) : "") + "</div>" +
-      (mine ? replyStatusHtml(m, ctx) : "");
-  }
-
-  // ───────────── việc ─────────────
-
-  // Việc bị chặn: MỘT nút giải quyết theo lý do (T5). Hết lượt thì "Cho thêm lượt" (nâng đúng giới hạn rồi chạy tiếp),
-  // lỗi hay không làm ra gì mới thì Thử lại, bị dừng giữa chừng thì Làm tiếp, chưa có trưởng nhóm thì mở chỗ chọn.
-  function blockedAction(kind) {
-    if (kind === "cap_reached") return { act: "extend", key: "teams.act.extend" };
-    // auto_retry waits for its own retry time; the same button runs it now.
-    if (kind === "failed" || kind === "no_progress" || kind === "auto_retry") return { act: "retry", key: "teams.act.retry" };
-    if (kind === "interrupted") return { act: "retry", key: "teams.act.continue" };
-    if (kind === "no_leader") return { act: "leader", key: "teams.pick_leader" };
-    if (kind === "agent_busy_long") return { act: "resume", key: "teams.resume" };
-    // waiting for an approval: the card in the chat decides, this button only shows it. Rejected or expired:
-    // the owner edits the job to give a new direction (cancel stays next to it).
-    if (kind === "waiting_user") return { act: "view", key: "teams.ap.show" };
-    if (kind === "rejected" || kind === "approval_expired") return { act: "amend", key: "teams.amend" };
-    // waiting for the owner's acceptance: the card decides; out of fix rounds: edit the job for a new try.
-    if (kind === "acceptance_review") return { act: "view", key: "teams.acc.show" };
-    if (kind === "acceptance_failed") return { act: "amend", key: "teams.amend" };
-    return null;
-  }
-
-  function blockedButtonHtml(t) {
-    var a = blockedAction(t.block_kind || "failed");
-    if (!a) return "";
-    var label = esc(tw(a.key));
-    if (a.act === "extend") return '<button type="button" class="ws-btn tm-primary" data-extend="' + esc(t.id) + '">' + label + "</button>";
-    if (a.act === "leader") return '<button type="button" class="ws-btn tm-primary" data-open-team="1">' + label + "</button>";
-    if (a.act === "view") return '<button type="button" class="ws-btn tm-primary" data-view-task="' + esc(t.id) + '">' + label + "</button>";
-    if (a.act === "amend") return '<button type="button" class="ws-btn tm-primary" data-amend="' + esc(t.id) + '">' + label + "</button>";
-    return '<button type="button" class="ws-btn tm-primary" data-unblock="' + esc(t.id) + '" data-action="' + a.act + '">' +
-      label + "</button>";
-  }
-
-  // ───────────── Jobs tab cards (16/11/2026) ─────────────
-  // Owner, 16/11/2026: "cải tiến phần việc của team giống trải nghiệm của trang nhiệm vụ, anh cần biết các agent đang có
-  // những nhiệm vụ gì và ux ui có nhiều icon ít button", "có nhiệm vụ chính, và các thành viên đang làm gì sẽ hiện bên
-  // dưới". One card per job, in the pattern of the Tasks page: a status icon, the title (a press shows the job's
-  // messages), a meta line, and at most three icon buttons on the right. Under a job that runs or waits for the owner:
-  // one line per step, who and what. The only button with words is the way out of a job that waits for the owner.
-  var JOBS_PER_PAGE = 5;
-  var STEP_STATE = { done: "done", running: "run", waiting_owner: "ask", queued: "wait", held: "wait", waiting: "wait" };
-  var STATE_ICON = { run: "loader-circle", ask: "circle-alert", done: "circle-check", off: "circle-x" };
-  var STATE_KEY = { done: "teams.jb.st.done", run: "teams.jb.st.run", wait: "teams.jb.st.wait", ask: "teams.jb.st.ask",
-    off: "teams.jb.st.off" };
-
-  function stepState(status, fallback) { return STEP_STATE[status] || (status ? "off" : fallback || "off"); }
-
-  function stateIcon(state) {
-    if (state === "wait") return '<span class="tm-jb-ring" aria-hidden="true"></span>';
-    return '<span class="tm-jb-s tm-jb-s-' + state + '" aria-hidden="true">' + ic(STATE_ICON[state] || STATE_ICON.off) + "</span>";
-  }
-
-  function jobIcon(name, attrs, label, extra) {
-    return '<button type="button" class="tm-jb-ic' + (extra ? " " + extra : "") + '" ' + attrs + ' aria-label="' + esc(label) +
-      '" title="' + esc(label) + '">' + ic(name) + "</button>";
-  }
-
-  // "21:30" for today, "14/11" for another day (the year only when it is not this one).
-  function shortWhen(sec) {
-    if (!sec) return "";
-    var d = new Date(Number(sec) * 1000), n = new Date();
-    var two = function (x) { return (x < 10 ? "0" : "") + x; };
-    if (d.toDateString() === n.toDateString()) return two(d.getHours()) + ":" + two(d.getMinutes());
-    return d.getDate() + "/" + (d.getMonth() + 1) + (d.getFullYear() !== n.getFullYear() ? "/" + d.getFullYear() : "");
-  }
-
-  // When a job ended: the hour for today ("22:31"), the day and the hour for another day ("14/11, 22:31").
-  function endedWhen(sec) {
-    var d = new Date(Number(sec) * 1000);
-    var two = function (x) { return (x < 10 ? "0" : "") + x; };
-    var hour = two(d.getHours()) + ":" + two(d.getMinutes());
-    return d.toDateString() === new Date().toDateString() ? hour : shortWhen(sec) + ", " + hour;
-  }
-
-  function faceName(members, key) {
-    var m = memberOf(members, key) || { name: key };
-    return '<span class="tm-jb-m">' + agentAva(m, 16) + "<span>" + esc(m.name || m.slug || key) + "</span></span>";
-  }
-
-  function givenMeta(t) {
-    return t.created_at ? '<span class="tm-jb-m">' + ic("clock") + esc(tw("teams.jb.given", { t: shortWhen(t.created_at) })) + "</span>" : "";
-  }
-
-  // Folded or open: the owner's last press wins; before any press a running job shows its members, the others fold.
-  function jobOpen(t, view, byDefault) {
-    var f = (view.fold || {})[t.id];
-    return f === undefined ? byDefault : !!f;
-  }
-
-  function jobFoldHtml(t, open) {
-    var steps = t.steps || [];
-    if (!steps.length) return "";
-    var done = steps.filter(function (x) { return x.status === "done"; }).length;
-    var label = tw("teams.jb.fold", { a: done, b: steps.length });
-    return '<button type="button" class="tm-jb-fold" data-job-fold="' + esc(t.id) + '" data-open="' + (open ? "1" : "0") +
-      '" aria-expanded="' + (open ? "true" : "false") + '" aria-label="' + esc(label) + '" title="' + esc(label) + '">' +
-      ic("list-checks") + done + "/" + steps.length + ic(open ? "chevron-up" : "chevron-down") + "</button>";
-  }
-
-  // One line per step: where it stands, who, in which role, and the first lines of what they were asked to do.
-  function jobStepsHtml(steps, members, fallback) {
-    if (!steps || !steps.length) return "";
-    return '<div class="tm-jb-steps">' + steps.map(function (st) {
-      var m = memberOf(members, st.agent_key) || { name: st.agent_key };
-      var state = stepState(st.status, fallback);
-      return '<div class="tm-jb-step tm-jb-step-' + state + '"><span class="tm-jb-lead" title="' + esc(tw(STATE_KEY[state])) + '">' +
-        stateIcon(state) + '</span><div class="tm-jb-stext"><span class="tm-jb-who">' + agentAva(m, 20) + "<span>" +
-        esc(m.name || m.slug || st.agent_key) + "</span><small>" + esc(tw(ROLE_KEY[st.kind] || "teams.role.work")) + "</small></span>" +
-        (st.brief ? '<span class="tm-jb-what">' + esc(st.brief) + "</span>" : "") + "</div></div>";
-    }).join("") + "</div>";
-  }
-
-  // `title` is the only plain text and is escaped here; everything in `o` is HTML the caller built (icons included),
-  // which is why the title is not a field of `o` (tests/python/test_icons.py: no icon into a function that escapes).
-  function jobCardHtml(title, o) {
-    return '<div class="tm-jb ' + o.cls + '"><div class="tm-jb-head"><span class="tm-jb-lead">' + o.lead + "</span>" +
-      '<button type="button" class="tm-jb-title" ' + o.titleAttr + ">" + esc(title) + "</button>" +
-      '<span class="tm-jb-acts">' + (o.icons || "") + "</span></div>" +
-      (o.meta ? '<div class="tm-jb-meta">' + o.meta + "</div>" : "") + (o.below || "") + "</div>";
-  }
-
-  // ───────────── reply box of a "Waiting for you" job (19/11/2026) ─────────────
-  // Owner: "một số việc chờ như này không hỏi lại được cũng không tương tác được để làm rõ yêu cầu", "nó chỉ có nút thử
-  // lại thôi mà thử lại không được thì chỉ có ấn X để tắt thôi, phải tương tác phản hồi và trao đổi lại được". A job that
-  // stopped on a step gets a Reply button next to Retry. Answer: the words go to the chat and the member does the step
-  // again with them (POST .../answer). Ask: a chat message to that member, quoting why it stopped; the job keeps waiting.
-  var ANSWER_KINDS = ["failed", "no_progress", "interrupted", "auto_retry"];
-  var JOB_REPLY = { id: "", mode: "answer", draft: "", cid: "" };
-  var JR_MODES = [
-    { id: "answer", icon: "play", key: "teams.jr.mode_answer", ph: "teams.jr.ph_answer", send: "teams.jr.send_answer",
-      sugs: ["teams.jr.sug_skip", "teams.jr.sug_current", "teams.jr.sug_simpler"] },
-    { id: "ask", icon: "circle-help", key: "teams.jr.mode_ask", ph: "teams.jr.ph_ask", send: "teams.jr.send_ask",
-      sugs: ["teams.jr.sug_need", "teams.jr.sug_where", "teams.jr.sug_other"] }];
-
-  function canAnswer(t) { return ANSWER_KINDS.indexOf(t.block_kind || "failed") >= 0; }
-
-  // The member whose step stopped the job: the last failed or interrupted step ("" when none is listed).
-  function stuckAgent(t) {
-    var steps = t.steps || [];
-    for (var i = steps.length - 1; i >= 0; i--) {
-      if (steps[i].status === "failed" || steps[i].status === "interrupted") return steps[i].agent_key || "";
-    }
-    return "";
-  }
-
-  function jobReplyButtonHtml(t, open) {
-    return '<button type="button" class="ws-btn tm-jr-open' + (open ? " tm-ap-reply-on" : "") + '" data-jr-open="' + esc(t.id) +
-      '" aria-expanded="' + (open ? "true" : "false") + '">' + ic("reply") + "<span>" + esc(tw("teams.jr.reply")) + "</span></button>";
-  }
-
-  function jobReplyHtml(t, ui, members) {
-    var mode = JR_MODES.filter(function (x) { return x.id === ui.mode; })[0] || JR_MODES[0];
-    var who = memberOf(members, stuckAgent(t));
-    var seg = JR_MODES.map(function (x) {
-      return '<button type="button" role="radio" class="tm-ap-seg-b" aria-checked="' + (x.id === mode.id ? "true" : "false") +
-        '" data-jr-mode="' + x.id + '">' + ic(x.icon) + "<span>" + esc(tw(x.key)) + "</span></button>";
-    }).join("");
-    var sugs = mode.sugs.map(function (k) {
-      return '<button type="button" class="tm-ap-sug" data-jr-sug="' + esc(k) + '">' + esc(tw(k)) + "</button>";
-    }).join("");
-    var ph = tw(mode.ph, { name: who ? (who.name || who.slug) : tw("teams.jr.member") });
-    return '<div class="tm-ap-rp tm-jr-rp" data-jr-rp="' + esc(t.id) + '"><div class="tm-ap-seg tm-jr-seg" role="radiogroup" aria-label="' +
-      esc(tw("teams.jr.reply")) + '">' + seg + '</div><textarea class="tm-jr-ta" rows="3" placeholder="' + esc(ph) + '" aria-label="' +
-      esc(ph) + '"></textarea><div class="tm-ap-sugs">' + sugs + '</div><div class="tm-ap-rp-foot"><button type="button" ' +
-      'class="ws-btn tm-ap-cancel" data-jr-open="">' + esc(tw("teams.cancel")) + '</button><button type="button" class="ws-btn tm-ap-send" ' +
-      'data-jr-send="' + mode.id + '" data-jr-task="' + esc(t.id) + '">' + ic("send") + "<span>" + esc(tw(mode.send)) + "</span></button></div></div>";
-  }
-
-  // What Send posts. Both carry the reason quoted above the words, so the chat shows what was answered. Answer: the job's
-  // answer route (the step runs again). Ask: a plain chat message to the member whose step stopped (the leader when
-  // that member left), the job keeps waiting.
-  function jobReplyPayload(t, mode, words, members, cid) {
-    var Q = quoteApi();
-    var reason = String(t.block_reason || tw(BLOCK_KEY[t.block_kind || "failed"] || BLOCK_KEY.failed)).replace(/\s+/g, " ").slice(0, 400);
-    var quote = tw("teams.jr.quote", { title: t.title || "" }) + ": " + reason;
-    var text = Q ? Q.ghep(quote, words) : quote + "\n\n" + words;
-    if (mode === "ask") {
-      var key = stuckAgent(t), mem = key ? memberOf(members, key) : null;
-      return { mode: "ask", path: "/messages", body: { text: text, as_job: false, client_msg_id: cid,
-        mentions: mem && (!mem.status || mem.status === "active") ? [key] : [] } };
-    }
-    return { mode: "answer", path: "/tasks/" + encodeURIComponent(t.id) + "/answer",
-      body: { answer: words, text: text, client_msg_id: cid } };
-  }
-
-  function blockedCardHtml(t, view) {
-    view = view || {};
-    var kind = t.block_kind || "failed";
-    var open = jobOpen(t, view, false);
-    // review: criteria can be set on a stopped job too (acceptance_failed re-checks without redoing the work).
-    var checking = kind === "acceptance_review" || kind === "acceptance_checking";
-    var answerable = canAnswer(t);
-    var replying = answerable && view.reply && view.reply.id === t.id;
-    return jobCardHtml(t.title, { cls: "tm-jb-ask", lead: stateIcon("ask"), titleAttr: 'data-view-task="' + esc(t.id) + '"',
-      icons: (checking ? "" : jobIcon("clipboard-check", 'data-acc-edit="' + esc(t.id) + '"', tw("teams.acc.set"))) +
-        jobIcon("x", 'data-cancel="' + esc(t.id) + '"', tw("teams.jb.cancel"), "tm-jb-bad"),
-      meta: (view.leaderKey ? faceName(view.members, view.leaderKey) : "") + jobFoldHtml(t, open),
-      below: '<div class="tm-jb-why">' + esc(t.block_reason || tw(BLOCK_KEY[kind] || BLOCK_KEY.failed)) + '</div><div class="tm-jb-go">' +
-        (answerable ? jobReplyButtonHtml(t, replying) : "") + blockedButtonHtml(t) + "</div>" +
-        (replying ? jobReplyHtml(t, view.reply, view.members) : "") + (open ? jobStepsHtml(t.steps, view.members) : "") });
-  }
-
-  function runningCardHtml(t, view) {
-    var open = jobOpen(t, view, true);
-    return jobCardHtml(t.title, { cls: "tm-jb-run", lead: stateIcon("run"), titleAttr: 'data-view-task="' + esc(t.id) + '"',
-      icons: jobIcon("pencil", 'data-amend="' + esc(t.id) + '"', tw("teams.amend")) +
-        jobIcon("clipboard-check", 'data-acc-edit="' + esc(t.id) + '"', tw("teams.acc.set")) +
-        jobIcon("square", 'data-cancel="' + esc(t.id) + '"', tw("teams.jb.cancel"), "tm-jb-bad"),
-      meta: (view.leaderKey ? faceName(view.members, view.leaderKey) : "") + jobFoldHtml(t, open) + givenMeta(t),
-      below: open ? jobStepsHtml(t.steps, view.members) : "" });
-  }
-
-  function waitingCardHtml(t, pos) {
-    var star = t.team_prio != null;
-    var label = tw(star ? "teams.unprioritize" : "teams.prioritize");
-    return jobCardHtml(t.title, { cls: "tm-jb-wait", lead: '<span class="tm-jb-pos">' + pos + "</span>",
-      titleAttr: 'data-view-task="' + esc(t.id) + '"',
-      icons: jobIcon("clipboard-check", 'data-acc-edit="' + esc(t.id) + '"', tw("teams.acc.set")) +
-        jobIcon("x", 'data-cancel="' + esc(t.id) + '"', tw("teams.jb.cancel"), "tm-jb-bad") +
-        '<button type="button" class="tm-jb-ic tm-jb-star' + (star ? " is-on" : "") + '" data-prio="' + esc(t.id) + '" data-on="' +
-        (star ? "0" : "1") + '" aria-pressed="' + (star ? "true" : "false") + '" aria-label="' + esc(label) + '" title="' +
-        esc(label) + '">' + ic("star") + "</button>",
-      meta: givenMeta(t) });
-  }
-
-  // acceptance criteria of a job, one per line (parsed by parseCriteria):
-  //   file: path | contains: path | min chars | phrase, phrase | json: path | key, key | cmd: command | confirm: path
-  function parseCriteria(text) {
-    var out = [], bad = [];
-    String(text || "").split("\n").forEach(function (line) {
-      var l = line.trim();
-      if (!l) return;
-      var i = l.indexOf(":");
-      var k = i > 0 ? l.slice(0, i).trim().toLowerCase() : "";
-      var parts = (i > 0 ? l.slice(i + 1) : "").split("|").map(function (x) { return x.trim(); });
-      var list = function (x) { return String(x || "").split(",").map(function (y) { return y.trim(); }).filter(Boolean); };
-      if (k === "file" && parts[0]) out.push({ kind: "file_exists", path: parts[0] });
-      else if (k === "contains" && parts[0]) out.push({ kind: "file_contains", path: parts[0], min_chars: Number(parts[1]) || 0, must_contain: list(parts[2]) });
-      else if (k === "json" && parts[0]) out.push({ kind: "json_keys", path: parts[0], keys: list(parts[1]) });
-      else if (k === "cmd" && parts[0]) out.push({ kind: "command_ok", command: l.slice(i + 1).trim() });
-      else if (k === "confirm-message") out.push({ kind: "owner_confirm", target: "message" });
-      else if (k === "confirm") out.push(parts[0] ? { kind: "owner_confirm", path: parts[0] } : { kind: "owner_confirm" });
-      else bad.push(l);
-    });
-    return { criteria: out, bad: bad };
-  }
-
-  function accEditorHtml(t, view) {
-    if (!view || view.accEdit !== t.id) return "";
-    return '<form class="tm-form tm-acc-form" data-acc-task="' + esc(t.id) + '" onsubmit="return false">' +
-      // for= binds the textarea; without it the (i) button, first in the label, would become the label's control.
-      '<label class="tm-field" for="tm-acc-' + esc(t.id) + '"><span>' + esc(tw("teams.acc.criteria")) + infoBtn() + '</span>' +
-      '<textarea id="tm-acc-' + esc(t.id) + '" name="tm-acc-text" rows="4"></textarea></label>' +
-      infoBody('<div class="tm-sub">' + esc(tw("teams.acc.help")) + "</div>") +
-      '<div class="tm-sub">' + esc(tw("teams.acc.replace")) + "</div>" +
-      '<label class="tm-field tm-cap"><span>' + esc(tw("teams.acc.rounds")) + '</span><input type="number" min="0" max="5" name="tm-acc-rounds" value="2"></label>' +
-      '<div class="tm-actions"><button type="button" class="ws-btn tm-primary tm-acc-save">' + esc(tw("teams.save")) +
-      '</button><button type="button" class="ws-btn" data-acc-edit="">' + esc(tw("teams.cancel")) + "</button></div></form>";
-  }
-
-  // The owner's acceptance card: what was checked on the product, Accept or Send back.
-  var ACC_V_KEY = { pass: "teams.acc.v.pass", fail: "teams.acc.v.fail", unknown: "teams.acc.v.unknown" };
-  function acceptanceCardHtml(m) {
-    var a = (m.meta || {}).acceptance || {};
-    var rows = (a.last || []).map(function (x) {
-      var c = (a.criteria || [])[x.idx] || {};
-      var what = c.label || c.path || c.command || c.kind || "";
-      var ev = x.evidence || {};
-      return "<li><b>" + esc(tw(ACC_V_KEY[x.verdict] || ACC_V_KEY.unknown)) + "</b> · " + esc(what) +
-        (ev.detail ? " · " + esc(ev.detail) : "") + (ev.sha256 ? ' <code>' + esc(String(ev.sha256).slice(0, 12)) + "</code>" : "") + "</li>";
-    }).join("");
-    var waiting = a.status === "review";
-    return '<div class="tm-ap tm-acc tm-ap-' + esc(a.status || "") + '" data-mid="' + esc(m.id) + '" role="group"><div class="tm-ap-head">' +
-      ic("check") + "<b>" + esc(tw("teams.acc.title")) + "</b></div>" + '<ul class="tm-ap-calls">' + rows + "</ul>" +
-      ((a.stale || []).length ? '<div class="tm-note-line">' + esc(tw("teams.acc.stale")) + "</div>" : "") +
-      (waiting ? '<div class="tm-actions"><button type="button" class="ws-btn tm-primary" data-acc-decide="accept" data-acc="' +
-        esc(a.task_id) + '" data-acc-rev="' + esc(a.revision) + '" data-acc-round="' + esc(a.rounds) +
-        '" data-acc-contract="' + esc(a.contract_version || "") + '" data-acc-manifest="' + esc(a.output_manifest_hash || "") + '">' + esc(tw("teams.acc.accept")) +
-        '</button><button type="button" class="ws-btn" data-acc-decide="reject" data-acc="' + esc(a.task_id) + '" data-acc-rev="' +
-        esc(a.revision) + '" data-acc-round="' + esc(a.rounds) + '" data-acc-contract="' + esc(a.contract_version || "") +
-        '" data-acc-manifest="' + esc(a.output_manifest_hash || "") + '">' + esc(tw("teams.acc.reject")) + "</button></div>" :
-        '<div class="tm-ap-state">' + esc(tw(a.status === "accepted" ? "teams.acc.st.accepted" : "teams.acc.st.closed")) + "</div>") +
-      "</div>";
-  }
-
-  function acceptanceDecisionPayload(dataset, decision, note) {
-    var body = { decision: decision, note: note || "", revision: Number(dataset.accRev) || null,
-      round: Number(dataset.accRound) || null, contract_version: Number(dataset.accContract) || null,
-      output_manifest_hash: dataset.accManifest || "" };
-    var signature = JSON.stringify(body);
-    if (!dataset.accDecisionKey || dataset.accDecisionBody !== signature) {
-      dataset.accDecisionKey = newClientId();
-      dataset.accDecisionBody = signature;
-    }
-    body.decision_key = dataset.accDecisionKey;
-    return body;
-  }
-
-  function qualityPolicyPayload(input) {
-    var mode = input.limit_migration || "";
-    var value = input.reference_usd;
-    var empty = value === "" || value === null || value === undefined;
-    var amount = empty ? null : Number(value);
-    if ((input.enabled && mode !== "observe" && mode !== "retain") ||
-        typeof value === "boolean" || (!empty && (!Number.isFinite(amount) || amount < 0))) return { ok: false };
-    var body = { enabled: !!input.enabled, reference_usd: amount };
-    if (mode) body.limit_migration = mode;
-    return { ok: true, body: body };
-  }
-
-  function qualityTemplatePayload(template, version, criteria) {
-    template = template || {};
-    return { expected_version: Number(version), criteria: criteria,
-      expected_outputs: template.expected_outputs || [], source_refs: template.source_refs || [],
-      fix_rounds: template.fix_rounds === undefined ? 2 : template.fix_rounds };
-  }
-
-  function qualityPolicyHtml(team) {
-    var p = team.quality_policy || {};
-    var template = team.acceptance_template;
-    var lines = template ? (template.criteria || []).map(function (c) {
-      if (c.kind === "owner_confirm") return c.target === "message" ? "confirm-message:" : "confirm: " + (c.path || "");
-      if (c.kind === "file_exists") return "file: " + c.path;
-      if (c.kind === "file_contains") return "contains: " + c.path + " | " + (c.min_chars || 0) + " | " + (c.must_contain || []).join(", ");
-      if (c.kind === "json_keys") return "json: " + c.path + " | " + (c.keys || []).join(", ");
-      if (c.kind === "command_ok") return "cmd: " + c.command;
-      return "";
-    }).join("\n") : "confirm-message:";
-    return '<section class="tm-sec"><div class="tm-qhead">' + esc(tw("teams.quality.title")) + infoBtn() + "</div>" +
-      infoBody(esc(tw("teams.quality.explain"))) +
-      '<form class="tm-form tm-quality-form" onsubmit="return false"><label class="tm-radio"><input type="checkbox" class="tm-quality-enabled"' +
-      (p.enabled ? " checked" : "") + "><span>" + esc(tw("teams.quality.enable")) + "</span></label>" +
-      '<label class="tm-field"><span>' + esc(tw("teams.quality.limit_choice")) + '</span><select class="tm-quality-migration">' +
-      [["", "teams.quality.choose"], ["observe", "teams.quality.observe"], ["retain", "teams.quality.retain"]].map(function (r) {
-        var selected = p.limit_migration_selected ? p.limit_migration : "";
-        return '<option value="' + r[0] + '"' + (selected === r[0] ? " selected" : "") + ">" + esc(tw(r[1])) + "</option>";
-      }).join("") + "</select></label>" +
-      '<label class="tm-field"><span>' + esc(tw("teams.quality.reference")) + '</span><input class="tm-quality-reference" type="number" min="0" step="any" value="' +
-      esc(p.reference_usd == null ? "" : p.reference_usd) + '"></label><button type="button" class="ws-btn tm-quality-save">' +
-      esc(tw("teams.save")) + "</button></form>" +
-      '<details><summary>' + esc(tw("teams.quality.template")) + '</summary><form class="tm-form tm-template-form" data-template-version="' +
-      esc(template ? template.version : 0) + '" onsubmit="return false"><label class="tm-field"><span>' +
-      esc(tw("teams.quality.criteria")) + infoBtn() + "</span>" + infoBody(esc(tw("teams.acc.help"))) +
-      '<textarea class="tm-template-criteria" rows="5">' + esc(lines) + '</textarea></label><button type="button" class="ws-btn tm-template-save">' +
-      esc(tw("teams.save")) + "</button></form></details></section>";
-  }
-
-  function qualityUsageHtml(u, reference) {
-    if (!u) return "";
-    var money = u.money || {}, coverage = u.coverage || {};
-    var known = function (v) { return v !== null && v !== undefined && Number.isFinite(Number(v)); };
-    var val = function (v) { return known(v) ? esc(v) : esc(tw("teams.quality.unknown")); };
-    var rows = [["teams.quality.reported", money.reported_usd], ["teams.quality.estimated", money.estimated_usd],
-      ["teams.quality.subscription", money.subscription_equivalent_usd]];
-    var h = '<section class="tm-sec"><div class="tm-qhead">' + esc(tw("teams.quality.usage")) + infoBtn() + "</div>" +
-      infoBody(esc(tw("teams.quality.usage_explain"))) +
-      "<div>" + esc(tw("teams.quality.attempts")) + ": " + val(u.attempts) + " · " + esc(tw("teams.quality.requests")) + ": " + val(u.requests) + "</div>" +
-      "<div>" + esc(tw("teams.quality.tokens")) + ": " + val(u.tokens_in) + " / " + val(u.tokens_out) + "</div>";
-    rows.forEach(function (r) { h += "<div>" + esc(tw(r[0])) + ": " + (known(r[1]) ? esc(Number(r[1]).toFixed(4)) + " USD" : val(null)) + "</div>"; });
-    if (coverage.status !== "observed") h += '<div class="tm-note-line">' + esc(tw("teams.quality.partial")) + "</div>";
-    var measured = (known(money.reported_usd) ? Number(money.reported_usd) : 0) +
-      (known(money.estimated_usd) ? Number(money.estimated_usd) : 0);
-    if (known(reference) && measured > Number(reference)) h += '<div class="tm-note-line">' + esc(tw("teams.quality.above_reference")) + "</div>";
-    var roles = u.roles || {};
-    if (Object.keys(roles).length) h += '<details><summary>' + esc(tw("teams.quality.roles")) + "</summary>" +
-      Object.keys(roles).map(function (role) {
-        var r = roles[role];
-        return "<div>" + esc(tw(TURN_ROLE_KEY[role] || "teams.quality.shared")) + ": " + val(r.attempts) + " · " +
-          val(r.tokens_in) + " / " + val(r.tokens_out) + "</div>";
-      }).join("") + "</details>";
-    return h + "</section>";
-  }
-
-  function taskQualityHtml(detail) {
-    if (!detail) return "";
-    var acceptance = detail.acceptance || {};
-    var stale = (acceptance.status === "passed" || acceptance.status === "accepted") && acceptance.completion_valid === false;
-    var unverified = detail.task && detail.task.status === "done" &&
-      (!detail.acceptance || acceptance.verification === "legacy_unverified");
-    return '<details class="tm-task-quality"><summary>' + esc(tw("teams.quality.task_usage")) + "</summary>" +
-      (unverified ? '<div class="tm-note-line">' + esc(tw("teams.quality.unverified")) + "</div>" : "") +
-      (stale ? '<div class="tm-note-line">' + esc(tw("teams.quality.stale")) + "</div>" : "") +
-      qualityUsageHtml(detail.usage) + "</details>";
-  }
-
-  // Job strip (owner, 17/11/2026: "các thông tin này có thể co gọn lại và để xuống dưới giống như việc kanban nền chạy"):
-  // one pill right above the composer, like the background-work pill of the main chat (background-strip.js, same
-  // classes), and a press opens the details above it. Amber when a job waits for the owner, green while jobs run.
-  // A job that waits for the owner leaves the pill once the owner has written in the chat after it stopped (owner, same
-  // day: "khi đã nhắn ở khung chat xử lý vấn đề thông báo rồi thì phải tự tắt cái thông báo đó đi"); it stays in the
-  // Jobs tab and in the header chip until it is resolved.
-  // A message that hands the team a NEW job (Giao việc) is not an answer to the one that stopped, so it does not count.
-  function ownerSaidAt(msgs) {
-    var at = 0;
-    (msgs || []).forEach(function (m) {
-      if (!m || m.author_kind !== "owner" || (m.meta && m.meta.as_job)) return;
-      var ts = Number(m.ts) || 0;
-      if (ts > 1e12) ts = ts / 1000;
-      if (ts > at) at = ts;
-    });
-    return at;
-  }
-
-  // 18/11/2026 (owner: "nếu có tin được tag vào thì phải có 1 nút popup nhỏ để ấn vào sẽ lướt lên tin được tag"): the
-  // messages that call the owner and still wait to be read, oldest first. `asks`: [{id, ts}] of the messages drawn with
-  // the "asks you" flag. A message no longer waits once the owner wrote in the chat after it (`ownerTs`, ownerSaidAt) or
-  // once it has been on screen (`seen`: {id: true}).
-  function atPending(asks, ownerTs, seen) {
-    return (asks || []).filter(function (a) {
-      var ts = Number(a && a.ts) || 0;
-      if (ts > 1e12) ts = ts / 1000;
-      return a && !(seen || {})[a.id] && !(ownerTs && ts <= ownerTs);
-    }).map(function (a) { return Number(a.id); }).sort(function (x, y) { return x - y; });
-  }
-  // The round button at the top of the chat: an up arrow (the messages are above, owner 18/11/2026), and under it "@"
-  // with the number of messages waiting.
-  function atJumpHtml(n) {
-    return n ? ic("chevrons-up") + '<span class="notification-badge tm-at-n">@' + (n > 99 ? "99+" : n) + "</span>" : "";
-  }
-
-  function stripState(q, seenAt) {
-    q = q || {};
-    var asks = (q.blocked || []).filter(function (t) { return !(seenAt && Number(t.updated_at || 0) <= seenAt); });
-    var runs = q.running || [];
-    return { asks: asks, runs: runs, tone: asks.length ? "ask" : runs.length ? "run" : "" };
-  }
-
-  function stripAskRow(t) {
-    var kind = t.block_kind || "failed";
-    return '<li class="bg-row tm-sr tm-sr-ask"><div class="tm-sr-head">' + stateIcon("ask") +
-      '<button type="button" class="tm-sr-title" data-view-task="' + esc(t.id) + '">' + esc(t.title) + "</button>" +
-      jobIcon("x", 'data-cancel="' + esc(t.id) + '"', tw("teams.jb.cancel"), "tm-jb-bad") + "</div>" +
-      '<div class="tm-sr-why">' + esc(t.block_reason || tw(BLOCK_KEY[kind] || BLOCK_KEY.failed)) + "</div>" +
-      '<div class="tm-sr-go">' + (canAnswer(t) ? jobReplyButtonHtml(t, false) : "") + blockedButtonHtml(t) + "</div></li>";
-  }
-
-  function stripRunRow(t, members) {
-    var steps = t.steps || [];
-    var now = steps.filter(function (x) { return x.status === "running"; });
-    var done = steps.filter(function (x) { return x.status === "done"; }).length;
-    return '<li class="bg-row tm-sr"><div class="tm-sr-head">' + stateIcon("run") +
-      '<button type="button" class="tm-sr-title" data-view-task="' + esc(t.id) + '">' + esc(t.title) + "</button>" +
-      jobIcon("pencil", 'data-amend="' + esc(t.id) + '"', tw("teams.amend")) +
-      jobIcon("square", 'data-cancel="' + esc(t.id) + '"', tw("teams.jb.cancel"), "tm-jb-bad") + "</div>" +
-      (now.length || steps.length ? '<div class="tm-sr-meta">' + now.slice(0, 3).map(function (x) {
-        return faceName(members, x.agent_key);
-      }).join("") + (steps.length ? '<span class="tm-jb-m">' + ic("list-checks") + done + "/" + steps.length + "</span>" : "") + "</div>" : "") +
-      "</li>";
-  }
-
-  // The pill and its details. `opts.seenAt`: when the owner last wrote in the chat (seconds), `opts.open`: details shown.
-  function jobStripHtml(q, members, opts) {
-    opts = opts || {};
-    var s = stripState(q, opts.seenAt);
-    if (!s.tone) return "";
-    var first = s.tone === "ask" ? s.asks[0] : s.runs[0];
-    var more = s.asks.length + s.runs.length - 1;
-    var text = s.tone === "ask" ? tw("teams.strip.ask", { title: first.title }) : first.title;
-    var head = [];
-    if (s.asks.length) head.push(tw("teams.strip.head_ask", { n: s.asks.length }));
-    if (s.runs.length) head.push(tw("teams.strip.head_run", { n: s.runs.length }));
-    var open = !!opts.open;
-    return '<button type="button" class="bg-pill" data-strip="1" aria-haspopup="dialog" aria-controls="tm-strip-pop" aria-expanded="' +
-      (open ? "true" : "false") + '" title="' + esc(head.join(" · ") + " · " + tw("bgs.pill_hint")) + '">' +
-      '<span class="bg-dot" aria-hidden="true"></span><span class="bg-pill-txt">' + esc(text) + "</span>" +
-      (more > 0 ? '<span class="bg-pill-more">+' + more + "</span>" : "") + '<span class="bg-caret" aria-hidden="true"></span></button>' +
-      '<div class="bg-pop" id="tm-strip-pop" role="dialog" aria-label="' + esc(head.join(" · ")) + '"' + (open ? "" : " hidden") + ">" +
-      '<div class="bg-pop-head"><span class="bg-dot" aria-hidden="true"></span><span>' + esc(head.join(" · ")) + "</span></div>" +
-      '<ul class="bg-list">' + s.asks.map(stripAskRow).join("") +
-      s.runs.slice(0, 3).map(function (t) { return stripRunRow(t, members); }).join("") + "</ul>" +
-      '<button type="button" class="bg-open" data-open-jobs="1">' + esc(tw("teams.strip.open")) + "</button></div>";
-  }
-
-  // The tab a team opens on (owner, 17/11/2026: "chưa có việc nào thì mặc định vào tab thông tin nhưng có việc thì sẽ
-  // show việc"): Jobs when the Jobs tab has anything above the Archive (running, waiting for you, up next, finished),
-  // else Info. `counts` is the team list row (open jobs only), used before the queue itself has loaded.
-  function defaultTab(queue, counts) {
-    var q = queue || {};
-    var n = (q.running || []).length + (q.blocked || []).length + (q.waiting || []).length + (q.finished || []).length;
-    if (!queue && counts) n = (Number(counts.running) || 0) + (Number(counts.blocked) || 0) + (Number(counts.waiting) || 0);
-    return n ? "jobs" : "info";
-  }
-
-  // Tabs of the side panel (owner, 16/11/2026: "menu thông tin, việc team cũng nên có icon"): icon, word, and on Jobs the
-  // number of jobs still open, like the tabs of the Tasks page.
-  var TAB_ICON = { info: "info", jobs: "list-checks", team: "users" };
-  function sideTabsHtml(tab, queue) {
-    queue = queue || {};
-    var open = (queue.running || []).length + (queue.blocked || []).length + (queue.waiting || []).length;
-    // 17/11/2026 (owner): "thứ tự sẽ là Việc, thông tin, rồi mới đến team".
-    return ["jobs", "info", "team"].map(function (k) {
-      return '<button type="button" class="tm-tab" role="tab" data-tab="' + k + '" aria-selected="' + (tab === k ? "true" : "false") +
-        '">' + ic(TAB_ICON[k]) + "<span>" + esc(tw(TAB_KEY[k])) + "</span>" +
-        (k === "jobs" && open ? '<span class="tm-tab-n">' + open + "</span>" : "") + "</button>";
-    }).join("");
-  }
-
-  function groupHead(key, n, extra) {
-    return '<div class="tm-qhead tm-jb-h' + (extra ? " " + extra : "") + '">' + esc(tw(key)) + ' <span class="tm-qn">' + n + "</span></div>";
-  }
-
-  // Tab Việc trong ngăn: Chờ bạn (thứ cần chủ xử lý, lên đầu), Đang làm, Sắp làm (đánh số đúng thứ tự chạy), rồi việc đã
-  // hoàn thành và Lưu trữ.
-  function queueHtml(q, view) {
-    q = q || {};
-    view = view || {};
-    var running = q.running || [], waiting = q.waiting || [], blocked = q.blocked || [];
-    var fin = finishedHtml(q.finished || [], q.archived || [], view);
-    if (!running.length && !waiting.length && !blocked.length) {
-      return (fin ? "" : '<div class="tm-empty">' + esc(tw("teams.queue_empty")) + "</div>") + fin;
-    }
-    var h = "";
-    if (blocked.length) {
-      h += groupHead("teams.queue_blocked", blocked.length, "tm-jb-h-ask");
-      h += blocked.map(function (t) { return blockedCardHtml(t, view) + accEditorHtml(t, view); }).join("");
-    }
-    if (running.length) {
-      h += groupHead("teams.queue_running", running.length);
-      h += running.map(function (t) { return runningCardHtml(t, view) + accEditorHtml(t, view); }).join("");
-    }
-    if (waiting.length) {
-      h += groupHead("teams.queue_waiting", waiting.length);
-      h += waiting.map(function (t, i) { return waitingCardHtml(t, i + 1) + accEditorHtml(t, view); }).join("");
-    }
-    return h + fin;
-  }
-
-  // Five jobs a page (owner, 16/11/2026: "có cả phân trang những việc đã hoàn thành nếu nhiều quá"): the side panel is
-  // narrow, and the pager sits on the group title so it does not move when a card opens.
-  function clampPage(page, total) {
-    var pages = Math.max(1, Math.ceil(total / JOBS_PER_PAGE));
-    return Math.min(Math.max(0, Number(page) || 0), pages - 1);
-  }
-
-  // `per`: rows a page (the archive of files and links pages by 20; jobs by five).
-  function pagerHtml(key, page, total, per) {
-    var pages = Math.ceil(total / (per || JOBS_PER_PAGE));
-    if (pages < 2) return "";
-    var arrow = function (icon, label, dir, off) {
-      return '<button type="button" class="tm-jb-ic" data-job-page="' + key + '" data-dir="' + dir + '" aria-label="' + esc(label) +
-        '" title="' + esc(label) + '"' + (off ? " disabled" : "") + ">" + ic(icon) + "</button>";
-    };
-    return '<span class="tm-jb-pg">' + arrow("chevron-left", tw("teams.jb.prev"), -1, page <= 0) + '<span class="tm-jb-pgn">' +
-      (page + 1) + "/" + pages + "</span>" + arrow("chevron-right", tw("teams.jb.next"), 1, page >= pages - 1) + "</span>";
-  }
-
-  function filterJobs(list, query) {
-    var want = foldName(query || "").trim();
-    if (!want) return list;
-    return list.filter(function (j) { return foldName(j.title).indexOf(want) >= 0; });
-  }
-
-  // Finished jobs stay in the Jobs tab until the owner moves them to the Archive (nothing
-  // deleted); only in the Archive can a job be deleted, one by one or all at once. 16/11/2026: a press on a finished job
-  // opens what was done (result, who did what); the lists are paged; the Archive has a search box once it is longer
-  // than one page, and Delete all stands apart at its end.
-  function doneCardHtml(j, view, archived) {
-    var open = view.openFin === j.id;
-    var keys = archived ? (j.agents || []) : [];
-    if (!archived) (j.steps || []).forEach(function (st) { if (st.agent_key && keys.indexOf(st.agent_key) < 0) keys.push(st.agent_key); });
-    var toggle = 'data-fin-open="' + esc(j.id) + '" aria-expanded="' + (open ? "true" : "false") + '"';
-    var label = tw(open ? "teams.fin_close" : "teams.fin_open");
-    return jobCardHtml(j.title, { cls: "tm-jb-done" + (archived ? " tm-jb-arch" : "") + (j.cancelled ? " is-cancelled" : "") + (open ? " is-open" : ""),
-      lead: stateIcon(j.cancelled ? "off" : "done"), titleAttr: toggle,
-      icons: (open && j.task_id ? jobIcon("message-circle", 'data-view-task="' + esc(j.task_id) + '"', tw("teams.view_msgs")) : "") +
-        (archived ? jobIcon("undo-2", 'data-job-unarchive="' + esc(j.id) + '"', tw("teams.archive_back")) +
-          jobIcon("trash-2", 'data-job-delete="' + esc(j.id) + '"', tw("teams.archive_delete"), "tm-jb-bad")
-          : jobIcon("archive", 'data-job-archive="' + esc(j.id) + '"', tw("teams.jb.archive"))),
-      meta: keys.slice(0, 3).map(function (k) { return faceName(view.members, k); }).join("") +
-        (j.updated_at ? '<span class="tm-jb-m">' + ic("clock") + esc(shortWhen(j.updated_at)) + "</span>" : "") +
-        (j.cancelled ? '<span class="tm-jb-m">' + esc(tw("teams.jb.cancelled")) + "</span>" : "") +
-        '<button type="button" class="tm-jb-fold" ' + toggle + ' aria-label="' + esc(label) + '" title="' + esc(label) + '">' +
-        ic(open ? "chevron-up" : "chevron-down") + "</button>",
-      below: open ? reportHtml(j, view) : "" });
-  }
-
-  function archiveRowsHtml(list, page, view) {
-    if (!list.length) return '<div class="tm-jb-note">' + esc(tw("teams.jb.no_match")) + "</div>";
-    return list.slice(page * JOBS_PER_PAGE, page * JOBS_PER_PAGE + JOBS_PER_PAGE).map(function (j) { return doneCardHtml(j, view, true); }).join("");
-  }
-
-  function finishedHtml(fin, arch, view) {
-    var h = "";
-    if (fin.length) {
-      var fp = clampPage(view.finPage, fin.length);
-      h += '<div class="tm-qhead tm-qhead-done tm-jb-h">' + esc(tw("teams.queue_finished")) + ' <span class="tm-qn">' + fin.length +
-        "</span>" + pagerHtml("fin", fp, fin.length) + "</div>";
-      h += fin.slice(fp * JOBS_PER_PAGE, fp * JOBS_PER_PAGE + JOBS_PER_PAGE).map(function (j) { return doneCardHtml(j, view, false); }).join("");
-    }
-    if (arch.length) {
-      var aopen = !!view.archOpen;
-      var list = filterJobs(arch, view.archQuery);
-      var ap = clampPage(view.archPage, list.length);
-      h += '<div class="tm-qhead tm-qhead-arch tm-jb-h"><button type="button" class="tm-arch-toggle" aria-expanded="' +
-        (aopen ? "true" : "false") + '">' + esc(tw("teams.archive")) + ' <span class="tm-qn">' + arch.length + "</span>" +
-        ic(aopen ? "chevron-down" : "chevron-right") + "</button>" + (aopen ? pagerHtml("arch", ap, list.length) : "") + "</div>";
-      if (aopen) {
-        if (arch.length > JOBS_PER_PAGE) {
-          h += '<label class="tm-jb-search">' + ic("search") + '<input type="search" class="tm-jb-q" value="' + esc(view.archQuery || "") +
-            '" placeholder="' + esc(tw("teams.jb.search")) + '" aria-label="' + esc(tw("teams.jb.search")) + '" enterkeyhint="search"></label>';
-        }
-        h += '<div class="tm-jb-archive">' + archiveRowsHtml(list, ap, view) + "</div>";
-        h += '<div class="tm-jb-danger"><button type="button" class="tm-jb-delall" data-job-delete-all="1">' + ic("trash-2") +
-          esc(tw("teams.archive_clear")) + "</button></div>";
-      }
-    }
-    return h;
-  }
-
-  // What was done (owner, 16/11/2026: "click vào việc đã hoàn thành thì phải có 1 tóm tắt những gì đã làm ... thì mới dễ
-  // kiểm soát"): when it ended and how long after it was given, the result the leader wrote (its first lines; Show more
-  // opens all of it), then one line per step. A finished job carries this already; an archived one is listed light, so
-  // its report is read when it is opened (`view.details`, by task id).
-  function reportHtml(j, view) {
-    var d = j.result !== undefined ? j : (view.details || {})[j.task_id];
-    if (d === "error") return '<div class="tm-report"><div class="tm-jb-note">' + esc(tw("teams.jb.load_err")) + "</div></div>";
-    if (!d || d === "loading") return '<div class="tm-report"><div class="tm-jb-note">' + esc(tw("teams.jb.loading")) + "</div></div>";
-    var md = typeof window !== "undefined" && window.mdToHtml;
-    var res = String(d.result || "").trim();
-    var resHtml = res ? (md ? (function () { try { return '<div class="msg-naota tm-mdwrap"><div class="bubble">' + md(res, brain()) + "</div></div>"; }
-      catch (e) { return esc(res); } })() : esc(res).replace(/\n/g, "<br>")) : '<p class="tm-sub">' + esc(tw("teams.fin_no_result")) + "</p>";
-    var ended = d.updated_at || j.updated_at;
-    var when = ended ? endedWhen(ended) : "";
-    var took = d.created_at && ended ? Math.max(1, Math.round((Number(ended) - Number(d.created_at)) / 60)) : 0;
-    var long = res.length > 280 || res.split("\n").length > 4;
-    var full = !!(view.fullReport || {})[j.id];
-    var steps = d.steps || [];
-    return '<div class="tm-report">' +
-      '<div class="tm-report-meta"><span class="tm-jb-m">' + ic(j.cancelled ? "circle-x" : "circle-check") +
-      esc(tw(j.cancelled ? "teams.fin_cancelled_at" : "teams.fin_done_at", { when: when })) + "</span>" +
-      (took ? '<span class="tm-jb-m">' + ic("hourglass") + esc(tw("teams.jb.took", { n: took })) + "</span>" : "") + "</div>" +
-      '<div class="tm-jb-sub">' + esc(tw("teams.jb.result")) + "</div>" +
-      '<div class="tm-report-body' + (long && !full ? " is-clamped" : "") + '">' + resHtml + "</div>" +
-      (long ? '<button type="button" class="tm-jb-more" data-rep-more="' + esc(j.id) + '" aria-expanded="' + (full ? "true" : "false") + '">' +
-        esc(tw(full ? "teams.fin_close" : "teams.jb.more")) + ic(full ? "chevron-up" : "chevron-right") + "</button>" : "") +
-      (steps.length ? '<div class="tm-jb-sub">' + esc(tw("teams.jb.who")) + "</div>" + jobStepsHtml(steps, view.members || [], "done") : "") +
-      "</div>";
-  }
-
-  // ───────────── khung soạn ─────────────
-
-  // Bỏ dấu, hoa thường, chuẩn NFC để tìm "lan" ra "Lân" và gõ tổ hợp hay dựng sẵn đều khớp. "đ" không phải dấu ghép.
-  function foldName(s) {
-    s = String(s == null ? "" : s);
-    if (s.normalize) s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    return s.replace(/\u0111/g, "d").replace(/\u0110/g, "D").toLowerCase();
-  }
-
-  // Gợi ý @: tìm KHÔNG DẤU theo đầu bất kỳ từ nào trong tên, mã (slug) hay vai; người đã gọi thì bỏ.
-  function mentionMatches(members, query, chosen) {
-    var q = foldName(query).trim();
-    var starts = function (s) {
-      s = foldName(s);
-      if (!q) return true;
-      if (s.indexOf(q) === 0) return true;
-      return s.split(/[^\p{L}\p{N}]+/u).some(function (w) { return w && w.indexOf(q) === 0; }) ||
-        s.indexOf(" " + q) >= 0;
-    };
-    return (members || []).filter(function (m) {
-      if (m.status && m.status !== "active") return false;
-      if ((chosen || []).indexOf(m.agent_key) >= 0) return false;
-      return starts(m.name) || starts(m.slug) || (q && starts(m.title));
-    }).slice(0, 8);
-  }
-
-  // Người được gọi là các "@Tên" (hay "@slug") còn trong chữ, theo thứ tự xuất hiện. Trước "@" phải là đầu chữ hay một ký
-  // tự không phải chữ/số (địa chỉ email "ho@lan.vn" không gọi ai); sau tên phải là hết chữ hay ký tự không phải chữ/số/dấu.
-  // So trên chữ đã chuẩn hoá NFC (gõ tổ hợp vẫn khớp). Hai tên cùng bắt đầu ở một chỗ ("@Lan Anh" và "@Lan") thì lấy tên
-  // dài hơn.
-  // Nhân dạng theo agent_key: người CHỌN từ gợi ý được ghi `{key, label}`. Token "@label" còn nguyên trong chữ
-  // thì gọi ĐÚNG mã đó (hai trợ lý trùng tên vẫn đúng người, không suy lại theo tên); sửa hay xoá token thì lựa chọn đó
-  // mất, không gọi ai theo nó nữa. Gõ tay một tên duy nhất vẫn gọi được; gõ tay một tên trùng thì không gọi ai và báo
-  // `ambiguous` để chủ chọn trong gợi ý.
-  var ALL_TOKEN = "all";
-  function mentionScan(text, members, picked) {
-    var norm = function (s) { s = String(s || ""); return (s.normalize ? s.normalize("NFC") : s).toLowerCase(); };
-    var low = norm(text);
-    var word = /[\p{L}\p{M}\p{N}_]/u;
-    var byPos = {};
-    var active = {};
-    var bounded = function (i, len) {
-      var prev = i ? low.charAt(i - 1) : "";
-      var next = low.charAt(i + 1 + len);
-      return (!prev || !word.test(prev)) && (!next || !word.test(next));
-    };
-    (members || []).forEach(function (m) {
-      if (m.status && m.status !== "active") return;
-      active[m.agent_key] = true;
-      [m.name, m.slug].forEach(function (n) {
-        var label = String(n || "").trim();
-        n = norm(n).trim();
-        if (!n) return;
-        var at = 0, i;
-        while ((i = low.indexOf("@" + n, at)) >= 0) {
-          if (bounded(i, n.length)) {
-            var g = byPos[i];
-            if (!g || n.length > g.len) byPos[i] = { i: i, len: n.length, keys: [m.agent_key], label: label };
-            else if (n.length === g.len && g.keys.indexOf(m.agent_key) < 0) g.keys.push(m.agent_key);
-          }
-          at = i + 1;
-        }
-      });
-    });
-    // Lựa chọn từ gợi ý thắng mọi cách đọc theo tên, ở đúng chỗ token của nó (mỗi lựa chọn giữ một chỗ).
-    var claimed = {};
-    var legacy = [];
-    // Lựa chọn MỚI NHẤT xét trước: chọn "Lan" rồi xoá, chọn lại "Lan Anh" thì "Lan Anh" giữ chỗ token,
-    // lựa chọn cũ không còn token nào của riêng nó nên mất.
-    (picked || []).forEach(function (p) { if (p && typeof p !== "object") legacy.push(p); });
-    (picked || []).slice().reverse().forEach(function (p) {
-      if (!p || typeof p !== "object") return;
-      if (!active[p.key]) return;
-      var n = norm(p.label).trim();
-      if (!n) return;
-      var at = 0, i;
-      while ((i = low.indexOf("@" + n, at)) >= 0) {
-        if (!claimed[i] && bounded(i, n.length)) {
-          claimed[i] = true;
-          byPos[i] = { i: i, len: n.length, keys: [p.key], label: String(p.label), picked: true };
-          // Tên ngắn hơn bắt đầu ở cùng chỗ (vd. gợi ý "@Lan" nằm trong "@Lan Anh") không còn hiệu lực.
-          return;
-        }
-        at = i + 1;
-      }
-    });
-    // @all calls every active member.
-    var all = false, ai = 0, aj;
-    while ((aj = low.indexOf("@" + ALL_TOKEN, ai)) >= 0) {
-      if (bounded(aj, ALL_TOKEN.length)) { all = true; break; }
-      ai = aj + 1;
-    }
-    var used = {}, out = [], ambiguous = [];
-    Object.keys(byPos).map(Number).sort(function (a, b) { return a - b; }).forEach(function (i) {
-      var g = byPos[i], key = null;
-      if (g.keys.length === 1) key = g.keys[0];
-      else {
-        legacy.some(function (k) {
-          if (!used[k] && g.keys.indexOf(k) >= 0) { key = k; return true; }
-          return false;
-        });
-        if (!key && ambiguous.indexOf(g.label) < 0) ambiguous.push(g.label);
-      }
-      if (key) {
-        used[key] = true;
-        if (out.indexOf(key) < 0) out.push(key);
-      }
-    });
-    if (all) {
-      (members || []).forEach(function (m) {
-        if ((!m.status || m.status === "active") && out.indexOf(m.agent_key) < 0) out.push(m.agent_key);
-      });
-    }
-    return { keys: out, ambiguous: ambiguous, all: all };
-  }
-
-  // Bỏ một người khỏi tin đang soạn: xoá token "@tên" của họ trong chữ (token đã chọn trước, rồi tới tên gõ tay) và bỏ
-  // lựa chọn tương ứng. Trả {text, picked} mới.
-  function removeMention(text, members, picked, key) {
-    var norm = function (s) { s = String(s || ""); return (s.normalize ? s.normalize("NFC") : s); };
-    var t = norm(text);
-    var low = t.toLowerCase();
-    var word = /[\p{L}\p{M}\p{N}_]/u;
-    var mine = [], others = [];
-    (picked || []).forEach(function (p) {
-      if (p && typeof p === "object") (p.key === key ? mine : others).push(norm(p.label).toLowerCase());
-    });
-    (members || []).forEach(function (m) {
-      if (m.status && m.status !== "active") return;
-      [m.name, m.slug].forEach(function (n) { n = norm(n).trim().toLowerCase(); if (n) (m.agent_key === key ? mine : others).push(n); });
-    });
-    var at = function (i, n) {
-      if (low.substr(i + 1, n.length) !== n) return false;
-      var prev = i ? low.charAt(i - 1) : "", next = low.charAt(i + 1 + n.length);
-      return (!prev || !word.test(prev)) && (!next || !word.test(next));
-    };
-    // Xoá từ cuối lên để chỉ số phía trước không lệch. Ở một chỗ mà tên của NGƯỜI KHÁC dài hơn cũng khớp ("@Lan Anh" khi
-    // bỏ "Lan") thì đó là token của người kia, không đụng.
-    var cuts = [];
-    for (var i = low.length - 1; i >= 0; i--) {
-      if (low.charAt(i) !== "@") continue;
-      var best = 0;
-      mine.forEach(function (n) { if (n.length > best && at(i, n)) best = n.length; });
-      if (!best) continue;
-      if (others.some(function (n) { return n.length > best && at(i, n); })) continue;
-      cuts.push([i, best]);
-    }
-    cuts.forEach(function (c) {
-      var endAt = c[0] + 1 + c[1];
-      if (t.charAt(endAt) === " ") endAt++;
-      t = t.slice(0, c[0]) + t.slice(endAt);
-    });
-    return { text: t, picked: (picked || []).filter(function (p) { return !(p && typeof p === "object" ? p.key === key : p === key); }) };
-  }
-
-  // Hàng "Gọi:" trên khung soạn: mỗi người sẽ được gọi là một token riêng, bấm x để bỏ gọi.
-  function callsHtml(keys, members, all) {
-    if (!(keys || []).length) return "";
-    if (all) {
-      // @all: one chip for the whole team; its x takes "@all" out of the text.
-      return '<span class="tm-calls-label">' + esc(tw("teams.calls")) + '</span><span class="tm-call">' +
-        '<span class="tm-sug-all" aria-hidden="true">' + ic("users") + '</span><span class="tm-call-name">@' + ALL_TOKEN +
-        " (" + keys.length + ')</span><button type="button" class="tm-call-x" data-unmention="*all" aria-label="' +
-        esc(tw("teams.uncall", { name: "@" + ALL_TOKEN })) + '">' + ic("x") + "</button></span>";
-    }
-    return '<span class="tm-calls-label">' + esc(tw("teams.calls")) + "</span>" + keys.map(function (k) {
-      var m = memberOf(members, k) || { name: k };
-      return '<span class="tm-call">' + agentAva(m, 20) + '<span class="tm-call-name">@' + esc(m.name || m.slug || k) +
-        '</span><button type="button" class="tm-call-x" data-unmention="' + esc(k) + '" aria-label="' +
-        esc(tw("teams.uncall", { name: m.name || m.slug || k })) + '">' + ic("x") + "</button></span>";
-    }).join("");
-  }
-
-  function mentionsFromText(text, members, picked) {
-    return mentionScan(text, members, picked).keys;
-  }
-
-  // Một dòng gợi ý dưới khung soạn: chỉ khi Giao việc bật (sẽ tạo việc cho ai) hay khi gọi quá số người cho phép.
-  function composerHint(st) {
-    var cap = Number(st.cap || 3);
-    var ments = st.mentions || [];
-    if ((st.ambiguous || []).length) return { ok: false, text: tw("teams.mention_ambiguous", { name: st.ambiguous[0] }) };
-    if (st.all) return { ok: true, text: tw("teams.hint_all", { n: ments.length }) };
-    if (ments.length > cap) return { ok: false, text: tw("teams.hint_cap", { cap: cap }) };
-    if (!st.asJob) return { ok: true, text: "" };
-    if (ments.length) {
-      var names = ments.map(function (k) { return nameOf(st.members, k); }).join(", ");
-      return { ok: true, text: tw("teams.hint_job_direct", { names: names }) };
-    }
-    if (!st.leaderKey) return { ok: true, text: tw("teams.hint_job_noleader") };
-    return { ok: true, text: tw("teams.hint_job_general", { name: nameOf(st.members, st.leaderKey) }) };
-  }
-
-  function newClientId() {
-    try {
-      if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
-    } catch (e) { /* trình duyệt cũ: rơi xuống dưới */ }
-    return "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-  }
-
-  // ───────────── ngăn Nhóm ─────────────
-
-  function rsText(on) { return tw(on ? "resonance.t0_state_on" : "resonance.t0_state_off"); }
-
-  // Mỗi thành viên một dòng (tên đủ, vai ở dòng dưới); chạm dòng mở các thao tác.
-  // The model a member's turns run on (owner, 18/11/2026: "trong team nhìn được model của các thành viên, như vậy sẽ dễ
-  // kiểm soát hơn"): engine and model, marked when the member has no model of its own and follows the main model.
-  function memberModelText(m) {
-    var x = m && m.model;
-    if (!x || !x.label) return "";
-    var text = x.model && x.model !== x.label ? x.label + " · " + x.model : x.label;
-    return x.main ? tw("teams.model_main", { model: text }) : text;
-  }
-
-  function membersHtml(team, agents, openKey) {
-    // 18/11/2026 (owner: "tag phó nhóm trong cài đặt team nổi bật lên một chút vì phó nhóm sẽ điều phối toàn bộ team"):
-    // the deputy stands right under the owner, on a tinted row with its own badge, so the coordinator is seen first.
-    var mem = (team.members || []).slice().sort(function (a, b) {
-      return (b.agent_key === team.leader_key ? 1 : 0) - (a.agent_key === team.leader_key ? 1 : 0);
-    });
-    var rows = mem.map(function (m) {
-      var lead = m.agent_key === team.leader_key;
-      var open = openKey === m.agent_key;
-      var sub = [tw(lead ? "teams.leader_role" : "teams.member")];
-      if (m.resonance_enabled) sub.push(rsText(true));
-      var model = memberModelText(m);
-      return '<div class="tm-mrow' + (lead ? " tm-mrow-lead" : "") + '"><button type="button" class="tm-mhead" data-expand="' +
-        esc(m.agent_key) + '" aria-expanded="' +
-        (open ? "true" : "false") + '">' + agentAva(m, 34) + '<span class="tm-mtext"><span class="tm-mname">' +
-        esc(m.name || m.slug) + '</span><span class="tm-mrole">' + esc(sub.join(" · ")) + "</span>" +
-        (model ? '<span class="tm-mmodel" title="' + esc(model) + '">' + ic("cpu") + "<span>" + esc(model) + "</span></span>" : "") +
-        "</span>" +
-        (lead ? '<span class="tmp-badge tm-lead-badge">' + ic("star") + "<span>" + esc(tw("teams.leader")) + "</span></span>" : "") +
-        '<span class="tm-chev" aria-hidden="true">' + ic("chevron-down") + "</span></button>" +
-        '<div class="tm-mact"' + (open ? "" : " hidden") + ">" +
-        '<label class="tm-rs"><input type="checkbox" class="tm-rs-toggle" data-slug="' + esc(m.slug) + '"' +
-        (m.resonance_enabled ? " checked" : "") + ' aria-label="' + esc(rsText(m.resonance_enabled)) + '"><span>' +
-        esc(rsText(m.resonance_enabled)) + "</span></label>" +
-        '<label class="tm-rs"><input type="checkbox" class="tm-managed-toggle" data-key="' + esc(m.agent_key) + '"' +
-        (m.managed ? " checked" : "") + "><span>" + esc(tw("teams.managed")) + "</span></label>" +
-        '<span class="tm-actions">' + (m.slug ? '<button type="button" class="ws-btn" data-agent-chat="' + esc(m.slug) + '">' +
-          ic("message-circle") + esc(tw("teams.chat_private")) + "</button>" +
-          '<button type="button" class="ws-btn" data-agent-edit="' + esc(m.slug) + '">' +
-          ic("settings") + esc(tw("teams.agent_settings_short")) + "</button>" : "") + (lead
-          ?'<button type="button" class="ws-btn" data-leader="">' + esc(tw("teams.remove_leader")) + "</button>"
-          : '<button type="button" class="ws-btn" data-leader="' + esc(m.agent_key) + '">' + esc(tw("teams.make_leader")) + "</button>") +
-        '<button type="button" class="ws-btn" data-remove="' + esc(m.agent_key) + '">' + esc(tw("teams.remove")) + "</button></span>" +
-        // T3: nhịp chủ động của thành viên TRONG nhóm này (agent-pulse.js gắn vào sau khi vẽ).
-        (open && m.slug ? '<div class="tm-pulse" data-pulse-slug="' + esc(m.slug) + '" data-pulse-ctx="team:' +
-          esc(team.team_id) + '"></div>' : "") +
-        // Quyết định nói / chờ / im của trợ lý trong ĐÚNG nhóm này, có nút sửa (agent-judge-ui.js vẽ khi hàng mở).
-        (open && m.slug ? '<div class="agj-host" data-judge-slug="' + esc(m.slug) + '" data-judge-ctx="team:' +
-          esc(team.team_id || "") + '"></div>' : "") + "</div></div>";
-    }).join("");
-    // Thêm người: mở hộp chọn kiểu Zalo (tìm không dấu, lọc tag, chọn nhiều người một lần).
-    var add = '<div class="tm-add"><button type="button" class="ws-btn tm-add-open">' + ic("users") +
-      esc(tw("teams.pick.add_open")) + "</button></div>";
-    // Chủ nhóm luôn đứng đầu, tách khỏi Điều phối (AI): người tạo và quản lý nhóm là bạn, không phải một trợ lý.
-    // Nhân dạng người tạo lấy từ server (`team.creator`, theo phiên đăng nhập của chủ máy), không do trang tự khai.
-    var cr = (team && team.creator) || {};
-    var youName = tw("teams.pick.you") + (cr.name ? " (" + cr.name + ")" : "");
-    var you = '<div class="tm-mrow tm-mrow-you"><div class="tm-mhead tm-mhead-static">' +
-      '<span class="tmp-face tmp-initial tmp-you" aria-hidden="true">' + esc(tw("teams.pick.you").charAt(0)) + "</span>" +
-      '<span class="tm-mtext"><span class="tm-mname">' + esc(youName) + '</span><span class="tm-mrole">' +
-      esc(tw("teams.pick.you_role")) + '</span></span><span class="tmp-badge">' + esc(tw("teams.pick.owner_badge")) +
-      "</span></div></div>";
-    return you + rows + add;
-  }
-
-  // Mức tự quyết đang áp: 1 (hỏi trước, Quyền giới hạn), 2, 3, hay "custom" (đặt tay trong Nâng cao). Chỉ so trần tối
-  // đa, quyền ngắt việc và provider: trần trưởng nhóm tự chỉnh trong khoảng cho phép không đổi mức.
-  function levelOf(team) {
-    var auth = team && team.authority && team.authority.authority;
-    if (!auth) return 1;
-    var g = auth.grant || {}, ce = g.ceilings || {};
-    if ((g.providers_unlimited || []).length) return "custom";
-    var is2 = !g.can_interrupt && AUTH_CAPS.every(function (k) { return ce[k] === LEVEL2_CEILINGS[k]; });
-    var is3 = !!g.can_interrupt && AUTH_CAPS.every(function (k) { return ce[k] && typeof ce[k] === "object" && ce[k].unlimited; });
-    return is2 ? 2 : is3 ? 3 : "custom";
-  }
-
-  // Hộp cấp quyền cho mức 2, 3 (POST /teams/{id}/authority mode=full). Mức 1 là thu hồi, không có hộp.
-  function grantFor(level) {
-    if (level === 2) {
-      return { caps: {}, ceilings: Object.assign({}, LEVEL2_CEILINGS), can_interrupt: false, providers_unlimited: [],
-        billing: "subscription" };
-    }
-    if (level === 3) {
-      var ce = {};
-      AUTH_CAPS.forEach(function (k) { ce[k] = { unlimited: true }; });
-      return { caps: {}, ceilings: ce, can_interrupt: true, providers_unlimited: [], billing: "subscription" };
-    }
-    return null;
-  }
-
-  // Ba mức là một nhóm lựa chọn có tên (fieldset + legend) để trình đọc màn hình đọc câu hỏi kèm từng lựa chọn.
-  function levelsHtml(team) {
-    var legend = '<legend class="tm-qhead">' + esc(tw("teams.level_title")) + "</legend>";
-    if (!team.leader_key) {
-      return '<fieldset class="tm-levels">' + legend + '<div class="tm-note-line">' + esc(tw("teams.level_need_leader")) +
-        "</div></fieldset>";
-    }
-    var lvl = levelOf(team);
-    // what each level allows sits behind the (i) in the legend; the choices keep their short names.
-    legend = '<legend class="tm-qhead">' + esc(tw("teams.level_title")) + infoBtn() + "</legend>" +
-      infoBody(LEVELS.map(function (L) { return "<div><b>" + esc(tw(L.key)) + "</b>: " + esc(tw(L.desc)) + "</div>"; }).join(""));
-    return '<fieldset class="tm-levels">' + legend + LEVELS.map(function (L) {
-      return '<label class="tm-level"><input type="radio" name="tm-level" value="' + L.n + '"' + (lvl === L.n ? " checked" : "") +
-        '><span class="tm-level-body"><strong>' + esc(tw(L.key)) + "</strong></span></label>";
-    }).join("") + (lvl === "custom" ? '<div class="tm-sub">' + esc(tw("teams.level_custom")) + "</div>" : "") + "</fieldset>";
-  }
-
-  function usageHtml(team) {
-    var u = team.usage;
-    if (!u) return "";
-    return '<div class="tm-usage">' + esc(u.cap === null || u.cap === undefined
-      ? tw("teams.usage_today_unl", { n: u.today }) : tw("teams.usage_today", { n: u.today, cap: u.cap })) + "</div>";
-  }
-
-  // Tên, mô tả, ảnh và tạm dừng của nhóm. 17/11/2026 (chủ: "quá nhiều cài đặt ... các nút lưu bố trí cũng không hợp
-  // lý"): không còn nút Lưu, mỗi ô tự lưu khi đổi (tên, mô tả khi rời ô; công tắc tạm dừng ngay), như công tắc ghim.
-  function settingsFormHtml(team) {
-    // Ảnh nhóm: mặc định ghép từ gương mặt thành viên; "Tải ảnh lên" thay bằng ảnh riêng, lưu ngay.
-    var A = typeof window !== "undefined" && window.NaotaAvatar;
-    // An uploaded team picture opens whole on a tap (NaotaAvatar.zoom); the member faces have nothing more.
-    var face = teamAvatarHtml(team, 56);
-    if (A && A.zoomButtonHtml && typeof team.avatar_image === "string" && TEN_ANH.test(team.avatar_image)) face = A.zoomButtonHtml(face);
-    var ava = A && A.uploadRowHtml ? '<div class="tm-field tm-ava-set"><span>' + esc(tw("teams.avatar")) + '</span><div class="tm-ava-row">' +
-      face + '<div class="tm-ava-acts">' + A.uploadRowHtml(!!team.avatar_image, tw("teams.avatar_use_faces")) +
-      "</div></div></div>" : "";
-    var off = team.status === "archived" ? " disabled" : "";
-    return '<form class="tm-form" onsubmit="return false">' + ava +
-      '<label class="tm-field"><span>' + esc(tw("teams.name")) + '</span><input name="tm-set-name" data-team-field="name" value="' +
-        esc(team.name) + '"' + off + "></label>" +
-      '<label class="tm-field"><span>' + esc(tw("teams.description")) + '</span><textarea name="tm-set-desc" data-team-field="description" rows="2"' +
-        off + ">" + esc(team.description) + "</textarea></label>" +
-      '<label class="tm-rs tm-pause-row"><input type="checkbox" class="tm-pause-toggle"' + (team.status === "paused" ? " checked" : "") +
-        off + "><span>" + esc(tw("teams.pause_team")) + "</span></label></form>";
-  }
-
-  // Vùng nguy hiểm ở cuối tab (design-style mục 9): Lưu trữ (hay Mở lại khi đã lưu trữ) và Xoá team, đứng riêng, màu đỏ.
-  function dangerZoneHtml(team) {
-    var arch = team.status === "archived";
-    return '<section class="tm-sec tm-danger-zone" aria-label="' + esc(tw("teams.danger_zone")) + '"><div class="tm-actions">' +
-      (arch ? '<button type="button" class="ws-btn" data-team-unarchive="1">' + ic("archive-restore") + esc(tw("teams.unarchive_team")) + "</button>"
-        : '<button type="button" class="ws-btn tm-danger" data-team-archive="1">' + ic("archive") + esc(tw("teams.archive_team")) + "</button>") +
-      '<button type="button" class="ws-btn tm-danger" data-delete-team="' + esc(team.team_id) + '">' + ic("trash-2") +
-      esc(tw("teams.delete_team")) + "</button></div></section>";
-  }
-
-  // Các số giới hạn của nhóm (trong Nâng cao). Nút Lưu ở cuối.
-  function capsFormHtml(team) {
-    var caps = team.caps || {};
-    var capRows = CAP_FIELDS.map(function (k) {
-      var unl = OWNER_UNL.indexOf(k) >= 0;
-      var isUnl = unl && caps[k] === null;
-      // Trần có "Không giới hạn": ô tích riêng, null là không giới hạn (không thay bằng một số lớn).
-      return '<div class="tm-field tm-cap"><label class="tm-cap-num"><span>' + esc(tw(CAP_KEY[k])) + '</span><input type="number" min="0" name="tm-cap-' + k +
-        '" value="' + esc(caps[k] == null ? "" : caps[k]) + '"' + (isUnl ? " disabled" : "") + "></label>" +
-        (unl ? '<label class="tm-unl"><input type="checkbox" name="tm-cap-' + k + '-unl"' + (isUnl ? " checked" : "") + "> " +
-          esc(tw("teams.auth.unlimited")) + "</label>" : "") + "</div>";
-    }).join("");
-    capRows += CAP_MODES.map(function (k) {
-      var cur = caps[k] === 0 ? "0" : "1";
-      return '<label class="tm-field tm-cap"><span>' + esc(tw(CAP_KEY[k])) + '</span><select name="tm-cap-' + k + '">' +
-        '<option value="1"' + (cur === "1" ? " selected" : "") + ">" + esc(tw(MODE_LABELS[k][0])) + "</option>" +
-        '<option value="0"' + (cur === "0" ? " selected" : "") + ">" + esc(tw(MODE_LABELS[k][1])) + "</option>" +
-        "</select></label>";
-    }).join("");
-    return '<form class="tm-form tm-caps-form" onsubmit="return false"><div class="tm-qhead">' + esc(tw("teams.caps")) + "</div>" +
-      (team.quality_policy && team.quality_policy.enabled && team.quality_policy.limit_migration === "observe" ?
-        '<div class="tm-qhead">' + esc(tw("teams.quality.observe")) + infoBtn() + '</div>' +
-        infoBody(esc(tw("teams.quality.caps_explain"))) : "") +
-      // Trưởng nhóm đang được tự quyết: số trong hộp quyền đè số ở đây; nói rõ thay vì để "Đã lưu" mà không đổi gì.
-      (team.authority && team.authority.authority ? '<div class="tm-note-line">' + esc(tw("teams.caps_full_note")) + "</div>" : "") +
-      capRows + '<button type="button" class="ws-btn tm-caps-save">' + esc(tw("teams.save")) + "</button></form>";
-  }
-
-  function capText(v) {
-    return v === null || v === undefined ? tw("teams.auth.unlimited") : String(v);
-  }
-
-  function limitValue(x) {
-    if (x.unit === "rule") return "";
-    if (x.unit === "mode") {
-      var ml = MODE_LABELS[x.key] || MODE_LABELS.judge_off_batch;
-      return tw(x.value === 0 ? ml[1] : ml[0]);
-    }
-    if (x.value === null || x.value === undefined) return tw("teams.auth.unlimited");
-    if (x.unit === "seconds") {
-      return x.value >= 60 && x.value % 60 === 0 ? tw("teams.limits.minutes", { n: x.value / 60 })
-        : tw("teams.limits.seconds", { n: x.value });
-    }
-    if (x.unit === "percent") return tw("pulse.percent", { n: x.value });
-    if (x.unit === "tier") return tw(PULSE_TIER_KEY[x.value] || "pulse.tier_1");
-    return String(x.value);
-  }
-
-  // Bảng MỌI giới hạn của nhóm (GOAL T1 mục 9), đọc từ `authority.limits` của máy chủ: chủ chỉnh được, trưởng nhóm chỉnh
-  // được khi có Toàn quyền, máy chủ cố định, nhà cung cấp quyết. Không có câu "bỏ mọi giới hạn".
-  function limitsHtml(team) {
-    var rows = (team.authority && team.authority.limits) || [];
-    if (!rows.length) return "";
-    var body = LIMIT_CATS.map(function (cat) {
-      var mine = rows.filter(function (x) { return x.category === cat.id; });
-      if (!mine.length) return "";
-      var off = cat.id === "leader" && !mine[0].granted;
-      // The model-plan caveat sits behind the (i) next to the leader heading.
-      var modelNote = cat.id === "leader" && !off && mine.some(function (x) { return x.model_turns; });
-      var items = mine.map(function (x) {
-        var label = tw(cat.id === "owner" || cat.id === "leader" ? (CAP_KEY[x.key] || AUTH_CAP_KEY[x.key] || LIMIT_KEY[x.key])
-          : LIMIT_KEY[x.key]);
-        var v = cat.id === "leader" ? (!x.granted ? "" : x.editable ? tw("teams.limits.leader_max", { v: limitValue(x) })
-          : tw("teams.limits.leader_locked")) : limitValue(x);
-        var unl = cat.id === "owner" && x.unlimited_ok ? " (" + tw("teams.limits.unl_ok") + ")" : "";
-        return '<li class="tm-limit"><span class="tm-limit-k">' + esc(label) + "</span>" +
-          (v ? ': <span class="tm-limit-v">' + esc(v) + "</span>" : "") + esc(unl) + "</li>";
-      }).join("");
-      return '<div class="tm-limits-cat"><div class="tm-limits-head">' + esc(tw(cat.key)) + (modelNote ? infoBtn() : "") + "</div>" +
-        (off ? '<div class="tm-limits-note">' + esc(tw("teams.limits.leader_off")) + "</div>" : "") +
-        (modelNote ? infoBody(esc(tw("teams.limits.leader_model_note"))) : "") + '<ul class="tm-limits-list">' + items + "</ul></div>";
-    }).join("");
-    return '<section class="tm-limits" aria-label="' + esc(tw("teams.limits.title")) + '"><div class="tm-qhead">' +
-      esc(tw("teams.limits.title")) + infoBtn() + "</div>" + infoBody(esc(tw("teams.limits.intro"))) + body +
-      "</section>";
-  }
-
-  function capInputs(name, v, noUnl) {
-    var unl = !!(v && typeof v === "object" && v.unlimited);
-    var num = !unl && v !== null && v !== undefined && typeof v !== "object" ? String(v) : "";
-    if (noUnl) return '<input type="number" min="0" name="' + name + '" value="' + esc(num) + '">';
-    return '<input type="number" min="0" name="' + name + '" value="' + esc(num) + '"' + (unl ? " disabled" : "") + ">" +
-      '<label class="tm-unl"><input type="checkbox" name="' + name + '-unl"' + (unl ? " checked" : "") + "> " +
-      esc(tw("teams.auth.unlimited")) + "</label>";
-  }
-
-  // Hộp cấp quyền chi tiết (spec 13.1), nằm trong Nâng cao: phạm vi, agent do nhóm quản lý, provider được Không giới
-  // hạn, nguồn thanh toán, trần và trần trần, quyền ngắt việc, các trần không bỏ được (luôn hiện).
-  function authorityHtml(team) {
-    var view = team.authority || {};
-    var auth = view.authority;
-    var grant = (auth && auth.grant) || {};
-    var eff = view.effective_caps || team.caps || {};
-    var leader = team.leader_key ? nameOf(team.members, team.leader_key) : "";
-    var managed = (team.members || []).filter(function (m) { return m.managed; }).map(function (m) { return m.name || m.slug; });
-    var status = auth ? tw("teams.auth.on", { name: leader, when: new Date(auth.granted_at * 1000).toLocaleString() })
-      : tw("teams.auth.off");
-    var now = AUTH_CAPS.map(function (k) { return tw(AUTH_CAP_KEY[k]) + ": " + capText(eff[k]); }).join(" · ");
-    var rows = AUTH_CAPS.concat(AUTH_JUDGE_CAPS).map(function (k) {
-      return '<div class="tm-field tm-auth-cap"><span>' + esc(tw(AUTH_CAP_KEY[k])) + "</span>" +
-        '<span class="tm-auth-pair"><span class="tm-auth-lbl">' + esc(tw("teams.auth.cap_value")) + "</span>" +
-        capInputs("tm-auth-cap-" + k, (grant.caps || {})[k], k === "volunteer_k") + "</span>" +
-        '<span class="tm-auth-pair"><span class="tm-auth-lbl">' + esc(tw("teams.auth.cap_ceiling")) + "</span>" +
-        capInputs("tm-auth-ceil-" + k, (grant.ceilings || {})[k], k === "volunteer_k") + "</span></div>";
-    }).join("");
-    var allowed = {};
-    (grant.providers_unlimited || []).forEach(function (x) { allowed[x] = true; });
-    var prov = PROVIDERS.map(function (x) {
-      return '<label class="tm-unl"><input type="checkbox" name="tm-auth-prov" value="' + esc(x.id) + '"' +
-        (allowed[x.id] ? " checked" : "") + "> " + esc(tw(x.key)) + "</label>";
-    }).join("");
-    var bill = ["subscription", "api"].map(function (b) {
-      return '<label class="tm-radio"><input type="radio" name="tm-auth-bill" value="' + b + '"' +
-        ((grant.billing || "subscription") === b ? " checked" : "") + "><span>" +
-        esc(tw(b === "api" ? "teams.auth.billing_api" : "teams.auth.billing_sub")) + "</span></label>";
-    }).join("");
-    var fixed = FIXED_KEYS.map(function (k) { return "<li>" + esc(tw(k)) + "</li>"; }).join("");
-    if (!team.leader_key) {
-      return '<section class="tm-auth"><div class="tm-qhead">' + esc(tw("teams.auth.title")) + "</div>" +
-        '<div class="tm-note-line">' + esc(tw("teams.auth.need_leader")) + "</div></section>";
-    }
-    return '<section class="tm-auth" aria-label="' + esc(tw("teams.auth.title")) + '"><div class="tm-qhead">' +
-      esc(tw("teams.auth.title")) + infoBtn() + "</div>" + infoBody(esc(tw("teams.auth.scope"))) +
-      '<div class="tm-auth-status' + (auth ? " tm-auth-on" : "") + '">' + esc(status) + "</div>" +
-      '<div class="tm-react-sub">' + esc(tw("teams.auth.now", { caps: now })) + "</div>" +
-      '<div class="tm-react-sub">' + esc(managed.length ? tw("teams.auth.managed", { names: managed.join(", ") })
-        : tw("teams.auth.managed_none")) + "</div>" +
-      '<div class="tm-qhead">' + esc(tw("teams.auth.caps_head")) + "</div>" + rows +
-      '<div class="tm-field"><span>' + esc(tw("teams.auth.providers")) + "</span>" + prov + "</div>" +
-      '<div class="tm-field"><span>' + esc(tw("teams.auth.billing")) + "</span>" + bill + "</div>" +
-      '<label class="tm-unl"><input type="checkbox" name="tm-auth-interrupt"' + (grant.can_interrupt ? " checked" : "") +
-      "> " + esc(tw("teams.auth.interrupt")) + "</label>" +
-      '<div class="tm-react-sub">' + esc(tw("teams.auth.fixed")) + '</div><ul class="tm-auth-fixed">' + fixed + "</ul>" +
-      '<div class="tm-actions"><button type="button" class="ws-btn tm-auth-save">' +
-      esc(tw(auth ? "teams.auth.update" : "teams.auth.grant")) + "</button>" +
-      (auth ? '<button type="button" class="ws-btn tm-auth-revoke">' + esc(tw("teams.auth.revoke")) + "</button>" : "") +
-      "</div></section>";
-  }
-
-  // Đọc hộp cấp quyền thành `grant` cho POST /teams/{id}/authority. Ô trống, không tích: bỏ (theo mặc định; trần trần
-  // vắng nghĩa là trưởng nhóm không đổi được trần đó).
-  function readGrant(root) {
-    function one(name) {
-      var box = root.querySelector('[name="' + name + '-unl"]');
-      if (box && box.checked) return { unlimited: true };
-      var inp = root.querySelector('[name="' + name + '"]');
-      var v = inp ? String(inp.value).trim() : "";
-      return v === "" ? undefined : Number(v);
-    }
-    var caps = {}, ceilings = {};
-    AUTH_CAPS.concat(AUTH_JUDGE_CAPS).forEach(function (k) {
-      var c = one("tm-auth-cap-" + k), l = one("tm-auth-ceil-" + k);
-      if (c !== undefined) caps[k] = c;
-      if (l !== undefined) ceilings[k] = l;
-    });
-    var bill = root.querySelector('input[name="tm-auth-bill"]:checked');
-    var intr = root.querySelector('input[name="tm-auth-interrupt"]');
-    return { caps: caps, ceilings: ceilings,
-      providers_unlimited: Array.prototype.map.call(root.querySelectorAll('input[name="tm-auth-prov"]:checked'),
-        function (x) { return x.value; }),
-      billing: bill ? bill.value : "subscription", can_interrupt: !!(intr && intr.checked) };
-  }
-
-  // Kết quả tìm trong nhóm (T4): mỗi dòng là nút nhảy tới tin, kèm người gửi và đoạn trích.
-  function searchResultsHtml(results, members, query) {
-    if (results === null || results === undefined) return "";
-    if (!results.length) return '<div class="tm-search-none">' + esc(tw("teams.search_none", { q: query || "" })) + "</div>";
-    return '<div class="tm-search-count">' + esc(tw("teams.search_results", { n: results.length })) + "</div>" +
-      results.map(function (x) {
-        var who = x.author_kind === "owner" ? tw("teams.owner") : x.author_kind === "agent" ? nameOf(members, x.author_ref)
-          : tw("teams.system");
-        return '<button type="button" class="tm-search-hit" data-jump="' + esc(x.id) + '" data-ts="' + esc(x.ts) + '">' +
-          '<span class="tm-who">' + esc(who) + "</span> " + '<span class="tm-search-snip">' + esc(x.snippet) + "</span></button>";
-      }).join("");
-  }
-
-  function dayStart() {
-    var d = new Date();
-    d.setHours(0, 0, 0, 0);
-    return d.getTime() / 1000;
-  }
-
-  function turnsHtml(turns, team) {
-    var counted = (turns || []).filter(function (t) { return t.status !== "refunded"; });
-    var today = counted.filter(function (t) { return Number(t.created_at) >= dayStart(); }).length;
-    var byAgent = {}, byRole = {};
-    counted.forEach(function (t) {
-      byAgent[t.agent_key] = (byAgent[t.agent_key] || 0) + 1;
-      var rk = TURN_ROLE_KEY[t.role] || t.role;
-      byRole[rk] = (byRole[rk] || 0) + 1;
-    });
-    var list = function (obj, label) {
-      return Object.keys(obj).map(function (k) { return esc(label(k)) + " " + obj[k]; }).join(" · ");
-    };
-    return '<div class="tm-turns"><div class="tm-qhead">' + esc(tw("teams.turns_today", { n: today, cap: capText((team.caps || {}).daily_turns) })) +
-      infoBtn() + "</div>" + infoBody(esc(tw("teams.turns_note"))) +
-      "<div>" + esc(tw("teams.turns_by_agent")) + ": " + list(byAgent, function (k) { return nameOf(team.members, k); }) + "</div>" +
-      "<div>" + esc(tw("teams.turns_by_role")) + ": " + list(byRole, function (k) { return tw(k); }) + "</div></div>";
-  }
-
-  // department mandate (team_mandate.py). Kinds, levels and states with literal keys for test_i18n.
-  var MD_KINDS = ["file_changed", "job_failed", "test_failing", "connection_down"];
-  var MD_KIND_KEY = { file_changed: "teams.md.kind.file_changed", job_failed: "teams.md.kind.job_failed",
-    test_failing: "teams.md.kind.test_failing", connection_down: "teams.md.kind.connection_down" };
-  var MD_LEVELS = ["watch", "propose", "approve", "act"];
-  var MD_LEVEL_KEY = { watch: "teams.md.level.watch", propose: "teams.md.level.propose", approve: "teams.md.level.approve",
-    act: "teams.md.level.act" };
-  var MD_STATUS_KEY = { off: "teams.md.st.off", active: "teams.md.st.active", paused: "teams.md.st.paused",
-    revoked: "teams.md.st.revoked" };
-  var MD_SRC_KEY = { ok: "teams.md.src.ok", missing: "teams.md.src.missing", never: "teams.md.src.never" };
-  var OPP_ST_KEY = { proposed: "teams.md.opp.proposed", enqueued: "teams.md.opp.enqueued", asked: "teams.md.opp.asked",
-    rejected: "teams.md.opp.rejected", expired: "teams.md.opp.expired", dismissed: "teams.md.opp.dismissed",
-    watched: "teams.md.opp.watched", open: "teams.md.opp.proposed", accepting: "teams.md.opp.enqueued" };
-
-  function mdLevelOf(m, kind) {
-    var a = (m && m.autonomy) || {};
-    if ((a.act || []).indexOf(kind) >= 0) return "act";
-    if ((a.approve || []).indexOf(kind) >= 0) return "approve";
-    if ((a.propose || []).indexOf(kind) >= 0) return "propose";
-    return "watch";
-  }
-
-  function mandateFormHtml(m) {
-    m = m || {};
-    var b = m.budget || {};
-    // `help`: an explanation folded into an (i) beside the label. The label's for= keeps the textarea as its control, so the
-    // (i) button inside the label does not steal the click target.
-    var area = function (name, key, val, rows, help) {
-      return '<label class="tm-field" for="' + name + '"><span>' + esc(tw(key)) + (help ? infoBtn() : "") + '</span><textarea id="' +
-        name + '" name="' + name + '" rows="' + (rows || 2) + '">' + esc(val || "") + "</textarea></label>" +
-        (help ? infoBody(esc(tw(help))) : "");
-    };
-    var num = function (name, key, val) {
-      return '<label class="tm-field tm-cap"><span>' + esc(tw(key)) + '</span><input type="number" min="0" name="' + name +
-        '" value="' + esc(val == null ? "" : val) + '"></label>';
-    };
-    var levels = MD_KINDS.map(function (k) {
-      var cur = mdLevelOf(m, k);
-      return '<label class="tm-field tm-cap"><span>' + esc(tw(MD_KIND_KEY[k])) + '</span><select name="tm-md-lvl-' + k + '">' +
-        MD_LEVELS.map(function (l) {
-          return '<option value="' + l + '"' + (l === cur ? " selected" : "") + ">" + esc(tw(MD_LEVEL_KEY[l])) + "</option>";
-        }).join("") + "</select></label>";
-    }).join("");
-    return '<form class="tm-form tm-md-form" onsubmit="return false">' +
-      area("tm-md-outcome", "teams.md.outcome", m.outcome, 2) +
-      area("tm-md-metrics", "teams.md.metrics", (m.metrics || []).join("\n"), 3) +
-      area("tm-md-sources", "teams.md.sources", (m.sources || []).join("\n"), 3, "teams.md.sources_help") +
-      area("tm-md-scope", "teams.md.scope", m.scope, 2) +
-      num("tm-md-cadence", "teams.md.cadence", m.cadence_min || 60) +
-      num("tm-md-obs", "teams.md.observe_per_day", b.observe_per_day == null ? 48 : b.observe_per_day) +
-      num("tm-md-jobs", "teams.md.jobs_per_day", b.jobs_per_day == null ? 3 : b.jobs_per_day) +
-      num("tm-md-maxopen", "teams.md.max_open", (m.stop || {}).max_open_jobs) +
-      '<div class="tm-qhead">' + esc(tw("teams.md.autonomy")) + "</div>" + levels +
-      '<div class="tm-actions"><button type="button" class="ws-btn tm-primary tm-md-save">' + esc(tw("teams.save")) +
-      '</button><button type="button" class="ws-btn" data-mandate-edit="0">' + esc(tw("teams.cancel")) + "</button></div></form>";
-  }
-
-  function mandateHtml(team, editing) {
-    var m = team.mandate;
-    var head = '<div class="tm-qhead">' + esc(tw("teams.md.title")) + "</div>";
-    if (editing) return '<section class="tm-sec tm-md">' + head + mandateFormHtml(m) + "</section>";
-    if (!m) {
-      // No mandate yet: the title, the (i) with what a mandate does, and the Set button.
-      return '<section class="tm-sec tm-md"><div class="tm-qhead">' + esc(tw("teams.md.title")) + infoBtn() + "</div>" +
-        infoBody(esc(tw("teams.md.none"))) +
-        '<div class="tm-actions"><button type="button" class="ws-btn" data-mandate-edit="1">' + esc(tw("teams.md.set")) +
-        "</button></div></section>";
-    }
-    var st = m.status || "off";
-    var srcs = (m.sources_state || []).map(function (x) {
-      return '<li class="tm-md-src tm-md-src-' + esc(x.state) + '"><code>' + esc(x.source) + "</code> · " +
-        esc(tw(MD_SRC_KEY[x.state] || MD_SRC_KEY.never)) + (x.missing ? ": " + esc(x.missing) : "") + "</li>";
-    }).join("");
-    var lv = MD_KINDS.map(function (k) { return esc(tw(MD_KIND_KEY[k])) + ": " + esc(tw(MD_LEVEL_KEY[mdLevelOf(m, k)])); }).join(" · ");
-    var btn = function (status, key) {
-      return '<button type="button" class="ws-btn" data-mandate-status="' + status + '">' + esc(tw(key)) + "</button>";
-    };
-    var acts = st === "revoked" ? "" : (st === "active" ? btn("paused", "teams.md.pause") : btn("active", "teams.md.start")) +
-      btn("revoked", "teams.md.revoke");
-    return '<section class="tm-sec tm-md">' + head +
-      '<div class="tm-md-status tm-md-' + esc(st) + '">' + esc(tw(MD_STATUS_KEY[st] || MD_STATUS_KEY.off)) +
-      " · " + esc(tw("teams.md.version", { v: m.version })) + "</div>" +
-      '<div class="tm-md-outcome">' + esc(m.outcome) + "</div>" +
-      ((m.metrics || []).length ? '<ul class="tm-md-metrics">' + m.metrics.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul>" : "") +
-      '<div class="tm-sub">' + esc(tw("teams.md.sources")) + '</div><ul class="tm-md-srcs">' + srcs + "</ul>" +
-      '<div class="tm-sub">' + lv + "</div>" +
-      (m.observing === false ? '<div class="tm-note-line">' + esc(tw("teams.md.not_observing")) + "</div>" : "") +
-      '<div class="tm-actions">' + acts + '<button type="button" class="ws-btn" data-mandate-edit="1">' +
-      esc(tw("teams.md.edit")) + "</button></div></section>";
-  }
-
-  // A proposal card from the mandate in the team chat: why, evidence, and the owner's two buttons.
-  function opportunityCardHtml(m) {
-    var o = (m.meta || {}).opportunity || {};
-    var st = o.status || "proposed";
-    var ev = (o.evidence || []).map(function (e) { return "<li>" + esc(e) + "</li>"; }).join("");
-    var foot = (st === "proposed" || st === "open") ?
-      '<div class="tm-actions"><button type="button" class="ws-btn tm-primary" data-opp-decide="accept" data-opp="' +
-        esc(o.opp_id) + '">' + esc(tw("teams.md.accept")) + '</button><button type="button" class="ws-btn" data-opp-decide="reject" data-opp="' +
-        esc(o.opp_id) + '">' + esc(tw("teams.md.reject")) + "</button></div>" :
-      '<div class="tm-ap-state">' + esc(tw(OPP_ST_KEY[st] || OPP_ST_KEY.proposed)) + "</div>";
-    return '<div class="tm-ap tm-opp tm-ap-' + esc(st) + '" data-mid="' + esc(m.id) + '" role="group"><div class="tm-ap-head">' +
-      ic("lightbulb") + "<b>" + esc(tw("teams.md.opp_title")) + "</b></div>" +
-      '<div>' + esc(o.reason || "") + "</div>" +
-      (o.benefit ? '<div class="tm-ap-row"><span class="tm-ap-k">' + esc(tw("teams.md.benefit")) + "</span><span>" + esc(o.benefit) + "</span></div>" : "") +
-      (ev ? '<div class="tm-ap-k">' + esc(tw("teams.ap.evidence")) + '</div><ul class="tm-ap-ev">' + ev + "</ul>" : "") +
-      '<div class="tm-sub"><code>' + esc((o.source || "") + ":" + (o.ref || "") + " @ " + (o.version_key || "")) + "</code></div>" +
-      foot + "</div>";
-  }
-
-  function readMandateForm(form) {
-    var val = function (n) { var el = form.querySelector('[name="' + n + '"]'); return el ? el.value : ""; };
-    var lines = function (n) { return val(n).split("\n").map(function (x) { return x.trim(); }).filter(Boolean); };
-    var autonomy = { act: [], approve: [], propose: [] };
-    MD_KINDS.forEach(function (k) {
-      var l = val("tm-md-lvl-" + k);
-      if (autonomy[l]) autonomy[l].push(k);
-    });
-    var body = { outcome: val("tm-md-outcome").trim(), metrics: lines("tm-md-metrics"), sources: lines("tm-md-sources"),
-      scope: val("tm-md-scope").trim(), cadence_min: Number(val("tm-md-cadence")) || 60,
-      budget: { observe_per_day: Number(val("tm-md-obs")), jobs_per_day: Number(val("tm-md-jobs")) }, autonomy: autonomy };
-    if (val("tm-md-maxopen") !== "") body.stop = { max_open_jobs: Number(val("tm-md-maxopen")) };
-    return body;
-  }
-
-  var WM_KEY = { gated: ["teams.wm.gated", "teams.wm.gated_desc"], full: ["teams.wm.full", "teams.wm.full_desc"] };
-  var AP_ST_KEY = { pending: "teams.ap.st.pending", approved: "teams.ap.st.approved", consumed: "teams.ap.st.consumed",
-    rejected: "teams.ap.st.rejected", changes_requested: "teams.ap.st.changes_requested", expired: "teams.ap.st.expired",
-    superseded: "teams.ap.st.superseded", cancelled: "teams.ap.st.cancelled", revoked: "teams.ap.st.revoked" };
-
-  // what the team may do outside without asking. Gated (default): outside actions wait for an approval card.
-  function workModeHtml(team) {
-    var full = team.work_mode === "full";
-    // what each choice does sits behind the (i) next to the title; the choices keep their short names.
-    return '<section class="tm-sec tm-wm" aria-label="' + esc(tw("teams.wm.title")) + '"><div class="tm-qhead">' +
-      esc(tw("teams.wm.title")) + infoBtn() + "</div>" +
-      infoBody(["gated", "full"].map(function (m) {
-        return "<div><b>" + esc(tw(WM_KEY[m][0])) + "</b>: " + esc(tw(WM_KEY[m][1])) + "</div>";
-      }).join("")) +
-      ["gated", "full"].map(function (m) {
-        return '<label class="tm-radio"><input type="radio" name="tm-wm" value="' + m + '" data-work-mode="' + m + '"' +
-          ((m === "full") === full ? " checked" : "") + "><span><b>" + esc(tw(WM_KEY[m][0])) + "</b></span></label>";
-      }).join("") + "</section>";
-  }
-
-  // An approval request card in the team chat. State comes from the server (never guessed).
-  // 17/11/2026 (owner: "cần phải trả lời được lại các yêu cầu này chứ không chỉ duyệt hoặc không duyệt ... rất nhiều lúc anh
-  // muốn hỏi rõ về phần yêu cầu duyệt và muốn chỉnh sửa"): two big buttons, Approve and Reply. Reply opens a box in the
-  // card with three kinds of answer: Ask (a chat message quoting the card, the card keeps waiting), Change (the old
-  // "changes" decision) and Reject. A quote button on each line asks about that exact line. Evidence and calls fold away.
-  // The reply box state lives in AP_REPLY (one card at a time); the browser part fills it.
-  var AP_REPLY = { id: "", mode: "ask", quote: -1, draft: "" };
-  var AP_MODES = [
-    { id: "ask", icon: "circle-help", key: "teams.ap.mode_ask", ph: "teams.ap.ph_ask", send: "teams.ap.send_ask",
-      sugs: ["teams.ap.sug_ask_why", "teams.ap.sug_ask_cost", "teams.ap.sug_ask_other"] },
-    { id: "changes", icon: "pencil", key: "teams.ap.mode_changes", ph: "teams.ap.changes_prompt", send: "teams.ap.send_changes",
-      sugs: ["teams.ap.sug_fix_smaller", "teams.ap.sug_fix_show", "teams.ap.sug_fix_later"] },
-    { id: "reject", icon: "ban", key: "teams.ap.mode_reject", ph: "teams.ap.reject_prompt", send: "teams.ap.send_reject",
-      sugs: ["teams.ap.sug_rej_notnow", "teams.ap.sug_rej_cost", "teams.ap.sug_rej_wrong"] }];
-
-  // The lines of a card the owner can quote: [label key, text].
-  function apRows(ap) {
-    var rows = [];
-    if (ap.action) rows.push(["teams.ap.action", ap.action]);
-    if (ap.scope) rows.push(["teams.ap.scope", ap.scope]);
-    if (ap.impact) rows.push(["teams.ap.impact", ap.impact]);
-    return rows;
-  }
-
-  // "còn 5 giờ" from the deadline (seconds). Past it: "hết hạn".
-  function apDueText(deadline, now) {
-    var left = Number(deadline) - (now === undefined ? Date.now() / 1000 : Number(now));
-    if (!(left > 0)) return tw("teams.ap.due_over");
-    if (left < 3600) return tw("teams.ap.due_min", { n: Math.max(1, Math.round(left / 60)) });
-    if (left < 48 * 3600) return tw("teams.ap.due_h", { n: Math.round(left / 3600) });
-    return tw("teams.ap.due_d", { n: Math.round(left / 86400) });
-  }
-
-  // A path shows as its file name; the whole path stays in the tooltip.
-  function apShortRef(e) {
-    var t = String(e == null ? "" : e).trim();
-    var m = /^(.*?)([^\/\\]+\.[A-Za-z0-9]{1,8})(\s.*)?$/.exec(t);
-    return m && /[\/\\]/.test(m[1]) ? m[2] + (m[3] || "") : t;
-  }
-
-  function apFoldHtml(icon, key, items) {
-    if (!items.length) return "";
-    return '<details class="tm-ap-more"><summary>' + ic(icon) + "<span>" + esc(tw(key)) + '</span><span class="tm-ap-n">' +
-      items.length + "</span>" + ic("chevron-down") + "</summary><ul>" + items.join("") + "</ul></details>";
-  }
-
-  // The reply box under the two buttons, for the card whose reply is open.
-  function apReplyHtml(ap, rows, ui) {
-    var mode = AP_MODES.filter(function (x) { return x.id === ui.mode; })[0] || AP_MODES[0];
-    var seg = AP_MODES.map(function (x) {
-      return '<button type="button" role="radio" class="tm-ap-seg-b' + (x.id === "reject" ? " tm-ap-seg-rej" : "") + '" aria-checked="' +
-        (x.id === mode.id ? "true" : "false") + '" data-ap-mode="' + x.id + '">' + ic(x.icon) + "<span>" + esc(tw(x.key)) + "</span></button>";
-    }).join("");
-    var q = rows[ui.quote];
-    var quote = q ? '<div class="tm-ap-qchip"><span class="tm-quote-ico" aria-hidden="true">' + ic("quote") + '</span><span class="tm-ap-qbody"><b>' +
-      esc(tw(q[0])) + "</b> " + esc(String(q[1]).replace(/\s+/g, " ").slice(0, 160)) + '</span><button type="button" class="tm-ap-qx" data-ap-unquote="1" aria-label="' +
-      esc(tw("teams.ap.unquote")) + '" title="' + esc(tw("teams.ap.unquote")) + '">' + ic("x") + "</button></div>" : "";
-    var sugs = mode.sugs.map(function (k) {
-      return '<button type="button" class="tm-ap-sug" data-ap-sug="' + esc(k) + '">' + esc(tw(k)) + "</button>";
-    }).join("");
-    return '<div class="tm-ap-rp" data-ap-rp="' + esc(ap.approval_id) + '"><div class="tm-ap-seg" role="radiogroup" aria-label="' +
-      esc(tw("teams.ap.reply")) + '">' + seg + "</div>" + quote +
-      '<textarea class="tm-ap-ta" rows="3" placeholder="' + esc(tw(mode.ph)) + '" aria-label="' + esc(tw(mode.ph)) + '"></textarea>' +
-      '<div class="tm-ap-sugs">' + sugs + '</div><div class="tm-ap-rp-foot"><button type="button" class="ws-btn tm-ap-cancel" data-ap-close="1">' +
-      esc(tw("teams.cancel")) + '</button><button type="button" class="ws-btn tm-ap-send' + (mode.id === "reject" ? " tm-ap-send-rej" : "") +
-      '" data-ap-send="' + mode.id + '" data-ap="' + esc(ap.approval_id) + '" data-ap-rev="' + esc(ap.team_rev) + '">' + ic("send") +
-      "<span>" + esc(tw(mode.send)) + "</span></button></div></div>";
-  }
-
-  function approvalCardHtml(m, ui) {
-    ui = ui || AP_REPLY;
-    var ap = (m.meta || {}).approval || {};
-    var st = ap.status || "pending";
-    var pending = st === "pending";
-    var open = pending && ui.id && ui.id === ap.approval_id;
-    var rows = apRows(ap);
-    var body = rows.length ? '<div class="tm-ap-rows">' + rows.map(function (r, i) {
-      return '<div class="tm-ap-row' + (open && ui.quote === i ? " tm-ap-row-sel" : "") + '"><div class="tm-ap-row-b"><span class="tm-ap-k">' +
-        esc(tw(r[0])) + '</span><span class="tm-ap-v">' + esc(r[1]).replace(/\n/g, "<br>") + "</span></div>" +
-        (pending ? '<button type="button" class="tm-ap-q" data-ap-quote="' + i + '" data-ap="' + esc(ap.approval_id) + '" aria-label="' +
-          esc(tw("teams.ap.quote_row")) + '" title="' + esc(tw("teams.ap.quote_row")) + '">' + ic("quote") + "</button>" : "") + "</div>";
-    }).join("") + "</div>" : "";
-    body += apFoldHtml("list-todo", "teams.ap.calls", (ap.actions || []).map(function (a) {
-      return "<li><code>" + esc(a.call || a.label) + "</code>" +
-        (a.job_wide ? " · " + esc(tw("teams.ap.job_wide")) : "") +
-        (a.used ? " · " + esc(tw("teams.ap.used")) : "") + "</li>";
-    }));
-    body += apFoldHtml("file-text", "teams.ap.evidence", (ap.evidence || []).map(function (e) {
-      return '<li title="' + esc(e) + '">' + esc(apShortRef(e)) + "</li>";
-    }));
-    // A prose question: what Approve means sits behind the (i) in the card head.
-    var prose = ap.kind === "question";
-    if (prose) body = infoBody(esc(tw("teams.ap.prose"))) + body;
-    var foot;
-    if (pending) {
-      foot = '<div class="tm-ap-acts"><button type="button" class="ws-btn tm-ap-ok" data-ap-decide="approve" data-ap="' +
-        esc(ap.approval_id) + '" data-ap-rev="' + esc(ap.team_rev) + '">' + ic("check") + "<span>" + esc(tw("teams.ap.approve")) +
-        '</span></button><button type="button" class="ws-btn tm-ap-reply' + (open ? " tm-ap-reply-on" : "") + '" data-ap-reply="' +
-        esc(ap.approval_id) + '" aria-expanded="' + (open ? "true" : "false") + '">' + ic("reply") + "<span>" + esc(tw("teams.ap.reply")) +
-        "</span></button></div>" + (open ? apReplyHtml(ap, rows, ui) : "");
-    } else {
-      foot = '<div class="tm-ap-state tm-ap-' + esc(st) + '">' + esc(tw(AP_ST_KEY[st] || AP_ST_KEY.pending)) +
-        (ap.decision_note ? " · " + esc(ap.decision_note) : "") + (ap.close_reason && st !== "consumed" ? " · " +
-        esc(ap.close_reason) : "") + "</div>" +
-        (st === "approved" ? '<div class="tm-actions"><button type="button" class="ws-btn" data-ap-decide="revoke" data-ap="' +
-          esc(ap.approval_id) + '">' + esc(tw("teams.ap.revoke")) + "</button></div>" : "");
-    }
-    var head = '<div class="tm-ap-head"><span class="tm-ap-ico" aria-hidden="true">' + ic("shield") + "</span><span>" +
-      esc(tw("teams.ap.title")) + "</span>" + (pending ? '<span class="tm-ap-pill">' + esc(tw("teams.ap.pill_wait")) + "</span>" : "") +
-      (pending && ap.deadline_at ? '<span class="tm-ap-due" title="' + esc(tw("teams.ap.deadline")) + ": " +
-        esc(new Date(Number(ap.deadline_at) * 1000).toLocaleString()) + '">' + ic("clock") + esc(apDueText(ap.deadline_at)) + "</span>" : "") +
-      (prose ? infoBtn() : "") + "</div>";
-    return '<div class="tm-ap tm-ap-' + esc(st) + '" data-mid="' + esc(m.id) + '" data-ap-card="' + esc(ap.approval_id) +
-      '" role="group" aria-label="' + esc(tw("teams.ap.title")) + '">' + head +
-      (ap.title ? '<p class="tm-ap-title">' + esc(ap.title) + "</p>" : "") + body + foot + "</div>";
-  }
-
-  // Tab Nhóm: thành viên, mức tự quyết, số lần đã dùng hôm nay, tên và trạng thái; mọi con số trong Nâng cao (đóng sẵn).
-  //
-  // 2026-11-12 (a customer: "cài đặt của team khá phức tạp, nhiều thông số quá, cần đơn giản hơn, tập trung vào mục tiêu
-  // thôi"). What an owner decides for a team stays in view, in this order: who is in
-  // it, what it is for (the goal), how far the coordinator decides alone, whether outside actions need approval, its
-  // name and status. Acceptance, the usage figures, every limit, the detailed rights and the reply log sit in Advanced,
-  // closed by default. Nothing was removed and no handler changed: the blocks only moved.
-  function teamTabHtml(team, agents, ui) {
-    ui = ui || {};
-    var nAct = (team.members || []).filter(function (m) { return !m.status || m.status === "active"; }).length;
-    return '<section class="tm-sec"><div class="tm-qhead">' + esc(tw("teams.tab_members")) + " · " +
-      esc(tw("teams.head_people", { n: nAct })) + "</div>" +
-      membersHtml(team, agents, ui.openMember) + "</section>" +
-      mandateHtml(team, ui.mandateEdit) +
-      '<section class="tm-sec">' + levelsHtml(team) + "</section>" +
-      workModeHtml(team) +
-      '<section class="tm-sec"><div class="tm-qhead">' + esc(tw("teams.tab_team")) + "</div>" +
-      '<label class="tm-rs tm-pin-row"><input type="checkbox" class="tm-pin-toggle"' + (team.pinned_at ? " checked" : "") +
-      "><span>" + esc(tw("teams.pin_top")) + "</span></label>" + settingsFormHtml(team) + "</section>" +
-      // 17/11/2026 (owner: "quá nhiều cài đặt ... anh muốn lược bỏ hết để tự động thôi, không ai động vào đâu"): the
-      // Advanced section (acceptance policy, usage, limit numbers, the deputy's detailed rights, limits table, reply log)
-      // is gone from the tab. The server keeps its automatic defaults; the three levels above set the deputy's rights.
-      dangerZoneHtml(team);
-  }
-
-  // Băng báo gọn, kèm nút giải quyết khi có: tạm dừng thì Bật lại, chưa có trưởng nhóm thì Chọn.
-  function bannersHtml(team, teamNames) {
-    var out = [];
-    var one = function (text, btn) {
-      return '<div class="tm-banner"><span>' + esc(text) + "</span>" + (btn || "") + "</div>";
-    };
-    if (team.status === "archived") out.push(one(tw("teams.archived_banner")));
-    else if (team.status === "paused") {
-      out.push(one(tw("teams.paused_banner"), '<button type="button" class="ws-btn" data-team-resume="1">' +
-        esc(tw("teams.resume_team")) + "</button>"));
-    }
-    if (!team.leader_key) {
-      out.push(one(tw("teams.no_leader"), '<button type="button" class="ws-btn" data-open-team="1">' +
-        esc(tw("teams.pick")) + "</button>"));
-    }
-    Object.keys(team.busy || {}).forEach(function (k) {
-      var other = team.busy[k];
-      out.push(one(tw("teams.busy_elsewhere", { name: nameOf(team.members, k), team: (teamNames || {})[other] || other })));
-    });
-    return out.join("");
-  }
-
-  // Chip việc ở đầu khung chat: có việc chờ chủ thì "Cần bạn N" (màu cảnh báo), không thì "Việc N"; không có việc thì ẩn.
-  // Chữ và số tách riêng để màn hẹp chỉ hiện icon kèm số.
-  function jobsChip(q) {
-    q = q || {};
-    var blocked = (q.blocked || []).length;
-    var all = (q.running || []).length + (q.waiting || []).length + blocked;
-    if (!all) return null;
-    return blocked ? { label: tw("teams.needs_you"), n: blocked, warn: true } : { label: tw("teams.tab_jobs"), n: all, warn: false };
-  }
-
-  function jobsChipHtml(q, open) {
-    var c = jobsChip(q);
-    if (!c) return "";
-    return '<button type="button" class="tm-jobs-chip' + (c.warn ? " tm-jobs-chip-warn" : "") + '" data-open-jobs="1" aria-expanded="' +
-      (open ? "true" : "false") + '" aria-label="' + esc(c.label + " " + c.n) + '">' + ic("list-todo") +
-      '<span class="tm-chip-label">' + esc(c.label) + "</span>" +
-      '<span class="tm-chip-n">' + c.n + "</span></button>";
-  }
-
-  // ───────────── phần chạy trong trình duyệt ─────────────
-
-  // A file opened from the chat covers the whole chat column (.tm-edit). Opening another team closes it first, so the
-  // team just picked shows instead of the last team's file. closeNote writes what is still unsaved, nothing typed is lost.
-  function closeDockedFile() {
-    var ed = typeof document !== "undefined" ? document.getElementById("noteEditor") : null;
-    if (!ed || !S || !S.el || !S.el.contains(ed)) return;
-    if (typeof window.NaotaCloseNote === "function") { try { window.NaotaCloseNote(); } catch (e) {} }
-  }
-
-  function brain() {
-    try {
-      if (window.NaotaSessions && window.NaotaSessions.brain) return window.NaotaSessions.brain();
-      return (window.currentBrainPath && window.currentBrainPath()) || "brain";
-    } catch (e) { return "brain"; }
-  }
-
-  function q(s) { return encodeURIComponent(s); }
-
-  // (seen on iPhone): a request sent
-  // while the phone changes network, or right before the app goes to the background, can hang forever. Send kept its
-  // button disabled waiting for it and nothing redrew, so only reopening the app helped. Every request now gives up after
-  // CALL_MS and fails like a network error (a send that gave up is sent again with the same client id, never twice).
-  var CALL_MS = 30000;
-  function call(method, url, body) {
-    var opt = { method: method, credentials: "same-origin" };
-    if (body !== undefined) {
-      opt.headers = { "Content-Type": "application/json" };
-      opt.body = JSON.stringify(body);
-    }
-    var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    var timer = null;
-    if (ctl) { opt.signal = ctl.signal; timer = setTimeout(function () { ctl.abort(); }, CALL_MS); }
-    var sep = url.indexOf("?") >= 0 ? "&" : "?";
-    return fetch(url + sep + "brain=" + q(brain()), opt).then(function (r) {
-      return r.json().catch(function () { return {}; }).then(function (j) { return { code: r.status, j: j || {} }; });
-    }).then(function (x) { clearTimeout(timer); return x; }, function (e) { clearTimeout(timer); throw e; });
-  }
-
-  var S = null;
-
-  function fresh(el) {
-    return { el: el, teams: [], next: null, activeId: "", team: null, queue: null, msgs: [], hasMore: false,
-      agents: [], asJob: false, pending: null, tab: "jobs", side: false, view: "list", loaded: false,
-      filterTask: "", taskTitles: {}, teamNames: {}, note: "", skipped: {}, picker: null, draft: null,
-      focusPicker: false, focusBack: null, searchOpen: false, searchResults: null, searchQuery: "", jumped: null,
-      openMember: null, advOpen: false, turns: [], sideOpener: null, rowMenu: null, focusRowMenu: false, swallowClick: false,
-      picked: [], retrying: {}, pickSt: null, pickOpener: null, pickHost: null, roster: [],
-      renaming: "", renamingHead: false, replyTo: null, plusOpen: false, dict: null, dictBase: "", dictState: "idle", dictSend: false,
-      atts: [], folder: null, repos: [], ghIcon: null, skills: null, skillsBrain: "", info: null, typing: [], pinned: [], pinsOpen: false, tagFilter: readTagFilter(),
-      autoOpened: false, unclamped: {}, outbox: [],
-      jobFold: {}, finPage: 0, archPage: 0, archQuery: "", jobDetails: {}, fullReport: {},
-      atBtn: null, atObs: null, atSeen: null, atPend: [], olderBusy: null };
-  }
-
-  function teamUrl(path) { return "/teams/" + q(S.activeId) + (path || ""); }
-
-  // Thông báo chung (lớp nổi trên cả trang, nhìn thấy cả khi đang ở danh sách): chữ, nút Thử lại khi có, nút đóng.
-  function noteHtml(text, retry) {
-    return '<span class="tm-note-text">' + esc(text) + "</span>" +
-      (retry ? '<button type="button" class="ws-btn tm-note-retry">' + esc(tw("teams.retry_action")) + "</button>" : "") +
-      '<button type="button" class="tm-note-close" aria-label="' + esc(tw("teams.close")) + '" title="' + esc(tw("teams.close")) +
-      '">' + ic("x") + "</button>";
-  }
-
-  var noteTimer = null;
-  // `retry`: hàm chạy lại thao tác vừa lỗi (nút Thử lại). Thông báo tự ẩn sau 8 giây, có Thử lại thì 15 giây.
-  function setNote(text, retry) {
-    S.note = text || "";
-    S.noteRetry = S.note && typeof retry === "function" ? retry : null;
-    clearTimeout(noteTimer);
-    var n = S.el.querySelector(".tm-note");
-    if (!n) return;
-    n.innerHTML = S.note ? noteHtml(S.note, !!S.noteRetry) : "";
-    n.hidden = !S.note;
-    if (S.note) noteTimer = setTimeout(function () { if (S && S.note === text) setNote(""); }, S.noteRetry ? 15000 : 8000);
-  }
-
-  function fail(r) {
-    setNote(tw("teams.err", { e: (r && r.j && r.j.error) || (r && r.code) || "?" }));
-  }
-
-  function shell() {
-    S.el.innerHTML =
-      '<div class="tm-page" data-view="' + S.view + '" data-side="0">' +
-      '<aside class="tm-list"><div class="tm-bar tm-list-bar"><strong class="tm-list-title">' + esc(tw("page.teams.label")) + "</strong>" +
-      '<button type="button" class="ws-btn tm-new" title="' + esc(tw("teams.create")) + '">' + ic("plus") + esc(tw("teams.create")) + "</button>" +
-      '<button type="button" class="ws-btn tm-import" title="' + esc(tw("teams.import_title")) + '">' + ic("upload-cloud") +
-      esc(tw("teams.import")) + "</button></div>" +
-      '<div class="cside-proj ws-nhom-bar tm-tagbar" hidden></div>' +
-      '<div class="tm-teams"></div><button type="button" class="ws-btn tm-more-teams" hidden>' + esc(tw("teams.next_page")) + "</button></aside>" +
-      '<section class="tm-chat"><div class="tm-bar tm-chat-head"></div><div class="tm-search" hidden></div>' +
-      '<div class="tm-banners"></div>' +
-      '<div class="tm-filterbar" hidden></div><div class="tm-pinbar" hidden></div><div class="tm-msgs" aria-live="polite"></div>' +
-      '<div class="tm-jobs bg-strip" hidden></div><div class="tm-composer"></div>' +
-      // 2026-11-15 (owner: files the team writes could not be clicked open): the frame the file editor docks into when a
-      // file link in the chat is clicked, like the Partners page's #wsEdit. It takes the whole chat column while open
-      // (console.css .tm-chat.edit-on); closing the file brings the chat back as it was. `data-ne-host` is how
-      // console.js finds it; without it the editor opened behind this page and nothing showed.
-      '<div class="tm-edit" data-ne-host></div></section>' +
-      // Vùng thông báo chung NGOÀI khung chat: trên điện thoại khung chat bị ẩn khi đang ở danh sách, thông báo (vd. ghim
-      // lỗi) vẫn phải nhìn thấy (review 4f6268bd #2).
-      '<aside class="tm-side" hidden></aside><div class="tm-scrim" hidden></div><div class="tm-note" role="status" aria-live="polite" hidden></div></div>';
-  }
-
-  function drawList() {
-    var box = S.el.querySelector(".tm-teams");
-    var rd = renameDraft(box);
-    // the tag filter. A tag no team carries any more (removed elsewhere) drops back to All.
-    if (S.tagFilter && S.tagFilter !== TAG_NONE && !allTags(S.teams).some(function (x) { return x.key === S.tagFilter; })) {
-      setTagFilter("");
-    }
-    var tb = S.el.querySelector(".tm-tagbar");
-    // Shown once a team has a tag (or a filter is on): with no tag anywhere the bar would only say "All teams".
-    if (tb) {
-      tb.innerHTML = allTags(S.teams).length || S.tagFilter ? tagBarHtml(S.teams, S.tagFilter) : "";
-      tb.hidden = !tb.innerHTML;
-    }
-    var shown = filterTeams(S.teams, S.tagFilter);
-    if (box) box.innerHTML = S.loaded || S.teams.length ? (S.tagFilter && !shown.length ? '<p class="tm-empty">' +
-      esc(tw("teams.tags_none")) + "</p>" : teamListHtml(shown, S.activeId, undefined, S.rowMenu, S.renaming, S.tagMenu))
-      : loadingHtml("teams.loading_list");
-    bindTagPicker(box);
-    if (S.renaming) focusRename(box, rd);
-    if (box && S.rowMenu && S.focusRowMenu) {
-      S.focusRowMenu = false;
-      var item = box.querySelector(".tm-row-menu [role=\"menuitem\"]");
-      if (item) item.focus();
-    }
-    var more = S.el.querySelector(".tm-more-teams");
-    if (more) more.hidden = !S.next;
-    var bar = S.el.querySelector(".tm-list-bar");
-    // Chưa có nhóm nào: thẻ hướng dẫn đã có nút Tạo nhóm, khỏi lặp nút ở thanh trên.
-    if (bar) bar.classList.toggle("tm-list-bar-empty", S.loaded && !S.teams.length);
-  }
-
-  function drawPage() {
-    var page = S.el.querySelector(".tm-page");
-    if (page) page.setAttribute("data-view", S.view);
-  }
-
-  function drawHead() {
-    var head = S.el.querySelector(".tm-chat-head");
-    if (!head) return;
-    var rd = renameDraft(head);
-    var back = '<button type="button" class="ws-btn tm-back" aria-label="' + esc(tw("teams.back")) + '" title="' +
-      esc(tw("teams.back")) + '">' + ic("chevron-left") + "</button>";
-    if (!S.team) {
-      head.innerHTML = "";
-      head.hidden = true;
-    } else {
-      var t = S.team;
-      var lead = headLine(t);
-      head.hidden = false;
-      // The name is a button: press it to rename the team in place (the old way hid renaming deep in the settings panel).
-      var title = S.renamingHead ? '<div class="tm-title">' + renameInputHtml(t) + "</div>"
-        : '<button type="button" class="tm-title tm-title-btn" data-rename-head="1" title="' + esc(tw("teams.rename_head")) + '">' +
-          "<strong>" + esc(t.name) + '</strong><span class="tm-sub">' + esc(lead) + "</span></button>";
-      // the team picture opens the team info panel (members, files, links, working folder), like a chat app.
-      head.innerHTML = back + '<button type="button" class="tm-ava-btn" data-team-info="1" aria-label="' + esc(tw("teams.info_open")) +
-        '" title="' + esc(tw("teams.info_open")) + '">' + teamAvatarHtml(t, 36) + "</button>" + title +
-        jobsChipHtml(S.queue, S.side && S.tab === "jobs") +
-        '<button type="button" class="ws-btn tm-icon tm-search-btn" aria-label="' + esc(tw("teams.search")) + '" title="' +
-        esc(tw("teams.search")) + '"' + (S.searchOpen ? ' aria-expanded="true"' : ' aria-expanded="false"') + ">" + ic("search") +
-        "</button>" +
-        '<button type="button" class="ws-btn tm-icon tm-gear" aria-expanded="' + (S.side && S.tab === "team" ? "true" : "false") +
-        '" aria-label="' + esc(tw("teams.settings_btn")) + '" title="' + esc(tw("teams.settings_btn")) + '">' +
-        ic("settings") + "</button>";
-    }
-    if (S.renamingHead) focusRename(head, rd);
-    drawSearch();
-    var b = S.el.querySelector(".tm-banners");
-    if (b) b.innerHTML = S.team ? bannersHtml(S.team, S.teamNames) : "";
-    drawFilterbar();
-  }
-
-  // Thanh tìm và kết quả, ngay dưới đầu khung chat (một vùng riêng, không vẽ lại khi có tin mới).
-  function drawSearch() {
-    var bar = S.el.querySelector(".tm-search");
-    if (!bar) return;
-    bar.hidden = !S.searchOpen || !S.team;
-    if (bar.hidden) { bar.innerHTML = ""; return; }
-    if (!bar.querySelector(".tm-search-input")) {
-      bar.innerHTML = '<div class="tm-search-row"><input type="search" class="tm-search-input" maxlength="100" placeholder="' +
-        esc(tw("teams.search_ph")) + '" aria-label="' + esc(tw("teams.search")) + '">' +
-        '<button type="button" class="ws-btn tm-search-go">' + esc(tw("teams.search")) + "</button></div>" +
-        '<div class="tm-search-list" role="list"></div>';
-    }
-    var list = bar.querySelector(".tm-search-list");
-    if (list) list.innerHTML = searchResultsHtml(S.searchResults, S.team ? knownAuthors(S.team) : [], S.searchQuery);
-  }
-
-  // Đang lọc tin theo một việc: một băng nói rõ, kèm nút Xem tất cả (thay ô chọn lọc cũ).
-  // The bar shown while the chat holds one job's messages. Owner, 17/11/2026 (a phone screenshot: "rối như tơ vò ...
-  // không thể nào mà thao tác với đọc hiểu dữ liệu đc"): it took three lines on a phone (the sentence, a "Show all"
-  // button, the acceptance and usage folder) and pushed the chat down. Now ONE line: the job's name cut to fit, an
-  // icon for its acceptance and usage (opens a panel under the line, folded by default) and an X to show every message.
-  function filterbarHtml(title, quality, open) {
-    var usage = tw("teams.quality.task_usage"), all = tw("teams.filter_clear");
-    return '<span class="tm-fb-ic" aria-hidden="true">' + ic("message-circle") + "</span>" +
-      '<span class="tm-fb-text" title="' + esc(tw("teams.filter_on", { title: title })) + '">' + esc(tw("teams.filter_short", { title: title })) + "</span>" +
-      (quality ? '<button type="button" class="tm-jb-ic tm-fb-q" data-fb-quality="1" aria-expanded="' + (open ? "true" : "false") +
-        '" aria-label="' + esc(usage) + '" title="' + esc(usage) + '">' + ic("chart-column") + "</button>" : "") +
-      '<button type="button" class="tm-jb-ic tm-filter-clear" aria-label="' + esc(all) + '" title="' + esc(all) + '">' + ic("x") + "</button>" +
-      (quality && open ? '<div class="tm-fb-panel">' + quality.replace('<details class="tm-task-quality">', '<details class="tm-task-quality" open>') + "</div>" : "");
-  }
-
-  function drawFilterbar() {
-    var bar = S.el.querySelector(".tm-filterbar");
-    if (!bar) return;
-    bar.hidden = !S.filterTask || !S.team;
-    if (bar.hidden) { S.fbQuality = false; bar.innerHTML = ""; return; }
-    var quality = S.taskDetail && S.taskDetail.task && S.taskDetail.task.id === S.filterTask ? taskQualityHtml(S.taskDetail) : "";
-    bar.innerHTML = filterbarHtml(S.taskTitles[S.filterTask] || S.filterTask, quality, !!S.fbQuality);
-  }
-
-  function runSearch() {
-    var inp = S.el.querySelector(".tm-search-input");
-    var qq = inp ? inp.value.trim() : "";
-    if (qq.length < 2) { setNote(tw("teams.search_short")); return; }
-    S.searchQuery = qq;
-    var forTeam = S.activeId;
-    call("GET", teamUrl("/search?q=" + q(qq))).then(function (r) {
-      if (S.activeId !== forTeam) return;
-      if (r.code !== 200) return fail(r);
-      S.searchResults = r.j.results || [];
-      drawSearch();
-    });
-  }
-
-  // Nhảy tới một tin cũ: tải trang kết thúc ở đúng tin đó (tin đó và các tin trước), tô sáng, có nút về tin mới nhất.
-  function jumpTo(mid, ts) {
-    S.filterTask = "";
-    var forTeam = S.activeId;
-    return call("GET", teamUrl("/messages?before_ts=" + q(ts) + "&before_id=" + q(Number(mid) + 1))).then(function (r) {
-      if (S.activeId !== forTeam) return;
-      if (r.code !== 200) return fail(r);
-      S.msgs = r.j.messages || [];
-      S.hasMore = !!r.j.has_more;
-      S.jumped = Number(mid);
-      drawHead();
-      drawMsgs(false);
-      var hit = S.el.querySelector('[data-mid="' + Number(mid) + '"]');
-      if (hit && hit.scrollIntoView) hit.scrollIntoView({ block: "center" });
-    });
-  }
-
-  // Thành viên đang hoạt động cộng mọi tác giả trong sổ (cả người đã rời), cho chỗ chỉ cần tên người viết (kết quả tìm).
-  function knownAuthors(team) {
-    var out = (team.members || []).slice();
-    Object.keys(team.authors || {}).forEach(function (k) {
-      if (!memberOf(out, k)) out.push(Object.assign({ agent_key: k }, team.authors[k]));
-    });
-    return out;
-  }
-
-  function ctx(lastAgent) {
-    var byId = {};
-    (S.msgs || []).forEach(function (m) { byId[Number(m.id)] = m; });
-    return { members: S.team ? S.team.members : [], authors: S.team ? S.team.authors : null, byId: byId,
-      leaderKey: S.team && S.team.leader_key, taskTitles: S.taskTitles,
-      picker: S.picker, jumped: S.jumped, retrying: S.retrying, lastAgent: lastAgent, unclamped: S.unclamped };
-  }
-
-  // Inline name editor: a redraw (new message, team event) must not wipe what is being typed. Read the box before the
-  // redraw, put the text and the caret back after it.
-  function renameDraft(root) {
-    var inp = root && root.querySelector(".tm-rename-input");
-    return inp ? { v: inp.value, a: inp.selectionStart, b: inp.selectionEnd } : null;
-  }
-  function focusRename(root, draft) {
-    var inp = root && root.querySelector(".tm-rename-input");
-    if (!inp) return;
-    if (draft) inp.value = draft.v;
-    if (inp === document.activeElement) return;
-    try {
-      inp.focus();
-      if (draft && draft.a != null) inp.setSelectionRange(draft.a, draft.b);
-      else inp.setSelectionRange(inp.value.length, inp.value.length);
-    } catch (e) {}
-  }
-
-  // Lưu công tắc ghim: khoá trong lúc lưu; lưu được thì gọi `done`; HTTP khác 200 hay lỗi mạng thì trả công tắc về trạng
-  // thái đã lưu, bật lại để người dùng thử lại, và gọi `failed` (lỗi mạng mang cờ `network`). Không để lỗi bị bỏ sót.
-  function savePin(box, post, done, failed) {
-    var want = !!box.checked;
-    box.disabled = true;
-    var undo = function (r) { box.checked = !want; box.disabled = false; failed(r); };
-    return Promise.resolve().then(function () { return post(want); }).then(function (r) {
-      if (!r || r.code !== 200) return undo(r || { code: 0, j: {} });
-      box.disabled = false;
-      done(r);
-    }, function (err) { undo({ code: 0, j: {}, network: true, error: String(err && err.message || err) }); });
-  }
-
-  // ───────────── keyed update of the message list ─────────────
-  // Every event (a message, a status, a reaction) used to rebuild the whole list, which wiped a text selection, an open
-  // "Show more", a picture that had loaded, a half-typed field in a card, and the bubble under a finger mid-swipe. The list
-  // is now a series of keyed items, each the HTML of one part (a message, its reply status rows, the bars on top); an
-  // item whose HTML did not change keeps its nodes, a changed one is replaced in place, new ones are inserted where they
-  // belong and gone ones removed. A full rebuild is left for the first draw and a team switch.
-
-  // Reconcile `box` with `items` ([{ key, html }]) given the previous items (with their `nodes`), or rebuild when `prev`
-  // is null. make(html) turns HTML into an array of nodes. Returns the items with their nodes, for the next call.
-  // Pure DOM calls only (insertBefore, removeChild, appendChild, firstChild, nextSibling), so node tests can run it.
-  function listSync(box, items, prev, make) {
-    var usable = !!prev && prev.every(function (it) {
-      return it.nodes.every(function (n) { return n.parentNode === box; });
-    });
-    var keep = box.lastChild && box.lastChild.classList && box.lastChild.classList.contains("nt-new-msg") ? box.lastChild : null;
-    // The "@" button (18/11/2026) is the list's FIRST child, so `position: sticky; top` keeps it at the top: kept there.
-    var lead = box.firstChild && box.firstChild.classList && box.firstChild.classList.contains("tm-at-jump") ? box.firstChild : null;
-    if (!usable) {
-      while (box.firstChild) box.removeChild(box.firstChild);
-      if (lead) box.appendChild(lead);
-      items.forEach(function (it) {
-        it.nodes = make(it.html);
-        it.nodes.forEach(function (n) { box.appendChild(n); });
-      });
-      if (keep) box.appendChild(keep);
-      return items;
-    }
-    var old = {}, want = {};
-    prev.forEach(function (it) { old[it.key] = it; });
-    items.forEach(function (it) { want[it.key] = true; });
-    prev.forEach(function (it) {
-      if (!want[it.key]) it.nodes.forEach(function (n) { box.removeChild(n); });
-    });
-    var cursor = lead ? lead.nextSibling : box.firstChild;
-    items.forEach(function (it) {
-      var was = old[it.key];
-      if (was && was.html === it.html) {
-        it.nodes = was.nodes;
-        if (!it.nodes.length) return;
-        if (it.nodes[0] === cursor) cursor = it.nodes[it.nodes.length - 1].nextSibling;
-        else it.nodes.forEach(function (n) { box.insertBefore(n, cursor); });
-        return;
-      }
-      if (was && was.nodes.length && was.nodes[0] === cursor) cursor = was.nodes[was.nodes.length - 1].nextSibling;
-      it.nodes = make(it.html);
-      it.nodes.forEach(function (n) { box.insertBefore(n, cursor); });
-      if (was) was.nodes.forEach(function (n) { if (n.parentNode === box) box.removeChild(n); });
-    });
-    return items;
-  }
-
-  // A small "Loading..." line with a spinner (.pg-loading in console.css), the same as on the Partners page.
-  function loadingHtml(key) {
-    return '<div class="pg-loading" role="status" aria-live="polite">' + esc(tw(key)) + "</div>";
-  }
-
-  function htmlNodes(html) {
-    if (!html) return [];
-    var t = document.createElement("template");
-    t.innerHTML = html;
-    return Array.prototype.slice.call(t.content.childNodes);
-  }
-
-  // The keyed parts of the list for the open team: the bars on top, then each message and its reply status rows.
-  // `lastAgent` is NOT baked into the HTML (it moves with every new answer and would replace the previous answer's
-  // nodes, wiping a selection in it); drawMsgs marks it on the nodes instead.
-  function listItems() {
-    var list = S.msgs.filter(function (m) { return !S.skipped[m.id]; });
-    var c = ctx(null);
-    var items = [
-      { key: "jumped", html: S.jumped !== null && S.jumped !== undefined ? '<div class="tm-jumped">' + esc(tw("teams.search_viewing")) +
-        ' <button type="button" class="ws-btn tm-jump-back">' + ic("chevrons-down") + esc(tw("teams.search_back")) + "</button></div>" : "" },
-      // Both labels are always in the button and the list's `tm-older-busy` class picks one: the keyed list reuses a node
-      // whose markup did not change, so a label written into the node would stay after the load.
-      { key: "older", html: S.hasMore ? '<button type="button" class="ws-btn tm-older"><span class="tm-older-idle">' + esc(tw("teams.older")) +
-        '</span><span class="tm-older-wait">' + esc(tw("teams.older_loading")) + "</span></button>" : "" },
-      // Messages of this team not loaded yet: say so, rather than "no message yet".
-      { key: "empty", html: !list.length && !S.hasMore ? (S.msgsFor !== S.activeId ? loadingHtml("teams.loading_chat")
-        : '<div class="tm-empty tm-empty-chat">' + esc(tw(S.filterTask ? "teams.chat_empty_job" : "teams.chat_empty")) + "</div>") : "" }];
-    list.forEach(function (m) {
-      var mm = m;
-      if (S.skipped["p" + m.id] && m.meta && m.meta.proposal) mm = Object.assign({}, m, { meta: Object.assign({}, m.meta, { proposal: null }) });
-      var h = messageHtml(mm, c);
-      // An owner's message ends with its reply status rows: a key of their own, so a status change leaves the bubble alone.
-      var rs = mm.author_kind === "owner" ? replyStatusHtml(mm, c) : "";
-      if (rs && h.slice(-rs.length) === rs) {
-        items.push({ key: "m" + m.id, html: h.slice(0, h.length - rs.length) });
-        items.push({ key: "r" + m.id, html: rs });
-      } else items.push({ key: "m" + m.id, html: h });
-    });
-    // The owner's messages still on their way, at the bottom (11: shown at once, replaced by the server's copy).
-    pendingEntries().forEach(function (p) { items.push({ key: "p" + p.cid, html: pendingHtml(p) }); });
-    return { items: items, list: list };
-  }
-
-  // ───────────── the "@" button: messages that call the owner (18/11/2026) ─────────────
-  // What has been read is kept per team on this device, so reopening the team does not count the same messages again.
-  var AT_SEEN_KEY = "naota.teams.atSeen";
-  function readAtSeen(teamId) {
-    try {
-      var all = JSON.parse(localStorage.getItem(AT_SEEN_KEY) || "{}") || {}, out = {};
-      (all[teamId] || []).forEach(function (id) { out[id] = true; });
-      return out;
-    } catch (e) { return {}; }
-  }
-  function atSeenMap() {
-    var id = S.team && S.team.team_id;
-    if (!id) return {};
-    if (!S.atSeen || S.atSeen.team !== id) S.atSeen = { team: id, ids: readAtSeen(id) };
-    return S.atSeen.ids;
-  }
-  function markAtSeen(mid) {
-    var seen = atSeenMap();
-    if (!S.atSeen || seen[mid]) return false;
-    seen[mid] = true;
-    try {
-      var all = JSON.parse(localStorage.getItem(AT_SEEN_KEY) || "{}") || {};
-      all[S.atSeen.team] = Object.keys(seen).map(Number).sort(function (a, b) { return a - b; }).slice(-200);
-      localStorage.setItem(AT_SEEN_KEY, JSON.stringify(all));
-    } catch (e) {}
-    return true;
-  }
-  // A message calling the owner counts as read once half of it (or half the chat's height, for a long one) is on screen.
-  function onAtSeen(entries) {
-    var changed = false;
-    entries.forEach(function (en) {
-      if (!en.isIntersecting) return;
-      var tall = en.rootBounds && en.intersectionRect.height >= en.rootBounds.height * 0.5;
-      if (en.intersectionRatio < 0.5 && !tall) return;
-      if (markAtSeen(Number(en.target.getAttribute("data-mid")))) changed = true;
-      if (S.atObs) S.atObs.unobserve(en.target);
-    });
-    if (changed) updateAtJump(false);
-  }
-  // `watch`: the list was drawn again, so the messages to watch are new nodes.
-  function updateAtJump(watch) {
-    var btn = S.atBtn, box = S.el.querySelector(".tm-msgs");
-    if (!btn || !box) return;
-    var IO = typeof IntersectionObserver !== "undefined" ? IntersectionObserver : null;
-    var asks = S.team && IO ? Array.prototype.map.call(box.querySelectorAll(".tm-msg-asks[data-mid]"), function (el) {
-      var id = Number(el.getAttribute("data-mid")), m = msgById(id);
-      return { id: id, ts: m ? m.ts : 0, el: el };
-    }) : [];
-    var pend = S.atPend = atPending(asks, ownerSaidAt(S.msgs), atSeenMap());
-    // Drawn again on every update of the list: the button is only rewritten when its count changes.
-    if (btn.getAttribute("data-n") !== String(pend.length)) {
-      btn.setAttribute("data-n", String(pend.length));
-      btn.innerHTML = atJumpHtml(pend.length);
-      var label = tw("teams.at_jump", { n: pend.length });
-      btn.title = label;
-      btn.setAttribute("aria-label", label);
-      btn.classList.toggle("show", pend.length > 0);
-    }
-    if (!watch || !IO) return;
-    if (!S.atObs || S.atObs.root !== box) S.atObs = new IO(onAtSeen, { root: box, threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] });
-    S.atObs.disconnect();
-    asks.forEach(function (a) { if (pend.indexOf(a.id) >= 0) S.atObs.observe(a.el); });
-  }
-  // Pressed: the oldest message still waiting comes to the middle of the chat and flashes; the next press goes on.
-  function atJump() {
-    var box = S.el.querySelector(".tm-msgs"), id = (S.atPend || [])[0];
-    var el = id != null && box ? box.querySelector('.tm-msg[data-mid="' + id + '"]') : null;
-    if (!el) return updateAtJump(true);
-    if (S.scroll) S.scroll.setStuck(false);
-    if (el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: "smooth" });
-    el.classList.add("tm-msg-flash");
-    setTimeout(function () { el.classList.remove("tm-msg-flash"); }, 1600);
-    markAtSeen(id);
-    updateAtJump(false);
-  }
-
-  function drawMsgs(stick) {
-    var box = S.el.querySelector(".tm-msgs");
-    if (!box) return;
-    drawPins();
-    drawJobs();
-    // T3 (6.2): khung tin của nhóm đang mở; pulse-seen.js đọc mã nhóm ở đây để báo tin của trợ lý đã được xem.
-    if (S.team) box.setAttribute("data-seen-team", S.team.team_id); else box.removeAttribute("data-seen-team");
-    if (!S.team) {
-      S.listCache = null;
-      // A team being opened, or the list itself still on its way: "Loading", not "pick a team" .
-      box.innerHTML = S.activeId || !S.loaded ? loadingHtml(S.activeId ? "teams.loading_chat" : "teams.loading_list")
-        : S.teams.length ? '<div class="tm-empty tm-empty-chat">' + esc(tw("teams.pick_team")) + "</div>" : "";
-      return;
-    }
-    var built = listItems();
-    var prev = S.listCache && S.listCache.team === S.team.team_id && S.listCache.box === box ? S.listCache.items : null;
-    // Performance: Alpine walks every node added anywhere on the page looking for x- directives; message
-    // nodes never carry one. Same two steps as the main chat (app.js chatAppend): the list itself is flagged, and the
-    // sync runs inside Alpine.mutateDom so what is written into a message is not walked either.
-    box._x_ignoreMutationObserver = true;
-    var A = typeof window !== "undefined" && window.Alpine;
-    var sync = function () { return listSync(box, built.items, prev, htmlNodes); };
-    S.listCache = { team: S.team.team_id, box: box, items: A && typeof A.mutateDom === "function" ? A.mutateDom(sync) : sync() };
-    // The latest assistant message keeps its Like button visible (like Zalo); older ones show it on hover.
-    var lastAgent = null;
-    for (var li = built.list.length - 1; li >= 0; li--) if (built.list[li].author_kind === "agent") { lastAgent = built.list[li].id; break; }
-    Array.prototype.forEach.call(box.querySelectorAll(".tm-rx.is-last"), function (x) { x.classList.remove("is-last"); });
-    var lastRx = lastAgent !== null ? box.querySelector('.tm-msg[data-mid="' + lastAgent + '"] .tm-rx') : null;
-    if (lastRx) lastRx.classList.add("is-last");
-    // The jump-to-latest button (chat-scroll.js) is the list's last child, so `position: sticky` keeps it at the bottom.
-    if (S.scroll) { if (box.lastChild !== S.scroll.button) box.appendChild(S.scroll.button); S.scroll.update(); }
-    // The "@" button is the list's first child, sticky at the top right (owner, 18/11/2026: "nút nó phải ở phía trên",
-    // like Zalo: the messages it leads to are above).
-    if (S.atBtn) {
-      if (box.firstChild !== S.atBtn) box.insertBefore(S.atBtn, box.firstChild);
-      updateAtJump(true);
-    }
-    applyReveal(box);
-    // Bảng đang "mở" mà không vẽ ra (tin đã đổi, đã ghim): bỏ trạng thái mở, kẻo tin mới không còn tự cuộn xuống.
-    if (S.picker !== null && !box.querySelector('[data-panel="' + S.picker + '"]')) S.picker = null;
-    // Stick to the latest message like the main chat: `stick` (team opened, own message sent) jumps there; otherwise the
-    // list follows only when the owner is already at the end, and holds while the mouse is on a message's buttons.
-    if (S.picker === null) {
-      if (stick) toLatest(true);
-      else if (!S.scroll || S.scroll.stuck()) toLatest(false);
-    }
-    // The reply box of an approval card keeps what was typed if the card was drawn again (17/11/2026).
-    if (AP_REPLY.id) apRestore(false);
-    if (S.focusPicker) {
-      // Mở bộ chọn: focus vào nút đầu của bảng (bàn phím và trình đọc màn hình vào được bảng, Escape đóng được).
-      S.focusPicker = false;
-      var first = box.querySelector(".tm-sheet .tm-rx-pick") || box.querySelector(".tm-sheet button");
-      if (first) first.focus();
-    }
-    if (S.focusBack !== null && S.focusBack !== undefined) {
-      var back = box.querySelector('.tm-rx-btn[data-rx-toggle="' + S.focusBack + '"]') ||
-        box.querySelector('.tm-hact[data-reply="' + S.focusBack + '"]');
-      S.focusBack = null;
-      if (back) back.focus();
-    }
-  }
-
-  // Scroll the message list to the latest message (chat-scroll.js; a plain jump when it is missing). Not forced: only when
-  // the owner is at the end, and a message arriving while they read higher up turns the button into "New messages".
-  function toLatest(force) {
-    var box = S.el && S.el.querySelector(".tm-msgs");
-    if (!box) return;
-    if (S.scroll) S.scroll.toBottom(force);
-    else box.scrollTop = box.scrollHeight;
-  }
-
-  function drawJobs() {
-    var bar = S.el.querySelector(".tm-jobs");
-    if (!bar) return;
-    // The newest owner message seen in this team so far: while the chat shows one job's messages, the owner's answer
-    // in the whole chat still counts (it is not in that job's list).
-    var seenAt = S.seenAt = Math.max(S.seenAt || 0, ownerSaidAt(S.msgs));
-    var st = S.team ? stripState(S.queue, seenAt) : { tone: "" };
-    if (!st.tone) S.stripOpen = false;
-    var h = st.tone ? jobStripHtml(S.queue, S.team.members, { seenAt: seenAt, open: S.stripOpen }) : "";
-    bar.hidden = !h;
-    bar.className = "tm-jobs bg-strip" + (st.tone ? " bg-" + (st.tone === "ask" ? "stall" : "run") : "");
-    if (bar.innerHTML !== h) bar.innerHTML = h;
-  }
-
-  function setStrip(open) {
-    if (!S || !!S.stripOpen === !!open) return;
-    S.stripOpen = !!open;
-    drawJobs();
-  }
-
-  function drawComposer() {
-    var box = S.el.querySelector(".tm-composer");
-    if (!box) return;
-    box.hidden = !S.team;
-    if (box.hidden) { box.innerHTML = ""; return; }
-    var old = box.querySelector(".tm-input");
-    var draft = S.pending ? (S.pending.typed || S.pending.text) : old ? old.value : "";
-    var off = S.team.status === "archived";
-    box.innerHTML = '<div class="tm-typing" role="status" aria-live="polite" hidden></div>' +
-      '<div class="tm-sug" role="listbox" id="tm-sug" aria-label="' + esc(tw("teams.mention_list")) + '" hidden></div>' +
-      composerTopHtml() + '<div class="tm-calls" hidden></div><div class="tm-hint" hidden></div>' + plusMenuHtml(off) +
-      '<div class="tm-row"><button type="button" class="tm-plus" aria-haspopup="menu" aria-expanded="' +
-      (S.plusOpen ? "true" : "false") + '" aria-label="' + esc(tw("teams.plus")) + '" title="' + esc(tw("teams.plus")) + '"' +
-      (off ? " disabled" : "") + ">" + ic("plus") + "</button>" +
-      '<textarea class="tm-input" rows="1" aria-autocomplete="list" aria-controls="tm-sug" placeholder="' + esc(tw(S.asJob ? "teams.placeholder_job" : "teams.placeholder")) + '"' +
-      (off ? " disabled" : "") + ">" + esc(draft) + "</textarea>" +
-      '<button type="button" class="tm-mic' + (S.dictState !== "idle" ? " is-rec" : "") + '" aria-pressed="' +
-      (S.dictState === "listening" ? "true" : "false") + '" aria-label="' + esc(tw(S.dictState === "idle" ? "teams.mic" : "teams.mic_stop")) +
-      '" title="' + esc(tw(S.dictState === "idle" ? "teams.mic" : "teams.mic_stop")) + '"' + (off ? " disabled" : "") + ">" +
-      ic(S.dictState === "idle" ? "mic" : "square") + "</button>" +
-      '<button type="button" class="tm-send" aria-label="' + esc(tw("teams.send")) + '" title="' + esc(tw("teams.send")) + '">' +
-      ic("send") + "</button></div>";
-    grow(box.querySelector(".tm-input"));
-    drawHint();
-    drawTyping();
-    if (S.plusOpen) placePlusMenu(box);
-    if (teamSuggest) teamSuggest.refresh();
-    if (S.focusComposer && !off) {
-      S.focusComposer = false;
-      var inp = box.querySelector(".tm-input");
-      if (inp) { try { inp.focus(); } catch (e) {} }
-    }
-  }
-
-  // Bars above the input: the message being replied to, and "this message becomes a job" while that mode is on.
-  function composerTopHtml() {
-    var h = "";
-    if (S.replyTo) {
-      h += '<div class="tm-replying"><span class="tm-replying-ico" aria-hidden="true">' + ic("quote") + '</span><div class="tm-replying-main"><b>' +
-        esc(tw("teams.replying", { name: S.replyTo.who })) + '</b><span class="tm-replying-text">' + esc(S.replyTo.preview) +
-        '</span></div><button type="button" class="tm-bar-x" data-reply-cancel="1" aria-label="' + esc(tw("teams.reply_cancel")) +
-        '" title="' + esc(tw("teams.reply_cancel")) + '">' + ic("x") + "</button></div>";
-    }
-    h += chipsHtml();
-    if (S.asJob) {
-      h += '<div class="tm-jobmode">' + ic("list-todo") + '<span class="tm-replying-main">' + esc(tw("teams.as_job_on")) +
-        '</span><button type="button" class="tm-bar-x tm-asjob" aria-label="' + esc(tw("teams.as_job_off")) + '" title="' +
-        esc(tw("teams.as_job_off")) + '">' + ic("x") + "</button></div>";
-    }
-    return h;
-  }
-
-  // The "+" menu of the composer: Assign as a job (on/off), Mention an assistant, Search this team. Room for more later
-  // without growing the composer row (the old always-visible "Assign job" pill took a third of a phone's width).
-  // The GitHub mark of the main chat (github-connect.js), so a team chat's repo looks the same.
-  // The branch icon only when that file is missing.
-  function ghLogo() {
-    var G = typeof window !== "undefined" && window.NaotaGithubRepos;
-    return G && G.logo ? G.logo : ic("git-branch");
-  }
-
-  // The + menu and the panels it opens (folder, GitHub) sit just above the + button, not above the whole composer: with a
-  // reply bar, files attached or a few lines typed, the composer's top is far from the button (owner, 14/11/2026, the
-  // same fix as the main chat's popovers in model-picker.js).
-  function placePlusMenu(box) {
-    var menu = box.querySelector(".tm-plus-menu"), pb = box.querySelector(".tm-plus");
-    if (!menu || !pb || pb.offsetParent !== box) return;
-    menu.style.bottom = Math.max(0, box.clientHeight - pb.offsetTop + 6) + "px";
-  }
-  function placeAbovePlus(pop, comp) {
-    var r = comp.getBoundingClientRect(), pb = comp.querySelector(".tm-plus");
-    var top = pb && pb.offsetParent ? pb.getBoundingClientRect().top : r.top;
-    pop.style.left = Math.max(8, r.left + 8) + "px";
-    pop.style.bottom = Math.max(8, window.innerHeight - top + 6) + "px";
-  }
-
-  function plusMenuHtml(off) {
-    if (!S.plusOpen || off) return "";
-    // `icon` is an icon name, or ready markup when it starts with "<" (the GitHub logo).
-    var item = function (attr, icon, label, checked) {
-      return '<button type="button" ' + attr + ">" + (icon.charAt(0) === "<" ? icon : ic(icon)) + "<span>" + esc(label) + "</span>" +
-        (checked ? '<span class="tm-plus-on">' + ic("check") + "</span>" : "") + "</button>";
-    };
-    return '<div class="tm-plus-menu" role="menu" aria-label="' + esc(tw("teams.plus")) + '">' +
-      item('role="menuitem" data-plus-attach="1"', "paperclip", tw("teams.attach")) +
-      item('role="menuitem" data-plus-folder="1"', "folder", tw("cp.pin_folder")) +
-      item('role="menuitem" data-plus-github="1"', ghLogo(), tw("gh.menu")) +
-      item('role="menuitemcheckbox" aria-checked="' + (S.asJob ? "true" : "false") + '" class="tm-asjob" title="' +
-        esc(tw("teams.as_job_title")) + '"', "list-todo", tw("teams.as_job"), S.asJob) +
-      item('role="menuitem" data-insert-at="1"', "at-sign", tw("teams.mention_insert")) +
-      item('role="menuitem" data-plus-search="1"', "search", tw("teams.search")) + "</div>";
-  }
-
-  function setPlus(open) {
-    if (S.plusOpen === open) return;
-    S.plusOpen = open;
-    drawComposer();
-    if (open) {
-      var first = S.el.querySelector(".tm-plus-menu button");
-      if (first) first.focus();
-    }
-  }
-
-  // ───────────── mic: speak, the words land in the input (dictate.js) ─────────────
-
-  // The last messages of the open team, for the rewrite at the end of a dictation (dictate.js polish).
-  function dictContext() {
-    var D = typeof window !== "undefined" && window.NaotaDictate;
-    var box = S.el && S.el.querySelector(".tm-msgs");
-    return D && D.recentMessages ? D.recentMessages(box, ".tm-msg .tm-text", 4) : [];
-  }
-
-  function toggleMic() {
-    var D = typeof window !== "undefined" && window.NaotaDictate;
-    if (!D) { setNote(tw("teams.mic_unsupported")); return; }
-    if (S.dict && S.dict.active()) { S.dict.stop(); return; }
-    if (S.dictState === "transcribing") return;
-    var input = S.el.querySelector(".tm-input");
-    S.dictBase = input ? input.value : "";
-    S.dictSend = false;
-    var forTeam = S.activeId, heard = "";
-    // A computer shows the words in the box while speaking (in the chat box, not a bubble above); a
-    // phone keeps them for the end. When the recording ends the main brain rewrites the sentence in context and that is
-    // what lands, or is sent (see composer-dictate.js).
-    var live = !(D.isPhoneUA && D.isPhoneUA());
-    S.dict = D.create({
-      context: dictContext,
-      onText: function (text, final) {
-        heard = String(text || "");
-        if (final || !live || S.dictState !== "listening" || S.activeId !== forTeam) return;
-        var box = S.el.querySelector(".tm-input");
-        if (box) { box.value = D.joinText(S.dictBase, heard); grow(box); box.scrollTop = box.scrollHeight; }
-      },
-      onState: function (st) {
-        var was = S.dictState;
-        S.dictState = st;
-        // Send pressed while recording (button or Enter): it waited for the rewritten words, now it goes.
-        var sendNow = st === "idle" && was !== "idle" && S.dictSend;
-        if (st === "idle") S.dictSend = false;
-        if (S.activeId !== forTeam) return;
-        var inp0 = st === "idle" && heard ? S.el.querySelector(".tm-input") : null;
-        if (inp0) {
-          inp0.value = D.joinText(S.dictBase, heard);
-          heard = "";
-          S.pending = null;
-          grow(inp0);
-          drawHint();
-        }
-        var btn = S.el.querySelector(".tm-mic");
-        if (!btn) return;
-        btn.classList.toggle("is-rec", st !== "idle");
-        btn.setAttribute("aria-pressed", st === "listening" ? "true" : "false");
-        var lab = tw(st === "idle" ? "teams.mic" : st === "transcribing" ? "teams.mic_busy" : "teams.mic_stop");
-        btn.setAttribute("aria-label", lab); btn.title = lab;
-        btn.innerHTML = ic(st === "idle" ? "mic" : st === "transcribing" ? "loader" : "square");
-        if (sendNow) { send(); return; }
-        if (st === "idle") { var inp = S.el.querySelector(".tm-input"); if (inp) inp.focus(); }
-      },
-      onError: function (code) {
-        // the phone's own speech service switched off (iOS Dictation) gets the note that says where to turn it on.
-        var ios = D.isIOS && D.isIOS();
-        setNote(tw(code === "denied" ? (ios ? "dict.denied_ios" : "teams.mic_denied")
-          : code === "service" ? (ios ? "dict.service_ios" : "dict.service") : code === "unsupported" ? "teams.mic_unsupported"
-          : code === "nothing" ? (D.nothingKey ? D.nothingKey() : "dict.nothing") : "teams.mic_failed"));
-      }
-    });
-    S.dict.start();
-  }
-
-  function stopMic() {
-    if (S && S.dict && S.dict.active()) S.dict.stop();
-  }
-
-  // ───────────── reply to a message ─────────────
-
-  // What a reply to message `m` carries: the author's name, the preview for the reply bar, the quote sent on top (just
-  // `part` when the owner selected part of the message) and the assistant to call. Replying to an assistant also calls
-  // that assistant (when nobody else is @-mentioned), so the correction lands with the one who wrote the answer.
-  function replyTarget(m, part) {
-    if (!m || !S.team) return null;
-    var mine = m.author_kind === "owner";
-    var author = mine ? null : (memberOf(S.team.members, m.author_ref) || (S.team.authors || {})[m.author_ref] || null);
-    var who = mine ? tw("teams.owner") : author ? (author.name || author.slug || m.author_ref) : (m.author_ref || tw("teams.system"));
-    var Q = quoteApi();
-    var partShort = function (n) { return Q ? Q.xemTruoc(part, n) : part.replace(/\s+/g, " ").slice(0, n); };
-    var active = author && memberOf(S.team.members, m.author_ref);
-    return { id: Number(m.id), who: who, preview: part ? partShort(160) : plainPreview(m.content, 160),
-      quote: who + ": " + (part || plainPreview(m.content, 280)),
-      key: !mine && active && (!active.status || active.status === "active") ? m.author_ref : "" };
-  }
-
-  // A button of a NAOTA_CARD in an assistant's message (chat-card.js): its words are sent as the owner's reply to that
-  // message, in this team (they used to go to the hidden main chat).
-  function sendCardReply(btn, text) {
-    var host = btn && btn.closest && btn.closest(".tm-msg");
-    var target = host ? replyTarget(msgById(Number(host.getAttribute("data-mid"))), "") : null;
-    text = String(text || "").trim();
-    if (!target || !text || S.team.status === "archived") return;
-    var Q = quoteApi();
-    var body = { text: Q ? Q.ghep(target.quote, text) : text, mentions: target.key ? [target.key] : [], as_job: false,
-      client_msg_id: newClientId() };
-    var forTeam = S.activeId;
-    var post = function () {
-      return call("POST", teamUrl("/messages"), body).then(function (r) {
-        if (S.activeId !== forTeam) return;
-        if (r.code !== 200) { fail(r); return; }
-        loadMsgs(false); loadQueue();
-      }).catch(function () { setNote(tw("teams.err_network"), post); });   // retry sends the same client id: never twice
-    };
-    post();
-  }
-
-  function startReply(mid) {
-    var m = msgById(Number(mid));
-    if (!m || !S.team) return;
-    // Part of the message selected: quote just that part, like the main chat (read before the redraw below drops it).
-    var A = actsApi();
-    var el = S.el.querySelector('.tm-msg[data-mid="' + Number(m.id) + '"]');
-    S.replyTo = replyTarget(m, A && A.selectedIn && el ? A.selectedIn(el) : "");
-    if (!S.replyTo) return;
-    S.picker = null;
-    S.pending = null;
-    drawMsgs(false);
-    drawComposer();
-    // The reply bar makes the composer taller: keep the latest message in view when the owner was reading it.
-    if (!S.scroll || S.scroll.stuck()) toLatest(false);
-    var inp = S.el.querySelector(".tm-input");
-    if (inp) { try { inp.focus(); } catch (e) {} }
-  }
-
-  // Owner, 2026-11-14: a tap on the quote on top of the owner's message scrolls back to the exact words it quotes and
-  // marks them for a moment, like the main chat (quote-jump.js). Only the words after "Name: " are looked for. Not on
-  // screen any more: older pages load until it is. The message is found again by id after each load redraws the list.
-  function jumpToQuoted(btn) {
-    var J = typeof window !== "undefined" && window.NaotaQuoteJump;
-    var host = btn && btn.closest && btn.closest(".tm-msg");
-    if (!J || !host || !S) return;
-    var mid = host.getAttribute("data-mid"), cid = host.getAttribute("data-cid");
-    var m = mid ? msgById(Number(mid)) : null;
-    var p = !m && cid ? S.outbox.filter(function (x) { return x.cid === cid; })[0] : null;
-    var Q = quoteApi();
-    var text = m ? String(m.content == null ? "" : m.content) : p ? String(p.text || "") : "";
-    var quote = Q ? Q.tach(skillSplit(text).rest).quote : "";
-    var self = function () {
-      return S.el.querySelector(mid ? '.tm-msgs [data-mid="' + Number(mid) + '"]' : '.tm-msgs [data-cid="' + String(cid).replace(/"/g, "") + '"]');
-    };
-    J.go({
-      quote: quoteParts(quote).words,
-      candidates: function () {
-        var box = S.el.querySelector(".tm-msgs");
-        return box ? J.before(box.querySelectorAll(".tm-msg[data-mid]"), self()) : [];
-      },
-      roots: function (el) { return Array.prototype.slice.call(el.querySelectorAll(".tm-text")); },
-      scroller: function () { return S.el.querySelector(".tm-msgs"); },
-      beforeScroll: function () { if (S.scroll) S.scroll.setStuck(false); },
-      loadOlder: function () { return loadOlder(); },
-      flashClass: "tm-msg-flash"
-    });
-  }
-
-  // What Copy puts on the clipboard, the same as the main chat: an assistant's answer as its visible markdown (headings,
-  // bold, links kept; hidden metadata blocks dropped), the owner's own words without the quote of an earlier message.
-  function copyTextOf(m) {
-    if (!m) return "";
-    var text = String(m.content == null ? "" : m.content);
-    if (m.author_kind === "owner") {
-      var Q = quoteApi();
-      var sk = skillSplit(text);
-      return Q ? Q.tach(sk.rest).rest : sk.rest;
-    }
-    var vm = typeof window !== "undefined" && window.NaotaVisibleMarkdown;
-    return vm ? vm(text) : text;
-  }
-
-  function copyMsg(mid) {
-    var m = msgById(Number(mid));
-    if (!m) return;
-    var A = actsApi();
-    var text = copyTextOf(m);
-    // chat-acts.js: clipboard API, or a textarea fallback on plain HTTP (a LAN or VPS address), so copying no longer
-    // fails silently there. The note says whether it worked.
-    var run = A && A.copy ? A.copy(text) : Promise.resolve(false);
-    run.then(function (ok) { if (S) setNote(tw(ok ? "teams.copied" : "common.copy_fail")); });
-    S.picker = null;
-    drawMsgs(false);
-  }
-
-  // ───────────── rename and delete a team ─────────────
-
-  function teamById(id) {
-    if (S.team && S.team.team_id === id) return S.team;
-    for (var i = 0; i < S.teams.length; i++) if (S.teams[i].team_id === id) return S.teams[i];
-    return null;
-  }
-
-  function saveRename(id, value) {
-    var t = teamById(id);
-    var name = String(value || "").trim();
-    S.renaming = ""; S.renamingHead = false;
-    if (!t || !name || name === t.name) {
-      if (t && !name) setNote(tw("teams.name_empty"));
-      drawList(); drawHead();
-      return;
-    }
-    call("PATCH", "/teams/" + q(id), { name: name }).then(function (r) {
-      if (r.code !== 200) { fail(r); drawList(); drawHead(); return; }
-      S.teams.forEach(function (x) { if (x.team_id === id) x.name = name; });
-      S.teamNames[id] = name;
-      if (S.team && S.team.team_id === id && r.j.team) S.team = r.j.team;
-      drawList(); drawHead();
-      if (S.side) drawSide(true);
-    }, function () { setNote(tw("teams.err_network")); drawList(); drawHead(); });
-  }
-
-  // The server only deletes an archived team, so an active one is archived first, then deleted, after ONE confirmation.
-  function deleteTeam(id) {
-    var t = teamById(id);
-    if (!t) return;
-    if (typeof confirm === "function" && !confirm(tw("teams.delete_confirm", { name: t.name }))) return;
-    var arch = t.status === "archived" ? Promise.resolve({ code: 200, j: {} })
-      : call("PATCH", "/teams/" + q(id), { status: "archived" });
-    arch.then(function (r) {
-      if (r.code !== 200) return fail(r);
-      return call("DELETE", "/teams/" + q(id)).then(function (r2) {
-        if (r2.code !== 200) { fail(r2); loadTeams(false); return; }
-        if (S.activeId === id) {
-          S.activeId = ""; S.team = null; S.queue = null; S.msgs = []; S.view = "list"; S.side = false;
-          S.picker = null; S.picked = []; S.filterTask = ""; S.turns = []; S.replyTo = null;
-        }
-        S.teams = S.teams.filter(function (x) { return x.team_id !== id; });
-        drawAll(false);
-        setNote(tw("teams.deleted", { name: t.name }));
-        loadTeams(false);
-      });
-    }, function () { setNote(tw("teams.err_network")); });
-  }
-
-  // The assistant's own settings (the same editor as the Assistants page), opened over the chat.
-  function openAgentSettings(slug) {
-    if (!slug) return;
-    S.picker = null;
-    var St = typeof window !== "undefined" && window.NaotaStudio;
-    if (St && St.editAgent) {
-      St.editAgent({ slug: slug }, { chatButton: true, onSaved: function () { loadTeam(); loadMsgs(false); } });
-      return;
-    }
-    if (window.NaotaWorkspace && window.NaotaWorkspace.openCommand) window.NaotaWorkspace.openCommand("agent", slug);
-  }
-
-  // Khung soạn một dòng, tự cao theo chữ tới khoảng năm dòng rồi cuộn trong.
-  function grow(input) {
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = Math.min(input.scrollHeight || 0, INPUT_MAX_PX) + "px";
-  }
-
-  function currentScan() {
-    var input = S.el.querySelector(".tm-input");
-    return S.team ? mentionScan(input ? input.value : "", S.team.members, S.picked) : { keys: [], ambiguous: [] };
-  }
-
-  function currentMentions() { return currentScan().keys; }
-
-  // ───────────── answers appear as if typed ─────────────
-  // Answers appear as if typed, not all at once.
-  // A NEW assistant message arriving live is shown one
-  // block (paragraph, list item, code block) at a time, top to bottom, quickly; messages arriving together play one after
-  // another in arrival order, the next one hidden until the previous is done. History, the owner's own messages, a hidden
-  // tab and reduced motion show everything at once. State lives in S.rv so a redraw of the list keeps the progress.
-  var REVEAL_STEP_MS = 110, REVEAL_MAX_STEPS = 40;
-  function revealOff() {
-    try {
-      if (typeof document !== "undefined" && document.hidden) return true;
-      return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-    } catch (e) { return true; }
-  }
-  function queueReveal(m) {
-    if (!m || m.author_kind !== "agent" || revealOff()) return;
-    S.rv = S.rv || { active: null, shown: 0, queue: [], timer: null };
-    if (S.rv.active === null) { S.rv.active = Number(m.id); S.rv.shown = 0; }
-    else S.rv.queue.push(Number(m.id));
-  }
-  function revealBlocks(msgEl) {
-    var root = msgEl.querySelector(".tm-text .bubble") || msgEl.querySelector(".tm-text");
-    if (!root) return [];
-    var kids = Array.prototype.slice.call(root.children || []);
-    return kids.length ? kids : [root];
-  }
-  function applyReveal(box) {
-    var rv = S.rv;
-    if (!rv || rv.active === null || !box) return;
-    rv.queue.forEach(function (id) {
-      var w = box.querySelector('[data-mid="' + id + '"]');
-      if (w) w.classList.add("tm-rv-wait");
-    });
-    var el = box.querySelector('[data-mid="' + rv.active + '"]');
-    if (!el) { nextReveal(); return; }
-    var blocks = revealBlocks(el);
-    el.classList.add("tm-rv-on");
-    blocks.forEach(function (b, i) { b.classList.toggle("tm-rv-hide", i >= rv.shown); });
-    if (!rv.timer) {
-      rv.timer = setTimeout(function () {
-        rv.timer = null;
-        if (!S || S.rv !== rv) return;
-        // Long answers keep a quick pace: never more than REVEAL_MAX_STEPS steps for one message.
-        rv.shown += Math.max(1, Math.ceil(blocks.length / REVEAL_MAX_STEPS));
-        if (rv.shown >= blocks.length) {
-          el.classList.remove("tm-rv-on");
-          blocks.forEach(function (b) { b.classList.remove("tm-rv-hide"); });
-          nextReveal();
-          return;
-        }
-        var msgs = S.el && S.el.querySelector(".tm-msgs");
-        var atEnd = !S.scroll || S.scroll.stuck();
-        applyReveal(msgs);
-        if (atEnd) toLatest(false);
-      }, REVEAL_STEP_MS);
-    }
-  }
-  function nextReveal() {
-    var rv = S.rv;
-    if (!rv) return;
-    if (rv.timer) { clearTimeout(rv.timer); rv.timer = null; }
-    rv.active = rv.queue.length ? rv.queue.shift() : null;
-    rv.shown = 0;
-    var msgs = S.el && S.el.querySelector(".tm-msgs");
-    if (!msgs) return;
-    // Follow the next answer down only when the owner is at the latest message: reading higher up in the history, the
-    // view stays where it is (it used to jump to the bottom at the end of every revealed answer).
-    var atEnd = !S.scroll || S.scroll.stuck();
-    var w = rv.active !== null ? msgs.querySelector('[data-mid="' + rv.active + '"]') : null;
-    if (w) w.classList.remove("tm-rv-wait");
-    if (rv.active !== null) applyReveal(msgs);
-    if (atEnd) toLatest(false);
-  }
-  function stopReveal() {
-    if (S && S.rv && S.rv.timer) clearTimeout(S.rv.timer);
-    if (S) S.rv = null;
-  }
-
-  function jobsView() {
-    return { openFin: S.openFin, archOpen: S.archOpen, members: S.team ? S.team.members : [], accEdit: S.accEdit,
-      leaderKey: S.team ? S.team.leader_key : "", fold: S.jobFold, finPage: S.finPage, archPage: S.archPage,
-      archQuery: S.archQuery, details: S.jobDetails, fullReport: S.fullReport, reply: JOB_REPLY };
-  }
-
-  // The Archive is listed without results (it can hold hundreds of jobs): one job's report is read when it is opened.
-  function loadJobDetail(id) {
-    var lists = S.queue || {};
-    var job = (lists.archived || []).concat(lists.finished || []).filter(function (j) { return j.id === id; })[0];
-    if (!job || job.result !== undefined || !job.task_id) return;
-    var known = S.jobDetails[job.task_id];
-    if (known && known !== "error") return;
-    S.jobDetails[job.task_id] = "loading";
-    var forTeam = S.activeId;
-    call("GET", teamUrl("/tasks/" + q(job.task_id))).then(function (r) {
-      if (!S || S.activeId !== forTeam) return;
-      var task = r.code === 200 && r.j ? r.j.task : null;
-      S.jobDetails[job.task_id] = task ? { result: task.result || "", steps: r.j.steps || [], created_at: task.created_at,
-        updated_at: task.updated_at } : "error";
-      if (S.side && S.tab === "jobs") drawSide(true);
-    });
-  }
-
-  // Typing in the Archive search box redraws only the rows and the pager, so the box keeps its focus and its caret.
-  function drawArchive() {
-    var rows = S.el.querySelector(".tm-side-body .tm-jb-archive");
-    if (!rows) return;
-    var view = jobsView();
-    var list = filterJobs((S.queue || {}).archived || [], view.archQuery);
-    var page = clampPage(view.archPage, list.length);
-    rows.innerHTML = archiveRowsHtml(list, page, view);
-    var head = S.el.querySelector(".tm-side-body .tm-qhead-arch");
-    var old = head && head.querySelector(".tm-jb-pg");
-    if (old) old.parentNode.removeChild(old);
-    if (head) head.insertAdjacentHTML("beforeend", pagerHtml("arch", page, list.length));
-  }
-
-  function markJobs(ids, state) {
-    return call("POST", "/jobs/marks", { brain: brain(), ids: ids, state: state }).then(function (r) {
-      if (r.code !== 200) return fail(r);
-      if (state === "archived" && ids.indexOf(S.openFin) >= 0) S.openFin = null;
-      return loadQueue();
-    });
-  }
-
-  // ───────────── pinned messages ─────────────
-  // Pinning already fed every member turn (the
-  // decision book, team_runner._context) but nothing on screen showed it. A strip on top of the chat now shows the newest
-  // pin, how many there are and that the whole team follows them; tap a pin to go to it, open the list to see all or unpin.
-  function pinsHtml(pins, open, ctx) {
-    pins = (pins || []).slice().reverse();      // newest first
-    if (!pins.length) return "";
-    var who = function (p) {
-      if (p.author_kind === "owner") return tw("teams.owner");
-      var a = memberOf(ctx.members, p.author_ref) || (ctx.authors || {})[p.author_ref];
-      return a ? (a.name || a.slug) : (p.author_kind === "agent" ? p.author_ref : tw("teams.system"));
-    };
-    var pinRow = function (p, x) {
-      return '<div class="tm-pin-row"><button type="button" class="tm-pin-go" data-jump="' + esc(p.id) + '" data-ts="' + esc(p.ts) +
-        '" title="' + esc(tw("teams.quote_open")) + '"><b>' + esc(who(p)) + "</b>" + esc(plainPreview(p.content, 160)) + "</button>" +
-        (x ? '<button type="button" class="tm-bar-x" data-decision="' + esc(p.id) + '" data-on="0" aria-label="' +
-          esc(tw("teams.decision_unpin")) + '" title="' + esc(tw("teams.decision_unpin")) + '">' + ic("x") + "</button>" : "") + "</div>";
-    };
-    var pinTop = '<div class="tm-pin-head"><span class="tm-pin-ico" aria-hidden="true">' + ic("pin") + "</span>" +
-      '<span class="tm-pin-title">' + esc(tw("teams.pins_title", { n: pins.length })) + "</span>" +
-      '<span class="tm-pin-note">' + esc(tw("teams.pins_note")) + "</span>" +
-      '<button type="button" class="tm-bar-x tm-pin-toggle" aria-expanded="' + (open ? "true" : "false") + '" aria-label="' +
-      esc(tw(open ? "teams.pins_close" : "teams.pins_open")) + '" title="' + esc(tw(open ? "teams.pins_close" : "teams.pins_open")) + '">' +
-      ic(open ? "chevron-up" : "chevron-down") + "</button></div>";
-    return pinTop + (open ? '<div class="tm-pin-list">' + pins.map(function (p) { return pinRow(p, true); }).join("") + "</div>"
-      : pinRow(pins[0], false));
-  }
-  function drawPins() {
-    var el = S && S.el && S.el.querySelector(".tm-pinbar");
-    if (!el) return;
-    var h = S.team && !S.filterTask ? pinsHtml(S.pinned, !!S.pinsOpen, ctx(null)) : "";
-    el.innerHTML = h;
-    el.hidden = !h;
-  }
-
-  // ───────────── who is writing right now ─────────────
-  // Different assistants in a team chat show who is answering.
-  // One strip above the input, like a group chat's "is typing": each member whose turn is at
-  // the engine, with its picture. Fed by the team_typing event and by GET /teams/{id} when the chat opens.
-  // On an iPhone three members at work took three full lines above the input, so two or more members fold
-  // into ONE row, their pictures overlapped side by side and "3 members are working", with an up arrow that unfolds the
-  // full list (one line each, the old view) above it. One member keeps the single named line, nothing to fold.
-  var TYPING_FACES = 5;
-  function typingRows(list) {
-    var seen = {}, rows = [];
-    (list || []).forEach(function (t) {
-      if (!t || !t.agent_key || seen[t.agent_key]) return;
-      seen[t.agent_key] = 1;
-      rows.push(t);
-    });
-    return rows;
-  }
-  function typingHtml(list, members, open) {
-    var rows = typingRows(list);
-    if (!rows.length) return "";
-    var dots = '<span class="tm-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
-    function line(t) {
-      var m = memberOf(members, t.agent_key) || { name: t.agent_key };
-      var name = m.name || m.slug || t.agent_key;
-      var reply = /reply|volunteer/.test(String(t.role || ""));
-      return '<span class="tm-typing-who">' + agentAva(m, 18) + '<span class="tm-typing-text">' +
-        esc(tw(reply ? "teams.typing_reply" : "teams.typing_work", { name: name })) + "</span>" + dots + "</span>";
-    }
-    if (rows.length === 1) return line(rows[0]);
-    var faces = rows.slice(0, TYPING_FACES).map(function (t) {
-      return agentAva(memberOf(members, t.agent_key) || { name: t.agent_key }, 22);
-    }).join("") + (rows.length > TYPING_FACES ? '<span class="tm-typing-plus">+' + (rows.length - TYPING_FACES) + "</span>" : "");
-    var label = tw(open ? "teams.typing_fold" : "teams.typing_unfold");
-    return (open ? '<div class="tm-typing-list">' + rows.map(line).join("") + "</div>" : "") +
-      '<button type="button" class="tm-typing-sum" data-typing-toggle="1" aria-expanded="' + (open ? "true" : "false") +
-      '" aria-label="' + esc(label) + '" title="' + esc(label) + '"><span class="tm-typing-faces" aria-hidden="true">' + faces +
-      '</span><span class="tm-typing-text">' + esc(tw("teams.typing_many", { n: rows.length })) + "</span>" + dots +
-      '<span class="tm-typing-chev" aria-hidden="true">' + ic(open ? "chevron-down" : "chevron-up") + "</span></button>";
-  }
-  function drawTyping() {
-    var el = S && S.el && S.el.querySelector(".tm-typing");
-    if (!el) return;
-    // Back to one working member (or none): the next crowd starts folded again.
-    if (typingRows(S.typing).length < 2) S.typingOpen = false;
-    var h = S.team ? typingHtml(S.typing, S.team.members, !!S.typingOpen) : "";
-    el.innerHTML = h;
-    el.hidden = !h;
-    el.classList.toggle("is-open", !!S.typingOpen);
-  }
-
-  function drawHint() {
-    var hintEl = S.el.querySelector(".tm-hint");
-    if (!hintEl || !S.team) return;
-    var sc = currentScan();
-    var h = composerHint({ mentions: sc.keys, all: sc.all, ambiguous: sc.ambiguous, asJob: S.asJob, cap: (S.team.caps || {}).mentions,
-      members: S.team.members, leaderKey: S.team.leader_key });
-    hintEl.textContent = h.text;
-    hintEl.hidden = !h.text;
-    var calls = S.el.querySelector(".tm-calls");
-    if (calls) {
-      var ch = callsHtml(sc.keys, S.team.members, sc.all);
-      calls.innerHTML = ch;
-      calls.hidden = !ch;
-    }
-    hintEl.classList.toggle("tm-hint-bad", !h.ok);
-    var send = S.el.querySelector(".tm-send");
-    if (send) send.disabled = !h.ok || S.team.status === "archived";
-  }
-
-  // Đang gõ trong một ô chữ của ngăn (tên nhóm, số giới hạn, hộp quyền): đừng vẽ lại ngăn vì một sự kiện nhóm, kẻo mất
-  // chữ đang gõ. Ô chọn (radio, checkbox) không tính: bấm xong vẽ lại là đúng.
-  function typingIn(root) {
-    var a = document.activeElement;
-    if (!a || !root.contains(a)) return false;
-    if (a.tagName === "TEXTAREA" || a.tagName === "SELECT") return true;
-    return a.tagName === "INPUT" && !/^(radio|checkbox|button|submit)$/i.test(a.type || "");
-  }
-
-  function drawSide(force) {
-    var side = S.el.querySelector(".tm-side");
-    if (!side) return;
-    if (!force && S.side && !side.hidden && typingIn(side)) return;
-    side.hidden = !S.side || !S.team;
-    var page = S.el.querySelector(".tm-page");
-    if (page) page.setAttribute("data-side", side.hidden ? "0" : "1");
-    var scrim = S.el.querySelector(".tm-scrim");
-    if (scrim) scrim.hidden = side.hidden;
-    if (side.hidden) { side.innerHTML = ""; return; }
-    var keep = side.querySelector(".tm-side-body");
-    var top = keep ? keep.scrollTop : 0;
-    // A forced redraw while typing in the archive search: the box comes back with the cursor where it was.
-    var typing = typeof document !== "undefined" && document.activeElement && side.contains(document.activeElement) &&
-      document.activeElement.classList.contains("tm-as-q") ? document.activeElement.selectionStart : -1;
-    var tabs = sideTabsHtml(S.tab, S.queue);
-    var body = S.tab === "info" ? (S.assets ? assetsHtml(S.assets, (S.info && S.info.counts) || {}) : infoTabHtml(S.team))
-      : S.tab === "jobs" ? queueHtml(S.queue, jobsView())
-      : teamTabHtml(S.team, S.agents, { openMember: S.openMember, advOpen: S.advOpen, turns: S.turns, mandateEdit: S.mandateEdit });
-    side.innerHTML = '<div class="tm-bar tm-side-bar"><div class="tm-tabs" role="tablist">' + tabs + "</div>" +
-      '<button type="button" class="ws-btn tm-icon tm-close" aria-label="' + esc(tw("teams.close")) + '" title="' +
-      esc(tw("teams.close")) + '">' + ic("x") + '</button></div><div class="tm-side-body" role="tabpanel" aria-label="' +
-      esc(tw(TAB_KEY[S.tab])) + '">' + body + "</div>";
-    var nb = side.querySelector(".tm-side-body");
-    if (nb && keep) nb.scrollTop = top;
-    var qbox = typing >= 0 ? side.querySelector(".tm-as-q") : null;
-    if (qbox) { try { qbox.focus({ preventScroll: true }); qbox.setSelectionRange(typing, typing); } catch (e) { /* old browser */ } }
-    attachSideResize(side);
-    if (window.NaotaPulse) {
-      Array.prototype.forEach.call(side.querySelectorAll(".tm-pulse[data-pulse-slug]"), function (el) {
-        var names = {};
-        names[S.team.team_id] = S.team.name || "";
-        window.NaotaPulse.mount(el, { slug: el.getAttribute("data-pulse-slug"), brain: brain(),
-          only: el.getAttribute("data-pulse-ctx"), teamNames: names });
-      });
-    }
-    if (window.NaotaAgentJudge && window.NaotaAgentJudge.hydrate) window.NaotaAgentJudge.hydrate(side);
-    jrRestore(false);
-  }
-
-  function drawAll(stick) {
-    drawPage(); drawList(); drawHead(); drawJobs(); drawMsgs(stick); drawComposer(); drawSide();
-  }
-
-  // Mở ngăn: nhớ nút đã mở (chip việc, ba chấm, nút trên băng hay thẻ việc) để lúc đóng trả focus về đúng nút đó.
-  function openSide(tab, opener) {
-    if (opener && opener.matches) S.sideOpener = opener.matches(".tm-jobs-chip") ? ".tm-jobs-chip"
-      : opener.matches(".tm-gear") ? ".tm-gear" : opener.matches(".tm-ava-btn") ? ".tm-ava-btn" : null;
-    S.side = true;
-    S.tab = tab;
-    S.tabAuto = false;
-    rememberSide(true);
-    drawSide(true);
-    drawHead();
-    if (tab === "team") loadAgents().then(function () { if (S.side && S.tab === "team") drawSide(); });
-    if (tab === "info") { loadInfo(); loadFolder(); }
-    var first = S.el.querySelector(".tm-side .tm-tab[aria-selected=\"true\"]");
-    if (first) first.focus();
-  }
-
-  // Nút xử lý trên dòng lỗi của lượt trả lời.
-  function replyAct(kind, slug, btn) {
-    if (kind === "models") {
-      if (typeof window !== "undefined" && window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go("models");
-      return;
-    }
-    if (kind === "agent") {
-      if (typeof window !== "undefined" && window.NaotaWorkspace && window.NaotaWorkspace.openCommand) {
-        window.NaotaWorkspace.openCommand("agent", slug);
-      }
-      return;
-    }
-    if (kind === "resume") return call("PATCH", teamUrl(), { status: "active" }).then(function (r) { act(r, drawAll); });
-    openSide("team", btn);
-  }
-
-  function closeSide() {
-    S.side = false;
-    S.assets = null;
-    rememberSide(false);
-    drawSide(true);
-    drawHead();
-    var back = S.el.querySelector(S.sideOpener || ".tm-gear") || S.el.querySelector(".tm-gear");
-    if (back) back.focus();
-  }
-
-  function learnTitles(qq) {
-    if (!qq) return;
-    ["running", "waiting", "blocked"].forEach(function (k) {
-      (qq[k] || []).forEach(function (t) { S.taskTitles[t.id] = t.title; });
-    });
-  }
-
-  function loadTeams(append) {
-    var url = "/teams" + (append && S.next ? "?before=" + q(S.next) : "");
-    var mine = S, forBrain = brain();
-    return call("GET", url).then(function (r) {
-      // A list asked by an earlier draw of this page, or for another brain (the picker changed meanwhile, which redraws
-      // the page), must not replace the current one: an answer arriving late showed another brain's teams here, and a
-      // team opened from it was "not found" (user report).
-      if (S !== mine || brain() !== forBrain) return;
-      if (r.code !== 200) return fail(r);
-      S.teams = append ? S.teams.concat(r.j.teams || []) : (r.j.teams || []);
-      S.next = r.j.next || null;
-      S.loaded = true;
-      S.teams.forEach(function (t) { S.teamNames[t.team_id] = t.name; });
-      drawList();
-      if (!S.team) drawMsgs(false);
-      // Có nhóm cần mở từ ngoài trang (bấm thư trong hộp thư): mở khi danh sách đã về.
-      if (pendingOpen) {
-        var want = pendingOpen, wantTask = pendingTask;
-        pendingOpen = null; pendingTask = "";
-        S.autoOpened = true;
-        openTeam(want, wantTask);
-      } else if (!append && !S.autoOpened && !S.activeId) {
-        // Opening
-        // the page lands in the team worked in last. Once per visit: going back to the list stays on the list.
-        S.autoOpened = true;
-        var lastT = lastWorkedTeam(S.teams);
-        if (lastT) openTeam(lastT.team_id);
-      }
-    });
-  }
-
-  var pendingOpen = null, pendingTask = "";
-  // Mở một nhóm từ ngoài trang (hộp thư, thông báo đẩy về việc nhóm): đang ở trang Nhóm và danh sách đã về thì mở ngay;
-  // chưa thì nhớ id, sang trang Nhóm, loadTeams() mở nó khi danh sách về.
-  // `taskId` (tab Công việc ở trang Cộng sự): mở nhóm và lọc khung chat theo đúng việc đó.
-  function open(teamId, taskId) {
-    teamId = String(teamId || "");
-    if (!teamId) return;
-    pendingOpen = teamId; pendingTask = String(taskId || "");
-    if (S && S.el && S.el.isConnected && S.loaded) {
-      pendingOpen = null; pendingTask = "";
-      openTeam(teamId, taskId);
-      return;
-    }
-    if (typeof window !== "undefined" && window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go("teams");
-  }
-
-  function loadAgents() {
-    return call("GET", "/resonance/agents").then(function (r) {
-      if (r.code === 200) S.agents = r.j.agents || [];
-    });
-  }
-
-  function loadQueue() {
-    if (!S.activeId) return Promise.resolve();
-    var forTeam = S.activeId;
-    return call("GET", teamUrl("/queue")).then(function (r) {
-      if (r.code !== 200 || S.activeId !== forTeam) return;
-      S.queue = r.j;
-      learnTitles(S.queue);
-      drawHead(); drawJobs(); if (S.tab === "jobs") drawSide();
-    });
-  }
-
-  // Nhóm đang mở vừa bị xoá (Naota xoá bằng công cụ naota_team, hay tab khác bấm xoá): đóng khung chat về trạng
-  // thái trống thay vì giữ một nhóm không còn, ô soạn vẫn mở mà gửi tin nào cũng lỗi.
-  function closeGone(id) {
-    if (!S || S.activeId !== id) return;
-    S.activeId = ""; S.team = null; S.queue = null; S.msgs = []; S.view = "list"; S.side = false;
-    S.picker = null; S.draft = null; S.picked = []; S.filterTask = ""; S.turns = [];
-    drawAll(false);
-    setNote(tw("teams.gone"));
-  }
-
-  function loadTeam() {
-    if (!S.activeId) return Promise.resolve();
-    var forTeam = S.activeId;
-    return call("GET", teamUrl()).then(function (r) {
-      if (S.activeId !== forTeam) return;
-      if (r.code === 404) return closeGone(forTeam);
-      if (r.code !== 200) return fail(r);
-      S.team = r.j.team;
-      if (r.j.typing) S.typing = r.j.typing;
-      S.pinned = r.j.pinned || [];
-      drawHead(); drawHint(); drawSide(); drawTyping(); drawPins();
-    });
-  }
-
-  function loadMsgs(older) {
-    if (!S.activeId) return Promise.resolve();
-    // Tải khúc mới nhất (gửi tin, lọc việc, về tin mới nhất): thoát chế độ xem tin cũ, tin mới tới lại được nối vào.
-    if (!older) S.jumped = null;
-    var url = S.filterTask ? teamUrl("/tasks/" + q(S.filterTask)) : teamUrl("/messages");
-    if (older && S.msgs.length && !S.filterTask) url += "?before_ts=" + q(S.msgs[0].ts) + "&before_id=" + q(S.msgs[0].id);
-    var forTeam = S.activeId;
-    var forTask = S.filterTask;
-    // Only the LATEST load of the newest page may replace the
-    // list. An older load that answers late (the phone waking up, a reconnect) carries a list taken before the message
-    // was stored, and used to wipe it off the screen.
-    var seq = older ? S.msgsSeq : (S.msgsSeq = (S.msgsSeq || 0) + 1);
-    return call("GET", url).then(function (r) {
-      if (S.activeId !== forTeam || S.filterTask !== forTask || seq !== S.msgsSeq) return;
-      if (r.code !== 200) return fail(r);
-      var got = r.j.messages || [];
-      if (!older && !forTask && got.length) {
-        // Messages the socket brought while this load was on its way are newer than the page: keep them.
-        var last = Number(got[got.length - 1].id);
-        got = got.concat(S.msgs.filter(function (m) { return Number(m.id) > last; }));
-      }
-      // Lọc theo một việc đã xong (mở từ tab Công việc): việc không còn trong hàng đợi, học tên từ chính bản ghi việc để
-      // thanh lọc và nhãn tin hiện tên việc thay vì mã.
-      if (S.filterTask && r.j.task && r.j.task.id) {
-        S.taskDetail = r.j;
-        S.taskTitles[r.j.task.id] = r.j.task.title || S.taskTitles[r.j.task.id] || "";
-        got.forEach(function (m) { if (m.task_id === r.j.task.id && !m.task_title) m.task_title = r.j.task.title || ""; });
-        drawFilterbar();
-      }
-      S.msgs = older ? got.concat(S.msgs) : got;
-      S.msgsFor = forTeam;
-      S.hasMore = !S.filterTask && !!r.j.has_more;
-      // Older messages go in above what the owner is reading: keep them on the same message (the main chat does too).
-      if (older && S.scroll) S.scroll.keep(function () { drawMsgs(false); });
-      else drawMsgs(!older);
-    });
-  }
-
-  // 18/11/2026 (owner: "chỉ tải những tin gần nhất thôi lúc nào cuộn lên mới tải cả các tin bên trên"): a team opens on
-  // its newest page only, and older pages come in by themselves as the owner scrolls near the top, like the main chat
-  // and the Chatbot page. One page at a time: two loads from the same cursor (a double press, a scroll during a press)
-  // used to put the same messages in twice. Resolves true when older messages were added.
-  var OLDER_NEAR_PX = 240;
-  function loadOlder() {
-    if (!S || !S.activeId || !S.hasMore || S.filterTask || !S.msgs.length) return Promise.resolve(false);
-    if (S.olderBusy) return S.olderBusy.team === S.activeId ? S.olderBusy.p : Promise.resolve(false);
-    var mine = { team: S.activeId }, n = S.msgs.length;
-    var box = S.el.querySelector(".tm-msgs");
-    var done = function () {
-      if (S.olderBusy !== mine) return;
-      S.olderBusy = null;
-      if (box) box.classList.remove("tm-older-busy");
-    };
-    S.olderBusy = mine;
-    if (box) box.classList.add("tm-older-busy");
-    mine.p = loadMsgs(true).then(function () {
-      done();
-      var more = S.activeId === mine.team && S.msgs.length > n;
-      if (more) fillOlder();
-      return more;
-    }, function () { done(); return false; });
-    return mine.p;
-  }
-
-  // A newest page of short messages may not fill the chat: with nothing to scroll, the top is never reached. Load older
-  // pages until the chat can scroll (the Chatbot page does the same). A hidden chat (height 0) loads nothing, and so
-  // does a chat still showing "Loading" while the team's record is on its way (no list on screen yet).
-  function fillOlder() {
-    var box = S && S.el && S.el.querySelector(".tm-msgs");
-    if (!box || !S.team || !S.hasMore || S.olderBusy || !box.clientHeight || box.scrollHeight > box.clientHeight + 40) return;
-    loadOlder();
-  }
-
-  function onMsgsScroll(e) {
-    var box = e && e.currentTarget;
-    if (!S || !box || !S.activeId || !S.team || !S.hasMore || S.olderBusy) return;
-    if (box.scrollTop < OLDER_NEAR_PX) loadOlder();
-  }
-
-  function loadTurns() {
-    if (!S.activeId) return Promise.resolve();
-    var forTeam = S.activeId;
-    return call("GET", teamUrl("/turns?since=" + (Date.now() / 1000 - 7 * 86400))).then(function (r) {
-      if (S.activeId !== forTeam) return;
-      if (r.code === 200) { S.turns = r.j.turns || []; if (S.side && S.tab === "team") drawSide(); }
-    });
-  }
-
-  // the last state of the teams opened lately (the record, the queue, the newest page of messages). Opening
-  // one of them again draws it at once from here while the same three requests refresh it behind; before, every
-  // switch showed an empty chat until the slowest of them answered. Lives outside S, which each visit rebuilds.
-  var TEAM_CACHE = {}, TEAM_CACHE_MAX = 12, TEAM_CACHE_MS = 5 * 60 * 1000;
-  function keepTeam() {
-    if (!S || !S.activeId || !S.team || S.filterTask || (S.jumped !== null && S.jumped !== undefined)) return;
-    TEAM_CACHE[S.activeId] = { at: Date.now(), team: S.team, queue: S.queue, msgs: S.msgs.slice(-60), hasMore: S.hasMore || S.msgs.length > 60,
-      pinned: S.pinned || [], taskTitles: Object.assign({}, S.taskTitles) };
-    var ids = Object.keys(TEAM_CACHE);
-    if (ids.length > TEAM_CACHE_MAX) {
-      ids.sort(function (a, b) { return TEAM_CACHE[a].at - TEAM_CACHE[b].at; });
-      ids.slice(0, ids.length - TEAM_CACHE_MAX).forEach(function (k) { delete TEAM_CACHE[k]; });
-    }
-  }
-  function useTeam(id) {
-    var c = TEAM_CACHE[id];
-    if (!c || S.filterTask) return false;
-    if (Date.now() - c.at > TEAM_CACHE_MS) { delete TEAM_CACHE[id]; return false; }
-    S.team = c.team; S.queue = c.queue; S.msgs = c.msgs.slice(); S.hasMore = c.hasMore; S.pinned = c.pinned; S.msgsFor = id;
-    S.taskTitles = Object.assign({}, c.taskTitles);
-    return true;
-  }
-
-  function openTeam(id, taskId) {
-    keepTeam();
-    dropNextSug();
-    closeDockedFile();
-    S.jumped = null; S.searchResults = null; S.searchQuery = ""; S.searchOpen = false;
-    S.activeId = id; S.view = "chat"; S.asJob = false; S.pending = null; S.filterTask = String(taskId || "");
-    S.team = null; S.queue = null; S.msgs = []; S.msgsFor = ""; S.taskTitles = {}; S.openMember = null; S.turns = [];
-    // The last team's "more above" and its older load in flight belong to that team.
-    S.hasMore = false; S.olderBusy = null;
-    var msgsBox = S.el.querySelector(".tm-msgs");
-    if (msgsBox) msgsBox.classList.remove("tm-older-busy");
-    S.jobFold = {}; S.finPage = 0; S.archPage = 0; S.archQuery = ""; S.jobDetails = {}; S.fullReport = {}; S.openFin = null;
-    S.seenAt = 0; S.fbQuality = false; S.stripOpen = false;
-    // a team opens with its Info tab showing on a wide screen, unless the owner closed the panel
-    // last time (remembered per device). A phone keeps the panel as a drawer that opens on demand.
-    S.side = sideByDefault();
-    // Picked again once the jobs are known, unless the owner picks a tab first (`tabAuto`).
-    var listed = (S.teams || []).filter(function (x) { return x.team_id === id; })[0];
-    S.tabAuto = S.side;
-    if (S.side) S.tab = defaultTab(null, listed && listed.counts);
-    S.picker = null; S.draft = null; S.picked = []; S.retrying = {};
-    S.replyTo = null; S.plusOpen = false; S.renamingHead = false; forgetAtts(S.atts); S.atts = []; S.folder = null; S.repos = []; S.ghIcon = null; S.info = null; S.infoFind = null; S.assets = null;
-    S.typing = []; S.typingOpen = false; S.pinned = []; S.pinsOpen = false; S.unclamped = {}; S.listCache = null; S.outbox = []; stopReveal();
-    closeFolderPanel();
-    closeGithubPanel();
-    stopMic();
-    var input = S.el.querySelector(".tm-input");
-    if (input) input.value = "";
-    setNote("");
-    useTeam(id);
-    // Performance: ask the server FIRST, then draw. Drawing the whole page (header, cached messages,
-    // composer) took 150-300 ms on a 4x slowed CPU, and the three requests only left after it: every switch waited
-    // for that drawing plus the round trip. Now the round trip runs while the page draws.
-    var loads = Promise.all([loadTeam(), loadQueue(), loadMsgs(false)]);
-    drawAll(true);
-    loads.then(function () {
-      if (S.activeId !== id) return;
-      if (S.tabAuto && S.side) S.tab = defaultTab(S.queue);
-      S.tabAuto = false;
-      // Drawn from the cache, the chat was already on screen: this redraw reuses the unchanged message nodes.
-      drawAll(true);
-      keepTeam(); loadFolder(); loadSkills();
-      if (S.side && S.tab === "info") loadInfo();
-      fillOlder();
-    });
-    markOpened(id);
-  }
-
-  // The side panel's open/closed choice on a wide screen, per device (localStorage). Never stored: open.
-  var SIDE_CLOSED_KEY = "naota.teams.sideClosed";
-  function sideByDefault() {
-    var wide = typeof window !== "undefined" && window.matchMedia && window.matchMedia("(min-width: 1061px)").matches;
-    if (!wide) return false;
-    try { return localStorage.getItem(SIDE_CLOSED_KEY) !== "1"; } catch (e) { return true; }
-  }
-  function rememberSide(open) {
-    try { localStorage.setItem(SIDE_CLOSED_KEY, open ? "0" : "1"); } catch (e) { /* a blocked storage only forgets it */ }
-  }
-
-  // the owner works in this team now, so next visit (any device) opens it. Best effort: a failure changes nothing.
-  // the open team is read while the page is in front; one call per burst of messages.
-  var readTimer = null;
-  function readSoon() {
-    clearTimeout(readTimer);
-    readTimer = setTimeout(function () {
-      if (S && S.activeId && S.el && S.el.isConnected && document.visibilityState !== "hidden") markOpened(S.activeId);
-    }, 800);
-  }
-  // back after AWAY_MS or more, the open team is read again from the server. On an iPhone the socket can come
-  // back "open" but dead, so messages and answers that landed meanwhile never arrived and the chat looked frozen until
-  // the app was closed (the main chat has done the same). A short switch to another app reloads nothing.
-  var AWAY_MS = 20000, hiddenAt = 0;
-  function onVisible() {
-    if (document.visibilityState === "hidden") { hiddenAt = Date.now(); return; }
-    var away = hiddenAt && Date.now() - hiddenAt >= AWAY_MS;
-    hiddenAt = 0;
-    if (document.visibilityState === "visible" && S && S.activeId && S.el && S.el.isConnected) {
-      markOpened(S.activeId);
-      drawList();
-      if (away) {
-        if (S.jumped === null || S.jumped === undefined) loadMsgs(false);
-        loadQueue(); loadTeam();
-      }
-    }
-  }
-
-  function markOpened(id) {
-    var t = S.teams.filter(function (x) { return x.team_id === id; })[0];
-    if (t) { t.owner_at = Date.now() / 1000; t.unread = { n: 0, at: 0 }; }
-    call("POST", "/teams/" + q(id) + "/opened", {}).then(function () {}, function () {});
-  }
-
-  // The chosen tag filter is a per-device convenience (localStorage); a blocked storage only forgets it.
-  var TAG_FILTER_KEY = "naota.teams.tagFilter";
-  function readTagFilter() {
-    try { return (typeof localStorage !== "undefined" && localStorage.getItem(TAG_FILTER_KEY)) || ""; } catch (e) { return ""; }
-  }
-  function setTagFilter(tag) {
-    S.tagFilter = String(tag || "");
-    try { if (typeof localStorage !== "undefined") localStorage.setItem(TAG_FILTER_KEY, S.tagFilter); } catch (e) {}
-  }
-
-  // The "Tag" picker of a team's row menu: tapping a tag adds or removes it, the box adds a new one; the menu
-  // stays open so several tags can be set in one go, exactly like a partner's row menu.
-  function bindTagPicker(box) {
-    var TP = tagPicker();
-    var m = box && S.tagMenu ? box.querySelector(".tm-tag-menu") : null;
-    if (!TP || !m) return;
-    var id = S.tagMenu;
-    TP.bind(m, {
-      back: function () { S.tagMenu = null; S.focusRowMenu = true; drawList(); },
-      add: function (ten) { changeTags(id, [ten], [], TP.FOCUS_INPUT); },
-      toggle: function (ten, on, key) { changeTags(id, on ? [] : [ten], on ? [key] : [], key); },
-    }, S.tagFocus);
-    S.tagFocus = null;
-  }
-
-  function changeTags(id, add, removeKeys, focusKey) {
-    var t = S.teams.filter(function (x) { return x.team_id === id; })[0];
-    if (!t || S.tagBusy) return;
-    var next = (t.tags || []).filter(function (g) { return removeKeys.indexOf(tagKey(g)) < 0; }).concat(add);
-    S.tagBusy = true;
-    call("PATCH", "/teams/" + q(id), { tags: next }).then(function (r) {
-      S.tagBusy = false;
-      if (r.code !== 200 || !r.j || !r.j.team) return act(r);
-      t.tags = r.j.team.tags || [];
-      if (S.team && S.team.team_id === id) S.team.tags = t.tags;
-      S.tagFocus = focusKey;
-      drawList();
-    }, function () { S.tagBusy = false; });
-  }
-
-  // ───────────── files, working folder and the team info panel ─────────────
-  // A team is a normal conversation underneath: its documents are that conversation's documents
-  // (/sessions/{session_id}/assets) and its working folder is that conversation's pinned folder (/coding/session/...).
-
-  // One file to /upload with progress and the main chat's stall watch (chat-upload.js): a dead connection is cut after
-  // 30 s without a byte and retried, a server silent after the upload is reported, so a chip never spins forever and
-  // Send is never blocked for good (it waits for busy chips). Resolves { code, j } like call(); rejects an Error with
-  // `kind` once the retries are spent.
-  function upload(file, a) {
-    var U = typeof window !== "undefined" && window.NaotaUpload;
-    if (!U) {
-      var fd0 = new FormData();
-      fd0.append("file", file);
-      fd0.append("brain", brain());
-      return fetch("/upload", { method: "POST", body: fd0, credentials: "same-origin" }).then(function (r) {
-        return r.json().catch(function () { return {}; }).then(function (j) { return { code: r.status, j: j || {} }; });
-      });
-    }
-    var tries = 0;
-    var once = function () {
-      var fd = new FormData();
-      fd.append("file", file, (a && a.name) || file.name);
-      fd.append("brain", brain());
-      return U.send(fd, function (loaded, total) {
-        if (!a) return;
-        a.status = loaded < 0 ? tw("app.att_saving")
-          : tw("app.att_progress", { pct: total ? Math.min(99, Math.floor(loaded * 100 / total)) : 0 });
-        drawAttStatus(a);
-      }).then(function (r) {
-        var j = {};
-        try { j = JSON.parse(r.text) || {}; } catch (e) { j = {}; }
-        return { code: r.status, j: j };
-      }, function (e) {
-        var kind = (e && e.kind) || "net";
-        if ((kind === "stall" || kind === "net") && tries < U.RETRIES) {
-          tries++;
-          if (a) { a.status = tw("app.att_retrying", { n: tries + 1 }); drawAttStatus(a); }
-          return new Promise(function (res) { setTimeout(res, 1500 * tries); }).then(once);
-        }
-        throw e;
-      });
-    };
-    return once();
-  }
-
-  // The words a failed upload shows on its chip (the main chat's wording).
-  function uploadError(e) {
-    var kind = (e && e.kind) || "net";
-    if (kind === "server") return tw("app.att_server_slow");
-    if (kind === "stall") return tw("app.att_stalled");
-    if (kind === "client") return tw("app.att_client_err", { msg: String((e && (e.detail || e.message)) || e).slice(0, 80) });
-    return tw("teams.err_network");
-  }
-
-  // Progress fires often: update the status words of that one chip in place (redrawing the composer would take the
-  // focus out of the input the owner may be typing in).
-  function drawAttStatus(a) {
-    var i = S.atts.indexOf(a);
-    var st = i >= 0 && S.el.querySelector('.tm-chip[data-att="' + i + '"] .tm-chip-st');
-    if (st) st.textContent = a.status || tw("teams.uploading");
-  }
-
-  function startUpload(a) {
-    a.busy = true; a.err = ""; a.status = "";
-    upload(a.file, a).then(function (r) {
-      a.busy = false;
-      if (r.code !== 200 || !r.j.staged) a.err = (r.j && (r.j.error || r.j.detail)) || tw("teams.attach_err");
-      else { a.path = r.j.staged; a.file = null; }
-      drawComposer();
-    }).catch(function (e) { a.busy = false; a.err = uploadError(e); drawComposer(); });
-  }
-
-  // The file picker input lives IN the page until the pick is done (2026-11-15). Owner, on an iPhone: "chọn được nhưng
-  // gửi không được, không đính kèm được" when several photos were picked. The input used to be created and clicked
-  // without ever joining the page, so nothing held it while iOS Safari prepared the photos (several take seconds); it
-  // was dropped and its change event never came, so no chip appeared. One photo was quick enough to slip through. The
-  // main chat never had this: its #fileInput is in index.html. One picker at a time; the next pick replaces it.
-  var pickerEl = null;
-  function dropPicker() {
-    if (pickerEl && pickerEl.parentNode) pickerEl.parentNode.removeChild(pickerEl);
-    pickerEl = null;
-  }
-  function pickFiles(onDone, accept) {
-    dropPicker();
-    var inp = document.createElement("input");
-    inp.type = "file";
-    if (accept) inp.accept = accept; else inp.multiple = true;
-    inp.className = "tm-picker";
-    inp.style.display = "none";
-    inp.addEventListener("change", function () {
-      var files = Array.prototype.slice.call(inp.files || []);
-      if (files.length) onDone(files);
-    });
-    // Closed without a pick: nothing to keep (browsers without this event drop it at the next pick).
-    inp.addEventListener("cancel", function () { if (pickerEl === inp) dropPicker(); });
-    document.body.appendChild(inp);
-    pickerEl = inp;
-    inp.click();
-    return inp;
-  }
-
-  function attachFiles(files) {
-    files.slice(0, 10).forEach(function (f) {
-      // The File stays on the chip until it is uploaded, so a failed chip can be sent again without picking it again.
-      var a = { name: f.name, size: f.size, kind: /^image\//.test(f.type || "") ? "image" : "file", path: "", busy: true, err: "",
-        file: f };
-      // a picture shows itself on its chip, like the main chat.
-      if (a.kind === "image") { try { a.url = URL.createObjectURL(f); } catch (e) { a.url = ""; } }
-      S.atts.push(a);
-      startUpload(a);
-    });
-    drawComposer();
-  }
-
-  // ───────────── paste and drop into the team chat ─────────────
-  // Pasting a picture into the team chat did not work. The main chat's paste and drop listeners sit on
-  // the whole document and sent a picture pasted here to the hidden main chat. The team page answers first (its own
-  // listeners, propagation stopped) and the page is marked data-localdrop so the main chat's drop leaves it alone.
-  // Long-paste limits and the preview dialog are shared with the main chat (chat-paste.js).
-  // Copy the bytes while the event is still running: a phone only lets a page read a pasted or dropped file then.
-  function grabFile(f) {
-    var read;
-    try { read = f.arrayBuffer(); } catch (e) { return Promise.resolve(f); }
-    return Promise.resolve(read).then(function (buf) {
-      return buf && buf.byteLength
-        ? new File([buf], f.name || "anh-dan.png", { type: f.type || "application/octet-stream", lastModified: f.lastModified || Date.now() })
-        : f;
-    }).catch(function () { return f; });
-  }
-  function canAttach() { return !!(S && S.team && S.team.status !== "archived" && S.el.querySelector(".tm-input")); }
-  function attachGrabbed(list) {
-    Promise.all(list.map(grabFile)).then(function (files) { if (canAttach()) attachFiles(files); });
-  }
-  function onPaste(e) {
-    if (!canAttach()) return;
-    var cd = e.clipboardData;
-    var files = [];
-    Array.prototype.forEach.call((cd && cd.items) || [], function (it) {
-      if (it.kind === "file") { var f = it.getAsFile(); if (f) files.push(f); }
-    });
-    if (files.length) {
-      e.preventDefault(); e.stopPropagation();
-      attachGrabbed(files);
-      return;
-    }
-    // Text up to the shared limit pastes normally. Past it, show the whole text and let the owner choose
-    // paste inline / attach .txt / cancel, like the main chat (chat-paste.js).
-    var input = e.target;
-    if (!(input && input.classList && input.classList.contains("tm-input"))) return;
-    var paste = typeof window !== "undefined" ? window.NaotaPaste : null;
-    var txt = (cd && cd.getData("text/plain")) || "";
-    if (!paste || !paste.isLong(txt)) return;
-    e.preventDefault(); e.stopPropagation();
-    var range = { start: input.selectionStart, end: input.selectionEnd };
-    paste.offer(txt, function (value) {
-      if (canAttach()) paste.insertAt(input, range, value);
-    }, function (value) {
-      if (canAttach()) attachFiles([paste.textFile(value)]);
-    });
-  }
-  var dropDepth = 0;
-  function hasFiles(e) {
-    return !!(e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") >= 0);
-  }
-  function markDrop(on) {
-    var box = S && S.el && S.el.querySelector(".tm-composer");
-    if (box) box.classList.toggle("is-drop", !!on);
-  }
-  function onDragEnter(e) { if (hasFiles(e) && canAttach()) { dropDepth++; markDrop(true); } }
-  function onDragOver(e) { if (hasFiles(e) && canAttach()) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }
-  function onDragLeave() { if (--dropDepth <= 0) { dropDepth = 0; markDrop(false); } }
-  function onDrop(e) {
-    dropDepth = 0; markDrop(false);
-    if (!hasFiles(e)) return;
-    e.preventDefault(); e.stopPropagation();
-    if (!canAttach()) return;
-    attachGrabbed(Array.prototype.slice.call(e.dataTransfer.files || []));
-  }
-  function forgetAtts(list) {
-    (list || []).forEach(function (a) { if (a && a.url) { try { URL.revokeObjectURL(a.url); } catch (e) {} } });
-  }
-
-  function chipsHtml() {
-    var h = "";
-    if (S.folder) {
-      h += '<span class="tm-chip tm-chip-folder" title="' + esc(S.folder.path || S.folder.name) + '">' + ic("folder") +
-        '<button type="button" class="tm-chip-name" data-folder-open="1">' + esc(S.folder.name) + "</button>" +
-        '<button type="button" class="tm-chip-x" data-folder-unpin="1" aria-label="' + esc(tw("cp.pin_unpin")) + '" title="' +
-        esc(tw("cp.pin_unpin")) + '">' + ic("x") + "</button></span>";
-    }
-    if (S.repos.length) {
-      // the GitHub repos of the team chat. The name opens the picker; the status (once pushed) opens the detail.
-      //: an X like the folder chip's takes them off.
-      var G = window.NaotaTeamGithub, names = S.repos.map(function (r) { return r.full_name; });
-      var stKey = S.ghIcon && S.ghIcon.state ? "gh.st_" + S.ghIcon.state : "";
-      var rmText = names.length > 1 ? tw("gh.remove_all", { n: names.length }) : tw("gh.remove_chat", { name: names[0] });
-      h += '<span class="tm-chip tm-chip-gh' + (S.ghBusy ? " is-busy" : "") + '" title="' + esc(tw("gh.chip_label", { names: names.join(", ") })) + '">' + ghLogo() +
-        '<button type="button" class="tm-chip-name" data-gh-open="1">' + esc(G ? G.chipText(names, 18) : names[0]) + "</button>" +
-        (stKey ? '<button type="button" class="tm-chip-st tm-gh-st" data-gh-status="1">' + esc(tw(stKey)) + "</button>" : "") +
-        '<button type="button" class="tm-chip-x" data-gh-remove="1" aria-label="' + esc(rmText) + '" title="' + esc(rmText) + '">' + ic("x") + "</button></span>";
-    }
-    S.atts.forEach(function (a, i) {
-      h += '<span class="tm-chip' + (a.err ? " is-err" : "") + (a.url ? " has-thumb" : "") + '" data-att="' + i + '">' +
-        (a.url ? '<img class="tm-chip-thumb" src="' + esc(a.url) + '" alt="">' : ic(a.kind === "image" ? "image" : "paperclip")) +
-        '<span class="tm-chip-name">' + esc(a.name) + "</span>" +
-        (a.busy ? '<span class="tm-chip-st">' + esc(a.status || tw("teams.uploading")) + "</span>" : a.err ? '<span class="tm-chip-st">' + esc(a.err) + "</span>" : "") +
-        // A failed upload: send the same file again from here (the main chat's chip retry).
-        (a.err && a.file ? '<button type="button" class="tm-chip-x tm-chip-retry" data-att-retry="' + i + '" aria-label="' +
-          esc(tw("app.att_retry")) + '" title="' + esc(tw("app.att_retry")) + '">' + ic("rotate-cw") + "</button>" : "") +
-        '<button type="button" class="tm-chip-x" data-att-x="' + i + '" aria-label="' + esc(tw("teams.attach_remove")) + '" title="' +
-        esc(tw("teams.attach_remove")) + '">' + ic("x") + "</button></span>";
-    });
-    return h ? '<div class="tm-attach-chips">' + h + "</div>" : "";
-  }
-
-  function sessionId() { return (S.team && S.team.session_id) || ""; }
-
-  function loadFolder() {
-    var sid = sessionId();
-    if (!sid) return Promise.resolve();
-    return fetch("/coding/session/" + q(sid) + "?brain=" + q(brain()), { credentials: "same-origin" })
-      .then(function (r) { return r.json().catch(function () { return {}; }); }).then(function (d) {
-        if (sessionId() !== sid) return;
-        S.folder = (d && d.folder) || null;
-        drawComposer();
-        if (S.side && S.tab === "info") drawSide(true);
-      }).catch(function () {}).then(loadRepos);
-  }
-
-  // GitHub repos attached to the team chat (team-github.js). Work/Help steps edit them and Naota pushes once a
-  // job is done, like a private chat.
-  function loadRepos() {
-    var sid = sessionId(), G = window.NaotaTeamGithub;
-    if (!sid || !G) return Promise.resolve();
-    return G.load(sid, brain()).then(function (d) {
-      if (!d || sessionId() !== sid) return;
-      setRepos(d);
-    });
-  }
-  function setRepos(d) {
-    S.repos = (d && d.repos) || [];
-    S.ghIcon = d && d.icon && d.icon.state ? d.icon : null;
-    drawComposer();
-    if (S.side && S.tab === "info") drawSide(true);
-  }
-  function closeGithubPanel() {
-    var pop = document.querySelector(".tm-gh-pop");
-    if (pop) pop.remove();
-    document.removeEventListener("mousedown", githubOutside, true);
-    document.removeEventListener("keydown", githubEsc, true);
-  }
-  // The (i) explanation opens in its own pop-up (info-tip.js); reading it must not close the picker.
-  function githubOutside(e) { if (!(e.target.closest && e.target.closest(".tm-gh-pop, .info-pop, .info-pop-bg"))) closeGithubPanel(); }
-  function githubEsc(e) { if (e.key === "Escape") closeGithubPanel(); }
-  // The X of the repo chip: every repo leaves the team chat, one request each. A repo that holds unsaved work stays,
-  // and the picker opens on it with the question "keep it, or remove it anyway".
-  function removeTeamRepos() {
-    var sid = sessionId(), G = window.NaotaTeamGithub;
-    if (!sid || !G || !G.detach || S.ghBusy) return;
-    S.ghBusy = true;
-    drawComposer();
-    S.repos.map(function (r) { return r.full_name; }).reduce(function (p, name) {
-      return p.then(function (stop) {
-        if (stop) return stop;
-        return G.detach(sid, brain(), name, false).then(function (d) { return d && d.ok !== false ? null : { name: name, d: d || {} }; });
-      });
-    }, Promise.resolve(null)).then(function (stop) {
-      S.ghBusy = false;
-      if (sessionId() !== sid) return;
-      drawComposer();
-      return loadRepos().then(function () {
-        if (!stop || sessionId() !== sid) return;
-        if (stop.d.code === "work_at_risk") openGithubPanel({ name: stop.name, risk: stop.d.risk, count: stop.d.count });
-        else setNote(stop.d.error || tw("gh.err_net"));
-      });
-    });
-  }
-  function openGithubPanel(ask) {
-    var G = window.NaotaTeamGithub;
-    var comp = S.el.querySelector(".tm-composer");
-    if (!G || !comp || !S.team || !sessionId()) return;
-    closeGithubPanel();
-    closeFolderPanel();
-    var pop = document.createElement("div");
-    pop.className = "cp-menu tm-folder-pop tm-gh-pop";
-    placeAbovePlus(pop, comp);
-    pop.innerHTML = '<div class="cp-mi cp-back">' + esc(tw("gh.menu")) + infoBtn() + "</div>" +
-      infoBody(esc(tw("teams.gh_how"))) + '<div class="cp-sep"></div><div class="tm-gh-body"></div>';
-    document.body.appendChild(pop);
-    var sid = sessionId();
-    G.panel(pop.querySelector(".tm-gh-body"), {
-      sid: function () { return sessionId() === sid ? sid : ""; }, brain: brain,
-      current: function () { return S.repos.map(function (x) { return x.full_name; }); },
-      changed: function (d) { if (sessionId() === sid) setRepos(d); },
-      ask: ask || null,
-      close: closeGithubPanel,
-      connections: function () { try { window.Alpine.store("nav").go("mcp"); } catch (e) { location.hash = "#p=mcp"; } } });
-    setTimeout(function () {
-      document.addEventListener("mousedown", githubOutside, true);
-      document.addEventListener("keydown", githubEsc, true);
-    }, 0);
-  }
-
-  function pinTeamFolder(p) {
-    var sid = sessionId();
-    if (!sid) return Promise.resolve("");
-    var b = new FormData();
-    b.append("path", p); b.append("brain", brain());
-    return fetch("/coding/session/" + q(sid) + "/pin", { method: "POST", body: b, credentials: "same-origin" })
-      .then(function (r) { return r.json().catch(function () { return {}; }); }).then(function (d) {
-        if (!d || d.ok === false) return (d && d.error) || tw("cp.pin_failed");
-        if (sessionId() === sid) { S.folder = d.folder || null; drawComposer(); if (S.side && S.tab === "info") drawSide(true); }
-        return "";
-      }).catch(function () { return tw("teams.err_network"); });
-  }
-
-  // The folder picker of the main chat (composer-folder.js), in a small pop-up above the team composer.
-  function closeFolderPanel() {
-    var pop = document.querySelector(".tm-folder-pop");
-    if (pop) pop.remove();
-    document.removeEventListener("mousedown", folderOutside, true);
-    document.removeEventListener("keydown", folderEsc, true);
-  }
-  function folderOutside(e) { if (!(e.target.closest && e.target.closest(".tm-folder-pop"))) closeFolderPanel(); }
-  function folderEsc(e) { if (e.key === "Escape") closeFolderPanel(); }
-  function openFolderPanel() {
-    var P = window.NaotaPinnedFolder && window.NaotaPinnedFolder.panelFor;
-    var comp = S.el.querySelector(".tm-composer");
-    if (!P || !comp || !S.team) return;
-    closeFolderPanel();
-    var pop = document.createElement("div");
-    pop.className = "cp-menu tm-folder-pop";
-    placeAbovePlus(pop, comp);
-    pop.innerHTML = '<div class="cp-mi cp-back">' + esc(tw("cp.pin_folder")) + '</div><div class="cp-sep"></div><div class="tm-folder-body"></div>';
-    document.body.appendChild(pop);
-    P({ brain: brain, current: function () { return S.folder; }, pin: pinTeamFolder,
-      focus: function () { var i = S.el.querySelector(".tm-input"); if (i) i.focus(); } })(pop.querySelector(".tm-folder-body"),
-      { close: closeFolderPanel });
-    setTimeout(function () {
-      document.addEventListener("mousedown", folderOutside, true);
-      document.addEventListener("keydown", folderEsc, true);
-    }, 0);
-  }
-
-  function loadInfo() {
-    var sid = sessionId();
-    if (!sid) return Promise.resolve();
-    return fetch("/sessions/" + q(sid) + "/assets?brain=" + q(brain()), { credentials: "same-origin" })
-      .then(function (r) { return r.json().catch(function () { return {}; }); }).then(function (d) {
-        if (sessionId() !== sid) return;
-        S.info = { files: (d && d.files) || [], links: (d && d.links) || [], counts: (d && d.counts) || null,
-          err: d && d.ok === false ? (d.error || "") : "" };
-        // The archive open: its page is read again (a file sent or removed shows there too), the search box is kept.
-        if (S.side && S.tab === "info") { if (S.assets) loadAssets(); else drawSide(true); }
-      }).catch(function () { S.info = { files: [], links: [], err: tw("teams.err_network") }; if (S.side && S.tab === "info") drawSide(true); });
-  }
-
-  // 2026-11-12: a file already in the brain joins the team without being uploaded again. S.infoFind keeps what was
-  // typed and found, so a redraw of the panel (a new message, the list reloading) puts both back.
-  var infoFindTimer = null;
-  // /files/search rows with a folder's path ending in "/" (team-picker.js owns the rule; the fallback keeps files).
-  function searchRows(items) {
-    var P = TP();
-    return P && P.searchRows ? P.searchRows(items) : (items || []).filter(function (it) { return it.type !== "dir"; })
-      .map(function (it) { return { path: it.path, name: it.name }; });
-  }
-  function infoFindRows() {
-    var F = S.infoFind;
-    if (!F || !String(F.q || "").trim()) return "";
-    if (F.state === "searching") return '<p class="tm-sub" role="status">' + esc(tw("teams.pick.doc_searching")) + "</p>";
-    if (!(F.items || []).length) return '<p class="tm-sub">' + esc(tw("teams.pick.doc_none")) + "</p>";
-    var have = {};
-    ((S.info && S.info.files) || []).forEach(function (f) { have[f.path] = true; });
-    return '<ul class="tm-info-list tm-info-found">' + F.items.map(function (it, i) {
-      var on = !!have[it.path] || !!(F.added || {})[it.path];
-      return "<li><span>" + ic(it.dir ? "folder" : "file-text") + '<span title="' + esc(it.path) + '">' + esc(it.name) + "</span></span>" +
-        '<button type="button" class="ws-btn" data-info-pick="' + i + '"' + (on ? " disabled" : "") + ">" +
-        esc(tw(on ? "teams.pick.doc_added" : "teams.pick.doc_add")) + "</button></li>";
-    }).join("") + "</ul>";
-  }
-  function drawInfoFind() {
-    var box = S.el && S.el.querySelector(".tm-info-fresults");
-    if (box) box.innerHTML = infoFindRows();
-  }
-  function infoFind(text) {
-    var F = S.infoFind = S.infoFind || { q: "", items: [], state: "idle", seq: 0, added: {} };
-    F.q = text;
-    clearTimeout(infoFindTimer);
-    var words = String(text || "").trim(), seq = ++F.seq;
-    if (!words) { F.items = []; F.state = "idle"; drawInfoFind(); return; }
-    F.state = "searching";
-    drawInfoFind();
-    infoFindTimer = setTimeout(function () {
-      // include_dirs (2026-11-12): a whole folder of the brain can join the team as one document.
-      call("GET", "/files/search?mode=name&include_dirs=true&limit=20&q=" + q(words)).then(function (r) {
-        return r.code === 200 ? (r.j.items || []) : [];
-      }, function () { return []; }).then(function (items) {
-        if (S.infoFind !== F || F.seq !== seq) return;
-        F.items = searchRows(items);
-        F.state = "done";
-        drawInfoFind();
-      });
-    }, 280);
-  }
-  function infoPick(i) {
-    var F = S.infoFind, it = F && (F.items || [])[i];
-    if (!it || !S.team) return;
-    F.added[it.path] = true;
-    drawInfoFind();
-    call("POST", teamUrl("/files"), { attachments: [{ brain_path: it.path, name: it.name }] }).then(function (r) {
-      if (r.code !== 200) { delete F.added[it.path]; setNote((r.j && r.j.error) || tw("teams.attach_err")); drawInfoFind(); }
-      loadInfo();
-    }, function () { delete F.added[it.path]; setNote(tw("teams.err_network")); drawInfoFind(); });
-  }
-
-  function assetPost(path, form) {
-    var sid = sessionId();
-    if (!sid) return Promise.resolve();
-    return fetch("/sessions/" + q(sid) + "/assets" + path, { method: "POST", body: form || new FormData(), credentials: "same-origin" })
-      .then(function (r) { return r.json().catch(function () { return {}; }); })
-      .then(function (d) { if (d && d.ok === false) setNote(d.error || tw("teams.err_generic")); return loadInfo(); })
-      .catch(function () { setNote(tw("teams.err_network")); });
-  }
-
-  function addTeamLink() {
-    var inp = S.el.querySelector(".tm-info-link");
-    var url = inp ? inp.value.trim() : "";
-    if (!url) { if (inp) inp.focus(); return; }
-    if (!/^https?:\/\//i.test(url)) url = "https://" + url;
-    var f = new FormData();
-    f.append("url", url); f.append("label", "");
-    assetPost("/links", f);
-  }
-
-  function addTeamFiles(files) {
-    if (!files.length || !S.team) return;
-    setNote(tw("teams.uploading"));
-    Promise.all(files.slice(0, 10).map(function (f) {
-      return upload(f).then(function (r) { return r.code === 200 && r.j.staged ? { path: r.j.staged, name: f.name } : null; })
-        .catch(function () { return null; });
-    })).then(function (got) {
-      var atts = got.filter(Boolean);
-      if (!atts.length) { setNote(tw("teams.attach_err")); return; }
-      return call("POST", teamUrl("/files"), { attachments: atts }).then(function (r) {
-        setNote(r.code === 200 ? "" : ((r.j && r.j.error) || tw("teams.attach_err")));
-        loadInfo();
-      });
-    });
-  }
-
-  // 2026-11-13: one line saying what a team document holds, read by every member turn. Naota writes it (tool
-  // naota_project team=...), the owner writes or fixes it with the pencil. Only a document attached to the team (with an
-  // id) has a row to describe.
-  function descLine(x) {
-    return x.description ? '<span class="tm-info-desc">' + esc(x.description) + "</span>" : "";
-  }
-  function descBtn(x, kind) {
-    if (!(x.manual && x.id)) return "";
-    return '<button type="button" class="tm-chip-x' + (x.description ? " on" : "") + '" data-info-desc="' + kind + '" data-ref="' +
-      esc(kind === "link" ? x.url : x.path) + '" data-desc="' + esc(x.description || "") + '" aria-label="' +
-      esc(tw("teams.info_desc")) + '" title="' + esc(tw("teams.info_desc")) + '">' + ic("pencil") + "</button>";
-  }
-  // 2026-11-19 (owner: "popup làm lại khi sửa để mở rộng ra dễ sửa"): the same roomy edit box as the project drawer
-  // (text-edit-dialog.js) instead of prompt(); prompt() stays only as the fallback when that script is missing.
-  function describeDoc(kind, ref, old) {
-    var send = function (text) {
-      var f = new FormData();
-      f.append("kind", kind); f.append("ref", ref); f.append("description", text);
-      return assetPost("/describe", f);
-    };
-    var E = window.NaotaTextEdit;
-    if (E && E.open) {
-      return E.open({ title: tw("teams.info_desc"), value: old || "", max: 200, placeholder: tw("proj.desc_ph"),
-        hint: String(ref || "").split("/").pop(), allowEmpty: true,
-        save: function (text) { return Promise.resolve(send(text)).then(function () { return ""; }); } });
-    }
-    var text = window.prompt(tw("teams.info_desc_q"), old || "");
-    if (text == null || text.trim() === (old || "")) return;
-    return send(text.trim());
-  }
-
-  // ───────────── Short lists on Info, the rest in the archive ─────────────
-  // Owner: "phần file với link trong nhóm cần phân trang ... zalo nó làm xem tất cả này xong ấn vào thì nó vào kho lưu
-  // trữ". Info shows the newest few of each kind and a "See all" button; the archive (Kho lưu trữ) opens in the same
-  // panel with three tabs, a search box, the rows grouped by day and a pager. It reads one page at a time from the
-  // server (GET /sessions/{id}/assets?kind=...), so it reaches every file, not only the 200 newest the panel receives.
-  var PREVIEW = { image: 6, file: 3, link: 3 };
-  var ASSET_PER_PAGE = { image: 24, file: 20, link: 20 };
-  var ASSET_KINDS = ["image", "file", "link"];
-  var ASSET_TAB_KEY = { image: "teams.storage_tab_images", file: "teams.storage_tab_files", link: "teams.storage_tab_links" };
-  var ASSET_EMPTY_KEY = { image: "teams.info_no_images", file: "teams.info_no_files", link: "teams.info_no_links" };
-  // The coloured tile of a file, by what kind of file it is (the tile shows the extension, as in Zalo).
-  var FILE_TYPES = { pdf: "pdf", doc: "doc", docx: "doc", txt: "doc", md: "doc", rtf: "doc", odt: "doc", pages: "doc",
-    xls: "sheet", xlsx: "sheet", csv: "sheet", ods: "sheet", numbers: "sheet", ppt: "slide", pptx: "slide", key: "slide",
-    zip: "zip", rar: "zip", "7z": "zip", tar: "zip", gz: "zip", mp3: "media", wav: "media", m4a: "media", ogg: "media",
-    flac: "media", mp4: "media", mov: "media", webm: "media", mkv: "media", html: "code", htm: "code", js: "code", ts: "code",
-    py: "code", json: "code", css: "code", sh: "code", yml: "code", yaml: "code", xml: "code" };
-
-  function fileExt(name) {
-    var m = /\.([a-z0-9]{1,5})$/i.exec(String(name || ""));
-    return m ? m[1].toLowerCase() : "";
-  }
-  function uiLang() {
-    return (typeof document !== "undefined" && document.documentElement && document.documentElement.lang) || "vi";
-  }
-  // "95,7 KB", "1,8 MB": the decimal mark of the screen's language.
-  function sizeText(n) {
-    n = Number(n) || 0;
-    if (n <= 0) return "";
-    var units = ["B", "KB", "MB", "GB"], i = 0;
-    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-    var num;
-    try { num = n.toLocaleString(uiLang(), { maximumFractionDigits: i ? 1 : 0 }); } catch (e) { num = String(Math.round(n * 10) / 10); }
-    return num + " " + units[i];
-  }
-  // The heading of a day in the archive: Today, Yesterday, "Ngày 5 tháng 10", the year only when it is not this one.
-  function dayLabel(sec) {
-    if (!sec) return tw("teams.storage_undated");
-    var d = new Date(Number(sec) * 1000), n = new Date(), y = new Date(n.getFullYear(), n.getMonth(), n.getDate() - 1);
-    if (d.toDateString() === n.toDateString()) return tw("teams.storage_today");
-    if (d.toDateString() === y.toDateString()) return tw("teams.storage_yesterday");
-    // The month: its number in Vietnamese ("tháng 10"), its short name elsewhere ("Oct 5").
-    var m = String(d.getMonth() + 1);
-    if (!/^vi/i.test(uiLang())) { try { m = d.toLocaleDateString(uiLang(), { month: "short" }); } catch (e) { /* keep the number */ } }
-    return tw(d.getFullYear() === n.getFullYear() ? "teams.storage_day" : "teams.storage_day_year", { d: d.getDate(), m: m, y: d.getFullYear() });
-  }
-  // The heading of a month (pictures): "Tháng 11", "Tháng 10, 2025"; "November", "October 2025".
-  function monthLabel(sec) {
-    if (!sec) return tw("teams.storage_undated");
-    var d = new Date(Number(sec) * 1000), m = String(d.getMonth() + 1);
-    if (!/^vi/i.test(uiLang())) { try { m = d.toLocaleDateString(uiLang(), { month: "long" }); } catch (e) { /* keep the number */ } }
-    return tw(d.getFullYear() === new Date().getFullYear() ? "teams.storage_month" : "teams.storage_month_year", { m: m, y: d.getFullYear() });
-  }
-  // Rows of one page, cut into days (files, links) or months (pictures: a day rarely holds a full row of them), newest
-  // first as the server sends them.
-  function byDay(items, months) {
-    var out = [], cur = null;
-    (items || []).forEach(function (x) {
-      var d = x.ts ? new Date(Number(x.ts) * 1000) : null;
-      var key = !d ? "" : months ? d.getFullYear() + "-" + d.getMonth() : d.toDateString();
-      if (!cur || cur.key !== key) { cur = { key: key, label: months ? monthLabel(x.ts) : dayLabel(x.ts), items: [] }; out.push(cur); }
-      cur.items.push(x);
-    });
-    return out;
-  }
-  // A link with no name: what follows "https://" and "www.", so two pages of one site are told apart.
-  function prettyUrl(url) {
-    return String(url || "").replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "");
-  }
-  function newestFirst(list) {
-    return (list || []).slice().sort(function (a, b) { return (Number(b.ts) || 0) - (Number(a.ts) || 0); });
-  }
-  function hostOf(url) {
-    var m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(String(url || ""));
-    return m ? m[1].replace(/^www\./i, "") : "";
-  }
-
-  // One file row, the same on Info and in the archive: a tile with the extension, the name, a line with the size (and
-  // the day on Info), the description, then the pencil and the X of a document attached to the team.
-  function fileRowHtml(f, withDay) {
-    var where = f.brain_path || f.path;
-    var ext = fileExt(f.name || f.label || where);
-    var tile = f.dir ? '<span class="tm-as-type" data-ft="dir">' + ic("folder") + "</span>"
-      : '<span class="tm-as-type" data-ft="' + (FILE_TYPES[ext] || "other") + '"' + (ext.length > 3 ? ' data-long="1"' : "") + ">" +
-        esc((ext || "?").toUpperCase()) + "</span>";
-    var meta = [];
-    if (f.size) meta.push(esc(sizeText(f.size)));
-    if (f.exists === false) meta.push('<span class="tm-as-gone">' + ic("circle-alert") + esc(tw("teams.storage_gone")) + "</span>");
-    if (withDay && f.ts) meta.push(esc(shortWhen(f.ts)));
-    // a folder document opens on the Files page; there is no raw file to serve for it. It is a <button>: the
-    // page's one click handler only looks at buttons.
-    var name = f.dir ? '<button type="button" class="tm-info-dir tm-as-name" data-info-open-dir="' + esc(where) + '" title="' + esc(where) +
-      '"><span>' + esc(f.label || f.name) + "</span></button>"
-      : '<a class="tm-as-name" href="' + esc(rawUrl(where)) + '" target="_blank" rel="noopener" title="' + esc(where) + '"><span>' +
-        esc(f.label || f.name) + "</span></a>";
-    return '<li class="tm-as-row">' + tile + '<span class="tm-as-main">' + name +
-      (meta.length ? '<span class="tm-as-meta">' + meta.join('<span class="tm-as-dot">·</span>') + "</span>" : "") + descLine(f) + "</span>" + descBtn(f, "file") +
-      (f.manual && f.id ? '<button type="button" class="tm-chip-x" data-info-del-file="' + esc(f.id) + '" aria-label="' +
-        esc(tw("teams.info_remove")) + '" title="' + esc(tw("teams.info_remove")) + '">' + ic("x") + "</button>" : "") + "</li>";
-  }
-
-  // A link row: its name (or the address without "https://"), then the site when it has a name, and the day on Info.
-  function linkRowHtml(l, withDay) {
-    var host = hostOf(l.url);
-    var meta = [];
-    if (host && l.label) meta.push(esc(host));
-    if (withDay && l.ts) meta.push(esc(shortWhen(l.ts)));
-    return '<li class="tm-as-row"><span class="tm-as-type" data-ft="link">' + ic("globe") + '</span><span class="tm-as-main">' +
-      '<a class="tm-as-name" href="' + esc(l.url) + '" target="_blank" rel="noopener" title="' + esc(l.url) + '"><span>' +
-      esc(l.label || prettyUrl(l.url)) + "</span></a>" +
-      (meta.length ? '<span class="tm-as-meta">' + meta.join('<span class="tm-as-dot">·</span>') + "</span>" : "") +
-      descLine(l) + "</span>" + descBtn(l, "link") +
-      (l.manual && l.id ? '<button type="button" class="tm-chip-x" data-info-del-link="' + esc(l.id) + '" aria-label="' +
-        esc(tw("teams.info_remove")) + '" title="' + esc(tw("teams.info_remove")) + '">' + ic("x") + "</button>" : "") + "</li>";
-  }
-
-  function imageTileHtml(f) {
-    var src = rawUrl(f.brain_path || f.path);
-    return '<a class="nt-img-link" href="' + esc(src) + '" data-img-ten="' + esc(f.name) + '" target="_blank" rel="noopener" title="' +
-      esc(f.name) + '"><img src="' + esc(src) + '" alt="" loading="lazy" onerror="ntImgGone(this)"></a>';
-  }
-
-  // "See all" under a short list on Info: only when the list holds more than it shows.
-  function seeAllHtml(kind, total) {
-    if (total <= PREVIEW[kind]) return "";
-    return '<button type="button" class="ws-btn tm-info-all" data-as-open="' + kind + '">' + esc(tw("teams.storage_see_all")) + "</button>";
-  }
-
-  // The archive: a back row, the three tabs with their totals, the search box and the pager, then one page by day.
-  function assetsHtml(A, counts) {
-    counts = counts || {};
-    var tabs = ASSET_KINDS.map(function (k) {
-      var n = k === "image" ? counts.images : k === "file" ? counts.files : counts.links;
-      return '<button type="button" class="tm-tab" role="tab" data-as-kind="' + k + '" aria-selected="' + (A.kind === k ? "true" : "false") +
-        '"><span>' + esc(tw(ASSET_TAB_KEY[k])) + "</span>" + (n ? '<span class="tm-tab-n">' + n + "</span>" : "") + "</button>";
-    }).join("");
-    var ph = tw(A.kind === "image" ? "teams.storage_search_images" : A.kind === "link" ? "teams.storage_search_links" : "teams.storage_search_files");
-    return '<div class="tm-as"><div class="tm-as-head">' +
-      '<button type="button" class="tm-as-back" data-as-back="1" aria-label="' + esc(tw("teams.storage_back")) + '" title="' +
-      esc(tw("teams.storage_back")) + '">' + ic("chevron-left") + "<span>" + esc(tw("teams.storage_title")) + "</span></button>" +
-      '<div class="tm-as-tabs" role="tablist">' + tabs + "</div>" +
-      '<div class="tm-as-tools"><label class="tm-jb-search tm-as-search">' + ic("search") + '<input type="search" class="tm-as-q" value="' +
-      esc(A.q || "") + '" placeholder="' + esc(ph) + '" aria-label="' + esc(ph) + '" enterkeyhint="search"></label>' +
-      '<span class="tm-as-pg">' + assetsPagerHtml(A) + "</span></div></div>" +
-      // data-lb-scope: a picture opens the viewer with every picture of this page, across the days.
-      '<div class="tm-as-body" data-lb-scope="1">' + assetsBodyHtml(A) + "</div></div>";
-  }
-
-  function assetsPagerHtml(A) {
-    return A.total ? pagerHtml("assets", A.page || 0, A.total, ASSET_PER_PAGE[A.kind]) : "";
-  }
-
-  function assetsBodyHtml(A) {
-    if (A.state === "error") return '<p class="tm-sub">' + esc(A.err || tw("teams.err_network")) + "</p>";
-    if (!A.items) return '<p class="tm-sub pg-loading">' + esc(tw("common.loading")) + "</p>";
-    if (!A.items.length) return '<p class="tm-sub tm-as-empty">' + esc(tw(String(A.q || "").trim() ? "teams.storage_no_match" : ASSET_EMPTY_KEY[A.kind])) + "</p>";
-    return byDay(A.items, A.kind === "image").map(function (g) {
-      var rows = A.kind === "image" ? '<div class="tm-as-imgs">' + g.items.map(imageTileHtml).join("") + "</div>"
-        : '<ul class="tm-info-list tm-as-list">' + g.items.map(function (x) { return A.kind === "link" ? linkRowHtml(x) : fileRowHtml(x); }).join("") + "</ul>";
-      return '<section class="tm-as-day"><h5>' + esc(g.label) + "</h5>" + rows + "</section>";
-    }).join("");
-  }
-
-  // Open the archive on a tab (from "See all"), or move to another tab: page one, search kept per open.
-  function openAssets(kind) {
-    if (ASSET_KINDS.indexOf(kind) < 0) kind = "file";
-    var body = S.el && S.el.querySelector(".tm-side-body");
-    var keep = S.assets ? S.assets.infoTop : (body ? body.scrollTop : 0);
-    S.assets = { kind: kind, q: S.assets ? S.assets.q : "", page: 0, items: null, total: 0, state: "loading", seq: 0, infoTop: keep };
-    drawSide(true);
-    var nb = S.el && S.el.querySelector(".tm-side-body");
-    if (nb) nb.scrollTop = 0;
-    loadAssets();
-  }
-
-  function closeAssets() {
-    var top = S.assets ? S.assets.infoTop : 0;
-    S.assets = null;
-    clearTimeout(assetsTimer);
-    drawSide(true);
-    var nb = S.el && S.el.querySelector(".tm-side-body");
-    if (nb) nb.scrollTop = top || 0;
-    var back = S.el && S.el.querySelector(".tm-info-all");
-    if (back && typeof back.focus === "function") { try { back.focus({ preventScroll: true }); } catch (e) { /* old browser */ } }
-  }
-
-  var assetsTimer = null;
-  function loadAssets() {
-    var A = S.assets, sid = sessionId();
-    if (!A || !sid) return Promise.resolve();
-    var seq = A.seq = (A.seq || 0) + 1;
-    var per = ASSET_PER_PAGE[A.kind];
-    var url = "/sessions/" + q(sid) + "/assets?brain=" + q(brain()) + "&kind=" + q(A.kind) + "&q=" + q(String(A.q || "").trim()) +
-      "&offset=" + ((A.page || 0) * per) + "&limit=" + per;
-    return fetch(url, { credentials: "same-origin" }).then(function (r) { return r.json().catch(function () { return {}; }); })
-      .then(function (d) {
-        if (S.assets !== A || A.seq !== seq || sessionId() !== sid) return;
-        if (!d || d.ok === false || !Array.isArray(d.items)) { A.state = "error"; A.err = (d && d.error) || ""; drawAssets(); return; }
-        // Rows removed while on the last page: go back to the page that now is the last one.
-        if (!d.items.length && A.page > 0 && d.total > 0) { A.page = Math.ceil(d.total / per) - 1; return loadAssets(); }
-        A.items = d.items; A.total = d.total || 0; A.state = "done"; A.err = "";
-        drawAssets();
-      }).catch(function () {
-        if (S.assets !== A || A.seq !== seq) return;
-        A.state = "error"; A.err = tw("teams.err_network"); drawAssets();
-      });
-  }
-
-  // Redraw the rows, the pager and the totals in place: the search box is left alone, so typing keeps its focus and, on a
-  // phone, its keyboard.
-  function drawAssets() {
-    var A = S.assets, side = S.el && S.el.querySelector(".tm-side");
-    var box = side && side.querySelector(".tm-as");
-    if (!A || !box || !(S.side && S.tab === "info")) { if (S.side && S.tab === "info") drawSide(true); return; }
-    box.querySelector(".tm-as-body").innerHTML = assetsBodyHtml(A);
-    box.querySelector(".tm-as-pg").innerHTML = assetsPagerHtml(A);
-    var c = (S.info && S.info.counts) || {};
-    Array.prototype.forEach.call(box.querySelectorAll("[data-as-kind]"), function (b) {
-      var k = b.getAttribute("data-as-kind"), n = k === "image" ? c.images : k === "file" ? c.files : c.links;
-      if (k === A.kind && !String(A.q || "").trim()) n = A.total;      // the page just read is the newest number
-      var span = b.querySelector(".tm-tab-n");
-      if (n && !span) b.insertAdjacentHTML("beforeend", '<span class="tm-tab-n">' + n + "</span>");
-      else if (span && n) span.textContent = n;
-      else if (span) span.parentNode.removeChild(span);
-    });
-  }
-
-  function assetsSearch(text) {
-    var A = S.assets;
-    if (!A) return;
-    A.q = text; A.page = 0;
-    clearTimeout(assetsTimer);
-    assetsTimer = setTimeout(loadAssets, 280);
-  }
-
-  function assetsPage(dir) {
-    var A = S.assets;
-    if (!A) return;
-    var pages = Math.max(1, Math.ceil((A.total || 0) / ASSET_PER_PAGE[A.kind]));
-    var next = Math.min(Math.max(0, (A.page || 0) + dir), pages - 1);
-    if (next === A.page) return;
-    A.page = next;
-    loadAssets().then(function () {
-      var nb = S.el && S.el.querySelector(".tm-side-body");
-      if (nb) nb.scrollTop = 0;
-    });
-  }
-
-  // The info panel: who is in the team, the working folder, pictures, files and links shared in it.
-  function infoTabHtml(t) {
-    if (!t) return "";
-    var I = S.info;
-    var members = (t.members || []).filter(function (m) { return m.status !== "left"; });
-    // the description sits in the (i) beside the name instead of a line under it, to keep the head short.
-    var h = '<div class="tm-info-head">' + teamAvatarHtml(t, 64) + '<div class="tm-info-name"><span class="tm-info-title"><strong>' +
-      esc(t.name) + "</strong>" + (t.description ? infoBtn() : "") + "</span>" +
-      (t.description ? infoBody(esc(t.description).replace(/\n/g, "<br>")) : "") + "</div></div>";
-    h += '<section class="tm-info-sec"><h4>' + esc(tw("teams.info_members", { n: members.length + 1 })) + '</h4><ul class="tm-info-members">' +
-      // The empty slot where an assistant has its private chat button keeps both badges in one column.
-      '<li>' + avaHtml(tw("teams.you")) + "<span>" + esc(tw("teams.you")) + '</span><span class="tm-info-badge tm-info-lead">' +
-      esc(tw("teams.lead_badge")) + '</span><span class="tm-bar-x tm-info-chat tm-info-gap" aria-hidden="true"></span></li>' +
-      members.map(function (m) {
-        return "<li>" + agentAva(m, 28) + "<span>" + esc(m.name || m.slug) + "</span>" +
-          (m.agent_key && m.agent_key === t.leader_key ? '<span class="tm-info-badge">' + esc(tw("teams.leader_badge")) + "</span>" : "") +
-          (m.slug ? '<button type="button" class="tm-bar-x tm-info-chat" data-agent-chat="' + esc(m.slug) + '" aria-label="' +
-            esc(tw("teams.chat_private")) + '" title="' + esc(tw("teams.chat_private")) + '">' + ic("message-circle") + "</button>" : "") + "</li>";
-      }).join("") + "</ul></section>";
-    h += '<section class="tm-info-sec"><h4>' + esc(tw("teams.info_folder")) + "</h4>" + (S.folder
-      ? '<div class="tm-info-row">' + ic("folder") + '<span class="tm-info-grow" title="' + esc(S.folder.path) + '">' + esc(S.folder.name) +
-        '</span><button type="button" class="ws-btn" data-folder-open="1">' + esc(tw("teams.change")) + "</button></div>"
-      : '<button type="button" class="ws-btn" data-folder-open="1">' + ic("folder") + " " + esc(tw("cp.pin_folder")) + "</button>") + "</section>";
-    h += '<section class="tm-info-sec"><h4>' + esc(tw("gh.menu")) + "</h4>" + (S.repos.length
-      ? S.repos.map(function (r) {
-        return '<div class="tm-info-row">' + ghLogo() + '<span class="tm-info-grow" title="' + esc(r.worktree || r.full_name) + '">' +
-          esc(r.full_name) + (r.branch ? ' <span class="tm-sub">' + esc(r.branch) + "</span>" : "") + "</span></div>";
-      }).join("") + '<button type="button" class="ws-btn" data-gh-open="1">' + esc(tw("teams.change")) + "</button>"
-      : '<button type="button" class="ws-btn" data-gh-open="1">' + ghLogo() + " " + esc(tw("teams.gh_attach")) + "</button>") + "</section>";
-    if (!I) return h + '<p class="tm-sub pg-loading">' + esc(tw("common.loading")) + "</p>";
-    var imgs = newestFirst(I.files.filter(function (f) { return f.image; }));
-    var docs = newestFirst(I.files.filter(function (f) { return !f.image; }));
-    var links = newestFirst(I.links);
-    // The true totals (the server sends only the newest 200 of each list); an older server without them: the lengths.
-    var c = I.counts || { images: imgs.length, files: docs.length, links: links.length };
-    if (c.images) {
-      h += '<section class="tm-info-sec"><h4>' + esc(tw("teams.info_images", { n: c.images })) + '</h4><div class="tm-info-imgs">' +
-        imgs.slice(0, PREVIEW.image).map(imageTileHtml).join("") + "</div>" + seeAllHtml("image", c.images) + "</section>";
-    }
-    // who can read files and where links come from sit in the (i) by each heading; the empty line stays short.
-    h += '<section class="tm-info-sec"><div class="tm-info-sechead"><h4>' + esc(tw("teams.info_files", { n: c.files })) + infoBtn() + "</h4>" +
-      '<button type="button" class="ws-btn" data-info-add-file="1">' + ic("plus") + " " + esc(tw("teams.info_add_file")) + "</button></div>" +
-      infoBody(esc(tw("teams.info_files_help"))) +
-      '<div class="tm-info-addlink"><input type="search" class="tm-info-fsearch" value="' + esc((S.infoFind && S.infoFind.q) || "") +
-      '" placeholder="' + esc(tw("teams.pick.doc_search_ph")) + '" aria-label="' + esc(tw("teams.pick.doc_search_ph")) + '"></div>' +
-      '<div class="tm-info-fresults">' + infoFindRows() + "</div>" +
-      (docs.length ? '<ul class="tm-info-list tm-as-list">' + docs.slice(0, PREVIEW.file).map(function (f) { return fileRowHtml(f, true); }).join("") +
-        "</ul>" + seeAllHtml("file", c.files) : '<p class="tm-sub">' + esc(tw("teams.info_no_files")) + "</p>") + "</section>";
-    h += '<section class="tm-info-sec"><h4>' + esc(tw("teams.info_links", { n: c.links })) + infoBtn() + "</h4>" +
-      infoBody(esc(tw("teams.info_links_help"))) +
-      '<div class="tm-info-addlink"><input type="url" class="tm-info-link" placeholder="' + esc(tw("teams.info_link_ph")) + '">' +
-      '<button type="button" class="ws-btn" data-info-add-link="1">' + esc(tw("teams.info_add")) + "</button></div>" +
-      (links.length ? '<ul class="tm-info-list tm-as-list">' + links.slice(0, PREVIEW.link).map(function (l) { return linkRowHtml(l, true); }).join("") +
-        "</ul>" + seeAllHtml("link", c.links) : '<p class="tm-sub">' + esc(tw("teams.info_no_links")) + "</p>") + "</section>";
-    if (I.err) h += '<p class="tm-sub">' + esc(I.err) + "</p>";
-    return h;
-  }
-
-  // ───────────── reply box of an approval card (17/11/2026) ─────────────
-
-  // Open the reply box of card `id` (""/falsy closes it), optionally quoting line `quote` and in `mode`.
-  function apOpen(id, quote, mode) {
-    if (id !== AP_REPLY.id) AP_REPLY.draft = "";
-    else apKeepDraft();
-    AP_REPLY.id = id || "";
-    AP_REPLY.quote = quote === undefined ? -1 : quote;
-    if (mode) AP_REPLY.mode = mode;
-    else if (!id) AP_REPLY.mode = "ask";
-    drawMsgs(false);
-    apRestore(!!id);
-  }
-
-  function apBox() {
-    return AP_REPLY.id && S.el ? S.el.querySelector('.tm-ap-rp[data-ap-rp="' + AP_REPLY.id + '"]') : null;
-  }
-  function apKeepDraft() {
-    var box = apBox(), ta = box && box.querySelector(".tm-ap-ta");
-    if (ta) AP_REPLY.draft = ta.value;
-  }
-  // After a redraw: the words typed so far come back, and the cursor too when the owner was in the box.
-  function apRestore(focus) {
-    var box = apBox(), ta = box && box.querySelector(".tm-ap-ta");
-    if (!ta) return;
-    if (!ta.value && AP_REPLY.draft) ta.value = AP_REPLY.draft;
-    if (focus && !(typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches && !ta.value)) {
-      try { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {}
-    }
-  }
-
-  // Approve, Change or Reject: the server decides (POST .../approvals/{id}/decide). One key per decision of this card in
-  // this tab: pressing again after a lost connection replays the same answer (no second action, no error), another tab
-  // has its own key and is told the request is already decided.
-  function apDecide(btn, apId, rev, dec, note) {
-    S.apKeys = S.apKeys || {};
-    var kk = apId + "|" + dec;
-    var dkey = S.apKeys[kk] || (S.apKeys[kk] = "ap-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10));
-    btn.disabled = true;
-    return call("POST", teamUrl("/approvals/" + q(apId) + "/decide"), { decision: dec, note: (note || "").trim(),
-      decision_key: dkey, expected_rev: rev ? Number(rev) : null }).then(function (r) {
-      btn.disabled = false;
-      if (r.code !== 200) { fail(r); return; }
-      if (AP_REPLY.id === apId) { AP_REPLY.id = ""; AP_REPLY.draft = ""; AP_REPLY.quote = -1; AP_REPLY.mode = "ask"; }
-      loadMsgs(false); loadQueue();
-    }).catch(function () { btn.disabled = false; setNote(tw("teams.err_network")); });
-  }
-
-  // The card a reply box belongs to, from the loaded messages.
-  function apOf(apId) {
-    for (var i = (S.msgs || []).length - 1; i >= 0; i--) {
-      var a = ((S.msgs[i].meta || {}).approval) || null;
-      if (a && a.approval_id === apId) return a;
-    }
-    return null;
-  }
-
-  // Send of the reply box. Ask: a chat message that quotes the card (or the line picked) and calls the member who asked,
-  // the card keeps waiting. Change / Reject: the decision with the words as its note.
-  function apSend(btn, d) {
-    var box = btn.closest(".tm-ap-rp"), ta = box && box.querySelector(".tm-ap-ta");
-    var words = ta ? ta.value.trim() : "";
-    if (!words) { if (ta) ta.focus(); setNote(tw("teams.ap.need_words")); return; }
-    if (d.apSend !== "ask") return apDecide(btn, d.ap, d.apRev, d.apSend, words);
-    var ap = apOf(d.ap);
-    if (!ap || !S.team) return;
-    var row = apRows(ap)[AP_REPLY.quote];
-    var quote = row ? tw("teams.ap.title") + " · " + tw(row[0]) + ": " + String(row[1]).replace(/\s+/g, " ").slice(0, 280)
-      : tw("teams.ap.title") + ": " + (ap.title || "");
-    var Q = quoteApi();
-    var who = String(ap.requested_by || "");
-    var mem = who && who.indexOf("mandate:") !== 0 ? memberOf(S.team.members, who) : null;
-    var body = { text: Q ? Q.ghep(quote, words) : quote + "\n\n" + words, mentions: mem && (!mem.status || mem.status === "active") ? [who] : [],
-      as_job: false, client_msg_id: AP_REPLY.cid || (AP_REPLY.cid = newClientId()),
-      // 18/11/2026: the card was answered, so the server clears its notice in the bell.
-      approval_id: d.ap };
-    var forTeam = S.activeId;
-    btn.disabled = true;
-    return call("POST", teamUrl("/messages"), body).then(function (r) {
-      btn.disabled = false;
-      if (S.activeId !== forTeam) return;
-      if (r.code !== 200) { fail(r); return; }
-      AP_REPLY.id = ""; AP_REPLY.draft = ""; AP_REPLY.quote = -1; AP_REPLY.mode = "ask"; AP_REPLY.cid = "";
-      loadMsgs(false).then(function () { drawMsgs(true); });
-      loadQueue();
-    }).catch(function () { btn.disabled = false; setNote(tw("teams.err_network")); });   // retry sends the same client id
-  }
-
-  // ───────────── reply box of a "Waiting for you" job (19/11/2026), browser part ─────────────
-
-  function jrBox() {
-    return JOB_REPLY.id && S.el ? S.el.querySelector('.tm-jr-rp[data-jr-rp="' + JOB_REPLY.id + '"]') : null;
-  }
-  function jrKeepDraft() {
-    var ta = jrBox() && jrBox().querySelector(".tm-jr-ta");
-    if (ta) JOB_REPLY.draft = ta.value;
-  }
-  function jrRestore(focus) {
-    var ta = jrBox() && jrBox().querySelector(".tm-jr-ta");
-    if (!ta) return;
-    if (!ta.value && JOB_REPLY.draft) ta.value = JOB_REPLY.draft;
-    if (focus && !(typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches && !ta.value)) {
-      try { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {}
-    }
-  }
-
-  // Open the reply box of job `id`; the same id again, or "", closes it. From the pill above the composer the Jobs tab
-  // opens with the box ready.
-  function jrOpen(id, btn) {
-    var fromStrip = !!(btn && btn.closest && btn.closest(".tm-jobs"));
-    var next = id && (fromStrip || id !== JOB_REPLY.id) ? id : "";
-    if (next !== JOB_REPLY.id) { JOB_REPLY.draft = ""; JOB_REPLY.cid = ""; JOB_REPLY.mode = "answer"; }
-    else jrKeepDraft();
-    JOB_REPLY.id = next;
-    if (next && !(S.side && S.tab === "jobs")) openSide("jobs", btn);
-    else drawSide(true);
-    jrRestore(!!next);
-  }
-
-  function blockedJob(id) {
-    return ((S.queue && S.queue.blocked) || []).filter(function (x) { return x.id === id; })[0] || null;
-  }
-
-  function jrSend(btn, d) {
-    var ta = jrBox() && jrBox().querySelector(".tm-jr-ta");
-    var words = ta ? ta.value.trim() : "";
-    if (!words) { if (ta) ta.focus(); setNote(tw("teams.ap.need_words")); return; }
-    var job = blockedJob(d.jrTask);
-    if (!job || !S.team) return;
-    var p = jobReplyPayload(job, d.jrSend, words, S.team.members, JOB_REPLY.cid || (JOB_REPLY.cid = newClientId()));
-    var forTeam = S.activeId;
-    btn.disabled = true;
-    return call("POST", teamUrl(p.path), p.body).then(function (r) {
-      btn.disabled = false;
-      if (S.activeId !== forTeam) return;
-      if (r.code !== 200) { fail(r); return; }
-      JOB_REPLY.id = ""; JOB_REPLY.draft = ""; JOB_REPLY.cid = ""; JOB_REPLY.mode = "answer";
-      setNote(tw(p.mode === "ask" ? "teams.jr.asked" : "teams.jr.answered"));
-      drawSide(true);
-      loadMsgs(false).then(function () { drawMsgs(true); });
-      loadQueue();
-    }).catch(function () { btn.disabled = false; setNote(tw("teams.err_network")); });   // retry sends the same client id
-  }
-
-  function send() {
-    var input = S.el.querySelector(".tm-input");
-    if (!input || !S.team) return;
-    // Recording: stop, wait for the final words, then send them (Enter sends, no stop press first).
-    if (S.dict && S.dictState !== "idle") {
-      S.dictSend = true;
-      if (S.dict.active()) S.dict.stop();
-      return;
-    }
-    var typed = input.value.trim();
-    if (S.atts.some(function (a) { return a.busy; })) { setNote(tw("teams.attach_wait")); return; }
-    // A file that failed to upload is not dropped silently: remove it or send it again first (main chat wording).
-    if (S.atts.some(function (a) { return a.err; })) { setNote(tw("app.att_failed_send")); return; }
-    var atts = S.atts.filter(function (a) { return a.path && !a.err; });
-    if (!typed && !atts.length) return;
-    stopMic();
-    dropNextSug();
-    var scan = mentionScan(typed, S.team.members, S.picked);
-    if (scan.ambiguous.length) { drawHint(); return; }
-    var mentions = scan.keys;
-    // A reply carries the quoted message as a markdown quote on top (the same convention as the main chat, so every
-    // engine reads it and history shows it), and calls the assistant being replied to when nobody is @-mentioned.
-    var Q = quoteApi();
-    // A /skill call goes first as the main chat's skill block; the quote and the owner's words follow it.
-    var X = window.NaotaSlash;
-    var call = X && X.buildSkillInvocation ? skillCall(typed, (S.skills || []).map(function (k) { return k.slug; })) : null;
-    var words = call ? call.rest : typed;
-    var text = S.replyTo && Q ? Q.ghep(S.replyTo.quote, words) : words;
-    if (call) text = X.buildSkillInvocation(call.cmd, text, call.mid);
-    if (S.replyTo && S.replyTo.key && !mentions.length) mentions = [S.replyTo.key];
-    // The message shows at once as a pending bubble keyed by its client id; the server's copy replaces it when it
-    // arrives. A retry after a dropped connection sends the SAME client id, so the server returns the message it may
-    // already have stored instead of adding a turn.
-    var entry = { cid: newClientId(), text: text, typed: typed, atts: atts, replyTo: S.replyTo, asJob: S.asJob, picked: S.picked,
-      ts: Date.now() / 1000, state: "sending", err: "" };
-    var body = { text: text, mentions: mentions, as_job: S.asJob, client_msg_id: entry.cid };
-    if (scan.all) body.mention_all = true;
-    if (atts.length) body.attachments = atts.map(function (a) { return { path: a.path, name: a.name, kind: a.kind }; });
-    entry.body = body;
-    // Sent while the chat shows one job only: the message belongs to the whole chat, so go back to it (like any
-    // messaging app) instead of a filtered list that would never show it.
-    if (S.filterTask) { S.filterTask = ""; S.taskDetail = null; drawFilterbar(); }
-    S.outbox.push(entry);
-    // The composer is free again right away, like any messaging app.
-    S.pending = null; S.asJob = false; S.picked = []; S.replyTo = null; S.plusOpen = false; input.value = ""; S.atts = [];
-    drawComposer();
-    var again = S.el.querySelector(".tm-input");
-    if (again) again.focus();
-    drawMsgs(true);
-    postEntry(entry);
-  }
-
-  // POST one outbox message. 200: kept as "sent" until the server's copy is on screen. Refused (4xx) while the composer
-  // is still empty: the draft goes back into the composer with the error, as before. Network error, timeout or 5xx: the
-  // bubble turns "Not sent" with Try again.
-  function postEntry(entry) {
-    var forTeam = S.activeId;
-    entry.state = "sending"; entry.err = "";
-    var failed = function (why) {
-      if (S.activeId !== forTeam || S.outbox.indexOf(entry) < 0) return;
-      entry.state = "failed"; entry.err = why;
-      drawMsgs(false);
-    };
-    call("POST", teamUrl("/messages"), entry.body).then(function (r) {
-      if (S.activeId !== forTeam || S.outbox.indexOf(entry) < 0) return;
-      if (r.code === 200) {
-        entry.state = "sent";
-        entry.mid = r.j.message_id;
-        if (entry.atts.length && S.side && S.tab === "info") loadInfo();
-        setNote(r.j.notes && r.j.notes.length ? r.j.notes.filter(function (n) { return !/^[a-z_]+$/.test(n); }).join(" · ") : "");
-        if ((r.j.notes || []).indexOf("daily_cap") >= 0) setNote(tw("teams.daily_cap"));
-        // The bubble goes only once the server's copy is on screen (`pendingEntries` hides it then); a load that failed
-        // or answered late no longer takes the owner's message away with it.
-        loadMsgs(false).then(function () { pruneOutbox(); drawMsgs(false); });
-        loadQueue();
-        return;
-      }
-      var inp = S.el.querySelector(".tm-input");
-      if (r.code >= 400 && r.code < 500 && inp && !inp.value.trim() && !S.atts.length && !S.replyTo) {
-        dropEntry(entry, false);
-        inp.value = entry.typed;
-        S.atts = entry.atts; S.replyTo = entry.replyTo; S.asJob = entry.asJob; S.picked = entry.picked;
-        drawComposer(); drawMsgs(false);
-        fail(r); drawHint();
-        return;
-      }
-      failed(tw("teams.err", { e: (r.j && r.j.error) || r.code || "?" }));
-    }).catch(function () { failed(tw("teams.err_network")); });
-  }
-
-  // Take a message out of the outbox. `done`: delivered, so its picture previews are released.
-  function dropEntry(entry, done) {
-    var i = S.outbox.indexOf(entry);
-    if (i >= 0) S.outbox.splice(i, 1);
-    if (done) forgetAtts(entry.atts);
-  }
-
-  // Delivered messages whose server copy is now in the list leave the outbox (their picture previews are released).
-  function pruneOutbox() {
-    var have = {}, ids = {};
-    S.msgs.forEach(function (m) { if (m.client_msg_id) have[m.client_msg_id] = true; ids[Number(m.id)] = true; });
-    S.outbox.slice().forEach(function (p) {
-      if (p.state === "sent" && (have[p.cid] || (p.mid && ids[Number(p.mid)]))) dropEntry(p, true);
-    });
-  }
-
-  // Outbox messages the server's copy has not replaced yet (it can arrive over the socket before the POST answers).
-  function pendingEntries() {
-    var have = {}, ids = {};
-    S.msgs.forEach(function (m) { if (m.client_msg_id) have[m.client_msg_id] = true; ids[Number(m.id)] = true; });
-    return S.outbox.filter(function (p) { return !have[p.cid] && !(p.mid && ids[Number(p.mid)]); });
-  }
-
-  // The owner's message while it is on its way: same bubble as a sent one, a quiet "Sending..." under it, or "Not sent"
-  // with Try again and Remove.
-  function pendingHtml(p) {
-    var failed = p.state === "failed";
-    var fake = { id: "", ts: p.ts, author_kind: "owner", content: p.text, meta: {} };
-    var files = (p.atts || []).map(function (a) {
-      return '<span class="tm-file' + (a.url ? " is-img" : "") + '">' + (a.url ? '<img src="' + esc(a.url) + '" alt="">' : ic("file-text")) +
-        "<span>" + esc(a.name) + "</span></span>";
-    }).join("");
-    var st = failed
-      // Short on screen ("Not sent"); the reason (no network, the server's error) in the tooltip.
-      ? ic("triangle-alert") + '<span class="tm-pending-why" title="' + esc(p.err || "") + '">' + esc(tw("teams.send_failed")) + "</span>" +
-        '<button type="button" class="ws-btn tm-pending-retry" data-out-retry="' + esc(p.cid) + '">' + esc(tw("teams.retry_action")) +
-        '</button><button type="button" class="tm-bar-x" data-out-drop="' + esc(p.cid) + '" aria-label="' + esc(tw("teams.send_remove")) +
-        '" title="' + esc(tw("teams.send_remove")) + '">' + ic("x") + "</button>"
-      // Delivered but its server copy not on screen yet (a load failed or is late): say so, never "Sending..." forever.
-      : "<span>" + esc(tw(p.state === "sent" ? "teams.sent_ok" : "app.sending")) + "</span>";
-    return '<div class="tm-msg tm-msg-owner tm-msg-pending' + (failed ? " is-failed" : "") + '" data-cid="' + esc(p.cid) + '">' +
-      '<div class="tm-col"><div class="tm-bubble">' + bodyHtml(fake, true) + (files ? '<div class="tm-files">' + files + "</div>" : "") +
-      '</div><div class="tm-pending-st" role="status">' + st + "</div></div></div>";
-  }
-
-  // "@" đứng sau một chữ/số là địa chỉ email ("ho@lan.vn"), không mở gợi ý và không gọi ai.
-  function emailBefore(before) {
-    var m = String(before || "").match(/(^|[\s\S])@[^\s@]*$/);
-    if (!m) return false;
-    return !!m[1] && /[\p{L}\p{N}_.+-]/u.test(m[1]);
-  }
-
-  function suggestQuery(input) {
-    var before = input.value.slice(0, input.selectionStart || 0);
-    var m = before.match(/@([^\s@]*)$/);
-    if (!m || emailBefore(before)) return null;
-    return m[1];
-  }
-
-  // "/" lists the brain's skills, in the same suggestion box as "@". Only skills: the main chat's session and
-  // system commands (/new, /model...) act on a private chat, not on a team.
-  function loadSkills() {
-    var b = brain();
-    if (S.skills && S.skillsBrain === b) return Promise.resolve(S.skills);
-    return fetch("/skills?brain=" + q(b), { credentials: "same-origin" })
-      .then(function (r) { return r.json().catch(function () { return {}; }); })
-      .catch(function () { return {}; })
-      .then(function (d) { S.skills = (d && d.skills) || []; S.skillsBrain = b; return S.skills; });
-  }
-  function skillSuggest(input, box, tok) {
-    if (!S.skills || S.skillsBrain !== brain()) {
-      hideSug();
-      loadSkills().then(function () { if (S && S.el && S.el.isConnected && S.skills) suggest(); });
-      return;
-    }
-    var X = window.NaotaSlash;
-    var items = S.skills.filter(function (k) { return k && k.slug; }).map(function (k) {
-      return { kind: "skill", cmd: k.slug, name: k.name || k.slug, group: k.group || "", desc: k.description || "" };
-    });
-    var list = (X && X.filterItems ? X.filterItems(items, tok.query) : items).slice(0, 8);
-    S.sugKeys = list.map(function (k) { return "/" + k.cmd; });
-    if (S.sugIdx == null || S.sugIdx >= list.length) S.sugIdx = 0;
-    box.hidden = !list.length;
-    input.setAttribute("aria-expanded", list.length ? "true" : "false");
-    box.innerHTML = list.map(function (k, i) {
-      var on = i === S.sugIdx;
-      return '<button type="button" class="tm-sug-item tm-sug-skill' + (on ? " is-active" : "") + '" role="option" id="tm-sug-' + i +
-        '" aria-selected="' + (on ? "true" : "false") + '" data-skill="' + esc(k.cmd) + '">' +
-        '<span class="tm-sug-all" aria-hidden="true">' + ic("sparkles") + "</span>" +
-        '<span class="tm-sug-text"><span class="tm-sug-name">/' + esc(k.cmd) + (k.name !== k.cmd ? ' <span class="tm-sug-slug">' + esc(k.name) + "</span>" : "") +
-        "</span>" + (k.desc ? '<span class="tm-sug-role">' + esc(k.desc) + "</span>" : "") + "</span></button>";
-    }).join("");
-    if (list.length) input.setAttribute("aria-activedescendant", "tm-sug-" + S.sugIdx);
-    else input.removeAttribute("aria-activedescendant");
-  }
-  function pickSkill(slug) {
-    var input = S.el.querySelector(".tm-input");
-    if (!input || !slug) return;
-    var pos = input.selectionStart || input.value.length;
-    var before = input.value.slice(0, pos).replace(/\/([\p{L}\p{M}0-9_-]*)$/u, "/" + slug + " ");
-    input.value = before + input.value.slice(pos);
-    try { input.setSelectionRange(before.length, before.length); } catch (e) {}
-    input.focus();
-    grow(input);
-    S.pending = null;
-    hideSug();
-    drawHint();
-  }
-
-  function suggest() {
-    var input = S.el.querySelector(".tm-input");
-    var box = S.el.querySelector(".tm-sug");
-    if (!input || !box || !S.team) return;
-    var X = window.NaotaSlash;
-    var tok = X && X.tokenAtCaret ? X.tokenAtCaret(input.value, input.selectionStart || 0) : null;
-    if (tok) return skillSuggest(input, box, tok);
-    var query = suggestQuery(input);
-    if (query === null) { hideSug(); return; }
-    var list = mentionMatches(S.team.members, query, mentionsFromText(input.value, S.team.members, S.picked));
-    var seen = {};
-    (S.team.members || []).forEach(function (a) {
-      if (a.status && a.status !== "active") return;
-      var n = foldName(a.name || a.slug).trim();
-      seen[n] = (seen[n] || 0) + 1;
-    });
-    var activeN = (S.team.members || []).filter(function (a) { return !a.status || a.status === "active"; }).length;
-    var withAll = activeN > 1 && ALL_TOKEN.indexOf(foldName(query).trim()) === 0;
-    if (withAll) list = [{ agent_key: "*all", name: "@" + ALL_TOKEN, title: tw("teams.mention_all", { n: activeN }), all: true }].concat(list);
-    S.sugKeys = list.map(function (a) { return a.agent_key; });
-    if (S.sugIdx == null || S.sugIdx >= list.length) S.sugIdx = 0;
-    box.hidden = !list.length;
-    input.setAttribute("aria-expanded", list.length ? "true" : "false");
-    box.innerHTML = list.map(function (a, i) {
-      // Trùng tên: thêm mã ngắn (slug) để chọn đúng người. Vai của trợ lý (dòng "role" ở Cộng sự) nằm dưới tên.
-      var dup = !a.all && seen[foldName(a.name || a.slug).trim()] > 1;
-      var on = i === S.sugIdx;
-      return '<button type="button" class="tm-sug-item' + (on ? " is-active" : "") + '" role="option" id="tm-sug-' + i +
-        '" aria-selected="' + (on ? "true" : "false") + '" data-mention="' + esc(a.agent_key) + '">' +
-        (a.all ? '<span class="tm-sug-all" aria-hidden="true">' + ic("users") + "</span>" : agentAva(a, 28)) +
-        '<span class="tm-sug-text"><span class="tm-sug-name">' + esc(a.name || a.slug) +
-        (dup ? ' <span class="tm-sug-slug">' + esc(a.slug) + "</span>" : "") + "</span>" +
-        (a.title ? '<span class="tm-sug-role">' + esc(a.title) + "</span>" : "") + "</span></button>";
-    }).join("");
-    if (list.length) input.setAttribute("aria-activedescendant", "tm-sug-" + S.sugIdx);
-    else input.removeAttribute("aria-activedescendant");
-  }
-
-  function hideSug() {
-    var box = S.el.querySelector(".tm-sug");
-    if (box) box.hidden = true;
-    S.sugKeys = []; S.sugIdx = 0;
-    var input = S.el.querySelector(".tm-input");
-    if (input) { input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); }
-  }
-
-  // Phím khi danh sách gợi ý đang mở: lên/xuống chọn, Enter hay Tab chèn người đang chọn, Escape đóng. Trả true khi đã
-  // xử lý (khung soạn không gửi tin, ngăn bên không đóng). Đang gõ bằng bộ gõ (IME) thì không can thiệp.
-  function sugKey(e) {
-    var box = S.el.querySelector(".tm-sug");
-    if (!box || box.hidden || !(S.sugKeys || []).length || e.isComposing || e.keyCode === 229) return false;
-    var n = S.sugKeys.length;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      S.sugIdx = ((S.sugIdx || 0) + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
-      suggest();
-      return true;
-    }
-    if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
-      e.preventDefault();
-      pickMention(S.sugKeys[S.sugIdx || 0]);
-      return true;
-    }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      hideSug();
-      return true;
-    }
-    return false;
-  }
-
-  function pickMention(key) {
-    if (String(key || "").charAt(0) === "/") return pickSkill(String(key).slice(1));
-    var input = S.el.querySelector(".tm-input");
-    if (input && key === "*all") {
-      // @all is read from the text itself (mentionScan), so it needs no picked entry.
-      var at = input.selectionStart || input.value.length;
-      var upto = input.value.slice(0, at).replace(/@([^\s@]*)$/, "@" + ALL_TOKEN + " ");
-      input.value = upto + input.value.slice(at);
-      try { input.setSelectionRange(upto.length, upto.length); } catch (e) {}
-      input.focus();
-      grow(input);
-      key = "";
-    }
-    if (input && key) {
-      var label = nameOf(S.team.members, key);
-      var pos = input.selectionStart || input.value.length;
-      var before = input.value.slice(0, pos).replace(/@([^\s@]*)$/, "@" + label + " ");
-      input.value = before + input.value.slice(pos);
-      try { input.setSelectionRange(before.length, before.length); } catch (e) {}
-      input.focus();
-      grow(input);
-      // Ghi đúng mã đã chọn kèm chữ của token: trùng tên vẫn gọi đúng người, sửa token thì bỏ gọi. Lựa chọn cũ mà token
-      // không còn trong chữ thì bỏ luôn, kẻo nó giành chỗ của token mới.
-      var low = (input.value.normalize ? input.value.normalize("NFC") : input.value).toLowerCase();
-      S.picked = (S.picked || []).filter(function (p) {
-        if (!p || typeof p !== "object") return true;
-        var l = String(p.label || "");
-        return low.indexOf("@" + (l.normalize ? l.normalize("NFC") : l).toLowerCase()) >= 0;
-      }).concat([{ key: key, label: label }]);
-    }
-    S.pending = null;
-    hideSug();
-    drawHint();
-  }
-
-  function unMention(key) {
-    var input = S.el.querySelector(".tm-input");
-    if (!input || !S.team) return;
-    if (key === "*all") {
-      input.value = input.value.replace(new RegExp("(^|\\s)@" + ALL_TOKEN + "(?![\\p{L}\\p{M}\\p{N}_])\\s?", "giu"), "$1");
-      S.pending = null; grow(input); input.focus(); drawHint();
-      return;
-    }
-    var r = removeMention(input.value, S.team.members, S.picked, key);
-    input.value = r.text;
-    S.picked = r.picked;
-    S.pending = null;
-    grow(input);
-    input.focus();
-    drawHint();
-  }
-
-  function act(r, after) {
-    if (r.code === 409 && r.j && r.j.queue) {
-      S.queue = r.j.queue; learnTitles(S.queue); setNote(tw("teams.queue_changed")); drawJobs(); drawSide(); return;
-    }
-    if (r.code !== 200) return fail(r);
-    if (r.j && r.j.team) S.team = r.j.team;
-    if (r.j && r.j.queue) S.queue = r.j.queue;
-    if (after) after();
-    loadQueue(); loadTeam(); loadTeams(false);
-  }
-
-  function setLevel(n, input) {
-    if (!S.team) return;
-    var was = levelOf(S.team);
-    if (n === 3 && typeof confirm === "function" && !confirm(tw("teams.level_3_confirm"))) {
-      if (input) input.checked = false;
-      drawSide();
-      return;
-    }
-    var body = n === 1 ? { mode: "limited", reason: "owner_level_1" } : { mode: "full", grant: grantFor(n) };
-    if (n === 1 && was === 1) return;
-    call("POST", teamUrl("/authority"), body).then(function (r) {
-      // Lỗi: vẽ lại để lựa chọn quay về mức đang áp thật.
-      if (r.code !== 200) { fail(r); drawSide(true); return; }
-      setNote(tw("teams.saved"));
-      act(r, drawSide);
-    });
-  }
-
-  // Menu Ghim / Bỏ ghim trên dòng nhóm (nhấn giữ hay chuột phải). Đóng bằng Escape (focus về dòng nhóm), bấm ra ngoài,
-  // hay sau khi chọn.
-  function openRowMenu(id) {
-    S.rowMenu = id;
-    S.tagMenu = null;
-    S.focusRowMenu = true;
-    drawList();
-  }
-
-  function closeRowMenu(focusRow) {
-    var id = S.rowMenu;
-    S.rowMenu = null;
-    S.tagMenu = null;
-    drawList();
-    if (focusRow && id) {
-      var row = S.el.querySelector('.tm-team[data-team="' + id + '"]');
-      if (row) row.focus();
-    }
-  }
-
-  // Ghim từ danh sách: cùng cách lưu với công tắc trong tab Nhóm (khoá nút trong lúc lưu, lỗi thì báo để thử lại).
-  // Ghim một nhóm theo id, phụ thuộc truyền vào để test được: `post(on)` gửi, `notify(chữ, thửLại)` báo lỗi ở vùng thông
-  // báo chung, `reload()` tải lại khi lưu được. Lỗi HTTP hay mất mạng: báo lỗi nhìn thấy kèm Thử lại chạy lại đúng thao tác.
-  function pinTeamWith(id, on, btn, deps) {
-    var box = { checked: on, disabled: false };
-    if (btn) btn.disabled = true;
-    var again = function () { return pinTeamWith(id, on, null, deps); };
-    return savePin(box, function (want) { return deps.post(want); },
-      function () { if (btn) btn.disabled = false; deps.reload(); },
-      function (r) {
-        if (btn) btn.disabled = false;
-        deps.notify(r && r.network ? tw("teams.err_network") : tw("teams.err", { e: (r && r.j && r.j.error) || (r && r.code) || "?" }),
-          again);
-      });
-  }
-
-  function pinTeam(id, on, btn) {
-    return pinTeamWith(id, on, btn, {
-      post: function (want) { return call("POST", "/teams/" + q(id) + "/pin", { on: want }); },
-      notify: setNote,
-      reload: function () { loadTeams(false); if (id === S.activeId) loadTeam(); } });
-  }
-
-  // turning a team's notifications off or on saves the same way as pinning it (button locked while saving, a
-  // visible error with Retry).
-  // download the team file. Chat history, keys, model choices and Auto switches never go in.
-  function shareTeam(id) {
-    var a = document.createElement("a");
-    a.href = "/teams/" + q(id) + "/export?brain=" + q(brain());
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setNote(tw("teams.share_note"));
-  }
-
-  // add a team file. A preview first (who comes in, how many skills), then one confirm.
-  function importTeam() {
-    // The same in-page picker as attaching (pickFiles), so iOS keeps it while the file is chosen.
-    pickFiles(function (files) {
-      var f = files[0];
-      if (!f) return;
-      var send = function (preview) {
-        var fd = new FormData();
-        fd.append("file", f);
-        fd.append("brain", brain());
-        fd.append("preview", preview ? "1" : "0");
-        return fetch("/teams/import", { method: "POST", credentials: "same-origin", body: fd })
-          .then(function (r) { return r.json().catch(function () { return {}; }); });
-      };
-      send(true).then(function (pv) {
-        if (!pv || !pv.ok) { setNote(pv && pv.error || tw("teams.import_bad")); return; }
-        var ask = tw("teams.import_confirm", { name: pv.name, n: (pv.members || []).length, s: (pv.skills || []).length });
-        if (typeof confirm === "function" && !confirm(ask)) return;
-        send(false).then(function (r) {
-          if (!r || !r.ok) { setNote(r && r.error || tw("teams.import_bad")); return; }
-          setNote(tw("teams.imported", { name: r.team && r.team.name || pv.name, kept: (r.kept || []).length }));
-          loadTeams(false);
-        });
-      });
-    }, ".zip,application/zip");
-  }
-
-  function muteTeam(id, on, btn) {
-    return pinTeamWith(id, on, btn, {
-      post: function (want) { return call("POST", "/teams/" + q(id) + "/mute", { on: want }); },
-      notify: setNote,
-      reload: function () { loadTeams(false); } });
-  }
-
-  // ───────────── hộp chọn thành viên kiểu Zalo (team-picker.js) ─────────────
-
-  function TP() { return (typeof window !== "undefined" && window.NaotaTeamPicker) || null; }
-
-  // Trợ lý của trang Cộng sự (tên, vai, tag, ảnh): cùng nguồn với cột trái trang Cộng sự để chip tag khớp.
-  function loadRoster() {
-    if (S.pickSt) S.pickSt.rosterState = "loading";
-    return call("GET", "/agents?prompt=0").then(function (r) {
-      if (r.code === 200) S.roster = r.j.agents || [];
-      if (S.pickSt) S.pickSt.rosterState = r.code === 200 ? "ok" : "error";
-    }, function () { if (S.pickSt) S.pickSt.rosterState = "error"; });
-  }
-
-  function openPicker(mode, opener) {
-    if (!TP()) return;
-    var exclude = mode === "add" && S.team ? (S.team.members || []).filter(function (m) { return !m.status || m.status === "active"; })
-      .map(function (m) { return m.slug; }) : [];
-    // `reqId`: một mã cho mỗi lần mở hộp Tạo nhóm. Bấm Tạo hai lần hay mạng chậm gửi lại thì server trả lại nhóm đã tạo.
-    S.pickSt = { mode: mode, query: "", tag: "", selected: [], leader: "", leaderTouched: false, leaderDropped: false, name: "",
-      desc: "", descOpen: false, exclude: exclude, saving: false, error: "", rosterState: (S.roster || []).length ? "ok" : "loading",
-      // 2026-11-12: documents picked in the create box (team-picker.js: docs, links and the brain file search).
-      docs: [], links: [], docQuery: "", docResults: [], docState: "idle", docsOpen: false, linkDraft: "", linkBad: false,
-      // 2026-11-15: GitHub repos picked in the create box, attached to the team's chat once it exists.
-      repos: [], repoOpen: false,
-      reqId: newClientId() };
-    S.pickOpener = opener || null;
-    document.removeEventListener("keydown", pickEsc, true);
-    document.addEventListener("keydown", pickEsc, true);
-    drawPicker("all");
-    loadRoster().then(function () { if (S.pickSt) drawPicker("all"); });
-  }
-
-  // Escape đóng hộp chọn cả khi focus đã rơi ra ngoài lớp phủ.
-  function pickEsc(e) { if (e.key === "Escape" && S && S.pickSt) { e.preventDefault(); closePicker(); } }
-
-  function closePicker() {
-    document.removeEventListener("keydown", pickEsc, true);
-    S.pickSt = null;
-    if (S.pickHost) { S.pickHost.remove(); S.pickHost = null; }
-    var back = S.pickOpener;
-    S.pickOpener = null;
-    if (back && back.isConnected) { try { back.focus(); } catch (e) {} }
-  }
-
-  // Vẽ lại đúng phần cần: gõ tìm hay đổi tag chỉ thay danh sách (giữ con trỏ trong ô tìm); chọn người thay chip, danh
-  // sách, ô Điều phối và footer; "all" dựng lại cả hộp.
-  function drawPicker(part) {
-    var P = TP();
-    var st = S.pickSt;
-    if (!P || !st) return;
-    // Lớp phủ gắn vào <body>, không vào trang: trang nằm trong .cview (một stacking context thấp hơn thanh trên của
-    // app), nên trên điện thoại thanh đó đè lên đầu hộp và che nút đóng. Sự kiện gắn thẳng vào lớp phủ.
-    var host = S.pickHost;
-    if (!host || !host.isConnected) {
-      host = document.createElement("div");
-      host.className = "tmp-host";
-      document.body.appendChild(host);
-      host.addEventListener("click", onClick);
-      host.addEventListener("change", onChange);
-      host.addEventListener("input", onInput);
-      host.addEventListener("keydown", onKey);
-      S.pickHost = host;
-    }
-    var roster = S.roster || [];
-    if (part === "all" || !host.firstChild) {
-      host.innerHTML = P.html(st, roster);
-      var first = host.querySelector(st.mode === "create" ? ".tmp-name-input" : ".tmp-search-input");
-      if (first && !(typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches)) first.focus();
-      pickMountRepos();       // the repo picker is live DOM: a whole redraw drops it, so it is put back
-      return;
-    }
-    var put = function (sel, h) { var box = host.querySelector(sel); if (box) box.innerHTML = h; };
-    put(".tmp-tags-box", P.tagsHtml(roster, st));
-    put(".tmp-list", P.listHtml(roster, st));
-    if (part === "filter") return;
-    put(".tmp-selected-box", P.selectedHtml(roster, st));
-    put(".tmp-preview-box", P.previewHtml(roster, st));
-    put(".tmp-foot-box", P.footerHtml(st));
-    var err = host.querySelector(".tmp-error");
-    if (err && !st.error) err.remove();
-  }
-
-  function pickToggle(slug) {
-    var was = document.activeElement;
-    var fromChip = was && was.classList && was.classList.contains("tmp-sel-x");
-    S.pickSt = TP().toggle(S.pickSt, slug);
-    S.pickSt.error = "";
-    drawPicker("pick");
-    // Vẽ lại thay node đang có focus: đặt focus lại đúng ô vừa bấm (hay ô tìm khi bấm x trên chip), để bàn phím đi tiếp
-    // và Escape vẫn đóng được hộp.
-    var host = S.pickHost;
-    var back = host && (fromChip ? host.querySelector(".tmp-search-input")
-      : host.querySelector('.tmp-check[data-pick-slug="' + (window.CSS && CSS.escape ? CSS.escape(slug) : slug) + '"]'));
-    // preventScroll: dòng vừa bấm đang nằm trong tầm nhìn, đừng để focus kéo cuộn hộp chọn.
-    if (back) { try { back.focus({ preventScroll: true }); } catch (e) {} }
-  }
-
-  function pickFail(msg) {
-    if (!S.pickSt) return;
-    S.pickSt.saving = false;
-    S.pickSt.error = msg;
-    drawPicker("all");
-  }
-
-  // ───────────── documents in the create box (2026-11-12, owner: "thêm file và thêm link tài liệu khi tạo team") ─────────────
-  // Nothing is attached while the box is open: picks live in S.pickSt and go out with POST /teams. Only the parts that
-  // changed are redrawn, so the search box and the link box keep their cursor.
-  function drawPickDocs(whole) {
-    var P = TP(), st = S.pickSt, host = S.pickHost;
-    if (!P || !st || !host) return;
-    var put = function (sel, h) { var box = host.querySelector(sel); if (box) box.innerHTML = h; };
-    if (whole) { put(".tmp-docs-box", P.docsHtml(st)); pickMountRepos(); }
-    else {
-      put(".tmp-docs-chips", P.docChipsHtml(st));
-      put(".tmp-doc-results", P.docResultsHtml(st));
-      put(".tmp-docs-sum", P.docsSummaryHtml(st));
-    }
-    put(".tmp-foot-box", P.footerHtml(st));
-  }
-
-  // 2026-11-15: GitHub repos in the create box. The same picker as the team's Info tab (team-github.js), but nothing
-  // is attached while the box is open: ticks only change S.pickSt.repos, and submitPicker attaches them to the new
-  // team's chat. Put back after every whole redraw of the documents block (drawPickDocs(true), drawPicker("all")).
-  function pickToggleRepos() {
-    var st = S.pickSt;
-    if (!st) return;
-    st.repoOpen = !st.repoOpen;
-    var host = S.pickHost, box = host && host.querySelector(".tmp-repo-box"), btn = host && host.querySelector(".tmp-repo-open");
-    if (btn) btn.setAttribute("aria-expanded", st.repoOpen ? "true" : "false");
-    if (box) { box.hidden = !st.repoOpen; if (!st.repoOpen) box.innerHTML = ""; }
-    pickMountRepos();
-  }
-  function pickMountRepos() {
-    var st = S.pickSt, host = S.pickHost, G = window.NaotaTeamGithub;
-    var box = host && host.querySelector(".tmp-repo-box");
-    if (!st || !st.repoOpen || !box || !G || st.mode !== "create") return;
-    box.hidden = false;
-    G.panel(box, {
-      brain: brain,
-      current: function () { return (S.pickSt && S.pickSt.repos) || []; },
-      save: function (names) {
-        if (!S.pickSt) return { ok: false };
-        S.pickSt = TP().setRepos(S.pickSt, names);
-        return { ok: true, repos: S.pickSt.repos.map(function (n) { return { full_name: n }; }) };
-      },
-      changed: function () { drawPickDocs(); },
-      close: function () { if (S.pickSt) { S.pickSt.repoOpen = false; drawPickDocs(true); } },
-      connections: function () { closePicker(); try { window.Alpine.store("nav").go("mcp"); } catch (e) { location.hash = "#p=mcp"; } } });
-  }
-  // After POST /teams: attach the picked repos to the new team's chat (cloning can take a while, so the team opens
-  // first and the chip appears when the repos are in). A failure is said on the team, where the Info tab can retry.
-  function attachNewTeamRepos(team, names, quiet) {
-    var sid = team && team.session_id;
-    if (!sid || !(names || []).length) return;
-    var b = new FormData();
-    b.append("brain", brain()); b.append("repos", names.join(","));
-    if (!quiet) setNote(tw("gh.cloning"));      // `quiet`: a note about documents is already on screen
-    fetch("/github/session/" + q(sid) + "/repos", { method: "POST", body: b, credentials: "same-origin" })
-      .then(function (r) { return r.json().catch(function () { return {}; }); })
-      .then(function (d) {
-        if (!d || d.ok === false) { setNote((d && d.error) || tw("gh.err_net")); return; }
-        if (S.note === tw("gh.cloning")) setNote("");
-        if (sessionId() === sid) setRepos(d);
-      }, function () { setNote(tw("gh.err_net")); });
-  }
-
-  var pickDocTimer = null;
-  function pickDocSearch(text) {
-    var st = S.pickSt;
-    if (!st) return;
-    st.docQuery = text;
-    clearTimeout(pickDocTimer);
-    var words = String(text || "").trim();
-    var seq = st.docSeq = (st.docSeq || 0) + 1;
-    if (!words) { st.docResults = []; st.docState = "idle"; drawPickDocs(); return; }
-    st.docState = "searching";
-    drawPickDocs();
-    pickDocTimer = setTimeout(function () {
-      call("GET", "/files/search?mode=name&include_dirs=true&limit=20&q=" + q(words)).then(function (r) {
-        return r.code === 200 ? (r.j.items || []) : [];
-      }, function () { return []; }).then(function (items) {
-        if (!S.pickSt || S.pickSt.docSeq !== seq) return;      // an older search, or the box is gone
-        S.pickSt.docResults = searchRows(items);
-        S.pickSt.docState = "done";
-        drawPickDocs();
-      });
-    }, 280);
-  }
-
-  function pickAddDoc(i) {
-    var P = TP(), st = S.pickSt;
-    var r = st && (st.docResults || [])[i];
-    if (!P || !r) return;
-    S.pickSt = P.addDoc(st, { name: r.name, brain_path: r.path, dir: !!r.dir });
-    drawPickDocs();
-  }
-
-  function pickUploadDocs(files) {
-    var P = TP();
-    if (!P || !S.pickSt || !files.length) return;
-    files.slice(0, P.DOCS_MAX).forEach(function (f) {
-      if (!S.pickSt || (S.pickSt.docs || []).length >= P.DOCS_MAX) return;
-      var doc = { name: f.name, path: "", uid: newClientId(), busy: true, err: "" };
-      S.pickSt = P.addDoc(S.pickSt, doc);
-      upload(f).then(function (r) { return r.code === 200 && r.j.staged ? r.j.staged : ""; }, function () { return ""; })
-        .then(function (staged) {
-          // The box may be closed, or this file taken off, while it uploaded.
-          if (!S.pickSt || (S.pickSt.docs || []).indexOf(doc) < 0) return;
-          doc.busy = false; doc.path = staged; doc.err = staged ? "" : "1";
-          drawPickDocs();
-        });
-    });
-    S.pickSt.docsOpen = true;
-    drawPickDocs();
-  }
-
-  function pickAddLink() {
-    var P = TP(), host = S.pickHost;
-    if (!P || !S.pickSt) return;
-    var inp = host && host.querySelector(".tmp-link-input");
-    var got = P.addLink(S.pickSt, inp ? inp.value : S.pickSt.linkDraft);
-    S.pickSt = got.st;
-    if (!got.ok) S.pickSt.linkDraft = inp ? inp.value : S.pickSt.linkDraft;
-    drawPickDocs(true);
-    var back = host && host.querySelector(".tmp-link-input");
-    if (back) { try { back.focus({ preventScroll: true }); } catch (e) {} }
-  }
-
-  function submitPicker() {
-    var P = TP(), st = S.pickSt;
-    if (!P || !st || !P.canSubmit(st)) return;
-    if (st.mode === "create" && (st.docs || []).some(function (d) { return d.err; })) return pickFail(tw("teams.pick.doc_fix"));
-    st.saving = true; st.error = "";
-    drawPicker("pick");
-    if (st.mode === "create") {
-      var name = String(st.name || "").trim() || P.autoName(st, S.roster || []);
-      var docs = P.docPayload(st);
-      call("POST", "/teams", { name: name, description: st.desc || "", members: st.selected.slice(), leader_slug: st.leader || "",
-        client_req_id: st.reqId, attachments: docs.attachments, links: docs.links })
-        .then(function (r) {
-          if (r.code !== 200) return pickFail((r.j && r.j.error) || tw("teams.err", { e: r.code }));
-          // Tạo xong: vào thẳng khung chat của nhóm mới, con trỏ đặt sẵn ở khung soạn.
-          closePicker();
-          // The team exists either way; a document the server could not take is said once, with where to add it.
-          var missed = (r.j.documents && r.j.documents.failed) || 0;
-          var repos = (st.repos || []).slice();
-          S.focusComposer = true;
-          loadTeams(false).then(function () {
-            openTeam(r.j.team.team_id);
-            if (missed) setNote(tw("teams.pick.docs_partial", { n: missed }));
-            attachNewTeamRepos(r.j.team, repos, missed > 0);
-          });
-        }, function () { pickFail(tw("teams.pick.err_network")); });
-      return;
-    }
-    // Thêm nhiều người: lần lượt từng người; ai lỗi thì GIỮ trong lựa chọn để bấm lại, ai xong thì khỏi danh sách.
-    var forTeam = S.activeId, done = [], failed = [], lastErr = "";
-    var nameOfSlug = function (slug) {
-      var a = (S.roster || []).filter(function (x) { return x.slug === slug; })[0];
-      return a ? (a.name || a.slug) : slug;
-    };
-    st.selected.slice().reduce(function (p, slug) {
-      return p.then(function () {
-        return call("POST", "/teams/" + q(forTeam) + "/members", { slug: slug }).then(function (r) {
-          if (r.code === 200) done.push(slug); else { failed.push(slug); lastErr = (r.j && r.j.error) || ""; }
-        }, function () { failed.push(slug); lastErr = tw("teams.err_network"); });
-      });
-    }, Promise.resolve()).then(function () {
-      if (S.activeId === forTeam) { loadTeam(); }
-      if (!failed.length) { closePicker(); return; }
-      S.pickSt = Object.assign({}, st, { selected: failed, exclude: (st.exclude || []).concat(done) });
-      pickFail(tw("teams.pick.add_partial", { done: done.map(nameOfSlug).join(", ") || "0",
-        failed: failed.map(nameOfSlug).join(", ") }) + (lastErr ? " (" + lastErr + ")" : ""));
-    });
-  }
-
-  function onClick(e) {
-    var t = e.target.closest ? e.target.closest("button, [data-team], summary, .tm-scrim, .tmp-scrim") : null;
-    // Bấm ở bất cứ đâu ngoài menu ghim thì đóng menu.
-    if (S.rowMenu && !(e.target.closest && e.target.closest(".tm-row-menu")) && !(t && t.dataset && t.dataset.pinTeam)) {
-      if (!(t && t.dataset && t.dataset.team && S.swallowClick)) closeRowMenu();
-    }
-    // A press anywhere outside the "+" menu closes it; outside the long-press sheet closes the sheet.
-    var inside = function (sel) { return !!(e.target.closest && e.target.closest(sel)); };
-    if (S.stripOpen && !inside(".tm-jobs")) setStrip(false);
-    if (t && t.dataset && t.dataset.strip) { setStrip(!S.stripOpen); return; }
-    // A job's title or "Open the Jobs tab" in the pill's details: the details close AFTER this press is handled. Drawn
-    // again right away, the pressed button left the page and the press was dropped below (`S.el.contains(t)`).
-    if (S.stripOpen && t && t.dataset && (t.dataset.openJobs || t.dataset.viewTask || t.dataset.jrOpen) && inside(".tm-jobs")) {
-      S.stripOpen = false;
-      setTimeout(drawJobs, 0);
-    }
-    if (S.plusOpen && !inside(".tm-plus-menu") && !inside(".tm-plus")) setPlus(false);
-    if (S.picker !== null && !inside(".tm-sheet") && Date.now() - (S.sheetAt || 0) > 600) {
-      S.picker = null;
-      drawMsgs(false);
-    }
-    if (!t || !(S.el.contains(t) || (S.pickHost && S.pickHost.contains(t)))) return;
-    // A NAOTA_CARD button carries data-reply too (its words, not a message id): chat-card.js sends it (sendCardReply).
-    if (t.classList && t.classList.contains("nt-card-btn")) return;
-    // "Show more" on a long owner message: chat-acts.js toggles it (document listener, after this one). Remember the
-    // state so a redraw of the list keeps the message open.
-    if (t.classList && t.classList.contains("clamp-more")) {
-      var cm = t.closest(".tm-msg");
-      var cu = cm && cm.querySelector(".utext");
-      if (cm && cu) S.unclamped[cm.getAttribute("data-mid")] = cu.classList.contains("clamped");
-      return;
-    }
-    var d = t.dataset || {};
-    if (d.rowMenu) {
-      if (S.rowMenu === d.rowMenu) return closeRowMenu(true);
-      return openRowMenu(d.rowMenu);
-    }
-    if (d.renameTeam) { S.rowMenu = null; S.renaming = d.renameTeam; drawList(); return; }
-    if (d.tagTeam) { S.tagMenu = d.tagTeam; S.tagFocus = null; drawList(); return; }
-    if (t.classList && t.classList.contains("cs-proj-cur") && t.closest(".tm-tagbar")) {
-      var cs = typeof window !== "undefined" && window.NaotaChatSide;
-      if (cs && cs.menu) cs.menu(t, tagMenuRows(S.teams, S.tagFilter, function (k) { setTagFilter(k); drawList(); }));
-      return;
-    }
-    if (t.classList && t.classList.contains("cs-proj-x") && t.closest(".tm-tagbar")) { setTagFilter(""); drawList(); return; }
-    if (d.deleteTeam) { if (S.rowMenu) closeRowMenu(); return deleteTeam(d.deleteTeam); }
-    if (d.renameHead) { S.renamingHead = true; drawHead(); return; }
-    // Jobs tab (16/11/2026): a press on a control of the tab leaves the Archive search box first, so the redraw is not
-    // held back as "the owner is typing" (Safari keeps the focus in the box when a button is pressed).
-    var typed = typeof document !== "undefined" ? document.activeElement : null;
-    if (typed && typed !== t && typed.classList && typed.classList.contains("tm-jb-q") && t.closest(".tm-side-body")) typed.blur();
-    if (d.finOpen) {
-      S.openFin = S.openFin === d.finOpen ? null : d.finOpen;
-      if (S.openFin) loadJobDetail(S.openFin);
-      drawSide(true); return;
-    }
-    if (d.jobFold) { S.jobFold[d.jobFold] = d.open !== "1"; drawSide(true); return; }
-    if (d.jobPage === "assets") return assetsPage(Number(d.dir));
-    if (d.jobPage) {
-      var inArch = d.jobPage === "arch";
-      var paged = inArch ? filterJobs((S.queue || {}).archived || [], S.archQuery) : (S.queue || {}).finished || [];
-      var next = clampPage(clampPage(inArch ? S.archPage : S.finPage, paged.length) + Number(d.dir), paged.length);
-      if (inArch) S.archPage = next; else S.finPage = next;
-      drawSide(true); return;
-    }
-    if (d.repMore) { S.fullReport[d.repMore] = !S.fullReport[d.repMore]; drawSide(true); return; }
-    if (t.classList.contains("tm-arch-toggle")) { S.archOpen = !S.archOpen; drawSide(true); return; }
-    if (d.jobArchive) return markJobs([d.jobArchive], "archived");
-    if (d.jobUnarchive) return markJobs([d.jobUnarchive], "");
-    if (d.jobDelete) return markJobs([d.jobDelete], "deleted");
-    if (d.jobDeleteAll) {
-      var all = ((S.queue || {}).archived || []).map(function (j) { return j.id; });
-      if (!all.length || !window.confirm(tw("teams.archive_clear_confirm", { n: all.length }))) return;
-      return markJobs(all, "deleted");
-    }
-    if (d.agentEdit) return openAgentSettings(d.agentEdit);
-    // message a member privately, straight from the team (the Partners page chat with that assistant).
-    if (d.agentChat) { if (window.NaotaWorkspace && window.NaotaWorkspace.openCommand) window.NaotaWorkspace.openCommand("agent", d.agentChat); return; }
-    if (d.rxToggle) {
-      var rm = msgById(Number(d.rxToggle));
-      return sendReaction(Number(d.rxToggle), JR.cornerToggle(rm && rm.reaction));
-    }
-    if (d.react && d.mid) {
-      var cur = msgById(Number(d.mid));
-      return sendReaction(Number(d.mid), nextReaction(cur && cur.reaction && cur.reaction.value, d.react));
-    }
-    if (d.reply) return startReply(d.reply);
-    if (d.copy) return copyMsg(d.copy);
-    if (d.typingToggle) { S.typingOpen = !S.typingOpen; drawTyping(); return; }
-    if (d.replyCancel) {
-      S.replyTo = null; S.pending = null; drawComposer();
-      var ri = S.el.querySelector(".tm-input");
-      if (ri) ri.focus();
-      return;
-    }
-    if (t.classList.contains("tm-plus")) return setPlus(!S.plusOpen);
-    if (d.teamInfo) return S.side && S.tab === "info" ? closeSide() : openSide("info", t);
-    if (d.plusAttach) { setPlus(false); return pickFiles(attachFiles); }
-    if (d.plusFolder || d.folderOpen) { setPlus(false); return openFolderPanel(); }
-    if (d.folderUnpin) return pinTeamFolder("");
-    if (d.ghRemove) return removeTeamRepos();
-    if (d.plusGithub || d.ghOpen) { setPlus(false); return openGithubPanel(); }
-    if (d.ghStatus) { var gs = sessionId(); if (gs && window.NaotaTeamGithub) window.NaotaTeamGithub.openStatus(gs); return; }
-    if (d.attX !== undefined) { forgetAtts(S.atts.splice(+d.attX, 1)); drawComposer(); return; }
-    if (d.outRetry) {
-      var oe = S.outbox.filter(function (p) { return p.cid === d.outRetry; })[0];
-      if (oe && oe.state === "failed") { postEntry(oe); drawMsgs(false); }
-      return;
-    }
-    if (d.outDrop) {
-      // Remove a message that could not be sent: its words go back into an empty composer, so nothing typed is lost.
-      var od = S.outbox.filter(function (p) { return p.cid === d.outDrop; })[0];
-      if (!od) return;
-      dropEntry(od, false);
-      var oi = S.el.querySelector(".tm-input");
-      if (oi && !oi.value.trim() && !S.atts.length && !S.replyTo) {
-        oi.value = od.typed; S.atts = od.atts; S.replyTo = od.replyTo; S.asJob = od.asJob; S.picked = od.picked;
-        drawComposer();
-      } else forgetAtts(od.atts);
-      drawMsgs(false);
-      return;
-    }
-    if (d.attRetry !== undefined) {
-      var ra = S.atts[+d.attRetry];
-      if (ra && ra.file && !ra.busy) { startUpload(ra); drawComposer(); }
-      return;
-    }
-    if (d.asOpen) return openAssets(d.asOpen);
-    if (d.asBack) return closeAssets();
-    if (d.asKind) { if (!S.assets || S.assets.kind !== d.asKind) openAssets(d.asKind); return; }
-    if (d.infoAddFile) return pickFiles(addTeamFiles);
-    if (d.infoPick !== undefined) return infoPick(Number(d.infoPick));
-    if (d.infoOpenDir) { if (typeof window.NaotaOpenFiles === "function") window.NaotaOpenFiles(d.infoOpenDir); return; }
-    if (d.infoDelFile) return assetPost("/files/" + q(d.infoDelFile) + "/delete");
-    if (d.infoDelLink) return assetPost("/links/" + q(d.infoDelLink) + "/delete");
-    if (d.infoDesc) return describeDoc(d.infoDesc, d.ref || "", d.desc || "");
-    if (d.infoAddLink) return addTeamLink();
-    if (t.classList.contains("tm-mic")) return toggleMic();
-    if (d.insertAt) {
-      setPlus(false);
-      var ai = S.el.querySelector(".tm-input");
-      if (ai) {
-        var pos = ai.selectionStart != null ? ai.selectionStart : ai.value.length;
-        var pre = ai.value.slice(0, pos);
-        var add = (pre && !/\s$/.test(pre) ? " " : "") + "@";
-        ai.value = pre + add + ai.value.slice(pos);
-        ai.focus();
-        try { ai.setSelectionRange(pos + add.length, pos + add.length); } catch (x) {}
-        grow(ai); suggest(); drawHint();
-      }
-      return;
-    }
-    if (d.plusSearch) {
-      setPlus(false);
-      S.searchOpen = true;
-      drawHead();
-      var ps = S.el.querySelector(".tm-search-input");
-      if (ps) ps.focus();
-      return;
-    }
-    // Nhấn giữ vừa mở menu ghim: cú bấm sinh ra lúc nhấc tay không được mở nhóm.
-    if (d.team && S.swallowClick) { S.swallowClick = false; return; }
-    if (d.pinTeam) {
-      if (S.rowMenu) closeRowMenu();
-      return pinTeam(d.pinTeam, d.on === "1", S.el.contains(t) ? t : null);
-    }
-    if (d.muteTeam) {
-      if (S.rowMenu) closeRowMenu();
-      return muteTeam(d.muteTeam, d.on === "1", null);
-    }
-    if (d.shareTeam) {
-      if (S.rowMenu) closeRowMenu();
-      return shareTeam(d.shareTeam);
-    }
-    if (d.team) return openTeam(d.team);
-    if (t.classList.contains("tm-scrim")) return closeSide();
-    if (t.classList.contains("tm-note-close")) { setNote(""); return; }
-    if (t.classList.contains("tm-note-retry")) {
-      var run = S.noteRetry;
-      setNote("");
-      if (run) run();
-      return;
-    }
-    if (t.classList.contains("tm-adv-sum")) {
-      // Nhớ Nâng cao đang mở để lần vẽ lại sau (có tin mới, đổi thành viên) không đóng nó; mở thì tải sổ lượt.
-      var det = t.parentNode;
-      S.advOpen = !(det && det.open);
-      if (S.advOpen) loadTurns();
-      return;
-    }
-    if (t.classList.contains("tm-new")) return openPicker("create", t);
-    if (t.classList.contains("tm-import")) return importTeam();
-    if (t.classList.contains("tm-add-open")) return openPicker("add", t);
-    if (d.pickTag !== undefined) { S.pickSt.tag = d.pickTag; drawPicker("filter"); return; }
-    if (d.pickToggle) { pickToggle(d.pickToggle); return; }
-    if (d.pickLeader) { S.pickSt = TP().setLeader(S.pickSt, d.pickLeader); drawPicker("pick"); return; }
-    if (t.classList.contains("tmp-reload")) { loadRoster().then(function () { if (S.pickSt) drawPicker("all"); }); drawPicker("filter"); return; }
-    if (t.classList.contains("tmp-desc-sum")) { var dd = t.parentNode; if (S.pickSt) S.pickSt.descOpen = !(dd && dd.open); return; }
-    if (t.classList.contains("tmp-docs-sum")) { var dz = t.parentNode; if (S.pickSt) S.pickSt.docsOpen = !(dz && dz.open); return; }
-    if (t.classList.contains("tmp-doc-upload")) return pickFiles(pickUploadDocs);
-    if (t.classList.contains("tmp-link-add")) return pickAddLink();
-    if (d.docAdd !== undefined) return pickAddDoc(Number(d.docAdd));
-    if (d.docDel !== undefined) { if (S.pickSt) { S.pickSt = TP().removeDoc(S.pickSt, d.docDel); drawPickDocs(); } return; }
-    if (d.linkDel !== undefined) { if (S.pickSt) { S.pickSt = TP().removeLink(S.pickSt, d.linkDel); drawPickDocs(); } return; }
-    if (t.classList.contains("tmp-repo-open")) return pickToggleRepos();
-    if (d.repoDel !== undefined) { if (S.pickSt) { S.pickSt = TP().removeRepo(S.pickSt, d.repoDel); drawPickDocs(); pickMountRepos(); } return; }
-    if (t.classList.contains("tmp-cancel")) return closePicker();
-    if (t.classList.contains("tmp-submit")) return submitPicker();
-    if (t.classList.contains("tm-more-teams")) return loadTeams(true);
-    if (t.classList.contains("tm-back")) {
-      S.view = "list"; S.side = false;
-      if (!S.team) S.activeId = "";
-      drawAll(false);
-      return;
-    }
-    if (t.classList.contains("tm-gear")) {
-      if (S.side && S.tab === "team") return closeSide();
-      return openSide("team", t);
-    }
-    if (d.openJobs) {
-      if (S.side && S.tab === "jobs") return closeSide();
-      return openSide("jobs", t);
-    }
-    if (d.openTeam) return openSide("team", t);
-    if (t.classList.contains("tm-close")) return closeSide();
-    if (d.tab) {
-      // 19/11/2026: the Info tab pressed from the archive (or after it) opens on Info itself.
-      if (d.tab === "info") S.assets = null;
-      S.tab = d.tab; S.tabAuto = false; drawSide(true); drawHead();
-      if (d.tab === "team") loadAgents().then(function () { if (S.side && S.tab === "team") drawSide(); });
-      // 18/11/2026: a team that opened on Jobs never read its files and links, so Info showed "Loading..." for good.
-      if (d.tab === "info") { loadInfo(); loadFolder(); }
-      return;
-    }
-    if (d.expand) { S.openMember = S.openMember === d.expand ? null : d.expand; drawSide(true); return; }
-    if (d.judgeHint) { S.openMember = d.judgeHint; return openSide("team", t); }
-    if (t.classList.contains("tm-asjob")) {
-      S.asJob = !S.asJob;
-      // Đổi loại tin là một tin KHÁC: mã client cũ thuộc tin trước, gửi lại bằng nó sẽ được trả tin cũ khác loại.
-      S.pending = null;
-      S.plusOpen = false;
-      drawComposer();
-      var inp = S.el.querySelector(".tm-input");
-      if (inp) inp.focus();
-      return;
-    }
-    if (t.classList.contains("tm-send")) return send();
-    if (t.classList.contains("tm-older")) return loadOlder();
-    if (d.mention) return pickMention(d.mention);
-    if (d.skill) return pickSkill(d.skill);
-    if (d.unmention) return unMention(d.unmention);
-    if (t.classList.contains("tm-search-btn")) {
-      S.searchOpen = !S.searchOpen;
-      if (!S.searchOpen) { S.searchResults = null; S.searchQuery = ""; }
-      drawHead();
-      var si = S.el.querySelector(".tm-search-input");
-      if (si && S.searchOpen) si.focus();
-      return;
-    }
-    if (t.classList.contains("tm-search-go")) return runSearch();
-    if (d.quoteSrc) return jumpToQuoted(t);
-    if (d.jump) {
-      var here = S.el.querySelector('.tm-msgs [data-mid="' + Number(d.jump) + '"]');
-      if (here && here.scrollIntoView) {
-        here.scrollIntoView({ block: "center", behavior: "smooth" });
-        here.classList.add("tm-msg-flash");
-        setTimeout(function () { here.classList.remove("tm-msg-flash"); }, 1600);
-        return;
-      }
-      return jumpTo(d.jump, d.ts);
-    }
-    if (t.classList.contains("tm-jump-back")) { S.jumped = null; loadMsgs(false); return; }
-    if (t.classList.contains("tm-at-jump")) return atJump();
-    if (t.classList.contains("tm-filter-clear")) { S.filterTask = ""; drawFilterbar(); loadMsgs(false); return; }
-    if (t.dataset && t.dataset.fbQuality) { S.fbQuality = !S.fbQuality; drawFilterbar(); return; }
-    if (d.reactClose) { S.focusBack = S.picker; S.picker = null; drawMsgs(false); return; }
-    if ((d.task && t.classList.contains("tm-tag")) || d.viewTask) {
-      S.filterTask = d.task || d.viewTask;
-      if (d.viewTask && window.matchMedia && window.matchMedia("(max-width: 1060px)").matches) S.side = false;
-      drawSide(); drawFilterbar(); loadMsgs(false);
-      return;
-    }
-    if (d.replyAct) return replyAct(d.replyAct, d.slug || "", t);
-    if (d.retry && d.retryKey) {
-      var rk = d.retry + "|" + d.retryKey;
-      if (S.retrying[rk]) return;
-      S.retrying[rk] = true;
-      drawMsgs(false);
-      return call("POST", teamUrl("/messages/" + q(d.retry) + "/replies/" + q(d.retryKey) + "/retry")).then(function (r) {
-        if (r.code !== 200) { delete S.retrying[rk]; fail(r); drawMsgs(false); return; }
-        if (!r.j.retried) { delete S.retrying[rk]; setNote(tw("teams.reply.retry_none")); }
-        // Server đã nhận Thử lại: trạng thái mới của đúng người này (chờ, đang trả lời, xong) mở khoá nút, không chỉ trông
-        // vào gói WS (lỡ gói đó thì nút kẹt "Đang thử lại").
-        (r.j.replies || []).forEach(function (x) { if (x.agent_key === d.retryKey && x.status !== "error") delete S.retrying[rk]; });
-        var k = S.msgs.findIndex(function (m) { return Number(m.id) === Number(d.retry); });
-        if (k >= 0) S.msgs[k] = Object.assign({}, S.msgs[k], { replies: r.j.replies || [] });
-        drawMsgs(false);
-      }).catch(function () { delete S.retrying[rk]; setNote(tw("teams.err_network")); drawMsgs(false); });
-    }
-    if (d.accept) return call("POST", teamUrl("/messages/" + q(d.accept) + "/accept")).then(function (r) { act(r); });
-    if (d.skip) {
-      return call("POST", teamUrl("/messages/" + q(d.skip) + "/reject")).then(function (r) {
-        if (r.code !== 200) return fail(r);
-        loadMsgs(false);
-      });
-    }
-    if (d.decision) {
-      return call("POST", teamUrl("/messages/" + q(d.decision) + "/decision"), { on: d.on === "1" }).then(function (r) {
-        if (r.code !== 200) return fail(r);
-        S.picker = null; S.draft = null;
-        loadMsgs(false); loadTeam();
-      });
-    }
-    if (t.classList.contains("tm-pin-toggle")) { S.pinsOpen = !S.pinsOpen; drawPins(); return; }
-    if (d.prio) {
-      return call("POST", teamUrl("/queue/" + q(d.prio) + "/priority"),
-        { on: d.on === "1", expected_queue_version: (S.queue && S.queue.version) || 0 }).then(function (r) { act(r); });
-    }
-    if (d.cancel) {
-      var ct = S.taskTitles[d.cancel] || d.cancel;
-      if (typeof confirm === "function" && !confirm(tw("teams.cancel_confirm", { title: ct }))) return;
-      return call("POST", teamUrl("/tasks/" + q(d.cancel) + "/cancel")).then(function (r) { act(r); });
-    }
-    if (d.apReply) { apOpen(AP_REPLY.id === d.apReply ? "" : d.apReply, -1); return; }
-    if (d.apQuote !== undefined && d.ap) { apOpen(d.ap, Number(d.apQuote), "ask"); return; }
-    if (d.apClose) { apOpen("", -1); return; }
-    if (d.apUnquote) { apKeepDraft(); AP_REPLY.quote = -1; drawMsgs(false); apRestore(true); return; }
-    if (d.apMode) { apKeepDraft(); AP_REPLY.mode = d.apMode; drawMsgs(false); apRestore(true); return; }
-    if (d.apSug) {
-      var ta = t.closest(".tm-ap-rp") && t.closest(".tm-ap-rp").querySelector(".tm-ap-ta");
-      if (ta) { ta.value = (ta.value.trim() ? ta.value.trim() + " " : "") + tw(d.apSug); AP_REPLY.draft = ta.value; ta.focus(); }
-      return;
-    }
-    if (d.apSend) return apSend(t, d);
-    if (d.apDecide) {
-      if (d.apDecide === "revoke" && typeof confirm === "function" && !confirm(tw("teams.ap.revoke_confirm"))) return;
-      return apDecide(t, d.ap, d.apRev, d.apDecide, "");
-    }
-    if (d.mandateEdit !== undefined) { S.mandateEdit = d.mandateEdit === "1"; drawSide(); return; }
-    if (d.accEdit !== undefined) { S.accEdit = d.accEdit || null; drawSide(); return; }
-    if (t.classList.contains("tm-acc-save")) {
-      var af = t.closest(".tm-acc-form");
-      var parsed = parseCriteria((af.querySelector('[name="tm-acc-text"]') || {}).value);
-      if (parsed.bad.length || !parsed.criteria.length) { setNote(tw("teams.acc.bad", { line: parsed.bad[0] || "" })); return; }
-      return call("PUT", teamUrl("/tasks/" + q(af.getAttribute("data-acc-task")) + "/acceptance"),
-        { criteria: parsed.criteria, fix_rounds: Number((af.querySelector('[name="tm-acc-rounds"]') || {}).value || 2) }).then(function (r) {
-        if (r.code !== 200) return fail(r);
-        S.accEdit = null;
-        setNote(tw("teams.saved"));
-        act(r, drawSide);
-      });
-    }
-    if (d.accDecide) {
-      var anote = "";
-      if (d.accDecide === "reject") {
-        anote = typeof prompt === "function" ? prompt(tw("teams.acc.reject_prompt")) : "";
-        if (!anote || !anote.trim()) return;
-      }
-      t.disabled = true;
-      // The card's own revision and round: a click on an older card is refused by the server (never accepts a newer
-      // product the owner did not see).
-      return call("POST", teamUrl("/tasks/" + q(d.acc) + "/acceptance/decide"),
-        acceptanceDecisionPayload(d, d.accDecide, anote)).then(function (r) {
-        if (r.code !== 200) { t.disabled = false; fail(r); }
-        loadMsgs(false); loadQueue();
-      }).catch(function () { t.disabled = false; setNote(tw("teams.err_network")); });
-    }
-    if (t.classList.contains("tm-quality-save")) {
-      var qform = t.closest(".tm-quality-form");
-      var qp = qualityPolicyPayload({ enabled: qform.querySelector(".tm-quality-enabled").checked,
-        limit_migration: qform.querySelector(".tm-quality-migration").value,
-        reference_usd: qform.querySelector(".tm-quality-reference").value });
-      if (!qp.ok) return setNote(tw("teams.quality.invalid"));
-      t.disabled = true;
-      return call("PUT", teamUrl("/quality-policy"), qp.body).then(function (r) {
-        if (r.code !== 200) { t.disabled = false; return fail(r); }
-        setNote(tw("teams.saved"));
-        loadTeam();
-      }).catch(function () { t.disabled = false; setNote(tw("teams.err_network")); });
-    }
-    if (t.classList.contains("tm-template-save")) {
-      var tform = t.closest(".tm-template-form");
-      var parsed = parseCriteria(tform.querySelector(".tm-template-criteria").value);
-      if (parsed.bad.length || !parsed.criteria.length) return setNote(tw("teams.acc.bad"));
-      t.disabled = true;
-      return call("PUT", teamUrl("/acceptance-template"), qualityTemplatePayload(S.team.acceptance_template,
-        tform.dataset.templateVersion, parsed.criteria)).then(function (r) {
-        if (r.code !== 200) { t.disabled = false; return fail(r); }
-        setNote(tw("teams.saved"));
-        loadTeam();
-      }).catch(function () { t.disabled = false; setNote(tw("teams.err_network")); });
-    }
-    if (t.classList.contains("tm-md-save")) {
-      var mform = S.el.querySelector(".tm-md-form");
-      if (!mform) return;
-      return call("PUT", teamUrl("/mandate"), readMandateForm(mform)).then(function (r) {
-        if (r.code !== 200) return fail(r);
-        S.mandateEdit = false;
-        setNote(tw("teams.saved"));
-        act(r, drawSide);
-      });
-    }
-    if (d.mandateStatus) {
-      if (d.mandateStatus === "revoked" && typeof confirm === "function" && !confirm(tw("teams.md.revoke_confirm"))) return;
-      return call("POST", teamUrl("/mandate/status"), { status: d.mandateStatus }).then(function (r) { act(r, drawSide); });
-    }
-    if (d.oppDecide) {
-      t.disabled = true;
-      return call("POST", teamUrl("/mandate/opportunities/" + q(d.opp) + "/decide"), { decision: d.oppDecide }).then(function (r) {
-        if (r.code !== 200) { t.disabled = false; fail(r); }
-        loadMsgs(false); loadQueue();
-      }).catch(function () { t.disabled = false; setNote(tw("teams.err_network")); });
-    }
-    if (d.jrOpen !== undefined) return jrOpen(d.jrOpen, t);
-    if (d.jrMode) { jrKeepDraft(); if (JOB_REPLY.mode !== d.jrMode) JOB_REPLY.cid = ""; JOB_REPLY.mode = d.jrMode; drawSide(true); jrRestore(true); return; }
-    if (d.jrSug) {
-      var jta = jrBox() && jrBox().querySelector(".tm-jr-ta");
-      if (jta) { jta.value = (jta.value.trim() ? jta.value.trim() + " " : "") + tw(d.jrSug); JOB_REPLY.draft = jta.value; jta.focus(); }
-      return;
-    }
-    if (d.jrSend) return jrSend(t, d);
-    if (d.amend) {
-      var at = S.taskTitles[d.amend] || d.amend;
-      var text = typeof prompt === "function" ? prompt(tw("teams.amend_prompt", { title: at })) : "";
-      if (!text || !text.trim()) return;
-      return call("POST", teamUrl("/tasks/" + q(d.amend) + "/amend"), { text: text.trim() }).then(function (r) { act(r); });
-    }
-    if (d.extend) {
-      t.disabled = true;
-      return call("POST", teamUrl("/tasks/" + q(d.extend) + "/extend")).then(function (r) {
-        if (r.code !== 200) { fail(r); drawJobs(); loadQueue(); return; }
-        // Nhóm đang tạm dừng thì việc chỉ về hàng chờ: nói rõ phải bật lại nhóm, đừng hứa "chạy tiếp".
-        setNote(tw(S.team && S.team.status === "paused" ? "teams.extended_paused" : "teams.extended"));
-        act(r);
-      });
-    }
-    if (d.unblock) {
-      return call("POST", teamUrl("/tasks/" + q(d.unblock) + "/unblock"), { action: d.action }).then(function (r) { act(r); });
-    }
-    if (d.teamResume) return call("PATCH", teamUrl(), { status: "active" }).then(function (r) { act(r, drawAll); });
-    if (d.leader !== undefined && t.hasAttribute("data-leader")) {
-      return call("POST", teamUrl("/leader"), { agent_key: d.leader || null }).then(function (r) { act(r, drawAll); });
-    }
-    if (d.remove) {
-      var nm = nameOf(S.team && S.team.members, d.remove);
-      if (typeof confirm === "function" && !confirm(tw("teams.remove_confirm", { name: nm }))) return;
-      return call("DELETE", teamUrl("/members/" + q(d.remove))).then(function (r) { S.openMember = null; act(r, drawAll); });
-    }
-    if (t.closest && t.closest(".tm-ava-set")) {
-      var avaSet = t.closest(".tm-ava-set");
-      if (t.hasAttribute("data-aa-upload")) { var inp = avaSet.querySelector("[data-aa-file]"); if (inp) inp.click(); return; }
-      if (t.hasAttribute("data-aa-zoom")) {
-        if (S.team && window.NaotaAvatar && window.NaotaAvatar.zoom) window.NaotaAvatar.zoom(S.team.avatar_image, S.team.name);
-        return;
-      }
-      if (t.hasAttribute("data-aa-unimg")) {
-        return call("PATCH", teamUrl(), { avatar_image: "" }).then(function (r) { act(r, drawAll); });
-      }
-    }
-    if (d.teamArchive) return setTeamStatus("archived", t);
-    if (d.teamUnarchive) return setTeamStatus("active", t);
-    if (t.classList.contains("tm-caps-save")) return saveCaps();
-    if (t.classList.contains("tm-auth-save")) {
-      var sec = S.el.querySelector(".tm-auth");
-      return call("POST", teamUrl("/authority"), { mode: "full", grant: readGrant(sec) }).then(function (r) {
-        if (r.code === 200) setNote(tw("teams.saved"));
-        act(r, drawSide);
-      });
-    }
-    if (t.classList.contains("tm-auth-revoke")) {
-      if (typeof confirm === "function" && !confirm(tw("teams.auth.revoke_confirm"))) return;
-      return call("POST", teamUrl("/authority"), { mode: "limited" }).then(function (r) { act(r, drawSide); });
-    }
-  }
-
-  function msgById(id) {
-    for (var i = 0; i < S.msgs.length; i++) if (Number(S.msgs[i].id) === id) return S.msgs[i];
-    return null;
-  }
-
-  // Thả cảm xúc: chỉ ghi phản hồi (không mở lượt, không gọi model). `seen_sha` là nội dung tin giao diện đang thấy. Nonce
-  // giữ theo thao tác (reactNonces): rớt mạng thì Thử lại gửi đúng nonce cũ, server trả trạng thái hiện tại, không ghi trùng.
-  function sendReaction(mid, value, reasons, axis, comment) {
-    var m0 = msgById(mid);
-    var body = JR.payload(value, reasons, axis, comment, m0 && m0.content_sha);
-    var key = String(mid);
-    body.nonce = reactNonces.take(key, body);
-    var retry = function () { return sendReaction(mid, value, reasons, axis, comment); };
-    return call("POST", teamUrl("/messages/" + q(mid) + "/reaction"), body).then(function (r) {
-      reactNonces.settle(key, r.code);
-      if (r.code >= 500) return setNote(tw("teams.err", { e: (r.j && r.j.error) || r.code }), retry);
-      if (r.code !== 200) return fail(r);
-      var m = msgById(mid);
-      if (m) m.reaction = r.j.reaction || null;
-      S.focusBack = S.picker;
-      S.picker = null;
-      drawMsgs(false);
-    }, function () {
-      reactNonces.settle(key, 0);
-      setNote(tw("teams.err_network"), retry);
-    });
-  }
-
-  function val(name) {
-    var x = S.el.querySelector('[name="' + name + '"]');
-    return x ? x.value : "";
-  }
-
-  // One change of the Team tab saved on its own (17/11/2026: no Save button). `patch` is part of PATCH /teams/{id}.
-  // Refused or offline: the tab is drawn again from what is saved and the note says why, nothing changes silently.
-  function saveTeamPatch(patch, input) {
-    if (input) input.disabled = true;
-    return call("PATCH", teamUrl(), patch).then(function (r) {
-      if (input) input.disabled = false;
-      if (r.code === 200) setNote(tw("teams.saved"));
-      act(r, drawAll);
-    }).catch(function () {
-      if (input) input.disabled = false;
-      setNote(tw("teams.err_network"));
-      drawAll();
-    });
-  }
-
-  function saveTeamField(input) {
-    var key = input.getAttribute("data-team-field");
-    var v = String(input.value || "").trim();
-    if (key === "name" && !v) { input.value = S.team.name || ""; return; }   // a team always has a name
-    if (v === String(S.team[key] || "").trim()) return;
-    var patch = {};
-    patch[key] = v;
-    saveTeamPatch(patch, input);
-  }
-
-  function setTeamStatus(status, input) {
-    if (status === "archived" && typeof confirm === "function" && !confirm(tw("teams.archive_confirm"))) return;
-    saveTeamPatch({ status: status }, input);
-  }
-
-  // Dựng thân POST /caps từ form (hàm thuần, test được dưới node). `read(k)` trả {checked: bool|null, value: chuỗi};
-  // checked null là trần không có ô Không giới hạn. Trả {caps, missing}: `missing` là trần vừa bỏ tích Không giới hạn mà
-  // chưa nhập số, khi đó KHÔNG gửi gì (review T1 #1: không báo "Đã lưu" khi không đổi gì).
-  function capsPayload(current, read) {
-    var caps = {};
-    var missing = null;
-    CAP_FIELDS.forEach(function (k) {
-      var cur = (current || {})[k];
-      var f = read(k) || {};
-      if (f.checked === true) {
-        if (cur !== null) caps[k] = { unlimited: true };
-        return;
-      }
-      var v = f.value == null ? "" : String(f.value);
-      if (v === "" && cur === null && f.checked === false && !missing) missing = k;
-      if (v !== "" && (cur === null || Number(v) !== Number(cur))) caps[k] = Number(v);
-    });
-    CAP_MODES.forEach(function (k) {
-      var f = read(k) || {};
-      var v = f.value == null ? "" : String(f.value);
-      var cur = (current || {})[k];
-      if (v !== "" && Number(v) !== Number(cur === undefined ? 1 : cur)) caps[k] = Number(v);
-    });
-    return missing ? { caps: {}, missing: missing } : { caps: caps, missing: null };
-  }
-
-  // Luồng nút Lưu giới hạn, tách khỏi DOM để test được hành vi dưới node: `form.read(k)` đọc ô, `ui.note(text)`,
-  // `ui.focus(k)`, `ui.post(caps)` trả Promise. Thiếu số thì nhắc, đưa con trỏ vào ô đó và KHÔNG gửi (review T1 #1).
-  function saveCapsFlow(current, read, ui) {
-    var built = capsPayload(current, read);
-    if (built.missing) {
-      ui.note(tw("teams.cap_need_number", { name: tw(CAP_KEY[built.missing]) }));
-      ui.focus(built.missing);
-      return null;
-    }
-    if (!Object.keys(built.caps).length) { ui.note(tw("teams.saved")); return null; }
-    return ui.post(built.caps);
-  }
-
-  function saveCaps() {
-    saveCapsFlow(S.team.caps, function (k) {
-      var box = S.el.querySelector('[name="tm-cap-' + k + '-unl"]');
-      return { checked: box ? !!box.checked : null, value: val("tm-cap-" + k) };
-    }, {
-      note: setNote,
-      focus: function (k) {
-        var miss = S.el.querySelector('[name="tm-cap-' + k + '"]');
-        if (miss && miss.focus) miss.focus();
-      },
-      post: function (caps) {
-        return call("POST", teamUrl("/caps"), { caps: caps }).then(function (r) {
-          if (r.code === 200) setNote(tw("teams.saved"));
-          act(r, drawSide);
-        });
-      },
-    });
-  }
-
-  // Chọn ảnh nhóm xong: thu nhỏ, tải lên (agent-avatar.js) rồi gắn vào nhóm. Lỗi báo ngay dưới nút.
-  function uploadTeamAvatar(inp) {
-    var f = inp.files && inp.files[0];
-    inp.value = "";
-    if (!f || !window.NaotaAvatar) return;
-    // Looked up at each step, not kept: a team event redraws the settings form while the frame dialog is open, and a
-    // kept node would be a detached one, so "Uploading..." or an error would show nowhere.
-    var el = function (sel) { var box = document.querySelector(".tm-ava-set"); return box && box.querySelector(sel); };
-    var say = function (text, bad) {
-      var msg = el(".aa-upload-msg");
-      if (msg) { msg.textContent = text; msg.classList.toggle("loi", !!bad); }
-    };
-    var btn = el("[data-aa-upload]");
-    if (btn) btn.disabled = true;
-    say("");
-    window.NaotaAvatar.uploadImage(f, function () { say(tw("ws.avatar_uploading")); }).then(function (name) {
-      return call("PATCH", teamUrl(), { avatar_image: name }).then(function (r) { act(r, drawAll); });
-    }).catch(function (err) {
-      var b = el("[data-aa-upload]");
-      if (b) b.disabled = false;
-      // Cancel in the frame dialog: nothing happened, so nothing to say.
-      if (window.NaotaAvatar.isCancel && window.NaotaAvatar.isCancel(err)) { say(""); return; }
-      say((err && err.message && err.message !== "decode" && err.message !== "encode") ? err.message
-        : tw("ws.avatar_upload_fail"), true);
-    });
-  }
-
-  function onChange(e) {
-    if (e.target.hasAttribute && e.target.hasAttribute("data-work-mode") && S && S.activeId) {
-      // the team's outside-action switch; the server logs it and posts a line in the chat.
-      return call("POST", teamUrl("/work_mode"), { mode: e.target.getAttribute("data-work-mode") }).then(function (r) {
-        if (r.code === 200) setNote(tw("teams.saved"));
-        act(r, drawSide);
-      });
-    }
-    if (e.target.hasAttribute && e.target.hasAttribute("data-aa-file") && e.target.closest && e.target.closest(".tm-ava-set")) {
-      uploadTeamAvatar(e.target);
-      return;
-    }
-    if (S.pickSt && e.target.classList && e.target.classList.contains("tmp-check")) {
-      pickToggle(e.target.getAttribute("data-pick-slug"));
-      return;
-    }
-    if (S.pickSt && e.target.classList && e.target.classList.contains("tmp-leader-pick")) {
-      S.pickSt = Object.assign({}, S.pickSt, { leader: e.target.value, leaderTouched: true });
-      return;
-    }
-    if (e.target.name === "tm-level") { setLevel(Number(e.target.value), e.target); return; }
-    if (e.target.getAttribute && e.target.getAttribute("data-team-field")) { saveTeamField(e.target); return; }
-    if (e.target.classList.contains("tm-pause-toggle")) { setTeamStatus(e.target.checked ? "paused" : "active", e.target); return; }
-    if (e.target.classList.contains("tm-pin-toggle")) {
-      // Ghim nhóm lên đầu danh sách: lưu được thì act() tải lại nhóm và danh sách; lỗi thì công tắc về trạng thái đã lưu,
-      // bật lại để thử lại, và báo lỗi (review b93c46bd #1).
-      savePin(e.target, function (on) { return call("POST", teamUrl("/pin"), { on: on }); },
-        function (r) { act(r, drawSide); },
-        function (r) { if (r && r.network) setNote(tw("teams.err_network")); else fail(r); });
-      return;
-    }
-    if (e.target.name && /^tm-(auth-(cap|ceil)|cap)-[a-z_]+-unl$/.test(e.target.name)) {
-      // Tích Không giới hạn thì ô số tắt (giá trị là null + cờ, không phải một số lớn).
-      var num = S.el.querySelector('[name="' + e.target.name.slice(0, -4) + '"]');
-      if (num) num.disabled = e.target.checked;
-      return;
-    }
-    if (e.target.classList.contains("tm-managed-toggle")) {
-      var mb = e.target;
-      var want = mb.checked;
-      mb.checked = !want;
-      mb.disabled = true;
-      call("POST", teamUrl("/members/" + q(mb.getAttribute("data-key")) + "/managed"), { on: want }).then(function (r) {
-        act(r, drawSide);
-      });
-      return;
-    }
-    if (e.target.classList.contains("tm-rs-toggle")) {
-      var box = e.target;
-      var on = box.checked;
-      box.checked = !on;
-      box.disabled = true;
-      var RA = window.NaotaResonanceAgent;
-      var p = RA && RA.toggleAgent ? RA.toggleAgent(box.getAttribute("data-slug"), on)
-        : call("POST", "/resonance/agents/toggle", { slug: box.getAttribute("data-slug"), enabled: on }).then(function (r) {
-          return { ok: r.code === 200, error: r.j && r.j.error };
-        });
-      p.then(function (res) {
-        if (!res || !res.ok) setNote(tw("teams.err", { e: (res && res.error) || "?" }));
-        loadTeam();
-      });
-    }
-  }
-
-  // 2026-11-07: the likely next message, grey in the empty box once an assistant answers; Tab or the ">" after it fills
-  // it in. 2026-11-13: it stays while the owner types along it, Right Arrow takes one word, and a draft that goes
-  // another way is finished after a short pause. The same module as the main chat (chat-suggest.js), one controller
-  // for the page.
-  var teamSuggest = null, sugTimer = null, sugFor = 0;
-  function nextSug() {
-    if (!teamSuggest && typeof window !== "undefined" && window.NaotaSuggest) {
-      teamSuggest = window.NaotaSuggest.attach({
-        input: function () { return S && S.el ? S.el.querySelector(".tm-input") : null; },
-        composing: function () { return !!(S && S.composing && S.composing()); },
-        maxHeight: function () { return INPUT_MAX_PX; },
-        quiet: function () { return !!(S && S.dictState && S.dictState !== "idle"); },
-      });
-    }
-    return teamSuggest;
-  }
-  function dropNextSug() { clearTimeout(sugTimer); sugFor = 0; if (teamSuggest) teamSuggest.clear(); }
-  // Asked a moment after the last assistant message, so a team answering in turns gets one suggestion at the end.
-  function queueNextSug(mid) {
-    clearTimeout(sugTimer);
-    sugTimer = setTimeout(function () {
-      var sg = nextSug();
-      if (!sg || !S || !S.team || (S.typing || []).length || S.filterTask) return;
-      var last = S.msgs[S.msgs.length - 1];
-      if (!last || Number(last.id) !== Number(mid) || last.author_kind !== "agent" || sugFor === Number(mid)) return;
-      sugFor = Number(mid);
-      var team = S.activeId;
-      var ctx = S.msgs.slice(-6).filter(function (m) { return m.author_kind === "owner" || m.author_kind === "agent"; })
-        .map(function (m) {
-          var name = m.author_kind === "agent" ? nameOf(S.team.members, m.author_ref) : "";
-          return { role: m.author_kind === "owner" ? "user" : "assistant",
-                   text: (name ? name + ": " : "") + String(m.content == null ? "" : m.content) };
-        });
-      sg.request(ctx).then(function () { if (!S || S.activeId !== team) dropNextSug(); });
-    }, 2500);
-  }
-
-  function onKey(e) {
-    // Reply box of a "Waiting for you" job (19/11/2026): Ctrl/Cmd+Enter sends, Escape closes, like the approval card.
-    if (e.target.classList && e.target.classList.contains("tm-jr-ta")) {
-      if (e.key === "Escape") { e.preventDefault(); jrOpen(""); return; }
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        var jb = jrBox() && jrBox().querySelector("[data-jr-send]");
-        if (jb && !jb.disabled) jb.click();
-      }
-      return;
-    }
-    // Reply box of an approval card: Ctrl/Cmd+Enter sends, Escape closes (17/11/2026).
-    if (e.target.classList && e.target.classList.contains("tm-ap-ta")) {
-      if (e.key === "Escape") { e.preventDefault(); apOpen("", -1); return; }
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        var sb = e.target.closest(".tm-ap-rp") && e.target.closest(".tm-ap-rp").querySelector("[data-ap-send]");
-        if (sb && !sb.disabled) sb.click();
-        return;
-      }
-      return;
-    }
-    if (e.key === "Escape" && S.stripOpen) {
-      setStrip(false);
-      var pill = S.el.querySelector(".tm-jobs .bg-pill");
-      if (pill) pill.focus();
-      return;
-    }
-    if (e.target.classList && e.target.classList.contains("tm-search-input") && e.key === "Enter") {
-      e.preventDefault();
-      runSearch();
-      return;
-    }
-    if (e.key === "Escape" && S.pickSt) { closePicker(); return; }
-    // The archive search: Enter looks now instead of after the pause; Escape empties the box, then leaves the archive.
-    if (e.target.classList && e.target.classList.contains("tm-as-q") && S.assets) {
-      if (e.key === "Enter") { e.preventDefault(); clearTimeout(assetsTimer); S.assets.q = e.target.value; S.assets.page = 0; loadAssets(); return; }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        if (e.target.value) { e.target.value = ""; assetsSearch(""); } else closeAssets();
-        return;
-      }
-    }
-    if (e.target.classList && e.target.classList.contains("tm-input") && sugKey(e)) return;
-    if (e.target.classList && e.target.classList.contains("tm-input") && teamSuggest && teamSuggest.onKeydown(e)) return;
-    // Enter in the link box adds the link; in the file search it does nothing (it must never press Create).
-    if (e.target.classList && e.target.classList.contains("tmp-link-input") && e.key === "Enter") { e.preventDefault(); pickAddLink(); return; }
-    if (e.target.classList && e.target.classList.contains("tmp-doc-search") && e.key === "Enter") { e.preventDefault(); return; }
-    if (e.target.classList && e.target.classList.contains("tmp-name-input") && e.key === "Enter") {
-      e.preventDefault();
-      var srch = S.pickHost && S.pickHost.querySelector(".tmp-search-input");
-      if (srch) srch.focus();
-      return;
-    }
-    if (e.key === "Escape" && S.rowMenu) { closeRowMenu(true); return; }
-    if (e.target.classList && e.target.classList.contains("tm-rename-input")) {
-      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
-        e.preventDefault();
-        saveRename(e.target.getAttribute("data-rename-for"), e.target.value);
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        S.renaming = ""; S.renamingHead = false; drawList(); drawHead();
-      }
-      return;
-    }
-    if (e.key === "Escape" && S.plusOpen) { setPlus(false); var pb = S.el.querySelector(".tm-plus"); if (pb) pb.focus(); return; }
-    if (e.key === "Escape" && S.picker !== null) { S.focusBack = S.picker; S.picker = null; drawMsgs(false); return; }
-    if (e.key === "Escape" && S.replyTo && e.target.classList && e.target.classList.contains("tm-input")) {
-      S.replyTo = null; S.pending = null; drawComposer();
-      var ri = S.el.querySelector(".tm-input");
-      if (ri) ri.focus();
-      return;
-    }
-    if (e.key === "Escape" && S.side) { closeSide(); return; }
-    // Same Enter rules as the main chat (chat-acts.js): never while an IME is composing, and a touch screen keeps Enter
-    // as a new line (the Send button sends).
-    var A = actsApi();
-    // While recording the focus usually sits on the mic just pressed: Enter there sends too, instead of only stopping.
-    var onMic = S.dictState !== "idle" && e.target.classList && e.target.classList.contains("tm-mic");
-    if (e.target.classList && (onMic || e.target.classList.contains("tm-input")) && A && A.enterSends(e, S.composing && S.composing())) {
-      e.preventDefault();
-      send();
-    }
-  }
-
-  function onInput(e) {
-    if (e.target.classList.contains("tm-ap-ta")) { AP_REPLY.draft = e.target.value; return; }
-    if (e.target.classList.contains("tm-jr-ta")) { JOB_REPLY.draft = e.target.value; return; }
-    if (e.target.classList.contains("tm-jb-q")) { S.archQuery = e.target.value; S.archPage = 0; drawArchive(); return; }
-    if (S.pickSt && e.target.classList.contains("tmp-search-input")) {
-      S.pickSt.query = e.target.value;
-      drawPicker("filter");
-      return;
-    }
-    if (S.pickSt && e.target.classList.contains("tmp-name-input")) { S.pickSt.name = e.target.value; return; }
-    if (S.pickSt && e.target.classList.contains("tmp-desc-input")) { S.pickSt.desc = e.target.value; return; }
-    if (S.pickSt && e.target.classList.contains("tmp-doc-search")) { pickDocSearch(e.target.value); return; }
-    if (S.pickSt && e.target.classList.contains("tmp-link-input")) { S.pickSt.linkDraft = e.target.value; return; }
-    if (e.target.classList.contains("tm-info-fsearch")) { infoFind(e.target.value); return; }
-    if (e.target.classList.contains("tm-as-q")) { assetsSearch(e.target.value); return; }
-    if (e.target.classList.contains("tm-input")) {
-      S.pending = S.pending && (S.pending.typed || S.pending.text) === e.target.value.trim() ? S.pending : null;
-      grow(e.target);
-      suggest();
-      drawHint();
-      if (teamSuggest) teamSuggest.onInput();
-    }
-  }
-
-  var refreshTimer = null, refreshOpen = "";
-  function onTeamEvent(ev) {
-    if (!S || !S.el || !S.el.isConnected) return;
-    var d = (ev && ev.detail) || {};
-    if (d.type === "team_resync") {
-      // Socket vừa nối lại: tin và kết cục lượt trả lời trong lúc mất kết nối chưa về, tải lại từ server.
-      loadTeams(false);
-      if (S.activeId) { loadMsgs(false); loadQueue(); loadTeam(); }
-      return;
-    }
-    if (d.type === "team_typing") {
-      if (d.team_id === S.activeId) { S.typing = d.typing || []; drawTyping(); }
-      return;
-    }
-    if (d.type === "team_state" && d.deleted && d.team_id === S.activeId) closeGone(d.team_id);
-    if (d.type === "team_replies" && d.team_id === S.activeId) {
-      // Kết cục lượt trả lời đổi: chỉ vẽ lại khung tin, không cần hỏi lại danh sách.
-      var k = S.msgs.findIndex(function (m) { return Number(m.id) === Number(d.message_id); });
-      if (k >= 0) {
-        S.msgs[k] = Object.assign({}, S.msgs[k], { replies: d.replies || [] });
-        (d.replies || []).forEach(function (x) { if (x.status !== "error") delete S.retrying[d.message_id + "|" + x.agent_key]; });
-        drawMsgs(false);
-      }
-      return;
-    }
-    // a message landing in the team on screen is read; tell the server so the badge stays clear on every device.
-    if (d.type === "team_message" && d.team_id === S.activeId && d.message && d.message.author_kind !== "owner") readSoon();
-    if (d.type === "team_message" && d.team_id === S.activeId && d.message) {
-      var i = S.msgs.findIndex(function (m) { return Number(m.id) === Number(d.message.id); });
-      // Gói không mang phản hồi (tin đổi nhãn, kết quả việc): giữ phản hồi đang có của tin.
-      var nm = d.message;
-      if (i >= 0 && !("reaction" in nm)) nm = Object.assign({}, nm, { reaction: S.msgs[i].reaction });
-      if (i >= 0 && !("agent_reactions" in nm) && S.msgs[i].agent_reactions) {
-        nm = Object.assign({}, nm, { agent_reactions: S.msgs[i].agent_reactions });
-      }
-      if (i >= 0 && !("replies" in nm) && S.msgs[i].replies) nm = Object.assign({}, nm, { replies: S.msgs[i].replies });
-      // Khung lọc theo việc (hợp đồng T2 mục 5): chỉ vẽ lại tin ĐANG hiện (reaction đổi ở tab khác), không chèn tin mới
-      // vào danh sách của việc; khung thường thì chèn như cũ.
-      if (i >= 0) S.msgs[i] = S.filterTask ? Object.assign({}, S.msgs[i], nm) : nm;
-      // A message not on screen is appended only when it is newer than the latest one shown: an update of an older
-      // message that is not loaded (a reaction, a label) must not land at the bottom out of order.
-      else if (!S.filterTask && (S.jumped === null || S.jumped === undefined) &&
-          (!S.msgs.length || Number(nm.id) > Number(S.msgs[S.msgs.length - 1].id))) { S.msgs.push(nm); queueReveal(nm); }
-      if (i >= 0 || !S.filterTask) drawMsgs(false);
-      // A new message while the owner reads higher up: the jump button becomes "New messages" (at the end it follows).
-      if (i < 0 && S.scroll && !S.scroll.stuck()) toLatest(false);
-      if (i < 0 && nm.author_kind === "agent") queueNextSug(nm.id);
-    }
-    // "the owner read this team" only changes the unread badge on the team list. It used to refetch the open
-    // team and its queue too, the heaviest reads of the page, after every team switch and every agent message.
-    // Events merged into one refresh keep the open team's refetch if any of them asked for it.
-    if (d.type !== "team_read" && d.team_id === S.activeId) refreshOpen = d.team_id;
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(function () {
-      var full = !!refreshOpen && !!S && refreshOpen === S.activeId;
-      refreshOpen = "";
-      loadTeams(false);
-      if (full) { loadQueue(); loadTeam(); }
-    }, 300);
-  }
-
-  // Rời trang (console.js gọi qua _pageLeave): đóng ngăn, bỏ hẹn giờ; trang dựng lại từ đầu lần ghé sau.
-  function leave() {
-    keepTeam();
-    clearTimeout(refreshTimer);
-    if (colResize()) colResize().miniTip.hide();
-    if (S && S.pickSt) closePicker();
-    if (S) { S.side = false; S.picker = null; stopMic(); stopReveal(); if (S.unpress) { S.unpress(); S.unpress = null; }
-      if (S.unswipe) { S.unswipe(); S.unswipe = null; }
-      if (S.uncard) { S.uncard(); S.uncard = null; } }
-  }
-
-  // ───────────── column widths ─────────────
-  // Drag a column edge like the Partners page; past a point the list folds into a strip of team
-  // pictures (hover shows the team card) and the side panel folds away. Same helper and card as every other page
-  // (col-resize.js: NaotaColResize.attach with snap/collapse, NaotaColResize.miniTip).
-  var LIST_MINI_W = 72;   // the Partners page's avatar strip width (workspace.js MINI_W)
-
-  function colResize() { return typeof window !== "undefined" ? window.NaotaColResize : null; }
-
-  function listResizeOpts(page) {
-    var CR = colResize();
-    var side = function () { var x = page.querySelector(".tm-side"); return x && !x.hidden ? x.getBoundingClientRect().width : 0; };
-    return { host: page, varName: "--tm-list-w", key: "naota_tm_list_w", min: 220, max: 480, edge: "right",
-      label: "teams.resize_list", keep: 420, total: function () { return page.clientWidth; }, other: side,
-      snap: { below: CR.FOLD_AT(220), to: LIST_MINI_W, onSnap: function (on) {
-        page.classList.toggle("tm-mini", !!on);
-        if (!on) CR.miniTip.hide();
-      } } };
-  }
-
-  function sideResizeOpts(page) {
-    var CR = colResize();
-    var list = function () { var x = page.querySelector(".tm-list"); return x ? x.getBoundingClientRect().width : 0; };
-    return { host: page, varName: "--tm-side-w", key: "naota_tm_side_w", min: 300, max: 640, edge: "left",
-      label: "teams.resize_side", keep: 420, total: function () { return page.clientWidth; }, other: list,
-      collapse: { below: CR.FOLD_AT(300), run: function () { closeSide(); } } };
-  }
-
-  function attachListResize() {
-    var CR = colResize(), page = S.el.querySelector(".tm-page"), list = S.el.querySelector(".tm-list");
-    if (!CR || !page || !list) return;
-    var o = listResizeOpts(page);
-    CR.apply(o);
-    CR.attach(list, o);
-  }
-
-  // The side panel redraws its whole content, so its handle is put back after every draw (attach skips a duplicate).
-  function attachSideResize(side) {
-    var CR = colResize(), page = S.el.querySelector(".tm-page");
-    if (!CR || !page || !side || side.hidden) return;
-    var o = sideResizeOpts(page);
-    CR.apply(o);
-    CR.attach(side, o);
-  }
-
-  // The team card next to a team picture while the list is a strip (the Partners page's card): name, time, last line,
-  // and what waits (badge).
-  function miniCard(row) {
-    var CR = colResize(), page = S.el.querySelector(".tm-page");
-    if (!CR || !page || !page.classList.contains("tm-mini")) return;
-    var ava = row.querySelector(".tm-gava, .tm-ava");
-    var txt = function (sel) { var x = row.querySelector(sel); return x ? x.textContent.trim() : ""; };
-    var badge = row.querySelector(".tm-team-bottom .tm-badge");
-    // The card's state colours are the job-state ones (need red, run blue), so a team that needs you reads the same.
-    var st = badge ? (badge.classList.contains("tm-badge-owner") ? "need" : badge.classList.contains("tm-badge-run") ? "run" : "") : "";
-    // with no job state to show, the card says how many messages wait unread.
-    var un = row.querySelector(".tm-team-bottom .tm-unread");
-    CR.miniTip.show(row, { ava: ava ? ava.outerHTML : "", name: txt(".tm-team-name"), time: txt(".tm-team-time"),
-      sub: txt(".tm-team-sub"), stText: badge ? badge.textContent.trim() : un ? un.getAttribute("title") : "",
-      st: badge ? st : un ? "need" : "" });
-  }
-
-  // 2026-11-19 (owner: "tạo team với nhập team ở trên 1 hàng thôi đừng xuống dòng 2 hàng nhìn rất lãng phí không gian,
-  // nếu kéo về thu nhỏ quá thì chỉ hiện icon thôi"): Create and Import stay on one row with their text on one line.
-  // When the list column (dragged narrower, a larger text size, a longer language) has no room for both labels, the
-  // bar gets .tm-chi-icon and the two buttons show only their icons (the title keeps the name on hover). Measured, not
-  // a fixed width, because the room the labels need depends on the font and the language.
-  function fitListBar() {
-    var bar = S && S.el && S.el.querySelector(".tm-list-bar");
-    if (!bar) return;
-    bar.classList.remove("tm-chi-icon");
-    if (bar.clientWidth && bar.scrollWidth > bar.clientWidth + 1) bar.classList.add("tm-chi-icon");
-  }
-  function watchListBar() {
-    var list = S && S.el && S.el.querySelector(".tm-list");
-    if (!list) return;
-    fitListBar();
-    if (typeof ResizeObserver === "function") {
-      S.barRO = new ResizeObserver(fitListBar);
-      S.barRO.observe(list);
-    }
-  }
-
-  function render(el) {
-    if (S && S.scroll) S.scroll.detach();
-    if (S && S.barRO) S.barRO.disconnect();
-    S = fresh(el);
-    shell();
-    watchListBar();
-    var CS = typeof window !== "undefined" && window.NaotaChatScroll;
-    var msgsBox = el.querySelector(".tm-msgs");
-    S.scroll = CS && msgsBox ? CS.attach(msgsBox, { buttonClass: "nt-new-msg tm-new-msg", msg: ".tm-msg",
-      hold: ".tm-hacts:hover, .tm-rx:hover", key: "data-mid", followLoads: true }) : null;
-    // Near the top of the chat, the next older page loads by itself (18/11/2026).
-    if (msgsBox) msgsBox.addEventListener("scroll", onMsgsScroll, { passive: true });
-    S.atBtn = document.createElement("button");
-    S.atBtn.type = "button";
-    S.atBtn.className = "tm-at-jump";
-    attachListResize();
-    el.addEventListener("mouseover", function (e) {
-      var row = e.target.closest && e.target.closest(".tm-team");
-      if (row && !row.contains(e.relatedTarget)) miniCard(row);
-    });
-    el.addEventListener("mouseout", function (e) {
-      var row = e.target.closest && e.target.closest(".tm-team");
-      if (row && !row.contains(e.relatedTarget) && colResize()) colResize().miniTip.hide();
-    });
-    el.addEventListener("focusin", function (e) { if (e.target.classList && e.target.classList.contains("tm-team")) miniCard(e.target); });
-    el.addEventListener("focusout", function (e) {
-      if (e.target.classList && e.target.classList.contains("tm-team") && colResize()) colResize().miniTip.hide();
-    });
-    el.addEventListener("click", onClick);
-    el.addEventListener("change", onChange);
-    el.addEventListener("input", onInput);
-    el.addEventListener("keydown", onKey);
-    var AC = actsApi();
-    S.composing = AC && AC.trackComposition ? AC.trackComposition(el) : null;
-    // paste and drop land in this team, not in the hidden main chat (see onPaste).
-    el.setAttribute("data-localdrop", "");
-    el.addEventListener("paste", onPaste);
-    el.addEventListener("dragenter", onDragEnter);
-    el.addEventListener("dragover", onDragOver);
-    el.addEventListener("dragleave", onDragLeave);
-    el.addEventListener("drop", onDrop);
-    // Leaving an inline name editor saves it (a redraw that removes the box does not count: the box is gone by then).
-    el.addEventListener("focusout", function (e) {
-      var x = e.target;
-      if (!x.classList || !x.classList.contains("tm-rename-input")) return;
-      setTimeout(function () {
-        if (!x.isConnected || x === document.activeElement) return;
-        if (S.renaming || S.renamingHead) saveRename(x.getAttribute("data-rename-for"), x.value);
-      }, 0);
-    });
-    // Phone: long press a team row opens its Pin / Unpin menu. Long press on a message is msg-press.js and swipe to reply
-    // is msg-swipe.js, both bound below.
-    var hold = null, hx = 0, hy = 0, held = false;
-    var stopHold = function () { clearTimeout(hold); hold = null; };
-    el.addEventListener("pointerdown", function (e) {
-      S.swallowClick = false;
-      if (e.pointerType === "mouse") return;   // chuột đã có nút khi rê; giữ chuột để bôi chữ như thường
-      // Nhấn giữ một dòng nhóm: mở menu Ghim / Bỏ ghim của nhóm đó, và chặn cú bấm mở nhóm sinh ra lúc nhấc tay.
-      var row = e.target.closest && e.target.closest(".tm-team");
-      if (!row) return;
-      stopHold();
-      hx = e.clientX; hy = e.clientY;
-      hold = setTimeout(function () {
-        hold = null; held = true; S.swallowClick = true;
-        openRowMenu(row.getAttribute("data-team"));
-      }, 500);
-    });
-    // Nhấn giữ đã mở bộ chọn: chặn menu ngữ cảnh mặc định của máy chạm (chọn chữ, sao chép) cho lần giữ đó.
-    el.addEventListener("contextmenu", function (e) {
-      if (held) { e.preventDefault(); held = false; return; }
-      // Chuột phải lên một dòng nhóm (máy tính): menu Ghim / Bỏ ghim thay cho menu của trình duyệt.
-      var row = e.target.closest && e.target.closest(".tm-team");
-      if (row) { e.preventDefault(); openRowMenu(row.getAttribute("data-team")); }
-    });
-    el.addEventListener("pointermove", function (e) {
-      if (hold && (Math.abs(e.clientX - hx) > 10 || Math.abs(e.clientY - hy) > 10)) stopHold();
-    });
-    el.addEventListener("pointerup", stopHold);
-    ["pointercancel", "pointerleave"].forEach(function (n) { el.addEventListener(n, stopHold); });
-    // Phone: swipe a message to the left to reply to it, like Zalo, with the same gesture as the main chat (msg-swipe.js:
-    // the bubble follows the finger, a quote mark shows once far enough, vertical moves keep scrolling, a wide code block
-    // or table scrolls sideways instead). Own and assistant messages both reply, as before.
-    // NAOTA_CARD buttons inside this page answer in this team, not in the hidden main chat (chat-card.js).
-    var JC = typeof window !== "undefined" && window.NaotaCard;
-    if (JC && JC.onSend) S.uncard = JC.onSend(el, function (text, btn) { sendCardReply(btn, text); });
-    var SW = typeof window !== "undefined" && window.NaotaMsgSwipe;
-    if (SW) {
-      S.unswipe = SW.bind(el, {
-        selector: ".tm-msg",
-        bubble: ".tm-bubble",
-        can: function (m) { return !m.classList.contains("is-sheet") && !m.classList.contains("tm-msg-pending"); },
-        run: function (m) { startReply(m.getAttribute("data-mid")); }
-      });
-    }
-    // Phone: hold a message for the msg-press.js menu, emoji above the finger (slide to pick, assistant
-    // messages) and Reply / Copy / Pin at the bottom.
-    var MP = typeof window !== "undefined" && window.NaotaMsgPress;
-    if (MP) {
-      S.unpress = MP.bind(el, {
-        selector: ".tm-msg",
-        bubble: ".tm-bubble",
-        holdOn: ".tm-rx-btn",
-        emoji: REACTIONS,
-        canReact: function (m) { return m.classList.contains("tm-msg-agent"); },
-        current: function (m) {
-          var x = msgById(Number(m.getAttribute("data-mid")));
-          return x && x.reaction && x.reaction.value !== "none" ? x.reaction.value : "";
-        },
-        react: function (m, value) {
-          var mid = Number(m.getAttribute("data-mid"));
-          var x = msgById(mid);
-          sendReaction(mid, nextReaction(x && x.reaction && x.reaction.value, value));
-        },
-        actions: function (m) {
-          var mid = m.getAttribute("data-mid");
-          var x = msgById(Number(mid));
-          if (!x) return [];
-          var out = [{ icon: "reply", label: tw("teams.msg_reply"), run: function () { startReply(mid); } },
-            { icon: "copy", label: tw("teams.copy"), run: function () { copyMsg(mid); } }];
-          if (!(x.meta || {}).decision) {
-            out.push({ icon: "pin", label: tw("teams.decision_pin"), run: function () {
-              call("POST", teamUrl("/messages/" + q(mid) + "/decision"), { on: true }).then(function (r) {
-                if (r.code !== 200) return fail(r);
-                loadMsgs(false);
-              });
-            } });
-          }
-          return out;
-        }
-      });
-    }
-    drawAll(false);
-    loadTeams(false);
-  }
-
-  if (typeof window !== "undefined" && window.addEventListener) {
-    window.addEventListener("naota:team-event", onTeamEvent);
-    // back to this tab with a team open: what arrived while away is read now.
-    if (typeof document !== "undefined" && document.addEventListener) document.addEventListener("visibilitychange", onVisible);
-    // Auto bật/tắt ở trang Cộng sự hay tab khác: danh sách thành viên của nhóm đang mở đọc lại trạng thái.
-    // The tag order changed (here or on another tab of this page): the list and its tag bar follow.
-    window.addEventListener("naota:order-changed", function () {
-      if (S && S.el && S.el.isConnected) drawList();
-    });
-    window.addEventListener("naota:resonance-agents-changed", function () {
-      if (!S || !S.el || !S.el.isConnected || !S.activeId) return;
-      loadTeam();
-      if (S.side && S.tab === "team") loadAgents().then(function () { if (S.side && S.tab === "team") drawSide(); });
-    });
-  }
-
-  var api = { render: render, leave: leave, open: open, teamListHtml: teamListHtml, messageHtml: messageHtml, queueHtml: queueHtml,
-    jobStripHtml: jobStripHtml, filterbarHtml: filterbarHtml, stripState: stripState, defaultTab: defaultTab, ownerSaidAt: ownerSaidAt, sideTabsHtml: sideTabsHtml, blockedAction: blockedAction, approvalCardHtml: approvalCardHtml, apDueText: apDueText, apShortRef: apShortRef, workModeHtml: workModeHtml,
-    mandateHtml: mandateHtml, opportunityCardHtml: opportunityCardHtml, readMandateForm: readMandateForm,
-    parseCriteria: parseCriteria, acceptanceCardHtml: acceptanceCardHtml, acceptanceDecisionPayload: acceptanceDecisionPayload,
-    qualityPolicyHtml: qualityPolicyHtml, qualityPolicyPayload: qualityPolicyPayload, qualityTemplatePayload: qualityTemplatePayload,
-    qualityUsageHtml: qualityUsageHtml,
-    taskQualityHtml: taskQualityHtml,
-    jobsChip: jobsChip, jobsChipHtml: jobsChipHtml, timeShort: timeShort,
-    mentionMatches: mentionMatches, mentionsFromText: mentionsFromText, mentionScan: mentionScan, removeMention: removeMention,
-    callsHtml: callsHtml, foldName: foldName, emailBefore: emailBefore, composerHint: composerHint, newClientId: newClientId,
-    membersHtml: membersHtml, memberModelText: memberModelText, atPending: atPending, atJumpHtml: atJumpHtml, settingsFormHtml: settingsFormHtml, dangerZoneHtml: dangerZoneHtml, capsFormHtml: capsFormHtml, capsPayload: capsPayload, saveCapsFlow: saveCapsFlow, teamTabHtml: teamTabHtml, limitsHtml: limitsHtml,
-    levelOf: levelOf, grantFor: grantFor, teamAvatarHtml: teamAvatarHtml, savePin: savePin, pinTeamWith: pinTeamWith, noteHtml: noteHtml, levelsHtml: levelsHtml, turnsHtml: turnsHtml,
-    bannersHtml: bannersHtml, reactCornerHtml: reactCornerHtml, reactBarHtml: reactBarHtml, sheetHtml: sheetHtml,
-    hoverActsHtml: hoverActsHtml, bodyHtml: bodyHtml, skillSplit: skillSplit, skillCall: skillCall, listSync: listSync, pendingHtml: pendingHtml, copyTextOf: copyTextOf, fileChipHtml: fileChipHtml, uploadError: uploadError, pickFiles: pickFiles, plainPreview: plainPreview, previewText: previewText,
-    nextReaction: nextReaction, REACTIONS: REACTIONS, authorityHtml: authorityHtml, readGrant: readGrant,
-    searchResultsHtml: searchResultsHtml, replyStatusHtml: replyStatusHtml, headLine: headLine,
-    typingHtml: typingHtml, pinsHtml: pinsHtml, markMentions: markMentions, replyRefHtml: replyRefHtml,
-    allTags: allTags, filterTeams: filterTeams, tagBarHtml: tagBarHtml, tagMenuRows: tagMenuRows, tagPickRows: tagPickRows,
-    lastWorkedTeam: lastWorkedTeam, TAG_NONE: TAG_NONE, unreadHtml: unreadHtml, jobReplyPayload: jobReplyPayload, canAnswer: canAnswer,
-    fileRowHtml: fileRowHtml, linkRowHtml: linkRowHtml, assetsHtml: assetsHtml, assetsBodyHtml: assetsBodyHtml, seeAllHtml: seeAllHtml,
-    byDay: byDay, dayLabel: dayLabel, monthLabel: monthLabel, prettyUrl: prettyUrl, sizeText: sizeText, PREVIEW: PREVIEW, ASSET_PER_PAGE: ASSET_PER_PAGE };
-  if (typeof window !== "undefined") window.NaotaTeams = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	'use strict';
+
+	// Translation lookup. In the browser window.t does the work; under node the Vietnamese table is read once and
+	// "{name}" placeholders are filled from `vars` (unknown ones are left as written).
+	var nodeStrings = null;
+	function tr(i18nKey, vars) {
+		if (typeof window !== 'undefined' && window.t) return window.t(i18nKey, vars);
+		try {
+			if (!nodeStrings) nodeStrings = require('./i18n/vi.json');
+		} catch (loadErr) {
+			return i18nKey;
+		}
+		var template = String(nodeStrings[i18nKey] || i18nKey);
+		return template.replace(/\{(\w+)\}/g, function (whole, slot) {
+			var filled = vars ? vars[slot] : null;
+			return filled == null ? whole : String(filled);
+		});
+	}
+
+	// HTML escaping in a single pass over the five significant characters.
+	var HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	function escapeHtml(raw) {
+		if (raw == null) return '';
+		return String(raw).replace(/[&<>"']/g, function (ch) {
+			return HTML_ENTITIES[ch];
+		});
+	}
+	// Info (i) button and its folded text from info-tip.js. Without NaotaInfo (node tests) the text is rendered
+	// unfolded.
+	function infoButton() {
+		var info = typeof window !== 'undefined' && window.NaotaInfo;
+		return info ? info.btn(tr('info.more')) : '';
+	}
+	function infoBlock(htmlText) {
+		var info = typeof window !== 'undefined' && window.NaotaInfo;
+		return info ? info.body(htmlText) : '<div class="info-body">' + htmlText + '</div>';
+	}
+	// Lucide icon from the dashboard, or an empty string under node.
+	var iconSvg = function (iconId, iconOpts) {
+		var drawIcon = typeof window !== 'undefined' ? window.ic : null;
+		return drawIcon ? drawIcon(iconId, iconOpts) : '';
+	};
+
+	// Role labels: only job steps get one, plain conversation replies do not.
+	var ROLE_LABEL_KEYS = {
+		plan: 'teams.role.plan',
+		work: 'teams.role.work',
+		help: 'teams.role.help',
+		synthesize: 'teams.role.synthesize',
+	};
+	var TURN_ROLE_KEYS = {
+		leader_reply: 'teams.role.reply',
+		member_reply: 'teams.role.reply',
+		plan: 'teams.role.plan',
+		work: 'teams.role.work',
+		help: 'teams.role.help',
+		synthesize: 'teams.role.synthesize',
+	};
+	// i18n keys are spelled out in full so the i18n checker can find every key in use.
+	var STATUS_LABEL_KEYS = {
+		done: 'teams.status.done',
+		late_cancelled: 'teams.status.late_cancelled',
+		late: 'teams.status.late',
+		old_revision: 'teams.status.old_revision',
+		member_left: 'teams.status.member_left',
+		leader_changed: 'teams.status.leader_changed',
+		lease_lost: 'teams.status.lease_lost',
+	};
+	var TEAM_STATUS_LABEL_KEYS = {
+		active: 'teams.status_active',
+		paused: 'teams.status_paused',
+		archived: 'teams.status_archived',
+	};
+	var BLOCK_REASON_KEYS = {
+		failed: 'teams.block.failed',
+		interrupted: 'teams.block.interrupted',
+		no_leader: 'teams.block.no_leader',
+		assignee_removed: 'teams.block.assignee_removed',
+		no_progress: 'teams.block.no_progress',
+		cap_reached: 'teams.block.cap_reached',
+		agent_busy_long: 'teams.block.agent_busy_long',
+		waiting_user: 'teams.block.waiting_user',
+		cancelled: 'teams.block.cancelled',
+		rejected: 'teams.block.rejected',
+		approval_expired: 'teams.block.approval_expired',
+		acceptance_review: 'teams.block.acceptance_review',
+		acceptance_failed: 'teams.block.acceptance_failed',
+		acceptance_checking: 'teams.block.acceptance_checking',
+		server_ceiling: 'teams.block.server_ceiling',
+	};
+	var CAP_LABEL_KEYS = {
+		task_turns: 'teams.cap.task_turns',
+		task_steps: 'teams.cap.task_steps',
+		daily_turns: 'teams.cap.daily_turns',
+		mentions: 'teams.cap.mentions',
+		help_depth: 'teams.cap.help_depth',
+		busy_wait_s: 'teams.cap.busy_wait_s',
+		judge_daily: 'teams.cap.judge_daily',
+		volunteer_k: 'teams.cap.volunteer_k',
+		judge_off_batch: 'teams.cap.judge_off_batch',
+		reply_parallel: 'teams.cap.reply_parallel',
+		auto_jobs: 'teams.cap.auto_jobs',
+		react_k: 'teams.cap.react_k',
+	};
+	var TAB_LABEL_KEYS = { info: 'teams.tab_info', jobs: 'teams.tab_jobs', team: 'teams.tab_team' };
+	var LATE_STATUSES = [
+		'late_cancelled',
+		'late',
+		'old_revision',
+		'member_left',
+		'leader_changed',
+		'lease_lost',
+	];
+	// Caps the owner can edit (team_store.OWNER_CAPS). The first four also accept "no limit", stored as null.
+	var OWNER_CAP_FIELDS = [
+		'task_turns',
+		'task_steps',
+		'help_depth',
+		'mentions',
+		'busy_wait_s',
+		'judge_daily',
+		'volunteer_k',
+		'react_k',
+		'auto_jobs',
+	];
+	var OWNER_UNLIMITED = ['task_turns', 'task_steps', 'help_depth', 'judge_daily'];
+	// Two-way mode switches. judge_off_batch: 1 = code filter plus batch judging, 0 = code filter only (applies
+	// when an assistant's Resonance is off; owner only). reply_parallel: 1 = everyone mentioned answers at
+	// once, 0 = one after another in mention order.
+	var CAP_MODE_FIELDS = ['judge_off_batch', 'reply_parallel'];
+	// Per mode switch, the label keys for value 1 and value 0.
+	var MODE_LABEL_KEYS = {
+		judge_off_batch: ['teams.limits.mode_batch', 'teams.limits.mode_code'],
+		reply_parallel: ['teams.limits.mode_parallel', 'teams.limits.mode_sequential'],
+	};
+	// The limits table groups rows by who may change them.
+	var LIMIT_GROUPS = [
+		{ id: 'owner', key: 'teams.limits.owner' },
+		{ id: 'leader', key: 'teams.limits.leader' },
+		{ id: 'server', key: 'teams.limits.server' },
+		{ id: 'provider', key: 'teams.limits.provider' },
+	];
+	// Pulse tier labels, full keys for the i18n checker.
+	var PULSE_TIER_KEYS = [
+		'pulse.tier_0',
+		'pulse.tier_1',
+		'pulse.tier_2',
+		'pulse.tier_3',
+		'pulse.tier_4',
+		'pulse.tier_5',
+		'pulse.tier_6',
+		'pulse.tier_7',
+		'pulse.tier_8',
+	];
+	var LIMIT_LABEL_KEYS = {
+		running_jobs: 'teams.limits.running_jobs',
+		max_parallel_teams: 'teams.limits.max_parallel_teams',
+		agent_one_turn: 'teams.limits.agent_one_turn',
+		engine_slots_cli: 'teams.limits.engine_slots_cli',
+		engine_slots_api: 'teams.limits.engine_slots_api',
+		job_parallel: 'teams.limits.job_parallel',
+		tool_slots: 'teams.limits.tool_slots',
+		busy_lease: 'teams.limits.busy_lease',
+		no_progress: 'teams.limits.no_progress',
+		turn_timeout: 'teams.limits.turn_timeout',
+		step_timeout: 'teams.limits.step_timeout',
+		admin_ops_per_turn: 'teams.limits.admin_ops_per_turn',
+		history_window: 'teams.limits.history_window',
+		text_only: 'teams.limits.text_only',
+		server_call_ceiling: 'teams.limits.server_call_ceiling',
+		max_tier: 'teams.limits.max_tier',
+		autonomous_reserve: 'teams.limits.autonomous_reserve',
+		agent_daily_calls: 'teams.limits.agent_daily_calls',
+		provider_quota: 'teams.limits.provider_quota',
+		account: 'teams.limits.account',
+	};
+	// Caps a full-authority leader may move, always inside the owner's ceiling. There is no daily reply cap any
+	// more (team_store.FIXED_CAPS).
+	var AUTHORITY_CAPS = ['task_turns', 'task_steps', 'help_depth'];
+	var AUTHORITY_CAP_KEYS = {
+		task_turns: 'teams.cap.task_turns',
+		task_steps: 'teams.cap.task_steps',
+		help_depth: 'teams.cap.help_depth',
+		daily_turns: 'teams.cap.daily_turns',
+		judge_daily: 'teams.cap.judge_daily',
+		volunteer_k: 'teams.cap.volunteer_k',
+	};
+	// Judge caps for a full-authority leader. Kept out of AUTHORITY_CAPS so levelOf and grantFor keep their
+	// meaning; the detailed grant box shows them as two extra rows.
+	var AUTHORITY_JUDGE_CAPS = ['judge_daily', 'volunteer_k'];
+	// Providers that may be granted unlimited turns. A team turn runs on the assistant's model or the main one,
+	// so the label is the real provider of that turn. An old "aux" grant no longer matches any turn and
+	// therefore falls back to the team cap, which is only ever stricter.
+	var PROVIDER_LIST = [
+		{ id: 'anthropic-cli', key: 'teams.auth.provider_claude' },
+		{ id: 'openai-oauth', key: 'teams.auth.provider_codex' },
+	];
+	var PINNED_KEYS = [
+		'teams.auth.fixed_server',
+		'teams.auth.fixed_provider',
+		'teams.auth.fixed_account',
+		'teams.auth.fixed_technical',
+	];
+	// Leader autonomy levels on top of full authority. Level 2: moderate ceilings, no interrupting. Level 3: no
+	// ceiling and may interrupt; model turns still follow the team cap because no provider is unlimited, so the
+	// owner's plan quota holds.
+	var LEVEL_TWO_CEILINGS = { task_turns: 24, task_steps: 12, help_depth: 3 };
+	var LEVEL_LIST = [
+		{ n: 1, key: 'teams.level_1', desc: 'teams.level_1_desc' },
+		{ n: 2, key: 'teams.level_2', desc: 'teams.level_2_desc' },
+		{ n: 3, key: 'teams.level_3', desc: 'teams.level_3_desc' },
+	];
+	// Emoji reactions, chips and picker live in reactions.js (shared with private chat); this file keeps thin
+	// wrappers with the "tm" class prefix.
+	var jobReplies =
+		(typeof window !== 'undefined' && window.NaotaReactions) || require('./reactions.js');
+	var REACTIONS = jobReplies.EMOJI;
+	var COMMENT_LIMIT = jobReplies.COMMENT_MAX;
+	var INPUT_MAX_HEIGHT = 132; // the composer grows with its text up to about five lines
+	var nextReaction = jobReplies.nextReaction;
+	// One nonce per action: a retry after a network error resends it, success or a 4xx starts a fresh one.
+	var reactionNonces = jobReplies.nonceKeeper(newClientId);
+
+	// Reactions are bare emoji as in common messengers. Correcting an answer is done by replying to it, so this
+	// page sends reasons, axis and comment empty even though the route accepts them. The pill and the corner
+	// widget come from reactions.js.
+	function reactBarHtml(msg, current) {
+		return jobReplies.barHtml(msg.id, current, { prefix: 'tm' });
+	}
+
+	// The newest assistant message always shows its reaction corner; older ones reveal it on hover.
+	function reactCornerHtml(msg, lastItem) {
+		return jobReplies.cornerHtml(msg.id, msg.reaction, {
+			prefix: 'tm',
+			last: lastItem,
+			icon: iconSvg('thumbs-up'),
+		});
+	}
+
+	// Action row under the bubble (time, reply, copy, pin), shown on hover. Touch devices use swipe-to-reply
+	// and long press instead.
+	function msgActions() {
+		if (typeof window !== 'undefined' && window.NaotaActs) return window.NaotaActs;
+		try {
+			return require('./chat-acts.js');
+		} catch (ev) {
+			return null;
+		}
+	}
+
+	function timeMarkup(msg) {
+		var acts = msgActions();
+		// Team messages store epoch seconds while the shared formatter expects Date input.
+		var millis =
+			Number(msg.ts) > 0 ? (Number(msg.ts) < 1e12 ? Number(msg.ts) * 1000 : Number(msg.ts)) : 0;
+		var tm = acts && millis ? acts.fmtTime(millis) : '';
+		return tm
+			? '<span class="tm-time" title="' +
+					escapeHtml(acts.fmtTimeFull(millis)) +
+					'">' +
+					escapeHtml(tm) +
+					'</span>'
+			: '';
+	}
+
+	function hoverActsHtml(msg) {
+		var ident = escapeHtml(msg.id);
+		return (
+			'<div class="tm-hacts">' +
+			timeMarkup(msg) +
+			'<button type="button" class="tm-hact" data-reply="' +
+			ident +
+			'" aria-label="' +
+			escapeHtml(tr('teams.msg_reply')) +
+			'" title="' +
+			escapeHtml(tr('teams.msg_reply')) +
+			'">' +
+			iconSvg('quote') +
+			'</button>' +
+			'<button type="button" class="tm-hact" data-copy="' +
+			ident +
+			'" aria-label="' +
+			escapeHtml(tr('teams.copy')) +
+			'" title="' +
+			escapeHtml(tr('teams.copy')) +
+			'">' +
+			iconSvg('copy') +
+			'</button>' +
+			((msg.meta || {}).decision
+				? ''
+				: '<button type="button" class="tm-hact" data-decision="' +
+					ident +
+					'" data-on="1" aria-label="' +
+					escapeHtml(tr('teams.decision_pin')) +
+					'" title="' +
+					escapeHtml(tr('teams.decision_pin')) +
+					'">' +
+					iconSvg('pin') +
+					'</button>') +
+			'</div>'
+		);
+	}
+
+	// Long-press sheet on touch screens: emoji row for assistant messages, then Reply / Copy / Pin.
+	function sheetHtml(msg, isMine) {
+		var ident = escapeHtml(msg.id);
+		var current = msg.reaction && msg.reaction.value !== 'none' ? msg.reaction.value : '';
+		var button = function (attrText, iconName, keyName) {
+			return (
+				'<button type="button" class="tm-sheet-act" ' +
+				attrText +
+				'>' +
+				iconSvg(iconName) +
+				'<span>' +
+				escapeHtml(tr(keyName)) +
+				'</span></button>'
+			);
+		};
+		return (
+			'<div class="tm-sheet" data-panel="' +
+			ident +
+			'" role="dialog" aria-label="' +
+			escapeHtml(tr('teams.msg_more')) +
+			'">' +
+			(isMine ? '' : reactBarHtml(msg, current)) +
+			'<div class="tm-sheet-acts">' +
+			button('data-reply="' + ident + '"', 'reply', 'teams.msg_reply') +
+			button('data-copy="' + ident + '"', 'copy', 'teams.copy') +
+			((msg.meta || {}).decision
+				? ''
+				: button('data-decision="' + ident + '" data-on="1"', 'pin', 'teams.decision_pin')) +
+			button('data-react-close="' + ident + '"', 'x', 'teams.close') +
+			'</div></div>'
+		);
+	}
+
+	// Message body: assistant text uses the main chat's markdown renderer so both chats look alike; owner text
+	// stays plain, topped by a quote block when it replies to something.
+	function quoteModule() {
+		if (typeof window !== 'undefined' && window.NaotaQuote) return window.NaotaQuote;
+		try {
+			return require('./chat-quote.js');
+		} catch (ev) {
+			return null;
+		}
+	}
+
+	// Splits a reply quote "Name: words" into {who, words}; who is empty when no name leads.
+	var QUOTE_AUTHOR = /^([^:\n]{1,60}):\s+([\s\S]*)$/;
+	function splitQuote(qv) {
+		var msgItem = QUOTE_AUTHOR.exec(String(qv == null ? '' : qv));
+		return msgItem
+			? { who: msgItem[1], words: msgItem[2] }
+			: { who: '', words: String(qv == null ? '' : qv) };
+	}
+
+	function quoteMarkup(qv) {
+		var part = splitQuote(qv);
+		// The quote is a button that scrolls back to the quoted message, like in the main chat.
+		return (
+			'<button type="button" class="tm-quote tm-quote-src" data-quote-src="1" title="' +
+			escapeHtml(tr('cact.quote_jump')) +
+			'">' +
+			'<span class="tm-quote-ico" aria-hidden="true">' +
+			iconSvg('quote') +
+			'</span><span class="tm-quote-body">' +
+			(part.who
+				? '<b>' + escapeHtml(part.who) + '</b>' + escapeHtml(part.words)
+				: escapeHtml(part.words)
+			).replace(/\n/g, '<br>') +
+			'</span></button>'
+		);
+	}
+
+	// When an assistant answers another message, that message is shown above it and is clickable.
+	function replyRefHtml(msg, context) {
+		var toVal = msg.reply_to != null ? Number(msg.reply_to) : 0;
+		var tm = toVal && context && context.byId ? context.byId[toVal] : null;
+		if (!tm) return '';
+		var isMine = tm.author_kind === 'owner';
+		var item = isMine
+			? null
+			: findMember(context.members, tm.author_ref) ||
+				(context.authors || {})[tm.author_ref] ||
+				null;
+		var whoVal = isMine
+			? tr('teams.owner')
+			: tm.author_kind === 'agent'
+				? item
+					? item.name || item.slug
+					: tm.author_ref
+				: tr('teams.system');
+		return (
+			'<button type="button" class="tm-quote tm-quote-ref" data-jump="' +
+			escapeHtml(tm.id) +
+			'" data-ts="' +
+			escapeHtml(tm.ts) +
+			'" title="' +
+			escapeHtml(tr('teams.quote_open')) +
+			'"><span class="tm-quote-ico" aria-hidden="true">' +
+			iconSvg('quote') +
+			'</span>' +
+			'<span class="tm-quote-body"><b>' +
+			escapeHtml(whoVal) +
+			'</b>' +
+			escapeHtml(plainPreview(tm.content, 140)) +
+			'</span></button>'
+		);
+	}
+
+	// Words an assistant may use to address the owner (teams.owner_tags). Such mentions are highlighted and
+	// flag the message as asking the owner.
+	function ownerTagList() {
+		return String(tr('teams.owner_tags') || '')
+			.split(',')
+			.concat([tr('teams.owner')])
+			.map(function (it) {
+				return String(it || '').trim();
+			})
+			.filter(function (it) {
+				return it && it !== 'teams.owner_tags' && it !== 'teams.owner';
+			});
+	}
+	function markMentions(htmlText, memberList) {
+		var nameList = [];
+		ownerTagList().forEach(function (cnt) {
+			nameList.push({ n: cnt, me: true });
+		});
+		(memberList || []).forEach(function (msg) {
+			[msg.name, msg.slug].forEach(function (cnt) {
+				cnt = String(cnt || '').trim();
+				if (cnt) nameList.push({ n: cnt, me: false });
+			});
+		});
+		nameList.sort(function (item, other) {
+			return other.n.length - item.n.length;
+		});
+		var meVal = false;
+		var rxVal = new RegExp(
+			'@(' +
+				nameList
+					.map(function (it) {
+						return escapeHtml(it.n).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+					})
+					.join('|') +
+				')(?![\\p{L}\\p{M}\\p{N}_])',
+			'giu',
+		);
+		// Rewrite only the text between tags, never attributes or link targets.
+		var result = String(htmlText)
+			.split(/(<[^>]*>)/)
+			.map(function (piece) {
+				if (!piece || piece.charAt(0) === '<') return piece;
+				return piece.replace(rxVal, function (everything, nameText) {
+					var lowered = nameText.toLowerCase();
+					var isOwnerMsg = nameList.some(function (it) {
+						return it.me && escapeHtml(it.n).toLowerCase() === lowered;
+					});
+					if (isOwnerMsg) meVal = true;
+					return (
+						'<span class="tm-at' + (isOwnerMsg ? ' tm-at-me' : '') + '">' + everything + '</span>'
+					);
+				});
+			})
+			.join('');
+		return { html: result, me: meVal };
+	}
+
+	// `open` is true once the owner expanded a long message; it survives list redraws.
+	function bodyHtml(msg, isMine, open) {
+		var textVal = String(msg.content == null ? '' : msg.content);
+		if (isMine) {
+			var quotes = quoteModule();
+			var skillParts = skillSplit(textVal);
+			var tm = quotes ? quotes.tach(skillParts.rest) : { quote: '', rest: skillParts.rest };
+			// Attached files render as chips; the stored "paperclip" line meant for team turns is hidden.
+			var fileList = ((msg.meta || {}).files || []).filter(function (fileObj) {
+				return fileObj && fileObj.path;
+			});
+			var restText = fileList.length
+				? tm.rest.replace(/(?:\n\n)?\uD83D\uDCCE [^\n]*$/, '')
+				: tm.rest;
+			// Long messages fold to ten lines behind "Show more", as in chat-acts.js.
+			var acts = msgActions();
+			var isLong = !!(acts && acts.isLongText && acts.isLongText(restText));
+			return (
+				skillChipMarkup(skillParts.slug) +
+				(tm.quote ? quoteMarkup(tm.quote) : '') +
+				(restText
+					? '<div class="tm-text utext' +
+						(isLong && !open ? ' clamped' : '') +
+						'">' +
+						escapeHtml(restText).replace(/\n/g, '<br>') +
+						'</div>' +
+						(isLong ? acts.clampButtonHtml(!!open) : '')
+					: '') +
+				(fileList.length
+					? '<div class="tm-files">' +
+						fileList
+							.map(function (fileObj) {
+								return fileChipHtml(fileObj, msg.ts);
+							})
+							.join('') +
+						'</div>'
+					: '')
+			);
+		}
+		var mandate = typeof window !== 'undefined' && window.mdToHtml;
+		if (mandate) {
+			// The message time versions its pictures, so an image overwritten under the same name shows fresh in newer
+			// messages instead of a cached copy.
+			try {
+				return (
+					'<div class="tm-text msg-naota tm-mdwrap"><div class="bubble">' +
+					mandate(textVal, currentBrain(), msg.ts ? { anhV: String(msg.ts) } : undefined) +
+					'</div></div>'
+				);
+			} catch (ev) {}
+		}
+		return '<div class="tm-text">' + escapeHtml(textVal).replace(/\n/g, '<br>') + '</div>';
+	}
+
+	function fileRawUrl(pathText) {
+		return '/files/raw?brain=' + qv(currentBrain()) + '&path=' + qv(pathText);
+	}
+	// Chip for a file attached to an owner message. Pictures open in the shared lightbox and degrade to the
+	// "not available" box when gone. `versionVal` (message time) busts the browser cache.
+	function fileChipHtml(fileObj, versionVal) {
+		var imageEl = !!fileObj.image || /\.(png|jpe?g|gif|webp)$/i.test(String(fileObj.path || ''));
+		var urlText = fileRawUrl(fileObj.path) + (versionVal ? '&v=' + qv(String(versionVal)) : '');
+		var nameText = fileObj.name || fileObj.path;
+		if (imageEl) {
+			return (
+				'<a class="tm-file is-img nt-img-link" href="' +
+				escapeHtml(urlText) +
+				'" data-img-ten="' +
+				escapeHtml(nameText) +
+				'" target="_blank" rel="noopener" title="' +
+				escapeHtml(tr('chat.att_zoom')) +
+				'"><img src="' +
+				escapeHtml(urlText) +
+				'" alt="' +
+				escapeHtml(nameText) +
+				'" loading="lazy" onerror="ntImgGone(this)"><span>' +
+				escapeHtml(nameText) +
+				'</span></a>'
+			);
+		}
+		return (
+			'<a class="tm-file" href="' +
+			escapeHtml(urlText) +
+			'" target="_blank" rel="noopener" title="' +
+			escapeHtml(nameText) +
+			'">' +
+			iconSvg('file-text') +
+			'<span>' +
+			escapeHtml(nameText) +
+			'</span></a>'
+		);
+	}
+
+	// Skill invocation block "[SKILL: slug\n...]\n\n" written by chat-slash.js in front of the owner's words.
+	// The server feeds that skill to every member turn; the chat shows only the words plus a "/slug" chip.
+	var SKILL_PREFIX = /^\[SKILL: ([A-Za-z0-9_-]+)\n[^\]]*\]\n\n/;
+	function skillSplit(textVal) {
+		var str = String(textVal == null ? '' : textVal),
+			msg = str.match(SKILL_PREFIX);
+		return msg ? { slug: msg[1], rest: str.slice(msg[0].length) } : { slug: '', rest: str };
+	}
+	// Finds the skill a typed message calls: "/slug words" at the start, or the last known "/slug" inside a
+	// sentence. Returns {cmd, rest, mid} or null. A leading slug is removed from the words; one inside a
+	// sentence stays so the sentence still reads right.
+	function skillCall(typedText, knownSet) {
+		var listEl = (knownSet || []).map(function (it) {
+			return String(it || '').toLowerCase();
+		});
+		var tm = String(typedText || '');
+		var headEl = tm.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
+		if (headEl && listEl.indexOf(headEl[1].toLowerCase()) >= 0)
+			return { cmd: headEl[1].toLowerCase(), rest: (headEl[2] || '').trim(), mid: false };
+		// Trailing punctuation after the slug is allowed.
+		var regex = /(^|\s)\/([a-zA-Z0-9_-]+)(?=[.,!?;:\u2026)\]"'\u201d]*(?:\s|$))/g,
+			msg,
+			match = null;
+		while ((msg = regex.exec(tm)) !== null) {
+			if (listEl.indexOf(msg[2].toLowerCase()) >= 0) match = msg;
+		}
+		if (!match) return null;
+		var startVal = match.index + match[1].length;
+		var restText = (tm.slice(0, startVal) + match[2] + tm.slice(startVal + 1 + match[2].length))
+			.trim()
+			.replace(/\s{2,}/g, ' ');
+		return { cmd: match[2].toLowerCase(), rest: restText, mid: true };
+	}
+	function skillChipMarkup(slugVal) {
+		return slugVal
+			? '<span class="tm-skill-chip" title="' +
+					escapeHtml(tr('teams.skill_used', { name: slugVal })) +
+					'">' +
+					iconSvg('sparkles') +
+					'<span>/' +
+					escapeHtml(slugVal) +
+					'</span></span>'
+			: '';
+	}
+
+	function plainPreview(textVal, cnt) {
+		var quotes = quoteModule();
+		var str = skillSplit(textVal).rest;
+		if (quotes) str = quotes.tach(str).rest;
+		// Hidden HTML-comment blocks (NAOTA_CARD, NAOTA_ASK...) never reach a preview.
+		str = str.replace(/<!--[\s\S]*?-->/g, ' ').replace(/<!--[\s\S]*$/, ' ');
+		// Pictures are dropped; markdown and wiki links collapse to their label.
+		str = str
+			.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+			.replace(/!\[\[[^\]]*\]\]/g, ' ')
+			.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+			.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, function (item, tm, ln) {
+				return ln || tm;
+			});
+		return quotes
+			? quotes.xemTruoc(str, cnt || 160)
+			: str
+					.replace(/\s+/g, ' ')
+					.trim()
+					.slice(0, cnt || 160);
+	}
+
+	function initialState(nameText) {
+		var str = String(nameText || '?').trim();
+		return str ? str.charAt(0).toUpperCase() : '?';
+	}
+
+	// Stable avatar colour (one of 8) derived from the name.
+	function avatarClass(nameText) {
+		var str = String(nameText || ''),
+			markup = 0;
+		for (var idx = 0; idx < str.length; idx++) markup = (markup * 31 + str.charCodeAt(idx)) % 997;
+		return 'tm-ava tm-ava-c' + (markup % 8);
+	}
+
+	function avatarMarkup(nameText) {
+		return (
+			'<span class="' +
+			avatarClass(nameText) +
+			'" aria-hidden="true">' +
+			escapeHtml(initialState(nameText)) +
+			'</span>'
+		);
+	}
+
+	// Assistant avatar drawn by NaotaAvatar from slug and chosen picture, same as other pages. Without the
+	// drawer (node tests) fall back to an initial on a coloured disc.
+	function agentAvatarMarkup(msg, sizeVal) {
+		msg = msg || {};
+		var avatarUi = typeof window !== 'undefined' && window.NaotaAvatar;
+		// An author whose identity can no longer be confirmed gets a picture seeded from its own key, not from the
+		// slug that may now belong to someone else.
+		if (avatarUi && avatarUi.html && msg.slug) {
+			return (
+				'<span class="tm-face" aria-hidden="true">' +
+				avatarUi.html(
+					{ slug: msg.avatar_seed || msg.slug, avatar: msg.avatar || undefined },
+					sizeVal || 28,
+				) +
+				'</span>'
+			);
+		}
+		return avatarMarkup(msg.name || msg.slug);
+	}
+
+	// Faces for the team picture: list rows already carry `faces` and `member_count`; the chat header derives
+	// them from active members, leader first.
+	function facesFor(tm) {
+		if (tm.faces)
+			return {
+				faces: tm.faces,
+				count: tm.member_count != null ? Number(tm.member_count) : tm.faces.length,
+			};
+		var applyResult = (tm.members || []).filter(function (msg) {
+			return !msg.status || msg.status === 'active';
+		});
+		var leaderMember = applyResult.filter(function (msg) {
+			return msg.agent_key === tm.leader_key;
+		});
+		applyResult = leaderMember.concat(
+			applyResult.filter(function (msg) {
+				return msg.agent_key !== tm.leader_key;
+			}),
+		);
+		return { faces: applyResult.slice(0, 4), count: applyResult.length };
+	}
+
+	// Team picture: a collage of member faces (1, 2 diagonal, 3 triangle, 2x2 grid, "+N" past four, "99+" cap),
+	// or the team initial when empty. An uploaded picture (server-named hash + extension) replaces the collage.
+	var OWNER_NAMES = /^[0-9a-f]{20}\.(png|jpg|webp|gif)$/;
+	function teamAvatarHtml(tm, boxEl) {
+		tm = tm || {};
+		boxEl = boxEl || 44;
+		if (typeof tm.avatar_image === 'string' && OWNER_NAMES.test(tm.avatar_image)) {
+			return (
+				'<span class="tm-gava tm-gava-img" style="--gava:' +
+				boxEl +
+				'px" aria-hidden="true"><img src="/avatars/' +
+				escapeHtml(tm.avatar_image) +
+				'" alt="" loading="lazy" decoding="async" draggable="false"></span>'
+			);
+		}
+		var fileObj = facesFor(tm);
+		if (!fileObj.faces.length) return avatarMarkup(tm.name);
+		var hasMore = fileObj.count > 4 ? fileObj.count - 3 : 0;
+		var shownList = hasMore ? fileObj.faces.slice(0, 3) : fileObj.faces.slice(0, 4);
+		var cnt = hasMore ? 4 : shownList.length;
+		var sizeVal = Math.round(boxEl * [1, 1, 0.64, 0.56, 0.5][cnt]);
+		return (
+			'<span class="tm-gava tm-gava-' +
+			cnt +
+			'" style="--gava:' +
+			boxEl +
+			'px;--face:' +
+			sizeVal +
+			'px" aria-hidden="true">' +
+			shownList
+				.map(function (it) {
+					return agentAvatarMarkup(it, sizeVal);
+				})
+				.join('') +
+			(hasMore
+				? '<span class="tm-gava-more">' + (hasMore > 99 ? '99+' : '+' + hasMore) + '</span>'
+				: '') +
+			'</span>'
+		);
+	}
+
+	function findMember(memberList, keyName) {
+		for (var idx = 0; idx < (memberList || []).length; idx++)
+			if (memberList[idx].agent_key === keyName) return memberList[idx];
+		return null;
+	}
+
+	function displayName(memberList, keyName) {
+		var msg = findMember(memberList, keyName);
+		return msg ? msg.name || msg.slug || keyName : keyName;
+	}
+
+	function twoDigits(cnt) {
+		return (cnt < 10 ? '0' : '') + cnt;
+	}
+
+	// Compact time for the list: "14:05" today, "13/10" otherwise.
+	function timeShort(tsVal, nowMs) {
+		if (!tsVal) return '';
+		var data = new Date(Number(tsVal) * 1000),
+			cnt = new Date(nowMs === undefined ? Date.now() : Number(nowMs) * 1000);
+		if (
+			data.getFullYear() === cnt.getFullYear() &&
+			data.getMonth() === cnt.getMonth() &&
+			data.getDate() === cnt.getDate()
+		) {
+			return twoDigits(data.getHours()) + ':' + twoDigits(data.getMinutes());
+		}
+		return twoDigits(data.getDate()) + '/' + twoDigits(data.getMonth() + 1);
+	}
+
+	// ---- team list ----
+
+	function guideMarkup() {
+		return (
+			'<div class="tm-guide"><strong>' +
+			escapeHtml(tr('teams.guide_title')) +
+			'</strong><ol>' +
+			['teams.guide_1', 'teams.guide_2', 'teams.guide_3']
+				.map(function (key) {
+					return '<li>' + escapeHtml(tr(key)) + '</li>';
+				})
+				.join('') +
+			'</ol><button type="button" class="ws-btn tm-primary tm-new">' +
+			iconSvg('plus') +
+			escapeHtml(tr('teams.create_title')) +
+			'</button></div>'
+		);
+	}
+
+	function teamBadgeMarkup(tm) {
+		var ctr = tm.counts || {};
+		if (tm.status === 'archived')
+			return '<span class="tm-badge">' + escapeHtml(tr('teams.status_archived')) + '</span>';
+		if (ctr.blocked)
+			return (
+				'<span class="tm-badge tm-badge-owner">' + escapeHtml(tr('teams.needs_you')) + '</span>'
+			);
+		if (tm.status === 'paused')
+			return '<span class="tm-badge">' + escapeHtml(tr('teams.status_paused')) + '</span>';
+		if (ctr.running)
+			return (
+				'<span class="tm-badge tm-badge-run">' + escapeHtml(tr('teams.badge_running')) + '</span>'
+			);
+		return '';
+	}
+
+	// Unread badge: assistant/system messages since the owner last read, plus an @ when one calls the owner.
+	// The team on screen shows nothing; a muted team keeps a grey count.
+	function isSeeing(tm, currentId) {
+		return (
+			tm.team_id === currentId &&
+			(typeof document === 'undefined' || document.visibilityState !== 'hidden')
+		);
+	}
+	function unreadFor(tm, currentId) {
+		var unreadObj = tm.unread || {};
+		return isSeeing(tm, currentId)
+			? { n: 0, at: 0 }
+			: { n: Number(unreadObj.n) || 0, at: Number(unreadObj.at) || 0 };
+	}
+	function unreadHtml(tm, currentId) {
+		var unreadObj = unreadFor(tm, currentId);
+		// Separate class from the in-message "tm-at" so the round badge style does not squash mentions.
+		return (
+			(unreadObj.at
+				? '<span class="tm-at-badge" title="' +
+					escapeHtml(tr('teams.calls_you')) +
+					'" aria-label="' +
+					escapeHtml(tr('teams.calls_you')) +
+					'">@</span>'
+				: '') +
+			(unreadObj.n
+				? '<span class="notification-badge tm-unread' +
+					(tm.muted ? ' is-muted' : '') +
+					'" title="' +
+					escapeHtml(tr('teams.unread_n', { n: unreadObj.n })) +
+					'">' +
+					(unreadObj.n > 99 ? '99+' : String(unreadObj.n)) +
+					'</span>'
+				: '')
+		);
+	}
+
+	// Header subtitle "You + N assistants · X coordinating"; counts active assistants only.
+	function headLine(tm) {
+		var cnt = (tm.members || []).filter(function (msg) {
+			return !msg.status || msg.status === 'active';
+		}).length;
+		var whoVal = tr('teams.head_people', { n: cnt });
+		return (
+			whoVal +
+			' · ' +
+			(tm.leader_key
+				? tr('teams.head_leader', { name: displayName(tm.members, tm.leader_key) })
+				: tr('teams.no_leader_short'))
+		);
+	}
+
+	function previewText(tm, memberList) {
+		var lastItem = tm.last;
+		if (!lastItem || !lastItem.text) return tr('teams.no_messages');
+		var whoVal =
+			lastItem.author_kind === 'owner'
+				? tr('teams.you')
+				: lastItem.author_kind === 'agent'
+					? lastItem.author || ''
+					: '';
+		return (whoVal ? whoVal + ': ' : '') + plainPreview(lastItem.text, 120);
+	}
+
+	// Inline rename box: Enter saves, Escape cancels, blur saves.
+	function renameInputMarkup(tm) {
+		return (
+			'<input class="tm-rename-input" data-rename-for="' +
+			escapeHtml(tm.team_id) +
+			'" value="' +
+			escapeHtml(tm.name) +
+			'" maxlength="80" ' +
+			'aria-label="' +
+			escapeHtml(tr('teams.rename')) +
+			'" enterkeyhint="done">'
+		);
+	}
+
+	// ---- tags ---- Teams sharing a project can share a tag. The filter bar, dropdown and picker are the
+	// Partners page widgets from tag-picker.js; a row's tags appear in its tooltip. The server normalises tags
+	// (team_store.clean_tags).
+	var TAG_NONE = '\u0001none'; // sentinel for "untagged", same as the Partners page
+
+	function tagStoreKey(str) {
+		var val = String(str == null ? '' : str);
+		try {
+			val = val.normalize('NFC');
+		} catch (ev) {}
+		return val.toLowerCase();
+	}
+
+	// Distinct tags across teams (case-insensitive) with their team counts, sorted by name.
+	function allTags(teamList) {
+		var seenMap = {},
+			result = [];
+		(teamList || []).forEach(function (tm) {
+			(tm.tags || []).forEach(function (grp) {
+				var key = tagStoreKey(grp);
+				if (!Object.prototype.hasOwnProperty.call(seenMap, key)) {
+					seenMap[key] = { ten: grp, key: key, n: 0 };
+					result.push(seenMap[key]);
+				}
+				seenMap[key].n++;
+			});
+		});
+		return orderTags(result);
+	}
+	// Tag order chosen by the owner in reorder-dialog.js, or alphabetical.
+	function orderTags(listEl) {
+		var REORDER = typeof window !== 'undefined' && window.NaotaReorder;
+		return REORDER
+			? REORDER.sortTags(
+					listEl,
+					'tags_teams',
+					function (grp) {
+						return grp.key;
+					},
+					function (grp) {
+						return grp.ten;
+					},
+				)
+			: listEl.sort(function (item, other) {
+					return item.ten.localeCompare(other.ten, 'vi');
+				});
+	}
+	function moveTags(tagList) {
+		var REORDER = window.NaotaReorder;
+		REORDER.open({
+			title: tr('reorder.title_tags'),
+			items: tagList.map(function (grp) {
+				return { id: grp.key, label: grp.ten, icon: 'tag' };
+			}),
+			save: function (keyList) {
+				return REORDER.saveTags('tags_teams', keyList);
+			},
+		});
+	}
+
+	function tagged(tm, keyName) {
+		return (tm.tags || []).some(function (grp) {
+			return tagStoreKey(grp) === keyName;
+		});
+	}
+
+	function filterTeams(teamList, keyName) {
+		if (!keyName) return teamList || [];
+		if (keyName === TAG_NONE)
+			return (teamList || []).filter(function (tm) {
+				return !(tm.tags || []).length;
+			});
+		return (teamList || []).filter(function (tm) {
+			return tagged(tm, keyName);
+		});
+	}
+
+	function tagLabelText(teamList, keyName) {
+		if (!keyName) return tr('teams.tags_all');
+		if (keyName === TAG_NONE) return tr('ws.tag_none');
+		var grp = allTags(teamList).filter(function (it) {
+			return it.key === keyName;
+		})[0];
+		return grp ? grp.ten : keyName;
+	}
+
+	// Filter bar above the list (NaotaTagPicker.barHtml).
+	function tagBarHtml(teamList, keyName) {
+		var tagUi = tagPickerModule();
+		if (!tagUi) return '';
+		return tagUi.barHtml({
+			label: tagLabelText(teamList, keyName),
+			icon: !keyName ? 'layers' : keyName === TAG_NONE ? 'circle' : 'tag',
+			canClear: !!keyName,
+			pickTitle: tr('teams.tag_pick_title'),
+			clearTitle: tr('ws.tag_clear_title'),
+		});
+	}
+
+	// Entries for the filter dropdown (NaotaChatSide.menu).
+	function tagMenuRows(teamList, keyName, pickVal) {
+		var tagList = allTags(teamList);
+		var noneVal = (teamList || []).filter(function (tm) {
+			return !(tm.tags || []).length;
+		}).length;
+		var rowList = [
+			{
+				label: tr('teams.tags_all'),
+				icon: 'layers',
+				right: String((teamList || []).length),
+				on: !keyName,
+				run: function () {
+					pickVal('');
+				},
+			},
+			{
+				label: tr('ws.tag_none'),
+				icon: 'circle',
+				right: String(noneVal),
+				on: keyName === TAG_NONE,
+				run: function () {
+					pickVal(TAG_NONE);
+				},
+			},
+		];
+		if (tagList.length) rowList.push({ sep: true });
+		tagList.forEach(function (grp) {
+			rowList.push({
+				label: grp.ten,
+				icon: 'tag',
+				right: String(grp.n),
+				on: keyName === grp.key,
+				run: function () {
+					pickVal(grp.key);
+				},
+			});
+		});
+		if (tagList.length > 1 && typeof window !== 'undefined' && window.NaotaReorder) {
+			rowList.push({ sep: true });
+			rowList.push({
+				label: tr('reorder.menu_tags'),
+				icon: 'arrow-up-down',
+				run: function () {
+					moveTags(tagList);
+				},
+			});
+		}
+		return rowList;
+	}
+
+	// Entries for a row's "Tag" picker: all known tags plus the team's own, checked when set.
+	function tagPickRows(teamObj, teamList) {
+		var isMine = {},
+			result = [];
+		(teamObj.tags || []).forEach(function (grp) {
+			isMine[tagStoreKey(grp)] = grp;
+		});
+		var seenMap = {};
+		allTags(teamList).forEach(function (grp) {
+			seenMap[grp.key] = 1;
+			result.push({ ten: grp.ten, key: grp.key, on: !!isMine[grp.key] });
+		});
+		Object.keys(isMine).forEach(function (key) {
+			if (!seenMap[key]) result.push({ ten: isMine[key], key: key, on: true });
+		});
+		return orderTags(result);
+	}
+
+	function tagPickerModule() {
+		if (typeof window !== 'undefined' && window.NaotaTagPicker) return window.NaotaTagPicker;
+		try {
+			return require('./tag-picker.js');
+		} catch (ev) {
+			return null;
+		}
+	}
+
+	// Team the owner used most recently, by owner_at; older teams fall back to last message time, then update
+	// time.
+	function lastWorkedTeam(teamList) {
+		var bestMatch = null,
+			bestIndex = -1;
+		(teamList || []).forEach(function (tm) {
+			var atPos = Number(tm.owner_at) || 0;
+			var rankVal = atPos ? 2e12 + atPos : Number((tm.last || {}).ts || tm.updated_at || 0);
+			if (rankVal > bestIndex) {
+				bestIndex = rankVal;
+				bestMatch = tm;
+			}
+		});
+		return bestMatch;
+	}
+
+	// `menuIdent`: team whose row menu is open (… button, long press, right click). `isRenaming`: team being
+	// renamed in place.
+	function teamListHtml(teamList, currentId, nowMs, menuIdent, isRenaming, tagModeVal) {
+		if (!teamList || !teamList.length) return guideMarkup();
+		return teamList
+			.map(function (tm) {
+				var isOn = tm.team_id === currentId;
+				var lastItem = tm.last || {};
+				var isPinned = !!tm.pinned_at;
+				var ident = escapeHtml(tm.team_id);
+				if (isRenaming === tm.team_id) {
+					return (
+						'<div class="tm-team-wrap"><div class="tm-team tm-team-edit">' +
+						teamAvatarHtml(tm, 44) +
+						renameInputMarkup(tm) +
+						'</div></div>'
+					);
+				}
+				var pinVal = isPinned
+					? '<span class="tm-pinned" title="' +
+						escapeHtml(tr('teams.pinned')) +
+						'" aria-label="' +
+						escapeHtml(tr('teams.pinned')) +
+						'">' +
+						iconSvg('pin') +
+						'</span>'
+					: '';
+				var muted = tm.muted
+					? '<span class="tm-muted" title="' +
+						escapeHtml(tr('teams.muted')) +
+						'" aria-label="' +
+						escapeHtml(tr('teams.muted')) +
+						'">' +
+						iconSvg('bell-off') +
+						'</span>'
+					: '';
+				var unreadVal = unreadHtml(tm, currentId);
+				var open = menuIdent === tm.team_id;
+				// The Tag entry opens the shared tag picker inside this menu.
+				var pickerObj = open && tagModeVal === tm.team_id && tagPickerModule();
+				var menuEl = !open
+					? ''
+					: pickerObj
+						? '<div class="tm-row-menu tm-tag-menu" role="menu" aria-label="' +
+							escapeHtml(tr('ws.tag_menu')) +
+							'">' +
+							// Suggestions span all teams, not just the filtered ones.
+							pickerObj.pickerHtml(
+								tagPickRows(
+									tm,
+									state && state.teams && state.teams.length ? state.teams : teamList,
+								),
+							) +
+							'</div>'
+						: '<div class="tm-row-menu" role="menu" aria-label="' +
+							escapeHtml(tr('teams.row_menu')) +
+							'">' +
+							'<button type="button" role="menuitem" data-pin-team="' +
+							ident +
+							'" data-on="' +
+							(isPinned ? '0' : '1') +
+							'">' +
+							iconSvg('pin') +
+							escapeHtml(tr(isPinned ? 'teams.unpin_team' : 'teams.pin_team')) +
+							'</button>' +
+							'<button type="button" role="menuitem" data-tag-team="' +
+							ident +
+							'">' +
+							iconSvg('tag') +
+							escapeHtml(tr('ws.tag_menu')) +
+							'</button>' +
+							// per-team notification mute
+							'<button type="button" role="menuitem" data-mute-team="' +
+							ident +
+							'" data-on="' +
+							(tm.muted ? '0' : '1') +
+							'">' +
+							iconSvg(tm.muted ? 'bell' : 'bell-off') +
+							escapeHtml(tr(tm.muted ? 'teams.unmute_team' : 'teams.mute_team')) +
+							'</button>' +
+							'<button type="button" role="menuitem" data-rename-team="' +
+							ident +
+							'">' +
+							iconSvg('pencil') +
+							escapeHtml(tr('teams.rename')) +
+							'</button>' +
+							// export the whole team as one bundle (server/team_bundle.py)
+							'<button type="button" role="menuitem" data-share-team="' +
+							ident +
+							'">' +
+							iconSvg('share-2') +
+							escapeHtml(tr('teams.share_team')) +
+							'</button>' +
+							'<button type="button" role="menuitem" class="tm-danger" data-delete-team="' +
+							ident +
+							'">' +
+							iconSvg('trash-2') +
+							escapeHtml(tr('teams.delete_team')) +
+							'</button></div>';
+				var tagTipText = (tm.tags || []).length
+					? ' title="' +
+						escapeHtml(tm.name + '\n' + tr('teams.tags_title') + ': ' + tm.tags.join(', ')) +
+						'"'
+					: '';
+				return (
+					'<div class="tm-team-wrap' +
+					(open ? ' is-menu' : '') +
+					'"><button type="button" class="tm-team' +
+					(unreadVal ? ' has-unread' : '') +
+					'" data-team="' +
+					ident +
+					'"' +
+					(isOn ? ' aria-current="true"' : '') +
+					tagTipText +
+					'>' +
+					teamAvatarHtml(tm, 44) +
+					(unreadVal ? '<span class="tm-mini-unread">' + unreadVal + '</span>' : '') +
+					'<span class="tm-team-main"><span class="tm-team-top"><span class="tm-team-name">' +
+					escapeHtml(tm.name) +
+					'</span>' +
+					pinVal +
+					muted +
+					'<span class="tm-team-time">' +
+					escapeHtml(timeShort(lastItem.ts || tm.updated_at, nowMs)) +
+					'</span></span>' +
+					'<span class="tm-team-bottom"><span class="tm-team-sub">' +
+					escapeHtml(previewText(tm)) +
+					'</span>' +
+					teamBadgeMarkup(tm) +
+					unreadVal +
+					'</span></span></button>' +
+					'<button type="button" class="tm-row-more" data-row-menu="' +
+					ident +
+					'" aria-haspopup="menu" aria-expanded="' +
+					(open ? 'true' : 'false') +
+					'" aria-label="' +
+					escapeHtml(tr('teams.row_menu')) +
+					'" title="' +
+					escapeHtml(tr('teams.row_menu')) +
+					'">' +
+					iconSvg('ellipsis') +
+					'</button>' +
+					menuEl +
+					'</div>'
+				);
+			})
+			.join('');
+	}
+
+	// ---- messages ---- Per-reply outcome under an owner message: queued, answering, or failed with a reason
+	// and Retry. Successful replies are not labelled because the answer sits right below.
+	var REPLY_REASON_KEYS = {
+		engine_unavailable: 'teams.reply.why.engine_unavailable',
+		engine: 'teams.reply.why.engine',
+		cap: 'teams.reply.why.cap',
+		busy: 'teams.reply.why.busy',
+		team_paused: 'teams.reply.why.team_paused',
+		member_left: 'teams.reply.why.member_left',
+		restart: 'teams.reply.why.restart',
+		interrupted: 'teams.reply.why.interrupted',
+		internal: 'teams.reply.why.internal',
+		leader_changed: 'teams.reply.why.leader_changed',
+		superseded: 'teams.reply.why.superseded',
+		lease_lost: 'teams.reply.why.lease_lost',
+		timeout: 'teams.reply.why.timeout',
+		auth: 'teams.reply.why.auth',
+		no_leader: 'teams.reply.why.no_leader',
+		server_ceiling: 'teams.reply.why.server_ceiling',
+	};
+	var STUCK_QUEUE_SECONDS = 600; // mirrors team_store.STUCK_QUEUED_S; past this a queued reply offers Retry
+	var LEADER_POSITION = '__leader__'; // mirrors team_runner.LEADER_SLOT: message sent while no leader was set
+
+	// Extra fix-it action per failure kind besides Retry: model or login trouble opens the assistant settings
+	// or Models page; a missing leader opens the member list.
+	function replyActionList(it, context) {
+		var result = [];
+		var slugVal = (findMember(context.members, it.agent_key) || {}).slug || '';
+		if (it.reason === 'auth') result.push({ act: 'models', key: 'teams.reply.act.models' });
+		if (
+			(it.reason === 'engine' ||
+				it.reason === 'engine_unavailable' ||
+				it.reason === 'timeout' ||
+				it.reason === 'auth') &&
+			slugVal
+		) {
+			result.push({ act: 'agent', key: 'teams.reply.act.agent', slug: slugVal });
+		}
+		// No limit numbers left to raise, so Retry is the only way forward here.
+		if (
+			it.reason === 'no_leader' ||
+			(it.reason === 'member_left' && context.leaderKey === it.agent_key) ||
+			it.reason === 'leader_changed'
+		) {
+			result.push({ act: 'leader', key: 'teams.reply.act.leader' });
+		}
+		if (it.reason === 'team_paused') result.push({ act: 'resume', key: 'teams.reply.act.resume' });
+		return result
+			.map(function (item) {
+				return (
+					'<button type="button" class="ws-btn tm-reply-act" data-reply-act="' +
+					escapeHtml(item.act) +
+					'"' +
+					(item.slug ? ' data-slug="' + escapeHtml(item.slug) + '"' : '') +
+					'>' +
+					escapeHtml(tr(item.key)) +
+					'</button>'
+				);
+			})
+			.join('');
+	}
+
+	function replyStatusHtml(msg, context) {
+		// A reply merged into a later answer keeps one quiet line so the owner knows it was read.
+		var rowList = (msg.replies || []).filter(function (it) {
+			return it.status !== 'done' || it.reason === 'merged';
+		});
+		if (!rowList.length) return '';
+		var isRetrying = (context && context.retrying) || {};
+		return (
+			'<div class="tm-replies">' +
+			rowList
+				.map(function (it) {
+					var slotVal = it.agent_key === LEADER_POSITION;
+					// Members who left are resolved through the author book before falling back to the raw key.
+					var msgItem =
+						findMember(context.members, it.agent_key) || (context.authors || {})[it.agent_key];
+					var whoVal = slotVal
+						? tr('teams.reply.leader_slot')
+						: (msgItem && (msgItem.name || msgItem.slug)) || it.agent_key;
+					var faceEl = slotVal
+						? ''
+						: agentAvatarMarkup(
+								findMember(context.members, it.agent_key) ||
+									(context.authors || {})[it.agent_key] || { name: whoVal },
+								20,
+							);
+					var isBusy = isRetrying[msg.id + '|' + it.agent_key];
+					var retryButton =
+						'<button type="button" class="ws-btn tm-reply-retry" data-retry="' +
+						escapeHtml(msg.id) +
+						'" data-retry-key="' +
+						escapeHtml(it.agent_key) +
+						'"' +
+						(isBusy ? ' disabled' : '') +
+						'>' +
+						iconSvg('rotate-cw') +
+						escapeHtml(tr(isBusy ? 'teams.reply.retrying' : 'teams.reply.retry')) +
+						'</button>';
+					if (it.status === 'error') {
+						var whyVal = REPLY_REASON_KEYS[it.reason] || 'teams.reply.why.unknown';
+						var detailText =
+							it.detail && it.reason !== 'timeout' && it.reason !== 'no_leader'
+								? '<span class="tm-reply-detail">' +
+									escapeHtml(String(it.detail).slice(0, 200)) +
+									'</span>'
+								: '';
+						var whyLabel =
+							it.reason === 'timeout' ? tr(whyVal, { n: it.detail || '?' }) : tr(whyVal);
+						// A departed member cannot be retried.
+						var retryAllowed = it.reason !== 'member_left';
+						return (
+							'<div class="tm-reply tm-reply-error" role="status">' +
+							faceEl +
+							'<span class="tm-reply-main"><b>' +
+							escapeHtml(whoVal) +
+							'</b> ' +
+							escapeHtml(tr(slotVal ? 'teams.reply.error_slot' : 'teams.reply.error')) +
+							': ' +
+							escapeHtml(whyLabel) +
+							detailText +
+							'</span>' +
+							'<span class="tm-reply-acts">' +
+							replyActionList(it, context) +
+							(retryAllowed ? retryButton : '') +
+							'</span></div>'
+						);
+					}
+					if (it.status === 'done') {
+						return (
+							'<div class="tm-reply tm-reply-merged" role="status">' +
+							faceEl +
+							'<span class="tm-reply-main"><b>' +
+							escapeHtml(whoVal) +
+							'</b> ' +
+							escapeHtml(tr('teams.reply.merged')) +
+							'</span></div>'
+						);
+					}
+					var isAnswering = it.status === 'running' && it.reason === 'answering';
+					var wasSteered = it.status === 'running' && it.reason === 'steered';
+					var isWaiting = it.status === 'running' && it.reason === 'waiting_busy';
+					var isStuck =
+						it.status === 'queued' &&
+						it.updated_at &&
+						Date.now() / 1000 - Number(it.updated_at) > STUCK_QUEUE_SECONDS;
+					if (isStuck) {
+						return (
+							'<div class="tm-reply tm-reply-error" role="status">' +
+							faceEl +
+							'<span class="tm-reply-main"><b>' +
+							escapeHtml(whoVal) +
+							'</b> ' +
+							escapeHtml(tr('teams.reply.stuck')) +
+							'</span><span class="tm-reply-acts">' +
+							retryButton +
+							'</span></div>'
+						);
+					}
+					var labelText = isAnswering
+						? tr('teams.reply.answering')
+						: wasSteered
+							? tr('teams.reply.steered')
+							: isWaiting
+								? it.detail
+									? tr('teams.reply.waiting_busy_in', { team: it.detail })
+									: tr('teams.reply.waiting_busy')
+								: tr('teams.reply.queued');
+					return (
+						'<div class="tm-reply tm-reply-' +
+						(isAnswering ? 'answering' : 'queued') +
+						'" role="status">' +
+						faceEl +
+						'<span class="tm-reply-main"><b>' +
+						escapeHtml(whoVal) +
+						'</b> ' +
+						escapeHtml(labelText) +
+						'<span class="tm-dots" aria-hidden="true"><i></i><i></i><i></i></span></span></div>'
+					);
+				})
+				.join('') +
+			'</div>'
+		);
+	}
+
+	function messageHtml(msg, context) {
+		context = context || {};
+		var metaObj = msg.meta || {};
+		var open =
+			context.picker !== undefined &&
+			context.picker !== null &&
+			Number(context.picker) === Number(msg.id);
+		var match =
+			context.jumped !== undefined &&
+			context.jumped !== null &&
+			Number(context.jumped) === Number(msg.id);
+		if (
+			msg.author_kind !== 'owner' &&
+			msg.author_kind !== 'agent' &&
+			metaObj.kind === 'approval_request' &&
+			metaObj.approval
+		) {
+			return approvalCardHtml(msg);
+		}
+		if (
+			msg.author_kind !== 'owner' &&
+			msg.author_kind !== 'agent' &&
+			metaObj.kind === 'mandate_opportunity' &&
+			metaObj.opportunity
+		) {
+			return opportunityCardHtml(msg);
+		}
+		if (
+			msg.author_kind !== 'owner' &&
+			msg.author_kind !== 'agent' &&
+			metaObj.kind === 'acceptance_review' &&
+			metaObj.acceptance
+		) {
+			return acceptanceCardHtml(msg);
+		}
+		if (msg.author_kind !== 'owner' && msg.author_kind !== 'agent') {
+			return (
+				'<div class="tm-sys' +
+				(match ? ' tm-msg-hit' : '') +
+				'" data-mid="' +
+				escapeHtml(msg.id) +
+				'">' +
+				escapeHtml(msg.content).replace(/\n/g, '<br>') +
+				'</div>'
+			);
+		}
+		var isMine = msg.author_kind === 'owner';
+		// Author lookup: active members first, then the author book (includes departed ones) so old messages keep
+		// name and picture.
+		var authorMember = isMine
+			? null
+			: findMember(context.members, msg.author_ref) ||
+				(context.authors || {})[msg.author_ref] ||
+				null;
+		var whoVal = isMine
+			? tr('teams.owner')
+			: authorMember
+				? authorMember.name || authorMember.slug || msg.author_ref
+				: msg.author_ref;
+		var headEl = [];
+		if (!isMine) headEl.push('<span class="tm-who">' + escapeHtml(whoVal) + '</span>');
+		if (!isMine && metaObj.role && ROLE_LABEL_KEYS[metaObj.role])
+			headEl.push(
+				'<span class="tm-role">' + escapeHtml(tr(ROLE_LABEL_KEYS[metaObj.role])) + '</span>',
+			);
+		if (msg.task_id) {
+			var titleText = (context.taskTitles || {})[msg.task_id] || msg.task_title || msg.task_id;
+			headEl.push(
+				'<button type="button" class="tm-tag" data-task="' +
+					escapeHtml(msg.task_id) +
+					'">' +
+					iconSvg('list-todo') +
+					'<span class="tm-tag-text">' +
+					escapeHtml(tr('teams.job_tag', { title: titleText })) +
+					'</span></button>',
+			);
+		} else if (isMine && metaObj.as_job) {
+			headEl.push(
+				'<span class="tm-tag tm-tag-new">' +
+					iconSvg('list-todo') +
+					escapeHtml(tr('teams.as_job')) +
+					'</span>',
+			);
+		}
+		// job handed over by Naota Core for the owner (naota_team op=dispatch)
+		if (isMine && metaObj.via_core)
+			headEl.push('<span class="tm-role">' + escapeHtml(tr('teams.via_core')) + '</span>');
+		if (metaObj.job_result)
+			headEl.push('<span class="tm-result">' + escapeHtml(tr('teams.job_result')) + '</span>');
+		var lateList = !isMine && LATE_STATUSES.indexOf(metaObj.status) >= 0;
+		var bodyEl = bodyHtml(msg, isMine, !!(context.unclamped && context.unclamped[msg.id]));
+		var asksOwner = false;
+		if (!isMine && msg.author_kind === 'agent') {
+			var makeEl = markMentions(bodyEl, context.members);
+			bodyEl = replyRefHtml(msg, context) + makeEl.html;
+			asksOwner = makeEl.me || !!metaObj.asks_owner;
+			if (asksOwner)
+				headEl.push(
+					'<span class="tm-asks">' +
+						iconSvg('at-sign') +
+						escapeHtml(tr('teams.asks_you')) +
+						'</span>',
+				);
+		}
+		// Only flag replies that were not applied; "done" is the norm.
+		var lateLineMarkup = lateList
+			? '<div class="tm-late">' +
+				iconSvg('triangle-alert') +
+				escapeHtml(tr(STATUS_LABEL_KEYS[metaObj.status])) +
+				'</div>'
+			: '';
+		var noteList = (metaObj.notes || [])
+			.map(function (cnt) {
+				return '<div class="tm-note-line">' + escapeHtml(cnt) + '</div>';
+			})
+			.join('');
+		// Judge hint: the server only suggests the latest silent decision; clicking opens the decision history.
+		if (isMine && metaObj.judge_hint && metaObj.judge_hint.agent_key) {
+			var hourMin = findMember(context.members, metaObj.judge_hint.agent_key);
+			noteList +=
+				'<button type="button" class="tm-note-line tm-judge-hint" data-judge-hint="' +
+				escapeHtml(metaObj.judge_hint.agent_key) +
+				'">' +
+				escapeHtml(
+					tr('judge.hint', {
+						name: hourMin ? hourMin.name || hourMin.slug : metaObj.judge_hint.agent_key,
+					}),
+				) +
+				'</button>';
+		}
+		var propName = '';
+		if (metaObj.proposal && metaObj.proposal.title) {
+			// Card state is server-side so every tab agrees. Skip rejects the suggestion; the label shows only after a
+			// 200.
+			var pickState =
+				metaObj.proposal_status === 'accepted'
+					? tr('teams.proposal_accepted')
+					: metaObj.proposal_status === 'rejected'
+						? tr('teams.proposal_rejected')
+						: '';
+			propName =
+				'<div class="tm-proposal"><div>' +
+				escapeHtml(tr('teams.proposal', { name: whoVal, title: metaObj.proposal.title })) +
+				'</div>' +
+				(pickState
+					? '<div class="tm-proposal-state">' + escapeHtml(pickState) + '</div>'
+					: '<div class="tm-actions"><button type="button" class="ws-btn tm-primary" data-accept="' +
+						escapeHtml(msg.id) +
+						'">' +
+						escapeHtml(tr('teams.proposal_create')) +
+						'</button><button type="button" class="ws-btn" data-skip="' +
+						escapeHtml(msg.id) +
+						'">' +
+						escapeHtml(tr('teams.proposal_skip')) +
+						'</button></div>') +
+				'</div>';
+		}
+		// A pinned decision's label doubles as the unpin button; unpinned messages offer Pin in hover actions and
+		// the sheet.
+		var decisionMeta = metaObj.decision
+			? '<button type="button" class="tm-decision" data-decision="' +
+				escapeHtml(msg.id) +
+				'" data-on="0" title="' +
+				escapeHtml(tr('teams.decision_unpin')) +
+				'">' +
+				iconSvg('pin') +
+				escapeHtml(tr('teams.decision_pinned')) +
+				'</button>'
+			: '';
+		var footer = decisionMeta;
+		// Leader and member reactions: one read-only pill on the bubble edge; hover or tap lists who reacted. On
+		// assistant bubbles it sits left of the owner's corner.
+		var agentPattern = jobReplies.agentChipsHtml(msg.agent_reactions, { prefix: 'tm' });
+		var cornerEl = isMine
+			? ''
+			: reactCornerHtml(
+					msg,
+					context.lastAgent !== undefined &&
+						context.lastAgent !== null &&
+						Number(context.lastAgent) === Number(msg.id),
+				);
+		var className =
+			'tm-msg' +
+			(isMine ? ' tm-msg-owner' : ' tm-msg-agent') +
+			(lateList ? ' tm-msg-late' : '') +
+			(asksOwner ? ' tm-msg-asks' : '') +
+			(metaObj.job_result ? ' tm-msg-result' : '') +
+			(match ? ' tm-msg-hit' : '') +
+			(open ? ' is-sheet' : '');
+		var bubbleEl =
+			'<div class="tm-bubble">' +
+			(headEl.length ? '<div class="tm-head">' + headEl.join('') + '</div>' : '') +
+			bodyEl +
+			lateLineMarkup +
+			noteList +
+			propName +
+			(footer ? '<div class="tm-foot">' + footer + '</div>' : '') +
+			agentPattern +
+			cornerEl +
+			'</div>';
+		// Clicking an assistant's picture opens its settings in place.
+		var faceEl = '';
+		if (!isMine) {
+			var slugVal = authorMember && !authorMember.avatar_seed ? authorMember.slug : '';
+			faceEl = slugVal
+				? '<button type="button" class="tm-face-btn" data-agent-edit="' +
+					escapeHtml(slugVal) +
+					'" aria-label="' +
+					escapeHtml(tr('teams.agent_settings', { name: whoVal })) +
+					'" title="' +
+					escapeHtml(tr('teams.agent_settings', { name: whoVal })) +
+					'">' +
+					agentAvatarMarkup(authorMember, 28) +
+					'</button>'
+				: agentAvatarMarkup(authorMember || { name: whoVal }, 28);
+		}
+		// Bubble and action row share one column so the row hugs the bubble's side.
+		var column = '<div class="tm-col">' + bubbleEl + hoverActsHtml(msg) + '</div>';
+		return (
+			'<div class="' +
+			className +
+			'" data-mid="' +
+			escapeHtml(msg.id) +
+			'">' +
+			(isMine ? column : faceEl + column) +
+			(open ? sheetHtml(msg, isMine) : '') +
+			'</div>' +
+			(isMine ? replyStatusHtml(msg, context) : '')
+		);
+	}
+
+	// ---- jobs ---- A blocked job gets one resolving button chosen by the reason: retry, continue, pick a
+	// leader, and so on.
+	function blockedAction(kindName) {
+		if (kindName === 'cap_reached') return { act: 'extend', key: 'teams.act.extend' };
+		// auto_retry has its own schedule; the button runs it immediately.
+		if (kindName === 'failed' || kindName === 'no_progress' || kindName === 'auto_retry')
+			return { act: 'retry', key: 'teams.act.retry' };
+		if (kindName === 'interrupted') return { act: 'retry', key: 'teams.act.continue' };
+		if (kindName === 'no_leader') return { act: 'leader', key: 'teams.pick_leader' };
+		if (kindName === 'agent_busy_long') return { act: 'resume', key: 'teams.resume' };
+		// Waiting for approval: the chat card decides, this only scrolls to it. Rejected or expired: edit the job
+		// to redirect it.
+		if (kindName === 'waiting_user') return { act: 'view', key: 'teams.ap.show' };
+		if (kindName === 'rejected' || kindName === 'approval_expired')
+			return { act: 'amend', key: 'teams.amend' };
+		// Waiting for acceptance: the card decides. Out of fix rounds: edit the job and try again.
+		if (kindName === 'acceptance_review') return { act: 'view', key: 'teams.acc.show' };
+		if (kindName === 'acceptance_failed') return { act: 'amend', key: 'teams.amend' };
+		return null;
+	}
+
+	function blockedButtonMarkup(tm) {
+		var item = blockedAction(tm.block_kind || 'failed');
+		if (!item) return '';
+		var labelText = escapeHtml(tr(item.key));
+		if (item.act === 'extend')
+			return (
+				'<button type="button" class="ws-btn tm-primary" data-extend="' +
+				escapeHtml(tm.id) +
+				'">' +
+				labelText +
+				'</button>'
+			);
+		if (item.act === 'leader')
+			return (
+				'<button type="button" class="ws-btn tm-primary" data-open-team="1">' +
+				labelText +
+				'</button>'
+			);
+		if (item.act === 'view')
+			return (
+				'<button type="button" class="ws-btn tm-primary" data-view-task="' +
+				escapeHtml(tm.id) +
+				'">' +
+				labelText +
+				'</button>'
+			);
+		if (item.act === 'amend')
+			return (
+				'<button type="button" class="ws-btn tm-primary" data-amend="' +
+				escapeHtml(tm.id) +
+				'">' +
+				labelText +
+				'</button>'
+			);
+		return (
+			'<button type="button" class="ws-btn tm-primary" data-unblock="' +
+			escapeHtml(tm.id) +
+			'" data-action="' +
+			item.act +
+			'">' +
+			labelText +
+			'</button>'
+		);
+	}
+
+	// ---- Jobs tab ---- One card per job modelled on the Tasks page: status icon, title (opens the job's
+	// messages), meta line and up to three icon buttons. Running or waiting jobs list their steps underneath.
+	// The only worded button is the way out of a job waiting on the owner.
+	var JOB_PAGE_SIZE = 5;
+	var STEP_STATES = {
+		done: 'done',
+		running: 'run',
+		waiting_owner: 'ask',
+		queued: 'wait',
+		held: 'wait',
+		waiting: 'wait',
+	};
+	var STATE_ICONS = {
+		run: 'loader-circle',
+		ask: 'circle-alert',
+		done: 'circle-check',
+		off: 'circle-x',
+	};
+	var STATE_LABEL_KEYS = {
+		done: 'teams.jb.st.done',
+		run: 'teams.jb.st.run',
+		wait: 'teams.jb.st.wait',
+		ask: 'teams.jb.st.ask',
+		off: 'teams.jb.st.off',
+	};
+
+	function stepStateOf(statusVal, fallbackText) {
+		return STEP_STATES[statusVal] || (statusVal ? 'off' : fallbackText || 'off');
+	}
+
+	function stateIconMarkup(stateVal) {
+		if (stateVal === 'wait') return '<span class="tm-jb-ring" aria-hidden="true"></span>';
+		return (
+			'<span class="tm-jb-s tm-jb-s-' +
+			stateVal +
+			'" aria-hidden="true">' +
+			iconSvg(STATE_ICONS[stateVal] || STATE_ICONS.off) +
+			'</span>'
+		);
+	}
+
+	function jobIconMarkup(nameText, attrList, labelText, extraInfo) {
+		return (
+			'<button type="button" class="tm-jb-ic' +
+			(extraInfo ? ' ' + extraInfo : '') +
+			'" ' +
+			attrList +
+			' aria-label="' +
+			escapeHtml(labelText) +
+			'" title="' +
+			escapeHtml(labelText) +
+			'">' +
+			iconSvg(nameText) +
+			'</button>'
+		);
+	}
+
+	// "21:30" today, "14/11" another day, year added when not the current one.
+	function shortTime(seconds) {
+		if (!seconds) return '';
+		var data = new Date(Number(seconds) * 1000),
+			cnt = new Date();
+		var twoVal = function (it) {
+			return (it < 10 ? '0' : '') + it;
+		};
+		if (data.toDateString() === cnt.toDateString())
+			return twoVal(data.getHours()) + ':' + twoVal(data.getMinutes());
+		return (
+			data.getDate() +
+			'/' +
+			(data.getMonth() + 1) +
+			(data.getFullYear() !== cnt.getFullYear() ? '/' + data.getFullYear() : '')
+		);
+	}
+
+	// End time: hour for today, "14/11, 22:31" for other days.
+	function endedAtText(seconds) {
+		var data = new Date(Number(seconds) * 1000);
+		var twoVal = function (it) {
+			return (it < 10 ? '0' : '') + it;
+		};
+		var hourVal = twoVal(data.getHours()) + ':' + twoVal(data.getMinutes());
+		return data.toDateString() === new Date().toDateString()
+			? hourVal
+			: shortTime(seconds) + ', ' + hourVal;
+	}
+
+	function faceLabel(memberList, keyName) {
+		var msg = findMember(memberList, keyName) || { name: keyName };
+		return (
+			'<span class="tm-jb-m">' +
+			agentAvatarMarkup(msg, 16) +
+			'<span>' +
+			escapeHtml(msg.name || msg.slug || keyName) +
+			'</span></span>'
+		);
+	}
+
+	function metaGiven(tm) {
+		return tm.created_at
+			? '<span class="tm-jb-m">' +
+					iconSvg('clock') +
+					escapeHtml(tr('teams.jb.given', { t: shortTime(tm.created_at) })) +
+					'</span>'
+			: '';
+	}
+
+	// Fold state: the owner's last click wins; by default running jobs unfold and the rest stay folded.
+	function jobOpenSet(tm, viewObj, defaultOn) {
+		var fileObj = (viewObj.fold || {})[tm.id];
+		return fileObj === undefined ? defaultOn : !!fileObj;
+	}
+
+	function jobFoldMarkup(tm, open) {
+		var stepList = tm.steps || [];
+		if (!stepList.length) return '';
+		var isDone = stepList.filter(function (it) {
+			return it.status === 'done';
+		}).length;
+		var labelText = tr('teams.jb.fold', { a: isDone, b: stepList.length });
+		return (
+			'<button type="button" class="tm-jb-fold" data-job-fold="' +
+			escapeHtml(tm.id) +
+			'" data-open="' +
+			(open ? '1' : '0') +
+			'" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'" aria-label="' +
+			escapeHtml(labelText) +
+			'" title="' +
+			escapeHtml(labelText) +
+			'">' +
+			iconSvg('list-checks') +
+			isDone +
+			'/' +
+			stepList.length +
+			iconSvg(open ? 'chevron-up' : 'chevron-down') +
+			'</button>'
+		);
+	}
+
+	// One line per step: state, who, role and the first lines of the assignment.
+	function jobStepsMarkup(stepList, memberList, fallbackText) {
+		if (!stepList || !stepList.length) return '';
+		return (
+			'<div class="tm-jb-steps">' +
+			stepList
+				.map(function (stateObj) {
+					var msg = findMember(memberList, stateObj.agent_key) || { name: stateObj.agent_key };
+					var stateVal = stepStateOf(stateObj.status, fallbackText);
+					return (
+						'<div class="tm-jb-step tm-jb-step-' +
+						stateVal +
+						'"><span class="tm-jb-lead" title="' +
+						escapeHtml(tr(STATE_LABEL_KEYS[stateVal])) +
+						'">' +
+						stateIconMarkup(stateVal) +
+						'</span><div class="tm-jb-stext"><span class="tm-jb-who">' +
+						agentAvatarMarkup(msg, 20) +
+						'<span>' +
+						escapeHtml(msg.name || msg.slug || stateObj.agent_key) +
+						'</span><small>' +
+						escapeHtml(tr(ROLE_LABEL_KEYS[stateObj.kind] || 'teams.role.work')) +
+						'</small></span>' +
+						(stateObj.brief
+							? '<span class="tm-jb-what">' + escapeHtml(stateObj.brief) + '</span>'
+							: '') +
+						'</div></div>'
+					);
+				})
+				.join('') +
+			'</div>'
+		);
+	}
+
+	// Only `titleText` is plain text and escaped here; every field of `opt` is ready HTML from the caller
+	// (icons included). That split keeps icons out of escaping functions (tests/python/test_icons.py).
+	function jobCardMarkup(titleText, opt) {
+		return (
+			'<div class="tm-jb ' +
+			opt.cls +
+			'"><div class="tm-jb-head"><span class="tm-jb-lead">' +
+			opt.lead +
+			'</span>' +
+			'<button type="button" class="tm-jb-title" ' +
+			opt.titleAttr +
+			'>' +
+			escapeHtml(titleText) +
+			'</button>' +
+			'<span class="tm-jb-acts">' +
+			(opt.icons || '') +
+			'</span></div>' +
+			(opt.meta ? '<div class="tm-jb-meta">' + opt.meta + '</div>' : '') +
+			(opt.below || '') +
+			'</div>'
+		);
+	}
+
+	// ---- reply box for jobs waiting on the owner ---- A job stopped on a step gets Reply beside Retry.
+	// Answer: the words go into the chat and the member redoes the step with them (POST .../answer). Ask: a
+	// chat message to that member quoting why it stopped; the job keeps waiting.
+	var ANSWERABLE_KINDS = ['failed', 'no_progress', 'interrupted', 'auto_retry'];
+	var JOB_REPLY_DRAFT = { id: '', mode: 'answer', draft: '', cid: '' };
+	var JOB_REPLY_MODES = [
+		{
+			id: 'answer',
+			icon: 'play',
+			key: 'teams.jr.mode_answer',
+			ph: 'teams.jr.ph_answer',
+			send: 'teams.jr.send_answer',
+			sugs: ['teams.jr.sug_skip', 'teams.jr.sug_current', 'teams.jr.sug_simpler'],
+		},
+		{
+			id: 'ask',
+			icon: 'circle-help',
+			key: 'teams.jr.mode_ask',
+			ph: 'teams.jr.ph_ask',
+			send: 'teams.jr.send_ask',
+			sugs: ['teams.jr.sug_need', 'teams.jr.sug_where', 'teams.jr.sug_other'],
+		},
+	];
+
+	function canAnswer(tm) {
+		return ANSWERABLE_KINDS.indexOf(tm.block_kind || 'failed') >= 0;
+	}
+
+	// Member whose step stopped the job (last failed or interrupted step), or "".
+	function stuckAgentName(tm) {
+		var stepList = tm.steps || [];
+		for (var idx = stepList.length - 1; idx >= 0; idx--) {
+			if (stepList[idx].status === 'failed' || stepList[idx].status === 'interrupted')
+				return stepList[idx].agent_key || '';
+		}
+		return '';
+	}
+
+	function jobReplyButtonMarkup(tm, open) {
+		return (
+			'<button type="button" class="ws-btn tm-jr-open' +
+			(open ? ' tm-ap-reply-on' : '') +
+			'" data-jr-open="' +
+			escapeHtml(tm.id) +
+			'" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'">' +
+			iconSvg('reply') +
+			'<span>' +
+			escapeHtml(tr('teams.jr.reply')) +
+			'</span></button>'
+		);
+	}
+
+	function jobReplyMarkup(tm, uiObj, memberList) {
+		var modeVal =
+			JOB_REPLY_MODES.filter(function (it) {
+				return it.id === uiObj.mode;
+			})[0] || JOB_REPLY_MODES[0];
+		var whoVal = findMember(memberList, stuckAgentName(tm));
+		var segment = JOB_REPLY_MODES.map(function (it) {
+			return (
+				'<button type="button" role="radio" class="tm-ap-seg-b" aria-checked="' +
+				(it.id === modeVal.id ? 'true' : 'false') +
+				'" data-jr-mode="' +
+				it.id +
+				'">' +
+				iconSvg(it.icon) +
+				'<span>' +
+				escapeHtml(tr(it.key)) +
+				'</span></button>'
+			);
+		}).join('');
+		var suggestionList = modeVal.sugs
+			.map(function (key) {
+				return (
+					'<button type="button" class="tm-ap-sug" data-jr-sug="' +
+					escapeHtml(key) +
+					'">' +
+					escapeHtml(tr(key)) +
+					'</button>'
+				);
+			})
+			.join('');
+		var placeholder = tr(modeVal.ph, {
+			name: whoVal ? whoVal.name || whoVal.slug : tr('teams.jr.member'),
+		});
+		return (
+			'<div class="tm-ap-rp tm-jr-rp" data-jr-rp="' +
+			escapeHtml(tm.id) +
+			'"><div class="tm-ap-seg tm-jr-seg" role="radiogroup" aria-label="' +
+			escapeHtml(tr('teams.jr.reply')) +
+			'">' +
+			segment +
+			'</div><textarea class="tm-jr-ta" rows="3" placeholder="' +
+			escapeHtml(placeholder) +
+			'" aria-label="' +
+			escapeHtml(placeholder) +
+			'"></textarea><div class="tm-ap-sugs">' +
+			suggestionList +
+			'</div><div class="tm-ap-rp-foot"><button type="button" ' +
+			'class="ws-btn tm-ap-cancel" data-jr-open="">' +
+			escapeHtml(tr('teams.cancel')) +
+			'</button><button type="button" class="ws-btn tm-ap-send" ' +
+			'data-jr-send="' +
+			modeVal.id +
+			'" data-jr-task="' +
+			escapeHtml(tm.id) +
+			'">' +
+			iconSvg('send') +
+			'<span>' +
+			escapeHtml(tr(modeVal.send)) +
+			'</span></button></div></div>'
+		);
+	}
+
+	// Payload for Send. Both modes quote the stop reason above the words. Answer posts to the job's answer
+	// route; Ask sends a chat message to the stuck member (the leader if that member left).
+	function jobReplyPayload(tm, modeVal, wordList, memberList, clientId) {
+		var quotes = quoteModule();
+		var reasonText = String(
+			tm.block_reason ||
+				tr(BLOCK_REASON_KEYS[tm.block_kind || 'failed'] || BLOCK_REASON_KEYS.failed),
+		)
+			.replace(/\s+/g, ' ')
+			.slice(0, 400);
+		var quoteObj = tr('teams.jr.quote', { title: tm.title || '' }) + ': ' + reasonText;
+		var textVal = quotes ? quotes.ghep(quoteObj, wordList) : quoteObj + '\n\n' + wordList;
+		if (modeVal === 'ask') {
+			var keyName = stuckAgentName(tm),
+				memberItem = keyName ? findMember(memberList, keyName) : null;
+			return {
+				mode: 'ask',
+				path: '/messages',
+				body: {
+					text: textVal,
+					as_job: false,
+					client_msg_id: clientId,
+					mentions:
+						memberItem && (!memberItem.status || memberItem.status === 'active') ? [keyName] : [],
+				},
+			};
+		}
+		return {
+			mode: 'answer',
+			path: '/tasks/' + encodeURIComponent(tm.id) + '/answer',
+			body: { answer: wordList, text: textVal, client_msg_id: clientId },
+		};
+	}
+
+	function blockedCardMarkup(tm, viewObj) {
+		viewObj = viewObj || {};
+		var kindName = tm.block_kind || 'failed';
+		var open = jobOpenSet(tm, viewObj, false);
+		// Criteria may be edited on a stopped job as well; acceptance_failed re-checks without redoing the work.
+		var isChecking = kindName === 'acceptance_review' || kindName === 'acceptance_checking';
+		var canBeAnswered = canAnswer(tm);
+		var isReplying = canBeAnswered && viewObj.reply && viewObj.reply.id === tm.id;
+		return jobCardMarkup(tm.title, {
+			cls: 'tm-jb-ask',
+			lead: stateIconMarkup('ask'),
+			titleAttr: 'data-view-task="' + escapeHtml(tm.id) + '"',
+			icons:
+				(isChecking
+					? ''
+					: jobIconMarkup(
+							'clipboard-check',
+							'data-acc-edit="' + escapeHtml(tm.id) + '"',
+							tr('teams.acc.set'),
+						)) +
+				jobIconMarkup(
+					'x',
+					'data-cancel="' + escapeHtml(tm.id) + '"',
+					tr('teams.jb.cancel'),
+					'tm-jb-bad',
+				),
+			meta:
+				(viewObj.leaderKey ? faceLabel(viewObj.members, viewObj.leaderKey) : '') +
+				jobFoldMarkup(tm, open),
+			below:
+				'<div class="tm-jb-why">' +
+				escapeHtml(tm.block_reason || tr(BLOCK_REASON_KEYS[kindName] || BLOCK_REASON_KEYS.failed)) +
+				'</div><div class="tm-jb-go">' +
+				(canBeAnswered ? jobReplyButtonMarkup(tm, isReplying) : '') +
+				blockedButtonMarkup(tm) +
+				'</div>' +
+				(isReplying ? jobReplyMarkup(tm, viewObj.reply, viewObj.members) : '') +
+				(open ? jobStepsMarkup(tm.steps, viewObj.members) : ''),
+		});
+	}
+
+	function runningCardMarkup(tm, viewObj) {
+		var open = jobOpenSet(tm, viewObj, true);
+		return jobCardMarkup(tm.title, {
+			cls: 'tm-jb-run',
+			lead: stateIconMarkup('run'),
+			titleAttr: 'data-view-task="' + escapeHtml(tm.id) + '"',
+			icons:
+				jobIconMarkup('pencil', 'data-amend="' + escapeHtml(tm.id) + '"', tr('teams.amend')) +
+				jobIconMarkup(
+					'clipboard-check',
+					'data-acc-edit="' + escapeHtml(tm.id) + '"',
+					tr('teams.acc.set'),
+				) +
+				jobIconMarkup(
+					'square',
+					'data-cancel="' + escapeHtml(tm.id) + '"',
+					tr('teams.jb.cancel'),
+					'tm-jb-bad',
+				),
+			meta:
+				(viewObj.leaderKey ? faceLabel(viewObj.members, viewObj.leaderKey) : '') +
+				jobFoldMarkup(tm, open) +
+				metaGiven(tm),
+			below: open ? jobStepsMarkup(tm.steps, viewObj.members) : '',
+		});
+	}
+
+	function waitingCardMarkup(tm, position) {
+		var starEl = tm.team_prio != null;
+		var labelText = tr(starEl ? 'teams.unprioritize' : 'teams.prioritize');
+		return jobCardMarkup(tm.title, {
+			cls: 'tm-jb-wait',
+			lead: '<span class="tm-jb-pos">' + position + '</span>',
+			titleAttr: 'data-view-task="' + escapeHtml(tm.id) + '"',
+			icons:
+				jobIconMarkup(
+					'clipboard-check',
+					'data-acc-edit="' + escapeHtml(tm.id) + '"',
+					tr('teams.acc.set'),
+				) +
+				jobIconMarkup(
+					'x',
+					'data-cancel="' + escapeHtml(tm.id) + '"',
+					tr('teams.jb.cancel'),
+					'tm-jb-bad',
+				) +
+				'<button type="button" class="tm-jb-ic tm-jb-star' +
+				(starEl ? ' is-on' : '') +
+				'" data-prio="' +
+				escapeHtml(tm.id) +
+				'" data-on="' +
+				(starEl ? '0' : '1') +
+				'" aria-pressed="' +
+				(starEl ? 'true' : 'false') +
+				'" aria-label="' +
+				escapeHtml(labelText) +
+				'" title="' +
+				escapeHtml(labelText) +
+				'">' +
+				iconSvg('star') +
+				'</button>',
+			meta: metaGiven(tm),
+		});
+	}
+
+	// Acceptance criteria, one per line: file: path | contains: path | min chars | phrase, phrase | json: path
+	// | key, key | cmd: command | confirm: path
+	function parseCriteria(textVal) {
+		var result = [],
+			invalid = [];
+		String(textVal || '')
+			.split('\n')
+			.forEach(function (lineText) {
+				var ln = lineText.trim();
+				if (!ln) return;
+				var idx = ln.indexOf(':');
+				var key = idx > 0 ? ln.slice(0, idx).trim().toLowerCase() : '';
+				var pieces = (idx > 0 ? ln.slice(idx + 1) : '').split('|').map(function (it) {
+					return it.trim();
+				});
+				var listEl = function (it) {
+					return String(it || '')
+						.split(',')
+						.map(function (yVal) {
+							return yVal.trim();
+						})
+						.filter(Boolean);
+				};
+				if (key === 'file' && pieces[0]) result.push({ kind: 'file_exists', path: pieces[0] });
+				else if (key === 'contains' && pieces[0])
+					result.push({
+						kind: 'file_contains',
+						path: pieces[0],
+						min_chars: Number(pieces[1]) || 0,
+						must_contain: listEl(pieces[2]),
+					});
+				else if (key === 'json' && pieces[0])
+					result.push({ kind: 'json_keys', path: pieces[0], keys: listEl(pieces[1]) });
+				else if (key === 'cmd' && pieces[0])
+					result.push({ kind: 'command_ok', command: ln.slice(idx + 1).trim() });
+				else if (key === 'confirm-message')
+					result.push({ kind: 'owner_confirm', target: 'message' });
+				else if (key === 'confirm')
+					result.push(
+						pieces[0] ? { kind: 'owner_confirm', path: pieces[0] } : { kind: 'owner_confirm' },
+					);
+				else invalid.push(ln);
+			});
+		return { criteria: result, bad: invalid };
+	}
+
+	function acceptEditorMarkup(tm, viewObj) {
+		if (!viewObj || viewObj.accEdit !== tm.id) return '';
+		return (
+			'<form class="tm-form tm-acc-form" data-acc-task="' +
+			escapeHtml(tm.id) +
+			'" onsubmit="return false">' +
+			// for= ties the label to the textarea; otherwise the leading (i) button would become the label's control.
+			'<label class="tm-field" for="tm-acc-' +
+			escapeHtml(tm.id) +
+			'"><span>' +
+			escapeHtml(tr('teams.acc.criteria')) +
+			infoButton() +
+			'</span>' +
+			'<textarea id="tm-acc-' +
+			escapeHtml(tm.id) +
+			'" name="tm-acc-text" rows="4"></textarea></label>' +
+			infoBlock('<div class="tm-sub">' + escapeHtml(tr('teams.acc.help')) + '</div>') +
+			'<div class="tm-sub">' +
+			escapeHtml(tr('teams.acc.replace')) +
+			'</div>' +
+			'<label class="tm-field tm-cap"><span>' +
+			escapeHtml(tr('teams.acc.rounds')) +
+			'</span><input type="number" min="0" max="5" name="tm-acc-rounds" value="2"></label>' +
+			'<div class="tm-actions"><button type="button" class="ws-btn tm-primary tm-acc-save">' +
+			escapeHtml(tr('teams.save')) +
+			'</button><button type="button" class="ws-btn" data-acc-edit="">' +
+			escapeHtml(tr('teams.cancel')) +
+			'</button></div></form>'
+		);
+	}
+
+	// Owner acceptance card: what was checked, then Accept or Send back.
+	var ACCEPT_VERDICT_KEYS = {
+		pass: 'teams.acc.v.pass',
+		fail: 'teams.acc.v.fail',
+		unknown: 'teams.acc.v.unknown',
+	};
+	function acceptanceCardHtml(msg) {
+		var item = (msg.meta || {}).acceptance || {};
+		var rowList = (item.last || [])
+			.map(function (it) {
+				var ctr = (item.criteria || [])[it.idx] || {};
+				var what = ctr.label || ctr.path || ctr.command || ctr.kind || '';
+				var evt = it.evidence || {};
+				return (
+					'<li><b>' +
+					escapeHtml(tr(ACCEPT_VERDICT_KEYS[it.verdict] || ACCEPT_VERDICT_KEYS.unknown)) +
+					'</b> · ' +
+					escapeHtml(what) +
+					(evt.detail ? ' · ' + escapeHtml(evt.detail) : '') +
+					(evt.sha256 ? ' <code>' + escapeHtml(String(evt.sha256).slice(0, 12)) + '</code>' : '') +
+					'</li>'
+				);
+			})
+			.join('');
+		var isWaiting = item.status === 'review';
+		return (
+			'<div class="tm-ap tm-acc tm-ap-' +
+			escapeHtml(item.status || '') +
+			'" data-mid="' +
+			escapeHtml(msg.id) +
+			'" role="group"><div class="tm-ap-head">' +
+			iconSvg('check') +
+			'<b>' +
+			escapeHtml(tr('teams.acc.title')) +
+			'</b></div>' +
+			'<ul class="tm-ap-calls">' +
+			rowList +
+			'</ul>' +
+			((item.stale || []).length
+				? '<div class="tm-note-line">' + escapeHtml(tr('teams.acc.stale')) + '</div>'
+				: '') +
+			(isWaiting
+				? '<div class="tm-actions"><button type="button" class="ws-btn tm-primary" data-acc-decide="accept" data-acc="' +
+					escapeHtml(item.task_id) +
+					'" data-acc-rev="' +
+					escapeHtml(item.revision) +
+					'" data-acc-round="' +
+					escapeHtml(item.rounds) +
+					'" data-acc-contract="' +
+					escapeHtml(item.contract_version || '') +
+					'" data-acc-manifest="' +
+					escapeHtml(item.output_manifest_hash || '') +
+					'">' +
+					escapeHtml(tr('teams.acc.accept')) +
+					'</button><button type="button" class="ws-btn" data-acc-decide="reject" data-acc="' +
+					escapeHtml(item.task_id) +
+					'" data-acc-rev="' +
+					escapeHtml(item.revision) +
+					'" data-acc-round="' +
+					escapeHtml(item.rounds) +
+					'" data-acc-contract="' +
+					escapeHtml(item.contract_version || '') +
+					'" data-acc-manifest="' +
+					escapeHtml(item.output_manifest_hash || '') +
+					'">' +
+					escapeHtml(tr('teams.acc.reject')) +
+					'</button></div>'
+				: '<div class="tm-ap-state">' +
+					escapeHtml(
+						tr(item.status === 'accepted' ? 'teams.acc.st.accepted' : 'teams.acc.st.closed'),
+					) +
+					'</div>') +
+			'</div>'
+		);
+	}
+
+	function acceptanceDecisionPayload(dataAttrs, decisionMeta, noteEl) {
+		var bodyEl = {
+			decision: decisionMeta,
+			note: noteEl || '',
+			revision: Number(dataAttrs.accRev) || null,
+			round: Number(dataAttrs.accRound) || null,
+			contract_version: Number(dataAttrs.accContract) || null,
+			output_manifest_hash: dataAttrs.accManifest || '',
+		};
+		var sig = JSON.stringify(bodyEl);
+		if (!dataAttrs.accDecisionKey || dataAttrs.accDecisionBody !== sig) {
+			dataAttrs.accDecisionKey = newClientId();
+			dataAttrs.accDecisionBody = sig;
+		}
+		bodyEl.decision_key = dataAttrs.accDecisionKey;
+		return bodyEl;
+	}
+
+	function qualityPolicyPayload(inputEl) {
+		var modeVal = inputEl.limit_migration || '';
+		var valueText = inputEl.reference_usd;
+		var isEmpty = valueText === '' || valueText === null || valueText === undefined;
+		var qty = isEmpty ? null : Number(valueText);
+		if (
+			(inputEl.enabled && modeVal !== 'observe' && modeVal !== 'retain') ||
+			typeof valueText === 'boolean' ||
+			(!isEmpty && (!Number.isFinite(qty) || qty < 0))
+		)
+			return { ok: false };
+		var bodyEl = { enabled: !!inputEl.enabled, reference_usd: qty };
+		if (modeVal) bodyEl.limit_migration = modeVal;
+		return { ok: true, body: bodyEl };
+	}
+
+	function qualityTemplatePayload(templateObj, versionText, criteriaList) {
+		templateObj = templateObj || {};
+		return {
+			expected_version: Number(versionText),
+			criteria: criteriaList,
+			expected_outputs: templateObj.expected_outputs || [],
+			source_refs: templateObj.source_refs || [],
+			fix_rounds: templateObj.fix_rounds === undefined ? 2 : templateObj.fix_rounds,
+		};
+	}
+
+	function qualityPolicyHtml(teamObj) {
+		var part = teamObj.quality_policy || {};
+		var templateObj = teamObj.acceptance_template;
+		var lineList = templateObj
+			? (templateObj.criteria || [])
+					.map(function (ctr) {
+						if (ctr.kind === 'owner_confirm')
+							return ctr.target === 'message' ? 'confirm-message:' : 'confirm: ' + (ctr.path || '');
+						if (ctr.kind === 'file_exists') return 'file: ' + ctr.path;
+						if (ctr.kind === 'file_contains')
+							return (
+								'contains: ' +
+								ctr.path +
+								' | ' +
+								(ctr.min_chars || 0) +
+								' | ' +
+								(ctr.must_contain || []).join(', ')
+							);
+						if (ctr.kind === 'json_keys')
+							return 'json: ' + ctr.path + ' | ' + (ctr.keys || []).join(', ');
+						if (ctr.kind === 'command_ok') return 'cmd: ' + ctr.command;
+						return '';
+					})
+					.join('\n')
+			: 'confirm-message:';
+		return (
+			'<section class="tm-sec"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.quality.title')) +
+			infoButton() +
+			'</div>' +
+			infoBlock(escapeHtml(tr('teams.quality.explain'))) +
+			'<form class="tm-form tm-quality-form" onsubmit="return false"><label class="tm-radio"><input type="checkbox" class="tm-quality-enabled"' +
+			(part.enabled ? ' checked' : '') +
+			'><span>' +
+			escapeHtml(tr('teams.quality.enable')) +
+			'</span></label>' +
+			'<label class="tm-field"><span>' +
+			escapeHtml(tr('teams.quality.limit_choice')) +
+			'</span><select class="tm-quality-migration">' +
+			[
+				['', 'teams.quality.choose'],
+				['observe', 'teams.quality.observe'],
+				['retain', 'teams.quality.retain'],
+			]
+				.map(function (resp) {
+					var isSelected = part.limit_migration_selected ? part.limit_migration : '';
+					return (
+						'<option value="' +
+						resp[0] +
+						'"' +
+						(isSelected === resp[0] ? ' selected' : '') +
+						'>' +
+						escapeHtml(tr(resp[1])) +
+						'</option>'
+					);
+				})
+				.join('') +
+			'</select></label>' +
+			'<label class="tm-field"><span>' +
+			escapeHtml(tr('teams.quality.reference')) +
+			'</span><input class="tm-quality-reference" type="number" min="0" step="any" value="' +
+			escapeHtml(part.reference_usd == null ? '' : part.reference_usd) +
+			'"></label><button type="button" class="ws-btn tm-quality-save">' +
+			escapeHtml(tr('teams.save')) +
+			'</button></form>' +
+			'<details><summary>' +
+			escapeHtml(tr('teams.quality.template')) +
+			'</summary><form class="tm-form tm-template-form" data-template-version="' +
+			escapeHtml(templateObj ? templateObj.version : 0) +
+			'" onsubmit="return false"><label class="tm-field"><span>' +
+			escapeHtml(tr('teams.quality.criteria')) +
+			infoButton() +
+			'</span>' +
+			infoBlock(escapeHtml(tr('teams.acc.help'))) +
+			'<textarea class="tm-template-criteria" rows="5">' +
+			escapeHtml(lineList) +
+			'</textarea></label><button type="button" class="ws-btn tm-template-save">' +
+			escapeHtml(tr('teams.save')) +
+			'</button></form></details></section>'
+		);
+	}
+
+	function qualityUsageHtml(unreadObj, refText) {
+		if (!unreadObj) return '';
+		var moneyVal = unreadObj.money || {},
+			covered = unreadObj.coverage || {};
+		var knownSet = function (val) {
+			return val !== null && val !== undefined && Number.isFinite(Number(val));
+		};
+		var readValue = function (val) {
+			return knownSet(val) ? escapeHtml(val) : escapeHtml(tr('teams.quality.unknown'));
+		};
+		var rowList = [
+			['teams.quality.reported', moneyVal.reported_usd],
+			['teams.quality.estimated', moneyVal.estimated_usd],
+			['teams.quality.subscription', moneyVal.subscription_equivalent_usd],
+		];
+		var markup =
+			'<section class="tm-sec"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.quality.usage')) +
+			infoButton() +
+			'</div>' +
+			infoBlock(escapeHtml(tr('teams.quality.usage_explain'))) +
+			'<div>' +
+			escapeHtml(tr('teams.quality.attempts')) +
+			': ' +
+			readValue(unreadObj.attempts) +
+			' · ' +
+			escapeHtml(tr('teams.quality.requests')) +
+			': ' +
+			readValue(unreadObj.requests) +
+			'</div>' +
+			'<div>' +
+			escapeHtml(tr('teams.quality.tokens')) +
+			': ' +
+			readValue(unreadObj.tokens_in) +
+			' / ' +
+			readValue(unreadObj.tokens_out) +
+			'</div>';
+		rowList.forEach(function (resp) {
+			markup +=
+				'<div>' +
+				escapeHtml(tr(resp[0])) +
+				': ' +
+				(knownSet(resp[1]) ? escapeHtml(Number(resp[1]).toFixed(4)) + ' USD' : readValue(null)) +
+				'</div>';
+		});
+		if (covered.status !== 'observed')
+			markup += '<div class="tm-note-line">' + escapeHtml(tr('teams.quality.partial')) + '</div>';
+		var measuredW =
+			(knownSet(moneyVal.reported_usd) ? Number(moneyVal.reported_usd) : 0) +
+			(knownSet(moneyVal.estimated_usd) ? Number(moneyVal.estimated_usd) : 0);
+		if (knownSet(refText) && measuredW > Number(refText))
+			markup +=
+				'<div class="tm-note-line">' + escapeHtml(tr('teams.quality.above_reference')) + '</div>';
+		var roleList = unreadObj.roles || {};
+		if (Object.keys(roleList).length)
+			markup +=
+				'<details><summary>' +
+				escapeHtml(tr('teams.quality.roles')) +
+				'</summary>' +
+				Object.keys(roleList)
+					.map(function (roleName) {
+						var resp = roleList[roleName];
+						return (
+							'<div>' +
+							escapeHtml(tr(TURN_ROLE_KEYS[roleName] || 'teams.quality.shared')) +
+							': ' +
+							readValue(resp.attempts) +
+							' · ' +
+							readValue(resp.tokens_in) +
+							' / ' +
+							readValue(resp.tokens_out) +
+							'</div>'
+						);
+					})
+					.join('') +
+				'</details>';
+		return markup + '</section>';
+	}
+
+	function taskQualityHtml(detailText) {
+		if (!detailText) return '';
+		var acceptInfo = detailText.acceptance || {};
+		var isStale =
+			(acceptInfo.status === 'passed' || acceptInfo.status === 'accepted') &&
+			acceptInfo.completion_valid === false;
+		var notVerified =
+			detailText.task &&
+			detailText.task.status === 'done' &&
+			(!detailText.acceptance || acceptInfo.verification === 'legacy_unverified');
+		return (
+			'<details class="tm-task-quality"><summary>' +
+			escapeHtml(tr('teams.quality.task_usage')) +
+			'</summary>' +
+			(notVerified
+				? '<div class="tm-note-line">' + escapeHtml(tr('teams.quality.unverified')) + '</div>'
+				: '') +
+			(isStale
+				? '<div class="tm-note-line">' + escapeHtml(tr('teams.quality.stale')) + '</div>'
+				: '') +
+			qualityUsageHtml(detailText.usage) +
+			'</details>'
+		);
+	}
+
+	// Job strip: one pill above the composer, styled like the main chat's background-work pill; pressing it
+	// shows details. Amber when a job waits on the owner, green while jobs run. A waiting job drops out of the
+	// pill once the owner has written in the chat after it stopped (it stays in the Jobs tab and header chip
+	// until resolved). Handing over a new job does not count as that answer.
+	function ownerSaidAt(msgList) {
+		var atPos = 0;
+		(msgList || []).forEach(function (msg) {
+			if (!msg || msg.author_kind !== 'owner' || (msg.meta && msg.meta.as_job)) return;
+			var tsVal = Number(msg.ts) || 0;
+			if (tsVal > 1e12) tsVal = tsVal / 1000;
+			if (tsVal > atPos) atPos = tsVal;
+		});
+		return atPos;
+	}
+
+	// Messages calling the owner that are still unread, oldest first. `askList` holds [{id, ts}] of flagged
+	// messages; one stops waiting once the owner wrote after it (ownerTime) or it was seen on screen (seenMap).
+	function atPending(askList, ownerTime, seenMap) {
+		return (askList || [])
+			.filter(function (item) {
+				var tsVal = Number(item && item.ts) || 0;
+				if (tsVal > 1e12) tsVal = tsVal / 1000;
+				return item && !(seenMap || {})[item.id] && !(ownerTime && tsVal <= ownerTime);
+			})
+			.map(function (item) {
+				return Number(item.id);
+			})
+			.sort(function (it, yVal) {
+				return it - yVal;
+			});
+	}
+	// Floating jump button at the top of the chat: an up arrow with "@" and the waiting count.
+	function atJumpHtml(cnt) {
+		return cnt
+			? iconSvg('chevrons-up') +
+					'<span class="notification-badge tm-at-n">@' +
+					(cnt > 99 ? '99+' : cnt) +
+					'</span>'
+			: '';
+	}
+
+	function stripState(qv, seenTime) {
+		qv = qv || {};
+		var askList = (qv.blocked || []).filter(function (tm) {
+			return !(seenTime && Number(tm.updated_at || 0) <= seenTime);
+		});
+		var runList = qv.running || [];
+		return {
+			asks: askList,
+			runs: runList,
+			tone: askList.length ? 'ask' : runList.length ? 'run' : '',
+		};
+	}
+
+	function askRowMarkup(tm) {
+		var kindName = tm.block_kind || 'failed';
+		return (
+			'<li class="bg-row tm-sr tm-sr-ask"><div class="tm-sr-head">' +
+			stateIconMarkup('ask') +
+			'<button type="button" class="tm-sr-title" data-view-task="' +
+			escapeHtml(tm.id) +
+			'">' +
+			escapeHtml(tm.title) +
+			'</button>' +
+			jobIconMarkup(
+				'x',
+				'data-cancel="' + escapeHtml(tm.id) + '"',
+				tr('teams.jb.cancel'),
+				'tm-jb-bad',
+			) +
+			'</div>' +
+			'<div class="tm-sr-why">' +
+			escapeHtml(tm.block_reason || tr(BLOCK_REASON_KEYS[kindName] || BLOCK_REASON_KEYS.failed)) +
+			'</div>' +
+			'<div class="tm-sr-go">' +
+			(canAnswer(tm) ? jobReplyButtonMarkup(tm, false) : '') +
+			blockedButtonMarkup(tm) +
+			'</div></li>'
+		);
+	}
+
+	function runRowMarkup(tm, memberList) {
+		var stepList = tm.steps || [];
+		var nowMs = stepList.filter(function (it) {
+			return it.status === 'running';
+		});
+		var isDone = stepList.filter(function (it) {
+			return it.status === 'done';
+		}).length;
+		return (
+			'<li class="bg-row tm-sr"><div class="tm-sr-head">' +
+			stateIconMarkup('run') +
+			'<button type="button" class="tm-sr-title" data-view-task="' +
+			escapeHtml(tm.id) +
+			'">' +
+			escapeHtml(tm.title) +
+			'</button>' +
+			jobIconMarkup('pencil', 'data-amend="' + escapeHtml(tm.id) + '"', tr('teams.amend')) +
+			jobIconMarkup(
+				'square',
+				'data-cancel="' + escapeHtml(tm.id) + '"',
+				tr('teams.jb.cancel'),
+				'tm-jb-bad',
+			) +
+			'</div>' +
+			(nowMs.length || stepList.length
+				? '<div class="tm-sr-meta">' +
+					nowMs
+						.slice(0, 3)
+						.map(function (it) {
+							return faceLabel(memberList, it.agent_key);
+						})
+						.join('') +
+					(stepList.length
+						? '<span class="tm-jb-m">' +
+							iconSvg('list-checks') +
+							isDone +
+							'/' +
+							stepList.length +
+							'</span>'
+						: '') +
+					'</div>'
+				: '') +
+			'</li>'
+		);
+	}
+
+	// Pill plus details. options.seenAt: last owner message time (seconds); options.open: details expanded.
+	function jobStripHtml(qv, memberList, options) {
+		options = options || {};
+		var str = stripState(qv, options.seenAt);
+		if (!str.tone) return '';
+		var firstEl = str.tone === 'ask' ? str.asks[0] : str.runs[0];
+		var hasMore = str.asks.length + str.runs.length - 1;
+		var textVal =
+			str.tone === 'ask' ? tr('teams.strip.ask', { title: firstEl.title }) : firstEl.title;
+		var headEl = [];
+		if (str.asks.length) headEl.push(tr('teams.strip.head_ask', { n: str.asks.length }));
+		if (str.runs.length) headEl.push(tr('teams.strip.head_run', { n: str.runs.length }));
+		var open = !!options.open;
+		return (
+			'<button type="button" class="bg-pill" data-strip="1" aria-haspopup="dialog" aria-controls="tm-strip-pop" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'" title="' +
+			escapeHtml(headEl.join(' · ') + ' · ' + tr('bgs.pill_hint')) +
+			'">' +
+			'<span class="bg-dot" aria-hidden="true"></span><span class="bg-pill-txt">' +
+			escapeHtml(textVal) +
+			'</span>' +
+			(hasMore > 0 ? '<span class="bg-pill-more">+' + hasMore + '</span>' : '') +
+			'<span class="bg-caret" aria-hidden="true"></span></button>' +
+			'<div class="bg-pop" id="tm-strip-pop" role="dialog" aria-label="' +
+			escapeHtml(headEl.join(' · ')) +
+			'"' +
+			(open ? '' : ' hidden') +
+			'>' +
+			'<div class="bg-pop-head"><span class="bg-dot" aria-hidden="true"></span><span>' +
+			escapeHtml(headEl.join(' · ')) +
+			'</span></div>' +
+			'<ul class="bg-list">' +
+			str.asks.map(askRowMarkup).join('') +
+			str.runs
+				.slice(0, 3)
+				.map(function (tm) {
+					return runRowMarkup(tm, memberList);
+				})
+				.join('') +
+			'</ul>' +
+			'<button type="button" class="bg-open" data-open-jobs="1">' +
+			escapeHtml(tr('teams.strip.open')) +
+			'</button></div>'
+		);
+	}
+
+	// Initial side tab: Jobs when there is anything above the archive (running, waiting, queued, finished),
+	// otherwise Info. `tally` comes from the list row and is used before the queue loads.
+	function defaultTab(queueList, tally) {
+		var qv = queueList || {};
+		var cnt =
+			(qv.running || []).length +
+			(qv.blocked || []).length +
+			(qv.waiting || []).length +
+			(qv.finished || []).length;
+		if (!queueList && tally)
+			cnt =
+				(Number(tally.running) || 0) + (Number(tally.blocked) || 0) + (Number(tally.waiting) || 0);
+		return cnt ? 'jobs' : 'info';
+	}
+
+	// Side panel tabs with icon and word; Jobs also shows the open job count.
+	var TAB_ICONS = { info: 'info', jobs: 'list-checks', team: 'users' };
+	function sideTabsHtml(tabName, queueList) {
+		queueList = queueList || {};
+		var open =
+			(queueList.running || []).length +
+			(queueList.blocked || []).length +
+			(queueList.waiting || []).length;
+		// owner's chosen order: Jobs, Info, Team
+		return ['jobs', 'info', 'team']
+			.map(function (key) {
+				return (
+					'<button type="button" class="tm-tab" role="tab" data-tab="' +
+					key +
+					'" aria-selected="' +
+					(tabName === key ? 'true' : 'false') +
+					'">' +
+					iconSvg(TAB_ICONS[key]) +
+					'<span>' +
+					escapeHtml(tr(TAB_LABEL_KEYS[key])) +
+					'</span>' +
+					(key === 'jobs' && open ? '<span class="tm-tab-n">' + open + '</span>' : '') +
+					'</button>'
+				);
+			})
+			.join('');
+	}
+
+	function groupHeader(keyName, cnt, extraInfo) {
+		return (
+			'<div class="tm-qhead tm-jb-h' +
+			(extraInfo ? ' ' + extraInfo : '') +
+			'">' +
+			escapeHtml(tr(keyName)) +
+			' <span class="tm-qn">' +
+			cnt +
+			'</span></div>'
+		);
+	}
+
+	// Jobs tab: Waiting for you first, then Running, Up next in run order, then finished jobs and the Archive.
+	function queueHtml(qv, viewObj) {
+		qv = qv || {};
+		viewObj = viewObj || {};
+		var isRunning = qv.running || [],
+			isWaiting = qv.waiting || [],
+			isBlocked = qv.blocked || [];
+		var finishedAt = finishedMarkup(qv.finished || [], qv.archived || [], viewObj);
+		if (!isRunning.length && !isWaiting.length && !isBlocked.length) {
+			return (
+				(finishedAt
+					? ''
+					: '<div class="tm-empty">' + escapeHtml(tr('teams.queue_empty')) + '</div>') + finishedAt
+			);
+		}
+		var markup = '';
+		if (isBlocked.length) {
+			markup += groupHeader('teams.queue_blocked', isBlocked.length, 'tm-jb-h-ask');
+			markup += isBlocked
+				.map(function (tm) {
+					return blockedCardMarkup(tm, viewObj) + acceptEditorMarkup(tm, viewObj);
+				})
+				.join('');
+		}
+		if (isRunning.length) {
+			markup += groupHeader('teams.queue_running', isRunning.length);
+			markup += isRunning
+				.map(function (tm) {
+					return runningCardMarkup(tm, viewObj) + acceptEditorMarkup(tm, viewObj);
+				})
+				.join('');
+		}
+		if (isWaiting.length) {
+			markup += groupHeader('teams.queue_waiting', isWaiting.length);
+			markup += isWaiting
+				.map(function (tm, idx) {
+					return waitingCardMarkup(tm, idx + 1) + acceptEditorMarkup(tm, viewObj);
+				})
+				.join('');
+		}
+		return markup + finishedAt;
+	}
+
+	// Five jobs per page for the narrow panel; the pager sits in the group title so it stays put when a card
+	// opens.
+	function clampPageNo(pageEl, totalVal) {
+		var pageCount = Math.max(1, Math.ceil(totalVal / JOB_PAGE_SIZE));
+		return Math.min(Math.max(0, Number(pageEl) || 0), pageCount - 1);
+	}
+
+	// `perPage`: 20 for file and link archives, 5 for jobs.
+	function pagerMarkup(keyName, pageEl, totalVal, perPage) {
+		var pageCount = Math.ceil(totalVal / (perPage || JOB_PAGE_SIZE));
+		if (pageCount < 2) return '';
+		var arrowMark = function (iconName, labelText, folder, isOff) {
+			return (
+				'<button type="button" class="tm-jb-ic" data-job-page="' +
+				keyName +
+				'" data-dir="' +
+				folder +
+				'" aria-label="' +
+				escapeHtml(labelText) +
+				'" title="' +
+				escapeHtml(labelText) +
+				'"' +
+				(isOff ? ' disabled' : '') +
+				'>' +
+				iconSvg(iconName) +
+				'</button>'
+			);
+		};
+		return (
+			'<span class="tm-jb-pg">' +
+			arrowMark('chevron-left', tr('teams.jb.prev'), -1, pageEl <= 0) +
+			'<span class="tm-jb-pgn">' +
+			(pageEl + 1) +
+			'/' +
+			pageCount +
+			'</span>' +
+			arrowMark('chevron-right', tr('teams.jb.next'), 1, pageEl >= pageCount - 1) +
+			'</span>'
+		);
+	}
+
+	function jobsFiltered(listEl, queryText) {
+		var wanted = foldName(queryText || '').trim();
+		if (!wanted) return listEl;
+		return listEl.filter(function (jobRec) {
+			return foldName(jobRec.title).indexOf(wanted) >= 0;
+		});
+	}
+
+	// Finished jobs stay until moved to the Archive; deletion only happens there (one or all). Clicking a
+	// finished job shows what was done; long archives get a search box and a separate Delete all.
+	function doneCardMarkup(jobRec, viewObj, archivedList) {
+		var open = viewObj.openFin === jobRec.id;
+		var keyList = archivedList ? jobRec.agents || [] : [];
+		if (!archivedList)
+			(jobRec.steps || []).forEach(function (stateObj) {
+				if (stateObj.agent_key && keyList.indexOf(stateObj.agent_key) < 0)
+					keyList.push(stateObj.agent_key);
+			});
+		var toggleFn =
+			'data-fin-open="' +
+			escapeHtml(jobRec.id) +
+			'" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'"';
+		var labelText = tr(open ? 'teams.fin_close' : 'teams.fin_open');
+		return jobCardMarkup(jobRec.title, {
+			cls:
+				'tm-jb-done' +
+				(archivedList ? ' tm-jb-arch' : '') +
+				(jobRec.cancelled ? ' is-cancelled' : '') +
+				(open ? ' is-open' : ''),
+			lead: stateIconMarkup(jobRec.cancelled ? 'off' : 'done'),
+			titleAttr: toggleFn,
+			icons:
+				(open && jobRec.task_id
+					? jobIconMarkup(
+							'message-circle',
+							'data-view-task="' + escapeHtml(jobRec.task_id) + '"',
+							tr('teams.view_msgs'),
+						)
+					: '') +
+				(archivedList
+					? jobIconMarkup(
+							'undo-2',
+							'data-job-unarchive="' + escapeHtml(jobRec.id) + '"',
+							tr('teams.archive_back'),
+						) +
+						jobIconMarkup(
+							'trash-2',
+							'data-job-delete="' + escapeHtml(jobRec.id) + '"',
+							tr('teams.archive_delete'),
+							'tm-jb-bad',
+						)
+					: jobIconMarkup(
+							'archive',
+							'data-job-archive="' + escapeHtml(jobRec.id) + '"',
+							tr('teams.jb.archive'),
+						)),
+			meta:
+				keyList
+					.slice(0, 3)
+					.map(function (key) {
+						return faceLabel(viewObj.members, key);
+					})
+					.join('') +
+				(jobRec.updated_at
+					? '<span class="tm-jb-m">' +
+						iconSvg('clock') +
+						escapeHtml(shortTime(jobRec.updated_at)) +
+						'</span>'
+					: '') +
+				(jobRec.cancelled
+					? '<span class="tm-jb-m">' + escapeHtml(tr('teams.jb.cancelled')) + '</span>'
+					: '') +
+				'<button type="button" class="tm-jb-fold" ' +
+				toggleFn +
+				' aria-label="' +
+				escapeHtml(labelText) +
+				'" title="' +
+				escapeHtml(labelText) +
+				'">' +
+				iconSvg(open ? 'chevron-up' : 'chevron-down') +
+				'</button>',
+			below: open ? reportMarkup(jobRec, viewObj) : '',
+		});
+	}
+
+	function archiveListMarkup(listEl, pageEl, viewObj) {
+		if (!listEl.length)
+			return '<div class="tm-jb-note">' + escapeHtml(tr('teams.jb.no_match')) + '</div>';
+		return listEl
+			.slice(pageEl * JOB_PAGE_SIZE, pageEl * JOB_PAGE_SIZE + JOB_PAGE_SIZE)
+			.map(function (jobRec) {
+				return doneCardMarkup(jobRec, viewObj, true);
+			})
+			.join('');
+	}
+
+	function finishedMarkup(finishedAt, archivedRows, viewObj) {
+		var markup = '';
+		if (finishedAt.length) {
+			var filePath = clampPageNo(viewObj.finPage, finishedAt.length);
+			markup +=
+				'<div class="tm-qhead tm-qhead-done tm-jb-h">' +
+				escapeHtml(tr('teams.queue_finished')) +
+				' <span class="tm-qn">' +
+				finishedAt.length +
+				'</span>' +
+				pagerMarkup('fin', filePath, finishedAt.length) +
+				'</div>';
+			markup += finishedAt
+				.slice(filePath * JOB_PAGE_SIZE, filePath * JOB_PAGE_SIZE + JOB_PAGE_SIZE)
+				.map(function (jobRec) {
+					return doneCardMarkup(jobRec, viewObj, false);
+				})
+				.join('');
+		}
+		if (archivedRows.length) {
+			var apIsOpen = !!viewObj.archOpen;
+			var listEl = jobsFiltered(archivedRows, viewObj.archQuery);
+			var approval = clampPageNo(viewObj.archPage, listEl.length);
+			markup +=
+				'<div class="tm-qhead tm-qhead-arch tm-jb-h"><button type="button" class="tm-arch-toggle" aria-expanded="' +
+				(apIsOpen ? 'true' : 'false') +
+				'">' +
+				escapeHtml(tr('teams.archive')) +
+				' <span class="tm-qn">' +
+				archivedRows.length +
+				'</span>' +
+				iconSvg(apIsOpen ? 'chevron-down' : 'chevron-right') +
+				'</button>' +
+				(apIsOpen ? pagerMarkup('arch', approval, listEl.length) : '') +
+				'</div>';
+			if (apIsOpen) {
+				if (archivedRows.length > JOB_PAGE_SIZE) {
+					markup +=
+						'<label class="tm-jb-search">' +
+						iconSvg('search') +
+						'<input type="search" class="tm-jb-q" value="' +
+						escapeHtml(viewObj.archQuery || '') +
+						'" placeholder="' +
+						escapeHtml(tr('teams.jb.search')) +
+						'" aria-label="' +
+						escapeHtml(tr('teams.jb.search')) +
+						'" enterkeyhint="search"></label>';
+				}
+				markup +=
+					'<div class="tm-jb-archive">' + archiveListMarkup(listEl, approval, viewObj) + '</div>';
+				markup +=
+					'<div class="tm-jb-danger"><button type="button" class="tm-jb-delall" data-job-delete-all="1">' +
+					iconSvg('trash-2') +
+					escapeHtml(tr('teams.archive_clear')) +
+					'</button></div>';
+			}
+		}
+		return markup;
+	}
+
+	// Report of a finished job: end time and duration, the leader's result (first lines, expandable), then one
+	// line per step. Archived jobs are listed light, so the report loads on open (viewObj.details, keyed by
+	// task id).
+	function reportMarkup(jobRec, viewObj) {
+		var data = jobRec.result !== undefined ? jobRec : (viewObj.details || {})[jobRec.task_id];
+		if (data === 'error')
+			return (
+				'<div class="tm-report"><div class="tm-jb-note">' +
+				escapeHtml(tr('teams.jb.load_err')) +
+				'</div></div>'
+			);
+		if (!data || data === 'loading')
+			return (
+				'<div class="tm-report"><div class="tm-jb-note">' +
+				escapeHtml(tr('teams.jb.loading')) +
+				'</div></div>'
+			);
+		var mandate = typeof window !== 'undefined' && window.mdToHtml;
+		var result0 = String(data.result || '').trim();
+		var resultMarkup = result0
+			? mandate
+				? (function () {
+						try {
+							return (
+								'<div class="msg-naota tm-mdwrap"><div class="bubble">' +
+								mandate(result0, currentBrain()) +
+								'</div></div>'
+							);
+						} catch (ev) {
+							return escapeHtml(result0);
+						}
+					})()
+				: escapeHtml(result0).replace(/\n/g, '<br>')
+			: '<p class="tm-sub">' + escapeHtml(tr('teams.fin_no_result')) + '</p>';
+		var hasEnded = data.updated_at || jobRec.updated_at;
+		var whenVal = hasEnded ? endedAtText(hasEnded) : '';
+		var tookMs =
+			data.created_at && hasEnded
+				? Math.max(1, Math.round((Number(hasEnded) - Number(data.created_at)) / 60))
+				: 0;
+		var isLong = result0.length > 280 || result0.split('\n').length > 4;
+		var isFull = !!(viewObj.fullReport || {})[jobRec.id];
+		var stepList = data.steps || [];
+		return (
+			'<div class="tm-report">' +
+			'<div class="tm-report-meta"><span class="tm-jb-m">' +
+			iconSvg(jobRec.cancelled ? 'circle-x' : 'circle-check') +
+			escapeHtml(
+				tr(jobRec.cancelled ? 'teams.fin_cancelled_at' : 'teams.fin_done_at', { when: whenVal }),
+			) +
+			'</span>' +
+			(tookMs
+				? '<span class="tm-jb-m">' +
+					iconSvg('hourglass') +
+					escapeHtml(tr('teams.jb.took', { n: tookMs })) +
+					'</span>'
+				: '') +
+			'</div>' +
+			'<div class="tm-jb-sub">' +
+			escapeHtml(tr('teams.jb.result')) +
+			'</div>' +
+			'<div class="tm-report-body' +
+			(isLong && !isFull ? ' is-clamped' : '') +
+			'">' +
+			resultMarkup +
+			'</div>' +
+			(isLong
+				? '<button type="button" class="tm-jb-more" data-rep-more="' +
+					escapeHtml(jobRec.id) +
+					'" aria-expanded="' +
+					(isFull ? 'true' : 'false') +
+					'">' +
+					escapeHtml(tr(isFull ? 'teams.fin_close' : 'teams.jb.more')) +
+					iconSvg(isFull ? 'chevron-up' : 'chevron-right') +
+					'</button>'
+				: '') +
+			(stepList.length
+				? '<div class="tm-jb-sub">' +
+					escapeHtml(tr('teams.jb.who')) +
+					'</div>' +
+					jobStepsMarkup(stepList, viewObj.members || [], 'done')
+				: '') +
+			'</div>'
+		);
+	}
+
+	// ---- composer ---- Accent-insensitive, case-insensitive NFC fold so "lan" finds "Lân" whichever way it
+	// was typed. "đ" is not a combining mark.
+	function foldName(str) {
+		str = String(str == null ? '' : str);
+		if (str.normalize) str = str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+		return str
+			.replace(/\u0111/g, 'd')
+			.replace(/\u0110/g, 'D')
+			.toLowerCase();
+	}
+
+	// @ suggestions: accent-insensitive match on the start of any word in the name, slug or role; already
+	// picked members are left out.
+	function mentionMatches(memberList, queryText, pickedOne) {
+		var qv = foldName(queryText).trim();
+		var startList = function (str) {
+			str = foldName(str);
+			if (!qv) return true;
+			if (str.indexOf(qv) === 0) return true;
+			return (
+				str.split(/[^\p{L}\p{N}]+/u).some(function (widthVal) {
+					return widthVal && widthVal.indexOf(qv) === 0;
+				}) || str.indexOf(' ' + qv) >= 0
+			);
+		};
+		return (memberList || [])
+			.filter(function (msg) {
+				if (msg.status && msg.status !== 'active') return false;
+				if ((pickedOne || []).indexOf(msg.agent_key) >= 0) return false;
+				return startList(msg.name) || startList(msg.slug) || (qv && startList(msg.title));
+			})
+			.slice(0, 8);
+	}
+
+	// Mentions are the "@Name" / "@slug" tokens still in the text, in order. The "@" must start the text or
+	// follow a non-alphanumeric character (so "ho@lan.vn" calls nobody) and the name must end at a word
+	// boundary. Matching runs on NFC text. When two names start at the same spot the longer wins. Identity
+	// follows agent_key: a suggestion pick stores {key, label}, and while its "@label" token is intact it calls
+	// exactly that key, even if two assistants share a name. Editing the token drops the pick. A typed name
+	// that matches one member still calls; a typed name shared by several calls nobody and reports `ambiguous`.
+	var EVERYONE_TOKEN = 'all';
+	function mentionScan(textVal, memberList, pickedSet) {
+		var normalize = function (str) {
+			str = String(str || '');
+			return (str.normalize ? str.normalize('NFC') : str).toLowerCase();
+		};
+		var lowered = normalize(textVal);
+		var wordRx = /[\p{L}\p{M}\p{N}_]/u;
+		var posIndex = {};
+		var isActive = {};
+		var clampedVal = function (idx, lengthVal) {
+			var previous = idx ? lowered.charAt(idx - 1) : '';
+			var nextVal = lowered.charAt(idx + 1 + lengthVal);
+			return (!previous || !wordRx.test(previous)) && (!nextVal || !wordRx.test(nextVal));
+		};
+		(memberList || []).forEach(function (msg) {
+			if (msg.status && msg.status !== 'active') return;
+			isActive[msg.agent_key] = true;
+			[msg.name, msg.slug].forEach(function (cnt) {
+				var labelText = String(cnt || '').trim();
+				cnt = normalize(cnt).trim();
+				if (!cnt) return;
+				var atPos = 0,
+					idx;
+				while ((idx = lowered.indexOf('@' + cnt, atPos)) >= 0) {
+					if (clampedVal(idx, cnt.length)) {
+						var grp = posIndex[idx];
+						if (!grp || cnt.length > grp.len)
+							posIndex[idx] = { i: idx, len: cnt.length, keys: [msg.agent_key], label: labelText };
+						else if (cnt.length === grp.len && grp.keys.indexOf(msg.agent_key) < 0)
+							grp.keys.push(msg.agent_key);
+					}
+					atPos = idx + 1;
+				}
+			});
+		});
+		// A pick beats any name-based reading at the token it owns (one spot per pick).
+		var isClaimed = {};
+		var legacyVal = [];
+		// Newest pick first: picking "Lan", deleting it and picking "Lan Anh" leaves the old pick without a token
+		// of its own.
+		(pickedSet || []).forEach(function (part) {
+			if (part && typeof part !== 'object') legacyVal.push(part);
+		});
+		(pickedSet || [])
+			.slice()
+			.reverse()
+			.forEach(function (part) {
+				if (!part || typeof part !== 'object') return;
+				if (!isActive[part.key]) return;
+				var cnt = normalize(part.label).trim();
+				if (!cnt) return;
+				var atPos = 0,
+					idx;
+				while ((idx = lowered.indexOf('@' + cnt, atPos)) >= 0) {
+					if (!isClaimed[idx] && clampedVal(idx, cnt.length)) {
+						isClaimed[idx] = true;
+						posIndex[idx] = {
+							i: idx,
+							len: cnt.length,
+							keys: [part.key],
+							label: String(part.label),
+							picked: true,
+						};
+						// A shorter name starting at the same spot (e.g. "@Lan" inside "@Lan Anh") no longer counts.
+						return;
+					}
+					atPos = idx + 1;
+				}
+			});
+		// @all calls every active member.
+		var everything = false,
+			indexA = 0,
+			jobIdx;
+		while ((jobIdx = lowered.indexOf('@' + EVERYONE_TOKEN, indexA)) >= 0) {
+			if (clampedVal(jobIdx, EVERYONE_TOKEN.length)) {
+				everything = true;
+				break;
+			}
+			indexA = jobIdx + 1;
+		}
+		var usedSet = {},
+			result = [],
+			isAmbiguous = [];
+		Object.keys(posIndex)
+			.map(Number)
+			.sort(function (item, other) {
+				return item - other;
+			})
+			.forEach(function (idx) {
+				var grp = posIndex[idx],
+					keyName = null;
+				if (grp.keys.length === 1) keyName = grp.keys[0];
+				else {
+					legacyVal.some(function (key) {
+						if (!usedSet[key] && grp.keys.indexOf(key) >= 0) {
+							keyName = key;
+							return true;
+						}
+						return false;
+					});
+					if (!keyName && isAmbiguous.indexOf(grp.label) < 0) isAmbiguous.push(grp.label);
+				}
+				if (keyName) {
+					usedSet[keyName] = true;
+					if (result.indexOf(keyName) < 0) result.push(keyName);
+				}
+			});
+		if (everything) {
+			(memberList || []).forEach(function (msg) {
+				if ((!msg.status || msg.status === 'active') && result.indexOf(msg.agent_key) < 0)
+					result.push(msg.agent_key);
+			});
+		}
+		return { keys: result, ambiguous: isAmbiguous, all: everything };
+	}
+
+	// Removes one member from the draft: deletes their "@name" token (picked tokens first, then typed ones) and
+	// the matching pick. Returns the new {text, picked}.
+	function removeMention(textVal, memberList, pickedSet, keyName) {
+		var normalize = function (str) {
+			str = String(str || '');
+			return str.normalize ? str.normalize('NFC') : str;
+		};
+		var tm = normalize(textVal);
+		var lowered = tm.toLowerCase();
+		var wordRx = /[\p{L}\p{M}\p{N}_]/u;
+		var isMine = [],
+			otherList = [];
+		(pickedSet || []).forEach(function (part) {
+			if (part && typeof part === 'object')
+				(part.key === keyName ? isMine : otherList).push(normalize(part.label).toLowerCase());
+		});
+		(memberList || []).forEach(function (msg) {
+			if (msg.status && msg.status !== 'active') return;
+			[msg.name, msg.slug].forEach(function (cnt) {
+				cnt = normalize(cnt).trim().toLowerCase();
+				if (cnt) (msg.agent_key === keyName ? isMine : otherList).push(cnt);
+			});
+		});
+		var atPos = function (idx, cnt) {
+			if (lowered.substr(idx + 1, cnt.length) !== cnt) return false;
+			var previous = idx ? lowered.charAt(idx - 1) : '',
+				nextVal = lowered.charAt(idx + 1 + cnt.length);
+			return (!previous || !wordRx.test(previous)) && (!nextVal || !wordRx.test(nextVal));
+		};
+		// Cut from the end so earlier offsets stay valid. Where a longer name of SOMEONE ELSE also matches ("@Lan
+		// Anh" while removing "Lan"), the token belongs to them and stays.
+		var cutList = [];
+		for (var idx = lowered.length - 1; idx >= 0; idx--) {
+			if (lowered.charAt(idx) !== '@') continue;
+			var bestMatch = 0;
+			isMine.forEach(function (cnt) {
+				if (cnt.length > bestMatch && atPos(idx, cnt)) bestMatch = cnt.length;
+			});
+			if (!bestMatch) continue;
+			if (
+				otherList.some(function (cnt) {
+					return cnt.length > bestMatch && atPos(idx, cnt);
+				})
+			)
+				continue;
+			cutList.push([idx, bestMatch]);
+		}
+		cutList.forEach(function (ctr) {
+			var endIndex = ctr[0] + 1 + ctr[1];
+			if (tm.charAt(endIndex) === ' ') endIndex++;
+			tm = tm.slice(0, ctr[0]) + tm.slice(endIndex);
+		});
+		return {
+			text: tm,
+			picked: (pickedSet || []).filter(function (part) {
+				return !(part && typeof part === 'object' ? part.key === keyName : part === keyName);
+			}),
+		};
+	}
+
+	// "Calling:" row above the composer: one removable chip per member that will be called.
+	function callsHtml(keyList, memberList, everything) {
+		if (!(keyList || []).length) return '';
+		if (everything) {
+			// @all gets a single chip whose x removes "@all" from the text.
+			return (
+				'<span class="tm-calls-label">' +
+				escapeHtml(tr('teams.calls')) +
+				'</span><span class="tm-call">' +
+				'<span class="tm-sug-all" aria-hidden="true">' +
+				iconSvg('users') +
+				'</span><span class="tm-call-name">@' +
+				EVERYONE_TOKEN +
+				' (' +
+				keyList.length +
+				')</span><button type="button" class="tm-call-x" data-unmention="*all" aria-label="' +
+				escapeHtml(tr('teams.uncall', { name: '@' + EVERYONE_TOKEN })) +
+				'">' +
+				iconSvg('x') +
+				'</button></span>'
+			);
+		}
+		return (
+			'<span class="tm-calls-label">' +
+			escapeHtml(tr('teams.calls')) +
+			'</span>' +
+			keyList
+				.map(function (key) {
+					var msg = findMember(memberList, key) || { name: key };
+					return (
+						'<span class="tm-call">' +
+						agentAvatarMarkup(msg, 20) +
+						'<span class="tm-call-name">@' +
+						escapeHtml(msg.name || msg.slug || key) +
+						'</span><button type="button" class="tm-call-x" data-unmention="' +
+						escapeHtml(key) +
+						'" aria-label="' +
+						escapeHtml(tr('teams.uncall', { name: msg.name || msg.slug || key })) +
+						'">' +
+						iconSvg('x') +
+						'</button></span>'
+					);
+				})
+				.join('')
+		);
+	}
+
+	function mentionsFromText(textVal, memberList, pickedSet) {
+		return mentionScan(textVal, memberList, pickedSet).keys;
+	}
+
+	// Hint line under the composer, shown only when Assign as job is on or too many people are called.
+	function composerHint(stateObj) {
+		var capVal = Number(stateObj.cap || 3);
+		var mentionSet = stateObj.mentions || [];
+		if ((stateObj.ambiguous || []).length)
+			return { ok: false, text: tr('teams.mention_ambiguous', { name: stateObj.ambiguous[0] }) };
+		if (stateObj.all) return { ok: true, text: tr('teams.hint_all', { n: mentionSet.length }) };
+		if (mentionSet.length > capVal)
+			return { ok: false, text: tr('teams.hint_cap', { cap: capVal }) };
+		if (!stateObj.asJob) return { ok: true, text: '' };
+		if (mentionSet.length) {
+			var nameList = mentionSet
+				.map(function (key) {
+					return displayName(stateObj.members, key);
+				})
+				.join(', ');
+			return { ok: true, text: tr('teams.hint_job_direct', { names: nameList }) };
+		}
+		if (!stateObj.leaderKey) return { ok: true, text: tr('teams.hint_job_noleader') };
+		return {
+			ok: true,
+			text: tr('teams.hint_job_general', {
+				name: displayName(stateObj.members, stateObj.leaderKey),
+			}),
+		};
+	}
+
+	function newClientId() {
+		try {
+			if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+		} catch (ev) {
+			// older browsers continue below
+		}
+		return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+	}
+
+	// ---- Team tab ----
+
+	function resetLabel(isOn) {
+		return tr(isOn ? 'resonance.t0_state_on' : 'resonance.t0_state_off');
+	}
+
+	// One row per member (full name, role below); tapping opens its actions. The model line shows engine and
+	// model, marked when the member follows the main model.
+	function memberModelText(msg) {
+		var it = msg && msg.model;
+		if (!it || !it.label) return '';
+		var textVal = it.model && it.model !== it.label ? it.label + ' · ' + it.model : it.label;
+		return it.main ? tr('teams.model_main', { model: textVal }) : textVal;
+	}
+
+	function membersHtml(teamObj, agentList, openKeyName) {
+		// The deputy (coordinator) sits right under the owner on a tinted row with a badge.
+		var memberItem = (teamObj.members || []).slice().sort(function (item, other) {
+			return (
+				(other.agent_key === teamObj.leader_key ? 1 : 0) -
+				(item.agent_key === teamObj.leader_key ? 1 : 0)
+			);
+		});
+		var rowList = memberItem
+			.map(function (msg) {
+				var leaderMember = msg.agent_key === teamObj.leader_key;
+				var open = openKeyName === msg.agent_key;
+				var subText = [tr(leaderMember ? 'teams.leader_role' : 'teams.member')];
+				if (msg.resonance_enabled) subText.push(resetLabel(true));
+				var modelName = memberModelText(msg);
+				return (
+					'<div class="tm-mrow' +
+					(leaderMember ? ' tm-mrow-lead' : '') +
+					'"><button type="button" class="tm-mhead" data-expand="' +
+					escapeHtml(msg.agent_key) +
+					'" aria-expanded="' +
+					(open ? 'true' : 'false') +
+					'">' +
+					agentAvatarMarkup(msg, 34) +
+					'<span class="tm-mtext"><span class="tm-mname">' +
+					escapeHtml(msg.name || msg.slug) +
+					'</span><span class="tm-mrole">' +
+					escapeHtml(subText.join(' · ')) +
+					'</span>' +
+					(modelName
+						? '<span class="tm-mmodel" title="' +
+							escapeHtml(modelName) +
+							'">' +
+							iconSvg('cpu') +
+							'<span>' +
+							escapeHtml(modelName) +
+							'</span></span>'
+						: '') +
+					'</span>' +
+					(leaderMember
+						? '<span class="tmp-badge tm-lead-badge">' +
+							iconSvg('star') +
+							'<span>' +
+							escapeHtml(tr('teams.leader')) +
+							'</span></span>'
+						: '') +
+					'<span class="tm-chev" aria-hidden="true">' +
+					iconSvg('chevron-down') +
+					'</span></button>' +
+					'<div class="tm-mact"' +
+					(open ? '' : ' hidden') +
+					'>' +
+					'<label class="tm-rs"><input type="checkbox" class="tm-rs-toggle" data-slug="' +
+					escapeHtml(msg.slug) +
+					'"' +
+					(msg.resonance_enabled ? ' checked' : '') +
+					' aria-label="' +
+					escapeHtml(resetLabel(msg.resonance_enabled)) +
+					'"><span>' +
+					escapeHtml(resetLabel(msg.resonance_enabled)) +
+					'</span></label>' +
+					'<label class="tm-rs"><input type="checkbox" class="tm-managed-toggle" data-key="' +
+					escapeHtml(msg.agent_key) +
+					'"' +
+					(msg.managed ? ' checked' : '') +
+					'><span>' +
+					escapeHtml(tr('teams.managed')) +
+					'</span></label>' +
+					'<span class="tm-actions">' +
+					(msg.slug
+						? '<button type="button" class="ws-btn" data-agent-chat="' +
+							escapeHtml(msg.slug) +
+							'">' +
+							iconSvg('message-circle') +
+							escapeHtml(tr('teams.chat_private')) +
+							'</button>' +
+							'<button type="button" class="ws-btn" data-agent-edit="' +
+							escapeHtml(msg.slug) +
+							'">' +
+							iconSvg('settings') +
+							escapeHtml(tr('teams.agent_settings_short')) +
+							'</button>'
+						: '') +
+					(leaderMember
+						? '<button type="button" class="ws-btn" data-leader="">' +
+							escapeHtml(tr('teams.remove_leader')) +
+							'</button>'
+						: '<button type="button" class="ws-btn" data-leader="' +
+							escapeHtml(msg.agent_key) +
+							'">' +
+							escapeHtml(tr('teams.make_leader')) +
+							'</button>') +
+					'<button type="button" class="ws-btn" data-remove="' +
+					escapeHtml(msg.agent_key) +
+					'">' +
+					escapeHtml(tr('teams.remove')) +
+					'</button></span>' +
+					// per-team proactive pulse, filled in by agent-pulse.js after render
+					(open && msg.slug
+						? '<div class="tm-pulse" data-pulse-slug="' +
+							escapeHtml(msg.slug) +
+							'" data-pulse-ctx="team:' +
+							escapeHtml(teamObj.team_id) +
+							'"></div>'
+						: '') +
+					// the assistant's speak / wait / stay-silent decisions in this team; agent-judge-ui.js renders them when
+					// the row opens
+					(open && msg.slug
+						? '<div class="agj-host" data-judge-slug="' +
+							escapeHtml(msg.slug) +
+							'" data-judge-ctx="team:' +
+							escapeHtml(teamObj.team_id || '') +
+							'"></div>'
+						: '') +
+					'</div></div>'
+				);
+			})
+			.join('');
+		// Add people: the multi-select picker with accent-free search and tag filter.
+		var addition =
+			'<div class="tm-add"><button type="button" class="ws-btn tm-add-open">' +
+			iconSvg('users') +
+			escapeHtml(tr('teams.pick.add_open')) +
+			'</button></div>';
+		// The owner heads the list, apart from the AI coordinator. The creator identity comes from the server
+		// (team.creator, from the signed-in session), never from the page.
+		var crumb = (teamObj && teamObj.creator) || {};
+		var ownerName = tr('teams.pick.you') + (crumb.name ? ' (' + crumb.name + ')' : '');
+		var youVal =
+			'<div class="tm-mrow tm-mrow-you"><div class="tm-mhead tm-mhead-static">' +
+			'<span class="tmp-face tmp-initial tmp-you" aria-hidden="true">' +
+			escapeHtml(tr('teams.pick.you').charAt(0)) +
+			'</span>' +
+			'<span class="tm-mtext"><span class="tm-mname">' +
+			escapeHtml(ownerName) +
+			'</span><span class="tm-mrole">' +
+			escapeHtml(tr('teams.pick.you_role')) +
+			'</span></span><span class="tmp-badge">' +
+			escapeHtml(tr('teams.pick.owner_badge')) +
+			'</span></div></div>';
+		return youVal + rowList + addition;
+	}
+
+	// Effective autonomy level: 1 (ask first), 2, 3, or "custom". Only the maximum ceilings, interrupt right
+	// and providers are compared; a leader adjusting inside the allowed range does not change the level.
+	function levelOf(teamObj) {
+		var authority = teamObj && teamObj.authority && teamObj.authority.authority;
+		if (!authority) return 1;
+		var grp = authority.grant || {},
+			ceilingMap = grp.ceilings || {};
+		if ((grp.providers_unlimited || []).length) return 'custom';
+		var isSecond =
+			!grp.can_interrupt &&
+			AUTHORITY_CAPS.every(function (key) {
+				return ceilingMap[key] === LEVEL_TWO_CEILINGS[key];
+			});
+		var isThird =
+			!!grp.can_interrupt &&
+			AUTHORITY_CAPS.every(function (key) {
+				return ceilingMap[key] && typeof ceilingMap[key] === 'object' && ceilingMap[key].unlimited;
+			});
+		return isSecond ? 2 : isThird ? 3 : 'custom';
+	}
+
+	// Grant payload for levels 2 and 3 (POST /teams/{id}/authority mode=full). Level 1 revokes and has none.
+	function grantFor(levelVal) {
+		if (levelVal === 2) {
+			return {
+				caps: {},
+				ceilings: Object.assign({}, LEVEL_TWO_CEILINGS),
+				can_interrupt: false,
+				providers_unlimited: [],
+				billing: 'subscription',
+			};
+		}
+		if (levelVal === 3) {
+			var ceilingMap = {};
+			AUTHORITY_CAPS.forEach(function (key) {
+				ceilingMap[key] = { unlimited: true };
+			});
+			return {
+				caps: {},
+				ceilings: ceilingMap,
+				can_interrupt: true,
+				providers_unlimited: [],
+				billing: 'subscription',
+			};
+		}
+		return null;
+	}
+
+	// A named radio group (fieldset + legend) so screen readers read the question with every option.
+	function levelsHtml(teamObj) {
+		var legendMarkup =
+			'<legend class="tm-qhead">' + escapeHtml(tr('teams.level_title')) + '</legend>';
+		if (!teamObj.leader_key) {
+			return (
+				'<fieldset class="tm-levels">' +
+				legendMarkup +
+				'<div class="tm-note-line">' +
+				escapeHtml(tr('teams.level_need_leader')) +
+				'</div></fieldset>'
+			);
+		}
+		var levelNo = levelOf(teamObj);
+		// the (i) in the legend explains each level; options keep short names
+		legendMarkup =
+			'<legend class="tm-qhead">' +
+			escapeHtml(tr('teams.level_title')) +
+			infoButton() +
+			'</legend>' +
+			infoBlock(
+				LEVEL_LIST.map(function (LIMITS) {
+					return (
+						'<div><b>' +
+						escapeHtml(tr(LIMITS.key)) +
+						'</b>: ' +
+						escapeHtml(tr(LIMITS.desc)) +
+						'</div>'
+					);
+				}).join(''),
+			);
+		return (
+			'<fieldset class="tm-levels">' +
+			legendMarkup +
+			LEVEL_LIST.map(function (LIMITS) {
+				return (
+					'<label class="tm-level"><input type="radio" name="tm-level" value="' +
+					LIMITS.n +
+					'"' +
+					(levelNo === LIMITS.n ? ' checked' : '') +
+					'><span class="tm-level-body"><strong>' +
+					escapeHtml(tr(LIMITS.key)) +
+					'</strong></span></label>'
+				);
+			}).join('') +
+			(levelNo === 'custom'
+				? '<div class="tm-sub">' + escapeHtml(tr('teams.level_custom')) + '</div>'
+				: '') +
+			'</fieldset>'
+		);
+	}
+
+	function usageMarkup(teamObj) {
+		var unreadObj = teamObj.usage;
+		if (!unreadObj) return '';
+		return (
+			'<div class="tm-usage">' +
+			escapeHtml(
+				unreadObj.cap === null || unreadObj.cap === undefined
+					? tr('teams.usage_today_unl', { n: unreadObj.today })
+					: tr('teams.usage_today', { n: unreadObj.today, cap: unreadObj.cap }),
+			) +
+			'</div>'
+		);
+	}
+
+	// Team name, description, picture and pause switch. Every field saves itself (text on blur, switch at
+	// once); there is no Save button.
+	function settingsFormHtml(teamObj) {
+		// Team picture: collage of members by default; uploading replaces it immediately.
+		var avatarUi = typeof window !== 'undefined' && window.NaotaAvatar;
+		// Tapping an uploaded picture zooms it (NaotaAvatar.zoom); the collage has nothing to zoom.
+		var faceEl = teamAvatarHtml(teamObj, 56);
+		if (
+			avatarUi &&
+			avatarUi.zoomButtonHtml &&
+			typeof teamObj.avatar_image === 'string' &&
+			OWNER_NAMES.test(teamObj.avatar_image)
+		)
+			faceEl = avatarUi.zoomButtonHtml(faceEl);
+		var avatarEl =
+			avatarUi && avatarUi.uploadRowHtml
+				? '<div class="tm-field tm-ava-set"><span>' +
+					escapeHtml(tr('teams.avatar')) +
+					'</span><div class="tm-ava-row">' +
+					faceEl +
+					'<div class="tm-ava-acts">' +
+					avatarUi.uploadRowHtml(!!teamObj.avatar_image, tr('teams.avatar_use_faces')) +
+					'</div></div></div>'
+				: '';
+		var isOff = teamObj.status === 'archived' ? ' disabled' : '';
+		return (
+			'<form class="tm-form" onsubmit="return false">' +
+			avatarEl +
+			'<label class="tm-field"><span>' +
+			escapeHtml(tr('teams.name')) +
+			'</span><input name="tm-set-name" data-team-field="name" value="' +
+			escapeHtml(teamObj.name) +
+			'"' +
+			isOff +
+			'></label>' +
+			'<label class="tm-field"><span>' +
+			escapeHtml(tr('teams.description')) +
+			'</span><textarea name="tm-set-desc" data-team-field="description" rows="2"' +
+			isOff +
+			'>' +
+			escapeHtml(teamObj.description) +
+			'</textarea></label>' +
+			'<label class="tm-rs tm-pause-row"><input type="checkbox" class="tm-pause-toggle"' +
+			(teamObj.status === 'paused' ? ' checked' : '') +
+			isOff +
+			'><span>' +
+			escapeHtml(tr('teams.pause_team')) +
+			'</span></label></form>'
+		);
+	}
+
+	// Danger zone at the bottom: Archive (or Reopen) and Delete, set apart in red.
+	function dangerZoneHtml(teamObj) {
+		var archivedRows = teamObj.status === 'archived';
+		return (
+			'<section class="tm-sec tm-danger-zone" aria-label="' +
+			escapeHtml(tr('teams.danger_zone')) +
+			'"><div class="tm-actions">' +
+			(archivedRows
+				? '<button type="button" class="ws-btn" data-team-unarchive="1">' +
+					iconSvg('archive-restore') +
+					escapeHtml(tr('teams.unarchive_team')) +
+					'</button>'
+				: '<button type="button" class="ws-btn tm-danger" data-team-archive="1">' +
+					iconSvg('archive') +
+					escapeHtml(tr('teams.archive_team')) +
+					'</button>') +
+			'<button type="button" class="ws-btn tm-danger" data-delete-team="' +
+			escapeHtml(teamObj.team_id) +
+			'">' +
+			iconSvg('trash-2') +
+			escapeHtml(tr('teams.delete_team')) +
+			'</button></div></section>'
+		);
+	}
+
+	// Numeric team limits with a Save button at the end.
+	function capsFormHtml(teamObj) {
+		var capMap = teamObj.caps || {};
+		var capLines = OWNER_CAP_FIELDS.map(function (key) {
+			var unlimited = OWNER_UNLIMITED.indexOf(key) >= 0;
+			var isUnlimited = unlimited && capMap[key] === null;
+			// Caps that can be unlimited have their own checkbox; null means unlimited rather than a huge number.
+			return (
+				'<div class="tm-field tm-cap"><label class="tm-cap-num"><span>' +
+				escapeHtml(tr(CAP_LABEL_KEYS[key])) +
+				'</span><input type="number" min="0" name="tm-cap-' +
+				key +
+				'" value="' +
+				escapeHtml(capMap[key] == null ? '' : capMap[key]) +
+				'"' +
+				(isUnlimited ? ' disabled' : '') +
+				'></label>' +
+				(unlimited
+					? '<label class="tm-unl"><input type="checkbox" name="tm-cap-' +
+						key +
+						'-unl"' +
+						(isUnlimited ? ' checked' : '') +
+						'> ' +
+						escapeHtml(tr('teams.auth.unlimited')) +
+						'</label>'
+					: '') +
+				'</div>'
+			);
+		}).join('');
+		capLines += CAP_MODE_FIELDS.map(function (key) {
+			var current = capMap[key] === 0 ? '0' : '1';
+			return (
+				'<label class="tm-field tm-cap"><span>' +
+				escapeHtml(tr(CAP_LABEL_KEYS[key])) +
+				'</span><select name="tm-cap-' +
+				key +
+				'">' +
+				'<option value="1"' +
+				(current === '1' ? ' selected' : '') +
+				'>' +
+				escapeHtml(tr(MODE_LABEL_KEYS[key][0])) +
+				'</option>' +
+				'<option value="0"' +
+				(current === '0' ? ' selected' : '') +
+				'>' +
+				escapeHtml(tr(MODE_LABEL_KEYS[key][1])) +
+				'</option>' +
+				'</select></label>'
+			);
+		}).join('');
+		return (
+			'<form class="tm-form tm-caps-form" onsubmit="return false"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.caps')) +
+			'</div>' +
+			(teamObj.quality_policy &&
+			teamObj.quality_policy.enabled &&
+			teamObj.quality_policy.limit_migration === 'observe'
+				? '<div class="tm-qhead">' +
+					escapeHtml(tr('teams.quality.observe')) +
+					infoButton() +
+					'</div>' +
+					infoBlock(escapeHtml(tr('teams.quality.caps_explain')))
+				: '') +
+			// While the leader has autonomy, the grant's numbers win; say so instead of showing "Saved" with no effect.
+			(teamObj.authority && teamObj.authority.authority
+				? '<div class="tm-note-line">' + escapeHtml(tr('teams.caps_full_note')) + '</div>'
+				: '') +
+			capLines +
+			'<button type="button" class="ws-btn tm-caps-save">' +
+			escapeHtml(tr('teams.save')) +
+			'</button></form>'
+		);
+	}
+
+	function capLabel(val) {
+		return val === null || val === undefined ? tr('teams.auth.unlimited') : String(val);
+	}
+
+	function limitText(it) {
+		if (it.unit === 'rule') return '';
+		if (it.unit === 'mode') {
+			var mlVal = MODE_LABEL_KEYS[it.key] || MODE_LABEL_KEYS.judge_off_batch;
+			return tr(it.value === 0 ? mlVal[1] : mlVal[0]);
+		}
+		if (it.value === null || it.value === undefined) return tr('teams.auth.unlimited');
+		if (it.unit === 'seconds') {
+			return it.value >= 60 && it.value % 60 === 0
+				? tr('teams.limits.minutes', { n: it.value / 60 })
+				: tr('teams.limits.seconds', { n: it.value });
+		}
+		if (it.unit === 'percent') return tr('pulse.percent', { n: it.value });
+		if (it.unit === 'tier') return tr(PULSE_TIER_KEYS[it.value] || 'pulse.tier_1');
+		return String(it.value);
+	}
+
+	// Every team limit from the server's authority.limits: owner-editable, leader-editable with full authority,
+	// fixed by the server, set by the provider. There is no "remove all limits" option.
+	function limitsHtml(teamObj) {
+		var rowList = (teamObj.authority && teamObj.authority.limits) || [];
+		if (!rowList.length) return '';
+		var bodyEl = LIMIT_GROUPS.map(function (category) {
+			var isMine = rowList.filter(function (it) {
+				return it.category === category.id;
+			});
+			if (!isMine.length) return '';
+			var isOff = category.id === 'leader' && !isMine[0].granted;
+			// The model plan caveat sits behind the (i) next to the leader heading.
+			var modelNoteText =
+				category.id === 'leader' &&
+				!isOff &&
+				isMine.some(function (it) {
+					return it.model_turns;
+				});
+			var itemList = isMine
+				.map(function (it) {
+					var labelText = tr(
+						category.id === 'owner' || category.id === 'leader'
+							? CAP_LABEL_KEYS[it.key] || AUTHORITY_CAP_KEYS[it.key] || LIMIT_LABEL_KEYS[it.key]
+							: LIMIT_LABEL_KEYS[it.key],
+					);
+					var val =
+						category.id === 'leader'
+							? !it.granted
+								? ''
+								: it.editable
+									? tr('teams.limits.leader_max', { v: limitText(it) })
+									: tr('teams.limits.leader_locked')
+							: limitText(it);
+					var unlimited =
+						category.id === 'owner' && it.unlimited_ok
+							? ' (' + tr('teams.limits.unl_ok') + ')'
+							: '';
+					return (
+						'<li class="tm-limit"><span class="tm-limit-k">' +
+						escapeHtml(labelText) +
+						'</span>' +
+						(val ? ': <span class="tm-limit-v">' + escapeHtml(val) + '</span>' : '') +
+						escapeHtml(unlimited) +
+						'</li>'
+					);
+				})
+				.join('');
+			return (
+				'<div class="tm-limits-cat"><div class="tm-limits-head">' +
+				escapeHtml(tr(category.key)) +
+				(modelNoteText ? infoButton() : '') +
+				'</div>' +
+				(isOff
+					? '<div class="tm-limits-note">' + escapeHtml(tr('teams.limits.leader_off')) + '</div>'
+					: '') +
+				(modelNoteText ? infoBlock(escapeHtml(tr('teams.limits.leader_model_note'))) : '') +
+				'<ul class="tm-limits-list">' +
+				itemList +
+				'</ul></div>'
+			);
+		}).join('');
+		return (
+			'<section class="tm-limits" aria-label="' +
+			escapeHtml(tr('teams.limits.title')) +
+			'"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.limits.title')) +
+			infoButton() +
+			'</div>' +
+			infoBlock(escapeHtml(tr('teams.limits.intro'))) +
+			bodyEl +
+			'</section>'
+		);
+	}
+
+	function capFields(nameText, val, noUnlimited) {
+		var unlimited = !!(val && typeof val === 'object' && val.unlimited);
+		var numVal =
+			!unlimited && val !== null && val !== undefined && typeof val !== 'object' ? String(val) : '';
+		if (noUnlimited)
+			return (
+				'<input type="number" min="0" name="' + nameText + '" value="' + escapeHtml(numVal) + '">'
+			);
+		return (
+			'<input type="number" min="0" name="' +
+			nameText +
+			'" value="' +
+			escapeHtml(numVal) +
+			'"' +
+			(unlimited ? ' disabled' : '') +
+			'>' +
+			'<label class="tm-unl"><input type="checkbox" name="' +
+			nameText +
+			'-unl"' +
+			(unlimited ? ' checked' : '') +
+			'> ' +
+			escapeHtml(tr('teams.auth.unlimited')) +
+			'</label>'
+		);
+	}
+
+	// Detailed grant box: scope, team-managed agents, unlimited providers, billing source, caps and ceilings,
+	// interrupt right, and the fixed caps (always listed).
+	function authorityHtml(teamObj) {
+		var viewObj = teamObj.authority || {};
+		var authority = viewObj.authority;
+		var grantObj = (authority && authority.grant) || {};
+		var effective = viewObj.effective_caps || teamObj.caps || {};
+		var leaderKey = teamObj.leader_key ? displayName(teamObj.members, teamObj.leader_key) : '';
+		var isManaged = (teamObj.members || [])
+			.filter(function (msg) {
+				return msg.managed;
+			})
+			.map(function (msg) {
+				return msg.name || msg.slug;
+			});
+		var statusVal = authority
+			? tr('teams.auth.on', {
+					name: leaderKey,
+					when: new Date(authority.granted_at * 1000).toLocaleString(),
+				})
+			: tr('teams.auth.off');
+		var nowMs = AUTHORITY_CAPS.map(function (key) {
+			return tr(AUTHORITY_CAP_KEYS[key]) + ': ' + capLabel(effective[key]);
+		}).join(' · ');
+		var rowList = AUTHORITY_CAPS.concat(AUTHORITY_JUDGE_CAPS)
+			.map(function (key) {
+				return (
+					'<div class="tm-field tm-auth-cap"><span>' +
+					escapeHtml(tr(AUTHORITY_CAP_KEYS[key])) +
+					'</span>' +
+					'<span class="tm-auth-pair"><span class="tm-auth-lbl">' +
+					escapeHtml(tr('teams.auth.cap_value')) +
+					'</span>' +
+					capFields('tm-auth-cap-' + key, (grantObj.caps || {})[key], key === 'volunteer_k') +
+					'</span>' +
+					'<span class="tm-auth-pair"><span class="tm-auth-lbl">' +
+					escapeHtml(tr('teams.auth.cap_ceiling')) +
+					'</span>' +
+					capFields('tm-auth-ceil-' + key, (grantObj.ceilings || {})[key], key === 'volunteer_k') +
+					'</span></div>'
+				);
+			})
+			.join('');
+		var permitted = {};
+		(grantObj.providers_unlimited || []).forEach(function (it) {
+			permitted[it] = true;
+		});
+		var provider = PROVIDER_LIST.map(function (it) {
+			return (
+				'<label class="tm-unl"><input type="checkbox" name="tm-auth-prov" value="' +
+				escapeHtml(it.id) +
+				'"' +
+				(permitted[it.id] ? ' checked' : '') +
+				'> ' +
+				escapeHtml(tr(it.key)) +
+				'</label>'
+			);
+		}).join('');
+		var billing = ['subscription', 'api']
+			.map(function (other) {
+				return (
+					'<label class="tm-radio"><input type="radio" name="tm-auth-bill" value="' +
+					other +
+					'"' +
+					((grantObj.billing || 'subscription') === other ? ' checked' : '') +
+					'><span>' +
+					escapeHtml(tr(other === 'api' ? 'teams.auth.billing_api' : 'teams.auth.billing_sub')) +
+					'</span></label>'
+				);
+			})
+			.join('');
+		var isFixed = PINNED_KEYS.map(function (key) {
+			return '<li>' + escapeHtml(tr(key)) + '</li>';
+		}).join('');
+		if (!teamObj.leader_key) {
+			return (
+				'<section class="tm-auth"><div class="tm-qhead">' +
+				escapeHtml(tr('teams.auth.title')) +
+				'</div>' +
+				'<div class="tm-note-line">' +
+				escapeHtml(tr('teams.auth.need_leader')) +
+				'</div></section>'
+			);
+		}
+		return (
+			'<section class="tm-auth" aria-label="' +
+			escapeHtml(tr('teams.auth.title')) +
+			'"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.auth.title')) +
+			infoButton() +
+			'</div>' +
+			infoBlock(escapeHtml(tr('teams.auth.scope'))) +
+			'<div class="tm-auth-status' +
+			(authority ? ' tm-auth-on' : '') +
+			'">' +
+			escapeHtml(statusVal) +
+			'</div>' +
+			'<div class="tm-react-sub">' +
+			escapeHtml(tr('teams.auth.now', { caps: nowMs })) +
+			'</div>' +
+			'<div class="tm-react-sub">' +
+			escapeHtml(
+				isManaged.length
+					? tr('teams.auth.managed', { names: isManaged.join(', ') })
+					: tr('teams.auth.managed_none'),
+			) +
+			'</div>' +
+			'<div class="tm-qhead">' +
+			escapeHtml(tr('teams.auth.caps_head')) +
+			'</div>' +
+			rowList +
+			'<div class="tm-field"><span>' +
+			escapeHtml(tr('teams.auth.providers')) +
+			'</span>' +
+			provider +
+			'</div>' +
+			'<div class="tm-field"><span>' +
+			escapeHtml(tr('teams.auth.billing')) +
+			'</span>' +
+			billing +
+			'</div>' +
+			'<label class="tm-unl"><input type="checkbox" name="tm-auth-interrupt"' +
+			(grantObj.can_interrupt ? ' checked' : '') +
+			'> ' +
+			escapeHtml(tr('teams.auth.interrupt')) +
+			'</label>' +
+			'<div class="tm-react-sub">' +
+			escapeHtml(tr('teams.auth.fixed')) +
+			'</div><ul class="tm-auth-fixed">' +
+			isFixed +
+			'</ul>' +
+			'<div class="tm-actions"><button type="button" class="ws-btn tm-auth-save">' +
+			escapeHtml(tr(authority ? 'teams.auth.update' : 'teams.auth.grant')) +
+			'</button>' +
+			(authority
+				? '<button type="button" class="ws-btn tm-auth-revoke">' +
+					escapeHtml(tr('teams.auth.revoke')) +
+					'</button>'
+				: '') +
+			'</div></section>'
+		);
+	}
+
+	// Reads the grant box into the payload for POST /teams/{id}/authority. Empty or unchecked fields are
+	// omitted (defaults apply; a missing ceiling means the leader cannot move that cap).
+	function readGrant(rootEl) {
+		function byIdEl(nameText) {
+			var boxEl = rootEl.querySelector('[name="' + nameText + '-unl"]');
+			if (boxEl && boxEl.checked) return { unlimited: true };
+			var field = rootEl.querySelector('[name="' + nameText + '"]');
+			var val = field ? String(field.value).trim() : '';
+			return val === '' ? undefined : Number(val);
+		}
+		var capMap = {},
+			ceilingList = {};
+		AUTHORITY_CAPS.concat(AUTHORITY_JUDGE_CAPS).forEach(function (key) {
+			var ctr = byIdEl('tm-auth-cap-' + key),
+				ln = byIdEl('tm-auth-ceil-' + key);
+			if (ctr !== undefined) capMap[key] = ctr;
+			if (ln !== undefined) ceilingList[key] = ln;
+		});
+		var billing = rootEl.querySelector('input[name="tm-auth-bill"]:checked');
+		var interruptedSet = rootEl.querySelector('input[name="tm-auth-interrupt"]');
+		return {
+			caps: capMap,
+			ceilings: ceilingList,
+			providers_unlimited: Array.prototype.map.call(
+				rootEl.querySelectorAll('input[name="tm-auth-prov"]:checked'),
+				function (it) {
+					return it.value;
+				},
+			),
+			billing: billing ? billing.value : 'subscription',
+			can_interrupt: !!(interruptedSet && interruptedSet.checked),
+		};
+	}
+
+	// In-team search results: each row jumps to its message and shows sender and excerpt.
+	function searchResultsHtml(resultList, memberList, queryText) {
+		if (resultList === null || resultList === undefined) return '';
+		if (!resultList.length)
+			return (
+				'<div class="tm-search-none">' +
+				escapeHtml(tr('teams.search_none', { q: queryText || '' })) +
+				'</div>'
+			);
+		return (
+			'<div class="tm-search-count">' +
+			escapeHtml(tr('teams.search_results', { n: resultList.length })) +
+			'</div>' +
+			resultList
+				.map(function (it) {
+					var whoVal =
+						it.author_kind === 'owner'
+							? tr('teams.owner')
+							: it.author_kind === 'agent'
+								? displayName(memberList, it.author_ref)
+								: tr('teams.system');
+					return (
+						'<button type="button" class="tm-search-hit" data-jump="' +
+						escapeHtml(it.id) +
+						'" data-ts="' +
+						escapeHtml(it.ts) +
+						'">' +
+						'<span class="tm-who">' +
+						escapeHtml(whoVal) +
+						'</span> ' +
+						'<span class="tm-search-snip">' +
+						escapeHtml(it.snippet) +
+						'</span></button>'
+					);
+				})
+				.join('')
+		);
+	}
+
+	function startOfDay() {
+		var data = new Date();
+		data.setHours(0, 0, 0, 0);
+		return data.getTime() / 1000;
+	}
+
+	function turnsHtml(turnList, teamObj) {
+		var countedSet = (turnList || []).filter(function (tm) {
+			return tm.status !== 'refunded';
+		});
+		var todayStart = countedSet.filter(function (tm) {
+			return Number(tm.created_at) >= startOfDay();
+		}).length;
+		var perAgent = {},
+			perRole = {};
+		countedSet.forEach(function (tm) {
+			perAgent[tm.agent_key] = (perAgent[tm.agent_key] || 0) + 1;
+			var rankKey = TURN_ROLE_KEYS[tm.role] || tm.role;
+			perRole[rankKey] = (perRole[rankKey] || 0) + 1;
+		});
+		var listEl = function (objVal, labelText) {
+			return Object.keys(objVal)
+				.map(function (key) {
+					return escapeHtml(labelText(key)) + ' ' + objVal[key];
+				})
+				.join(' · ');
+		};
+		return (
+			'<div class="tm-turns"><div class="tm-qhead">' +
+			escapeHtml(
+				tr('teams.turns_today', { n: todayStart, cap: capLabel((teamObj.caps || {}).daily_turns) }),
+			) +
+			infoButton() +
+			'</div>' +
+			infoBlock(escapeHtml(tr('teams.turns_note'))) +
+			'<div>' +
+			escapeHtml(tr('teams.turns_by_agent')) +
+			': ' +
+			listEl(perAgent, function (key) {
+				return displayName(teamObj.members, key);
+			}) +
+			'</div>' +
+			'<div>' +
+			escapeHtml(tr('teams.turns_by_role')) +
+			': ' +
+			listEl(perRole, function (key) {
+				return tr(key);
+			}) +
+			'</div></div>'
+		);
+	}
+
+	// Department mandate (team_mandate.py). Kinds, levels and states use literal keys for test_i18n.
+	var MANDATE_KINDS = ['file_changed', 'job_failed', 'test_failing', 'connection_down'];
+	var MANDATE_KIND_KEYS = {
+		file_changed: 'teams.md.kind.file_changed',
+		job_failed: 'teams.md.kind.job_failed',
+		test_failing: 'teams.md.kind.test_failing',
+		connection_down: 'teams.md.kind.connection_down',
+	};
+	var MANDATE_LEVELS = ['watch', 'propose', 'approve', 'act'];
+	var MANDATE_LEVEL_KEYS = {
+		watch: 'teams.md.level.watch',
+		propose: 'teams.md.level.propose',
+		approve: 'teams.md.level.approve',
+		act: 'teams.md.level.act',
+	};
+	var MANDATE_STATUS_KEYS = {
+		off: 'teams.md.st.off',
+		active: 'teams.md.st.active',
+		paused: 'teams.md.st.paused',
+		revoked: 'teams.md.st.revoked',
+	};
+	var MANDATE_SOURCE_KEYS = {
+		ok: 'teams.md.src.ok',
+		missing: 'teams.md.src.missing',
+		never: 'teams.md.src.never',
+	};
+	var OPPORTUNITY_STATE_KEYS = {
+		proposed: 'teams.md.opp.proposed',
+		enqueued: 'teams.md.opp.enqueued',
+		asked: 'teams.md.opp.asked',
+		rejected: 'teams.md.opp.rejected',
+		expired: 'teams.md.opp.expired',
+		dismissed: 'teams.md.opp.dismissed',
+		watched: 'teams.md.opp.watched',
+		open: 'teams.md.opp.proposed',
+		accepting: 'teams.md.opp.enqueued',
+	};
+
+	function mandateLevelOf(msg, kindName) {
+		var item = (msg && msg.autonomy) || {};
+		if ((item.act || []).indexOf(kindName) >= 0) return 'act';
+		if ((item.approve || []).indexOf(kindName) >= 0) return 'approve';
+		if ((item.propose || []).indexOf(kindName) >= 0) return 'propose';
+		return 'watch';
+	}
+
+	function mandateFormMarkup(msg) {
+		msg = msg || {};
+		var other = msg.budget || {};
+		// `helpText` folds into an (i) beside the label. The label's for= keeps the textarea as its control so the
+		// (i) does not take the click.
+		var textArea = function (nameText, keyName, readValue, rowList, helpText) {
+			return (
+				'<label class="tm-field" for="' +
+				nameText +
+				'"><span>' +
+				escapeHtml(tr(keyName)) +
+				(helpText ? infoButton() : '') +
+				'</span><textarea id="' +
+				nameText +
+				'" name="' +
+				nameText +
+				'" rows="' +
+				(rowList || 2) +
+				'">' +
+				escapeHtml(readValue || '') +
+				'</textarea></label>' +
+				(helpText ? infoBlock(escapeHtml(tr(helpText))) : '')
+			);
+		};
+		var numVal = function (nameText, keyName, readValue) {
+			return (
+				'<label class="tm-field tm-cap"><span>' +
+				escapeHtml(tr(keyName)) +
+				'</span><input type="number" min="0" name="' +
+				nameText +
+				'" value="' +
+				escapeHtml(readValue == null ? '' : readValue) +
+				'"></label>'
+			);
+		};
+		var levelList = MANDATE_KINDS.map(function (key) {
+			var current = mandateLevelOf(msg, key);
+			return (
+				'<label class="tm-field tm-cap"><span>' +
+				escapeHtml(tr(MANDATE_KIND_KEYS[key])) +
+				'</span><select name="tm-md-lvl-' +
+				key +
+				'">' +
+				MANDATE_LEVELS.map(function (ln) {
+					return (
+						'<option value="' +
+						ln +
+						'"' +
+						(ln === current ? ' selected' : '') +
+						'>' +
+						escapeHtml(tr(MANDATE_LEVEL_KEYS[ln])) +
+						'</option>'
+					);
+				}).join('') +
+				'</select></label>'
+			);
+		}).join('');
+		return (
+			'<form class="tm-form tm-md-form" onsubmit="return false">' +
+			textArea('tm-md-outcome', 'teams.md.outcome', msg.outcome, 2) +
+			textArea('tm-md-metrics', 'teams.md.metrics', (msg.metrics || []).join('\n'), 3) +
+			textArea(
+				'tm-md-sources',
+				'teams.md.sources',
+				(msg.sources || []).join('\n'),
+				3,
+				'teams.md.sources_help',
+			) +
+			textArea('tm-md-scope', 'teams.md.scope', msg.scope, 2) +
+			numVal('tm-md-cadence', 'teams.md.cadence', msg.cadence_min || 60) +
+			numVal(
+				'tm-md-obs',
+				'teams.md.observe_per_day',
+				other.observe_per_day == null ? 48 : other.observe_per_day,
+			) +
+			numVal(
+				'tm-md-jobs',
+				'teams.md.jobs_per_day',
+				other.jobs_per_day == null ? 3 : other.jobs_per_day,
+			) +
+			numVal('tm-md-maxopen', 'teams.md.max_open', (msg.stop || {}).max_open_jobs) +
+			'<div class="tm-qhead">' +
+			escapeHtml(tr('teams.md.autonomy')) +
+			'</div>' +
+			levelList +
+			'<div class="tm-actions"><button type="button" class="ws-btn tm-primary tm-md-save">' +
+			escapeHtml(tr('teams.save')) +
+			'</button><button type="button" class="ws-btn" data-mandate-edit="0">' +
+			escapeHtml(tr('teams.cancel')) +
+			'</button></div></form>'
+		);
+	}
+
+	function mandateHtml(teamObj, isEditing) {
+		var msg = teamObj.mandate;
+		var headEl = '<div class="tm-qhead">' + escapeHtml(tr('teams.md.title')) + '</div>';
+		if (isEditing)
+			return '<section class="tm-sec tm-md">' + headEl + mandateFormMarkup(msg) + '</section>';
+		if (!msg) {
+			// No mandate yet: title, (i) explaining mandates, and the Set button.
+			return (
+				'<section class="tm-sec tm-md"><div class="tm-qhead">' +
+				escapeHtml(tr('teams.md.title')) +
+				infoButton() +
+				'</div>' +
+				infoBlock(escapeHtml(tr('teams.md.none'))) +
+				'<div class="tm-actions"><button type="button" class="ws-btn" data-mandate-edit="1">' +
+				escapeHtml(tr('teams.md.set')) +
+				'</button></div></section>'
+			);
+		}
+		var stateObj = msg.status || 'off';
+		var sourceList = (msg.sources_state || [])
+			.map(function (it) {
+				return (
+					'<li class="tm-md-src tm-md-src-' +
+					escapeHtml(it.state) +
+					'"><code>' +
+					escapeHtml(it.source) +
+					'</code> · ' +
+					escapeHtml(tr(MANDATE_SOURCE_KEYS[it.state] || MANDATE_SOURCE_KEYS.never)) +
+					(it.missing ? ': ' + escapeHtml(it.missing) : '') +
+					'</li>'
+				);
+			})
+			.join('');
+		var lvl0 = MANDATE_KINDS.map(function (key) {
+			return (
+				escapeHtml(tr(MANDATE_KIND_KEYS[key])) +
+				': ' +
+				escapeHtml(tr(MANDATE_LEVEL_KEYS[mandateLevelOf(msg, key)]))
+			);
+		}).join(' · ');
+		var button = function (statusVal, keyName) {
+			return (
+				'<button type="button" class="ws-btn" data-mandate-status="' +
+				statusVal +
+				'">' +
+				escapeHtml(tr(keyName)) +
+				'</button>'
+			);
+		};
+		var actList =
+			stateObj === 'revoked'
+				? ''
+				: (stateObj === 'active'
+						? button('paused', 'teams.md.pause')
+						: button('active', 'teams.md.start')) + button('revoked', 'teams.md.revoke');
+		return (
+			'<section class="tm-sec tm-md">' +
+			headEl +
+			'<div class="tm-md-status tm-md-' +
+			escapeHtml(stateObj) +
+			'">' +
+			escapeHtml(tr(MANDATE_STATUS_KEYS[stateObj] || MANDATE_STATUS_KEYS.off)) +
+			' · ' +
+			escapeHtml(tr('teams.md.version', { v: msg.version })) +
+			'</div>' +
+			'<div class="tm-md-outcome">' +
+			escapeHtml(msg.outcome) +
+			'</div>' +
+			((msg.metrics || []).length
+				? '<ul class="tm-md-metrics">' +
+					msg.metrics
+						.map(function (it) {
+							return '<li>' + escapeHtml(it) + '</li>';
+						})
+						.join('') +
+					'</ul>'
+				: '') +
+			'<div class="tm-sub">' +
+			escapeHtml(tr('teams.md.sources')) +
+			'</div><ul class="tm-md-srcs">' +
+			sourceList +
+			'</ul>' +
+			'<div class="tm-sub">' +
+			lvl0 +
+			'</div>' +
+			(msg.observing === false
+				? '<div class="tm-note-line">' + escapeHtml(tr('teams.md.not_observing')) + '</div>'
+				: '') +
+			'<div class="tm-actions">' +
+			actList +
+			'<button type="button" class="ws-btn" data-mandate-edit="1">' +
+			escapeHtml(tr('teams.md.edit')) +
+			'</button></div></section>'
+		);
+	}
+
+	// Proposal card raised by the mandate: why, evidence and the owner's two buttons.
+	function opportunityCardHtml(msg) {
+		var opt = (msg.meta || {}).opportunity || {};
+		var stateObj = opt.status || 'proposed';
+		var evt = (opt.evidence || [])
+			.map(function (ev) {
+				return '<li>' + escapeHtml(ev) + '</li>';
+			})
+			.join('');
+		var footer =
+			stateObj === 'proposed' || stateObj === 'open'
+				? '<div class="tm-actions"><button type="button" class="ws-btn tm-primary" data-opp-decide="accept" data-opp="' +
+					escapeHtml(opt.opp_id) +
+					'">' +
+					escapeHtml(tr('teams.md.accept')) +
+					'</button><button type="button" class="ws-btn" data-opp-decide="reject" data-opp="' +
+					escapeHtml(opt.opp_id) +
+					'">' +
+					escapeHtml(tr('teams.md.reject')) +
+					'</button></div>'
+				: '<div class="tm-ap-state">' +
+					escapeHtml(tr(OPPORTUNITY_STATE_KEYS[stateObj] || OPPORTUNITY_STATE_KEYS.proposed)) +
+					'</div>';
+		return (
+			'<div class="tm-ap tm-opp tm-ap-' +
+			escapeHtml(stateObj) +
+			'" data-mid="' +
+			escapeHtml(msg.id) +
+			'" role="group"><div class="tm-ap-head">' +
+			iconSvg('lightbulb') +
+			'<b>' +
+			escapeHtml(tr('teams.md.opp_title')) +
+			'</b></div>' +
+			'<div>' +
+			escapeHtml(opt.reason || '') +
+			'</div>' +
+			(opt.benefit
+				? '<div class="tm-ap-row"><span class="tm-ap-k">' +
+					escapeHtml(tr('teams.md.benefit')) +
+					'</span><span>' +
+					escapeHtml(opt.benefit) +
+					'</span></div>'
+				: '') +
+			(evt
+				? '<div class="tm-ap-k">' +
+					escapeHtml(tr('teams.ap.evidence')) +
+					'</div><ul class="tm-ap-ev">' +
+					evt +
+					'</ul>'
+				: '') +
+			'<div class="tm-sub"><code>' +
+			escapeHtml((opt.source || '') + ':' + (opt.ref || '') + ' @ ' + (opt.version_key || '')) +
+			'</code></div>' +
+			footer +
+			'</div>'
+		);
+	}
+
+	function readMandateForm(formEl) {
+		var readValue = function (cnt) {
+			var node = formEl.querySelector('[name="' + cnt + '"]');
+			return node ? node.value : '';
+		};
+		var lineList = function (cnt) {
+			return readValue(cnt)
+				.split('\n')
+				.map(function (it) {
+					return it.trim();
+				})
+				.filter(Boolean);
+		};
+		var autonomyLevel = { act: [], approve: [], propose: [] };
+		MANDATE_KINDS.forEach(function (key) {
+			var ln = readValue('tm-md-lvl-' + key);
+			if (autonomyLevel[ln]) autonomyLevel[ln].push(key);
+		});
+		var bodyEl = {
+			outcome: readValue('tm-md-outcome').trim(),
+			metrics: lineList('tm-md-metrics'),
+			sources: lineList('tm-md-sources'),
+			scope: readValue('tm-md-scope').trim(),
+			cadence_min: Number(readValue('tm-md-cadence')) || 60,
+			budget: {
+				observe_per_day: Number(readValue('tm-md-obs')),
+				jobs_per_day: Number(readValue('tm-md-jobs')),
+			},
+			autonomy: autonomyLevel,
+		};
+		if (readValue('tm-md-maxopen') !== '')
+			bodyEl.stop = { max_open_jobs: Number(readValue('tm-md-maxopen')) };
+		return bodyEl;
+	}
+
+	var WORK_MODE_KEYS = {
+		gated: ['teams.wm.gated', 'teams.wm.gated_desc'],
+		full: ['teams.wm.full', 'teams.wm.full_desc'],
+	};
+	var APPROVAL_STATE_KEYS = {
+		pending: 'teams.ap.st.pending',
+		approved: 'teams.ap.st.approved',
+		consumed: 'teams.ap.st.consumed',
+		rejected: 'teams.ap.st.rejected',
+		changes_requested: 'teams.ap.st.changes_requested',
+		expired: 'teams.ap.st.expired',
+		superseded: 'teams.ap.st.superseded',
+		cancelled: 'teams.ap.st.cancelled',
+		revoked: 'teams.ap.st.revoked',
+	};
+
+	// What the team may do outside without asking. Gated (default): outside actions wait for an approval card.
+	function workModeHtml(teamObj) {
+		var isFull = teamObj.work_mode === 'full';
+		// the (i) next to the title explains each choice
+		return (
+			'<section class="tm-sec tm-wm" aria-label="' +
+			escapeHtml(tr('teams.wm.title')) +
+			'"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.wm.title')) +
+			infoButton() +
+			'</div>' +
+			infoBlock(
+				['gated', 'full']
+					.map(function (msg) {
+						return (
+							'<div><b>' +
+							escapeHtml(tr(WORK_MODE_KEYS[msg][0])) +
+							'</b>: ' +
+							escapeHtml(tr(WORK_MODE_KEYS[msg][1])) +
+							'</div>'
+						);
+					})
+					.join(''),
+			) +
+			['gated', 'full']
+				.map(function (msg) {
+					return (
+						'<label class="tm-radio"><input type="radio" name="tm-wm" value="' +
+						msg +
+						'" data-work-mode="' +
+						msg +
+						'"' +
+						((msg === 'full') === isFull ? ' checked' : '') +
+						'><span><b>' +
+						escapeHtml(tr(WORK_MODE_KEYS[msg][0])) +
+						'</b></span></label>'
+					);
+				})
+				.join('') +
+			'</section>'
+		);
+	}
+
+	// Approval request card. State always comes from the server. Two main buttons, Approve and Reply; Reply
+	// opens an in-card box with Ask (chat message quoting the card, card keeps waiting), Change and Reject.
+	// Each line has a quote button to ask about it. Evidence and calls fold away. The open reply box state is
+	// APPROVAL_DRAFT (one card at a time), filled by the browser code.
+	var APPROVAL_DRAFT = { id: '', mode: 'ask', quote: -1, draft: '' };
+	var APPROVAL_MODES = [
+		{
+			id: 'ask',
+			icon: 'circle-help',
+			key: 'teams.ap.mode_ask',
+			ph: 'teams.ap.ph_ask',
+			send: 'teams.ap.send_ask',
+			sugs: ['teams.ap.sug_ask_why', 'teams.ap.sug_ask_cost', 'teams.ap.sug_ask_other'],
+		},
+		{
+			id: 'changes',
+			icon: 'pencil',
+			key: 'teams.ap.mode_changes',
+			ph: 'teams.ap.changes_prompt',
+			send: 'teams.ap.send_changes',
+			sugs: ['teams.ap.sug_fix_smaller', 'teams.ap.sug_fix_show', 'teams.ap.sug_fix_later'],
+		},
+		{
+			id: 'reject',
+			icon: 'ban',
+			key: 'teams.ap.mode_reject',
+			ph: 'teams.ap.reject_prompt',
+			send: 'teams.ap.send_reject',
+			sugs: ['teams.ap.sug_rej_notnow', 'teams.ap.sug_rej_cost', 'teams.ap.sug_rej_wrong'],
+		},
+	];
+
+	// Quotable lines of a card as [label key, text].
+	function approvalRows(approval) {
+		var rowList = [];
+		if (approval.action) rowList.push(['teams.ap.action', approval.action]);
+		if (approval.scope) rowList.push(['teams.ap.scope', approval.scope]);
+		if (approval.impact) rowList.push(['teams.ap.impact', approval.impact]);
+		return rowList;
+	}
+
+	// Remaining time until the deadline (seconds), or "expired".
+	function apDueText(dueAt, nowMs) {
+		var remaining = Number(dueAt) - (nowMs === undefined ? Date.now() / 1000 : Number(nowMs));
+		if (!(remaining > 0)) return tr('teams.ap.due_over');
+		if (remaining < 3600)
+			return tr('teams.ap.due_min', { n: Math.max(1, Math.round(remaining / 60)) });
+		if (remaining < 48 * 3600) return tr('teams.ap.due_h', { n: Math.round(remaining / 3600) });
+		return tr('teams.ap.due_d', { n: Math.round(remaining / 86400) });
+	}
+
+	// Paths show their file name; the full path is in the tooltip.
+	function apShortRef(ev) {
+		var tm = String(ev == null ? '' : ev).trim();
+		var msg = /^(.*?)([^\/\\]+\.[A-Za-z0-9]{1,8})(\s.*)?$/.exec(tm);
+		return msg && /[\/\\]/.test(msg[1]) ? msg[2] + (msg[3] || '') : tm;
+	}
+
+	function approvalFoldMarkup(iconName, keyName, itemList) {
+		if (!itemList.length) return '';
+		return (
+			'<details class="tm-ap-more"><summary>' +
+			iconSvg(iconName) +
+			'<span>' +
+			escapeHtml(tr(keyName)) +
+			'</span><span class="tm-ap-n">' +
+			itemList.length +
+			'</span>' +
+			iconSvg('chevron-down') +
+			'</summary><ul>' +
+			itemList.join('') +
+			'</ul></details>'
+		);
+	}
+
+	// Reply box under the buttons of the card whose reply is open.
+	function approvalReplyMarkup(approval, rowList, uiObj) {
+		var modeVal =
+			APPROVAL_MODES.filter(function (it) {
+				return it.id === uiObj.mode;
+			})[0] || APPROVAL_MODES[0];
+		var segment = APPROVAL_MODES.map(function (it) {
+			return (
+				'<button type="button" role="radio" class="tm-ap-seg-b' +
+				(it.id === 'reject' ? ' tm-ap-seg-rej' : '') +
+				'" aria-checked="' +
+				(it.id === modeVal.id ? 'true' : 'false') +
+				'" data-ap-mode="' +
+				it.id +
+				'">' +
+				iconSvg(it.icon) +
+				'<span>' +
+				escapeHtml(tr(it.key)) +
+				'</span></button>'
+			);
+		}).join('');
+		var qv = rowList[uiObj.quote];
+		var quoteObj = qv
+			? '<div class="tm-ap-qchip"><span class="tm-quote-ico" aria-hidden="true">' +
+				iconSvg('quote') +
+				'</span><span class="tm-ap-qbody"><b>' +
+				escapeHtml(tr(qv[0])) +
+				'</b> ' +
+				escapeHtml(String(qv[1]).replace(/\s+/g, ' ').slice(0, 160)) +
+				'</span><button type="button" class="tm-ap-qx" data-ap-unquote="1" aria-label="' +
+				escapeHtml(tr('teams.ap.unquote')) +
+				'" title="' +
+				escapeHtml(tr('teams.ap.unquote')) +
+				'">' +
+				iconSvg('x') +
+				'</button></div>'
+			: '';
+		var suggestionList = modeVal.sugs
+			.map(function (key) {
+				return (
+					'<button type="button" class="tm-ap-sug" data-ap-sug="' +
+					escapeHtml(key) +
+					'">' +
+					escapeHtml(tr(key)) +
+					'</button>'
+				);
+			})
+			.join('');
+		return (
+			'<div class="tm-ap-rp" data-ap-rp="' +
+			escapeHtml(approval.approval_id) +
+			'"><div class="tm-ap-seg" role="radiogroup" aria-label="' +
+			escapeHtml(tr('teams.ap.reply')) +
+			'">' +
+			segment +
+			'</div>' +
+			quoteObj +
+			'<textarea class="tm-ap-ta" rows="3" placeholder="' +
+			escapeHtml(tr(modeVal.ph)) +
+			'" aria-label="' +
+			escapeHtml(tr(modeVal.ph)) +
+			'"></textarea>' +
+			'<div class="tm-ap-sugs">' +
+			suggestionList +
+			'</div><div class="tm-ap-rp-foot"><button type="button" class="ws-btn tm-ap-cancel" data-ap-close="1">' +
+			escapeHtml(tr('teams.cancel')) +
+			'</button><button type="button" class="ws-btn tm-ap-send' +
+			(modeVal.id === 'reject' ? ' tm-ap-send-rej' : '') +
+			'" data-ap-send="' +
+			modeVal.id +
+			'" data-ap="' +
+			escapeHtml(approval.approval_id) +
+			'" data-ap-rev="' +
+			escapeHtml(approval.team_rev) +
+			'">' +
+			iconSvg('send') +
+			'<span>' +
+			escapeHtml(tr(modeVal.send)) +
+			'</span></button></div></div>'
+		);
+	}
+
+	function approvalCardHtml(msg, uiObj) {
+		uiObj = uiObj || APPROVAL_DRAFT;
+		var approval = (msg.meta || {}).approval || {};
+		var stateObj = approval.status || 'pending';
+		var pendingVal = stateObj === 'pending';
+		var open = pendingVal && uiObj.id && uiObj.id === approval.approval_id;
+		var rowList = approvalRows(approval);
+		var bodyEl = rowList.length
+			? '<div class="tm-ap-rows">' +
+				rowList
+					.map(function (resp, idx) {
+						return (
+							'<div class="tm-ap-row' +
+							(open && uiObj.quote === idx ? ' tm-ap-row-sel' : '') +
+							'"><div class="tm-ap-row-b"><span class="tm-ap-k">' +
+							escapeHtml(tr(resp[0])) +
+							'</span><span class="tm-ap-v">' +
+							escapeHtml(resp[1]).replace(/\n/g, '<br>') +
+							'</span></div>' +
+							(pendingVal
+								? '<button type="button" class="tm-ap-q" data-ap-quote="' +
+									idx +
+									'" data-ap="' +
+									escapeHtml(approval.approval_id) +
+									'" aria-label="' +
+									escapeHtml(tr('teams.ap.quote_row')) +
+									'" title="' +
+									escapeHtml(tr('teams.ap.quote_row')) +
+									'">' +
+									iconSvg('quote') +
+									'</button>'
+								: '') +
+							'</div>'
+						);
+					})
+					.join('') +
+				'</div>'
+			: '';
+		bodyEl += approvalFoldMarkup(
+			'list-todo',
+			'teams.ap.calls',
+			(approval.actions || []).map(function (item) {
+				return (
+					'<li><code>' +
+					escapeHtml(item.call || item.label) +
+					'</code>' +
+					(item.job_wide ? ' · ' + escapeHtml(tr('teams.ap.job_wide')) : '') +
+					(item.used ? ' · ' + escapeHtml(tr('teams.ap.used')) : '') +
+					'</li>'
+				);
+			}),
+		);
+		bodyEl += approvalFoldMarkup(
+			'file-text',
+			'teams.ap.evidence',
+			(approval.evidence || []).map(function (ev) {
+				return '<li title="' + escapeHtml(ev) + '">' + escapeHtml(apShortRef(ev)) + '</li>';
+			}),
+		);
+		// Plain question card: the (i) in the head explains what Approve means.
+		var proseText = approval.kind === 'question';
+		if (proseText) bodyEl = infoBlock(escapeHtml(tr('teams.ap.prose'))) + bodyEl;
+		var footer;
+		if (pendingVal) {
+			footer =
+				'<div class="tm-ap-acts"><button type="button" class="ws-btn tm-ap-ok" data-ap-decide="approve" data-ap="' +
+				escapeHtml(approval.approval_id) +
+				'" data-ap-rev="' +
+				escapeHtml(approval.team_rev) +
+				'">' +
+				iconSvg('check') +
+				'<span>' +
+				escapeHtml(tr('teams.ap.approve')) +
+				'</span></button><button type="button" class="ws-btn tm-ap-reply' +
+				(open ? ' tm-ap-reply-on' : '') +
+				'" data-ap-reply="' +
+				escapeHtml(approval.approval_id) +
+				'" aria-expanded="' +
+				(open ? 'true' : 'false') +
+				'">' +
+				iconSvg('reply') +
+				'<span>' +
+				escapeHtml(tr('teams.ap.reply')) +
+				'</span></button></div>' +
+				(open ? approvalReplyMarkup(approval, rowList, uiObj) : '');
+		} else {
+			footer =
+				'<div class="tm-ap-state tm-ap-' +
+				escapeHtml(stateObj) +
+				'">' +
+				escapeHtml(tr(APPROVAL_STATE_KEYS[stateObj] || APPROVAL_STATE_KEYS.pending)) +
+				(approval.decision_note ? ' · ' + escapeHtml(approval.decision_note) : '') +
+				(approval.close_reason && stateObj !== 'consumed'
+					? ' · ' + escapeHtml(approval.close_reason)
+					: '') +
+				'</div>' +
+				(stateObj === 'approved'
+					? '<div class="tm-actions"><button type="button" class="ws-btn" data-ap-decide="revoke" data-ap="' +
+						escapeHtml(approval.approval_id) +
+						'">' +
+						escapeHtml(tr('teams.ap.revoke')) +
+						'</button></div>'
+					: '');
+		}
+		var headEl =
+			'<div class="tm-ap-head"><span class="tm-ap-ico" aria-hidden="true">' +
+			iconSvg('shield') +
+			'</span><span>' +
+			escapeHtml(tr('teams.ap.title')) +
+			'</span>' +
+			(pendingVal
+				? '<span class="tm-ap-pill">' + escapeHtml(tr('teams.ap.pill_wait')) + '</span>'
+				: '') +
+			(pendingVal && approval.deadline_at
+				? '<span class="tm-ap-due" title="' +
+					escapeHtml(tr('teams.ap.deadline')) +
+					': ' +
+					escapeHtml(new Date(Number(approval.deadline_at) * 1000).toLocaleString()) +
+					'">' +
+					iconSvg('clock') +
+					escapeHtml(apDueText(approval.deadline_at)) +
+					'</span>'
+				: '') +
+			(proseText ? infoButton() : '') +
+			'</div>';
+		return (
+			'<div class="tm-ap tm-ap-' +
+			escapeHtml(stateObj) +
+			'" data-mid="' +
+			escapeHtml(msg.id) +
+			'" data-ap-card="' +
+			escapeHtml(approval.approval_id) +
+			'" role="group" aria-label="' +
+			escapeHtml(tr('teams.ap.title')) +
+			'">' +
+			headEl +
+			(approval.title ? '<p class="tm-ap-title">' + escapeHtml(approval.title) + '</p>' : '') +
+			bodyEl +
+			footer +
+			'</div>'
+		);
+	}
+
+	// Team tab, kept to what an owner decides: members, goal, how much the coordinator decides alone, whether
+	// outside actions need approval, name and status. Every handler stayed the same; the blocks only moved.
+	function teamTabHtml(teamObj, agentList, uiObj) {
+		uiObj = uiObj || {};
+		var actCount = (teamObj.members || []).filter(function (msg) {
+			return !msg.status || msg.status === 'active';
+		}).length;
+		return (
+			'<section class="tm-sec"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.tab_members')) +
+			' · ' +
+			escapeHtml(tr('teams.head_people', { n: actCount })) +
+			'</div>' +
+			membersHtml(teamObj, agentList, uiObj.openMember) +
+			'</section>' +
+			mandateHtml(teamObj, uiObj.mandateEdit) +
+			'<section class="tm-sec">' +
+			levelsHtml(teamObj) +
+			'</section>' +
+			workModeHtml(teamObj) +
+			'<section class="tm-sec"><div class="tm-qhead">' +
+			escapeHtml(tr('teams.tab_team')) +
+			'</div>' +
+			'<label class="tm-rs tm-pin-row"><input type="checkbox" class="tm-pin-toggle"' +
+			(teamObj.pinned_at ? ' checked' : '') +
+			'><span>' +
+			escapeHtml(tr('teams.pin_top')) +
+			'</span></label>' +
+			settingsFormHtml(teamObj) +
+			'</section>' +
+			// The advanced section (acceptance policy, usage, limits, detailed rights, reply log) is gone; the server
+			// keeps automatic defaults and the three levels set the deputy's rights.
+			dangerZoneHtml(teamObj)
+		);
+	}
+
+	// Compact banners with a fix button: Resume when paused, Choose when there is no leader.
+	function bannersHtml(teamObj, teamNameList) {
+		var result = [];
+		var byIdEl = function (textVal, button) {
+			return (
+				'<div class="tm-banner"><span>' +
+				escapeHtml(textVal) +
+				'</span>' +
+				(button || '') +
+				'</div>'
+			);
+		};
+		if (teamObj.status === 'archived') result.push(byIdEl(tr('teams.archived_banner')));
+		else if (teamObj.status === 'paused') {
+			result.push(
+				byIdEl(
+					tr('teams.paused_banner'),
+					'<button type="button" class="ws-btn" data-team-resume="1">' +
+						escapeHtml(tr('teams.resume_team')) +
+						'</button>',
+				),
+			);
+		}
+		if (!teamObj.leader_key) {
+			result.push(
+				byIdEl(
+					tr('teams.no_leader'),
+					'<button type="button" class="ws-btn" data-open-team="1">' +
+						escapeHtml(tr('teams.pick')) +
+						'</button>',
+				),
+			);
+		}
+		Object.keys(teamObj.busy || {}).forEach(function (key) {
+			var otherVal = teamObj.busy[key];
+			result.push(
+				byIdEl(
+					tr('teams.busy_elsewhere', {
+						name: displayName(teamObj.members, key),
+						team: (teamNameList || {})[otherVal] || otherVal,
+					}),
+				),
+			);
+		});
+		return result.join('');
+	}
+
+	// Header job chip: "Needs you N" in warning colour when something waits on the owner, otherwise "Jobs N",
+	// hidden when empty. Label and number are separate so narrow screens show icon plus number.
+	function jobsChip(qv) {
+		qv = qv || {};
+		var isBlocked = (qv.blocked || []).length;
+		var everything = (qv.running || []).length + (qv.waiting || []).length + isBlocked;
+		if (!everything) return null;
+		return isBlocked
+			? { label: tr('teams.needs_you'), n: isBlocked, warn: true }
+			: { label: tr('teams.tab_jobs'), n: everything, warn: false };
+	}
+
+	function jobsChipHtml(qv, open) {
+		var ctr = jobsChip(qv);
+		if (!ctr) return '';
+		return (
+			'<button type="button" class="tm-jobs-chip' +
+			(ctr.warn ? ' tm-jobs-chip-warn' : '') +
+			'" data-open-jobs="1" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'" aria-label="' +
+			escapeHtml(ctr.label + ' ' + ctr.n) +
+			'">' +
+			iconSvg('list-todo') +
+			'<span class="tm-chip-label">' +
+			escapeHtml(ctr.label) +
+			'</span>' +
+			'<span class="tm-chip-n">' +
+			ctr.n +
+			'</span></button>'
+		);
+	}
+
+	// ---- browser-only part ---- A file opened from the chat covers the chat column (.tm-edit). Switching team
+	// closes it first so the new team shows; closeNote saves pending edits.
+	function closeFileDock() {
+		var editorEl = typeof document !== 'undefined' ? document.getElementById('noteEditor') : null;
+		if (!editorEl || !state || !state.el || !state.el.contains(editorEl)) return;
+		if (typeof window.NaotaCloseNote === 'function') {
+			try {
+				window.NaotaCloseNote();
+			} catch (ev) {}
+		}
+	}
+
+	function currentBrain() {
+		try {
+			if (window.NaotaSessions && window.NaotaSessions.brain) return window.NaotaSessions.brain();
+			return (window.currentBrainPath && window.currentBrainPath()) || 'brain';
+		} catch (ev) {
+			return 'brain';
+		}
+	}
+
+	function qv(str) {
+		return encodeURIComponent(str);
+	}
+
+	// A request made while a phone switches network or goes to the background can hang forever, leaving Send
+	// disabled. Every request now aborts after this timeout and fails like a network error; a resend keeps its
+	// client id, so nothing is posted twice.
+	var REQUEST_TIMEOUT_MS = 30000;
+	// JSON request scoped to the current brain. Resolves {code, j} (j is {} when the body is not JSON) and rejects
+	// on network failure or timeout.
+	function request(httpMethod, urlText, payload) {
+		var init = { method: httpMethod, credentials: 'same-origin' };
+		if (payload !== undefined) {
+			init.headers = { 'Content-Type': 'application/json' };
+			init.body = JSON.stringify(payload);
+		}
+		var watchdog = null;
+		if (typeof AbortController !== 'undefined') {
+			var aborter = new AbortController();
+			init.signal = aborter.signal;
+			watchdog = setTimeout(function () {
+				aborter.abort();
+			}, REQUEST_TIMEOUT_MS);
+		}
+		var joiner = urlText.indexOf('?') < 0 ? '?' : '&';
+		var target = urlText + joiner + 'brain=' + qv(currentBrain());
+		var settled = fetch(target, init).then(function (reply) {
+			var parsed = reply.json().catch(function () {
+				return null;
+			});
+			return parsed.then(function (bodyJson) {
+				return { code: reply.status, j: bodyJson || {} };
+			});
+		});
+		var stopWatchdog = function () {
+			clearTimeout(watchdog);
+		};
+		return settled.then(
+			function (outcome) {
+				stopWatchdog();
+				return outcome;
+			},
+			function (failure) {
+				stopWatchdog();
+				throw failure;
+			},
+		);
+	}
+
+	var state = null;
+
+	function freshNow(node) {
+		return {
+			el: node,
+			teams: [],
+			next: null,
+			activeId: '',
+			team: null,
+			queue: null,
+			msgs: [],
+			hasMore: false,
+			agents: [],
+			asJob: false,
+			pending: null,
+			tab: 'jobs',
+			side: false,
+			view: 'list',
+			loaded: false,
+			filterTask: '',
+			taskTitles: {},
+			teamNames: {},
+			note: '',
+			skipped: {},
+			picker: null,
+			draft: null,
+			focusPicker: false,
+			focusBack: null,
+			searchOpen: false,
+			searchResults: null,
+			searchQuery: '',
+			jumped: null,
+			openMember: null,
+			advOpen: false,
+			turns: [],
+			sideOpener: null,
+			rowMenu: null,
+			focusRowMenu: false,
+			swallowClick: false,
+			picked: [],
+			retrying: {},
+			pickSt: null,
+			pickOpener: null,
+			pickHost: null,
+			roster: [],
+			renaming: '',
+			renamingHead: false,
+			replyTo: null,
+			plusOpen: false,
+			dict: null,
+			dictBase: '',
+			dictState: 'idle',
+			dictSend: false,
+			atts: [],
+			folder: null,
+			repos: [],
+			ghIcon: null,
+			skills: null,
+			skillsBrain: '',
+			info: null,
+			typing: [],
+			pinned: [],
+			pinsOpen: false,
+			tagFilter: loadTagFilter(),
+			autoOpened: false,
+			unclamped: {},
+			outbox: [],
+			jobFold: {},
+			finPage: 0,
+			archPage: 0,
+			archQuery: '',
+			jobDetails: {},
+			fullReport: {},
+			atBtn: null,
+			atObs: null,
+			atSeen: null,
+			atPend: [],
+			olderBusy: null,
+		};
+	}
+
+	function teamPath(pathText) {
+		return '/teams/' + qv(state.activeId) + (pathText || '');
+	}
+
+	// Page-wide notice (visible even from the list view): text, optional Retry, close.
+	function noteHtml(textVal, retryFn) {
+		return (
+			'<span class="tm-note-text">' +
+			escapeHtml(textVal) +
+			'</span>' +
+			(retryFn
+				? '<button type="button" class="ws-btn tm-note-retry">' +
+					escapeHtml(tr('teams.retry_action')) +
+					'</button>'
+				: '') +
+			'<button type="button" class="tm-note-close" aria-label="' +
+			escapeHtml(tr('teams.close')) +
+			'" title="' +
+			escapeHtml(tr('teams.close')) +
+			'">' +
+			iconSvg('x') +
+			'</button>'
+		);
+	}
+
+	var noteDelay = null;
+	// `retryFn` reruns the failed action. The notice hides after 8 s, or 15 s when it offers Retry.
+	function showNote(textVal, retryFn) {
+		state.note = textVal || '';
+		state.noteRetry = state.note && typeof retryFn === 'function' ? retryFn : null;
+		clearTimeout(noteDelay);
+		var cnt = state.el.querySelector('.tm-note');
+		if (!cnt) return;
+		cnt.innerHTML = state.note ? noteHtml(state.note, !!state.noteRetry) : '';
+		cnt.hidden = !state.note;
+		if (state.note)
+			noteDelay = setTimeout(
+				function () {
+					if (state && state.note === textVal) showNote('');
+				},
+				state.noteRetry ? 15000 : 8000,
+			);
+	}
+
+	function showError(resp) {
+		showNote(
+			tr('teams.err', { e: (resp && resp.j && resp.j.error) || (resp && resp.code) || '?' }),
+		);
+	}
+
+	function shellEl() {
+		state.el.innerHTML =
+			'<div class="tm-page" data-view="' +
+			state.view +
+			'" data-side="0">' +
+			'<aside class="tm-list"><div class="tm-bar tm-list-bar"><strong class="tm-list-title">' +
+			escapeHtml(tr('page.teams.label')) +
+			'</strong>' +
+			'<button type="button" class="ws-btn tm-new" title="' +
+			escapeHtml(tr('teams.create')) +
+			'">' +
+			iconSvg('plus') +
+			escapeHtml(tr('teams.create')) +
+			'</button>' +
+			'<button type="button" class="ws-btn tm-import" title="' +
+			escapeHtml(tr('teams.import_title')) +
+			'">' +
+			iconSvg('upload-cloud') +
+			escapeHtml(tr('teams.import')) +
+			'</button></div>' +
+			'<div class="cside-proj ws-nhom-bar tm-tagbar" hidden></div>' +
+			'<div class="tm-teams"></div><button type="button" class="ws-btn tm-more-teams" hidden>' +
+			escapeHtml(tr('teams.next_page')) +
+			'</button></aside>' +
+			'<section class="tm-chat"><div class="tm-bar tm-chat-head"></div><div class="tm-search" hidden></div>' +
+			'<div class="tm-banners"></div>' +
+			'<div class="tm-filterbar" hidden></div><div class="tm-pinbar" hidden></div><div class="tm-msgs" aria-live="polite"></div>' +
+			'<div class="tm-jobs bg-strip" hidden></div><div class="tm-composer"></div>' +
+			// Frame the file editor docks into when a file link in the chat is opened; it takes the whole chat column
+			// while open (console.css .tm-chat.edit-on). console.js finds it by data-ne-host.
+			'<div class="tm-edit" data-ne-host></div></section>' +
+			// Notice area outside the chat column, because on a phone the chat is hidden while the list shows.
+			'<aside class="tm-side" hidden></aside><div class="tm-scrim" hidden></div><div class="tm-note" role="status" aria-live="polite" hidden></div></div>';
+	}
+
+	function renderList() {
+		var boxEl = state.el.querySelector('.tm-teams');
+		var readMap = renameText(boxEl);
+		// A tag filter no team carries any more falls back to All.
+		if (
+			state.tagFilter &&
+			state.tagFilter !== TAG_NONE &&
+			!allTags(state.teams).some(function (it) {
+				return it.key === state.tagFilter;
+			})
+		) {
+			applyTagFilter('');
+		}
+		var tbVal = state.el.querySelector('.tm-tagbar');
+		// The bar only appears once some team has a tag or a filter is active.
+		if (tbVal) {
+			tbVal.innerHTML =
+				allTags(state.teams).length || state.tagFilter
+					? tagBarHtml(state.teams, state.tagFilter)
+					: '';
+			tbVal.hidden = !tbVal.innerHTML;
+		}
+		var shownList = filterTeams(state.teams, state.tagFilter);
+		if (boxEl)
+			boxEl.innerHTML =
+				state.loaded || state.teams.length
+					? state.tagFilter && !shownList.length
+						? '<p class="tm-empty">' + escapeHtml(tr('teams.tags_none')) + '</p>'
+						: teamListHtml(
+								shownList,
+								state.activeId,
+								undefined,
+								state.rowMenu,
+								state.renaming,
+								state.tagMenu,
+							)
+					: loadingMarkup('teams.loading_list');
+		wireTagPicker(boxEl);
+		if (state.renaming) focusRenameInput(boxEl, readMap);
+		if (boxEl && state.rowMenu && state.focusRowMenu) {
+			state.focusRowMenu = false;
+			var listItem = boxEl.querySelector('.tm-row-menu [role="menuitem"]');
+			if (listItem) listItem.focus();
+		}
+		var hasMore = state.el.querySelector('.tm-more-teams');
+		if (hasMore) hasMore.hidden = !state.next;
+		var barEl = state.el.querySelector('.tm-list-bar');
+		// With no team yet the guide card already offers Create, so the top bar does not repeat it.
+		if (barEl) barEl.classList.toggle('tm-list-bar-empty', state.loaded && !state.teams.length);
+	}
+
+	function renderPageBody() {
+		var pageEl = state.el.querySelector('.tm-page');
+		if (pageEl) pageEl.setAttribute('data-view', state.view);
+	}
+
+	function renderHeader() {
+		var headEl = state.el.querySelector('.tm-chat-head');
+		if (!headEl) return;
+		var readMap = renameText(headEl);
+		var goBack =
+			'<button type="button" class="ws-btn tm-back" aria-label="' +
+			escapeHtml(tr('teams.back')) +
+			'" title="' +
+			escapeHtml(tr('teams.back')) +
+			'">' +
+			iconSvg('chevron-left') +
+			'</button>';
+		if (!state.team) {
+			headEl.innerHTML = '';
+			headEl.hidden = true;
+		} else {
+			var tm = state.team;
+			var leaderMember = headLine(tm);
+			headEl.hidden = false;
+			// The name is a button that renames the team in place.
+			var titleText = state.renamingHead
+				? '<div class="tm-title">' + renameInputMarkup(tm) + '</div>'
+				: '<button type="button" class="tm-title tm-title-btn" data-rename-head="1" title="' +
+					escapeHtml(tr('teams.rename_head')) +
+					'">' +
+					'<strong>' +
+					escapeHtml(tm.name) +
+					'</strong><span class="tm-sub">' +
+					escapeHtml(leaderMember) +
+					'</span></button>';
+			// The team picture opens the info panel (members, files, links, working folder).
+			headEl.innerHTML =
+				goBack +
+				'<button type="button" class="tm-ava-btn" data-team-info="1" aria-label="' +
+				escapeHtml(tr('teams.info_open')) +
+				'" title="' +
+				escapeHtml(tr('teams.info_open')) +
+				'">' +
+				teamAvatarHtml(tm, 36) +
+				'</button>' +
+				titleText +
+				jobsChipHtml(state.queue, state.side && state.tab === 'jobs') +
+				'<button type="button" class="ws-btn tm-icon tm-search-btn" aria-label="' +
+				escapeHtml(tr('teams.search')) +
+				'" title="' +
+				escapeHtml(tr('teams.search')) +
+				'"' +
+				(state.searchOpen ? ' aria-expanded="true"' : ' aria-expanded="false"') +
+				'>' +
+				iconSvg('search') +
+				'</button>' +
+				'<button type="button" class="ws-btn tm-icon tm-gear" aria-expanded="' +
+				(state.side && state.tab === 'team' ? 'true' : 'false') +
+				'" aria-label="' +
+				escapeHtml(tr('teams.settings_btn')) +
+				'" title="' +
+				escapeHtml(tr('teams.settings_btn')) +
+				'">' +
+				iconSvg('settings') +
+				'</button>';
+		}
+		if (state.renamingHead) focusRenameInput(headEl, readMap);
+		renderSearch();
+		var other = state.el.querySelector('.tm-banners');
+		if (other) other.innerHTML = state.team ? bannersHtml(state.team, state.teamNames) : '';
+		renderFilterbar();
+	}
+
+	// Search bar and results below the header, in their own area that new messages do not redraw.
+	function renderSearch() {
+		var barEl = state.el.querySelector('.tm-search');
+		if (!barEl) return;
+		barEl.hidden = !state.searchOpen || !state.team;
+		if (barEl.hidden) {
+			barEl.innerHTML = '';
+			return;
+		}
+		if (!barEl.querySelector('.tm-search-input')) {
+			barEl.innerHTML =
+				'<div class="tm-search-row"><input type="search" class="tm-search-input" maxlength="100" placeholder="' +
+				escapeHtml(tr('teams.search_ph')) +
+				'" aria-label="' +
+				escapeHtml(tr('teams.search')) +
+				'">' +
+				'<button type="button" class="ws-btn tm-search-go">' +
+				escapeHtml(tr('teams.search')) +
+				'</button></div>' +
+				'<div class="tm-search-list" role="list"></div>';
+		}
+		var listEl = barEl.querySelector('.tm-search-list');
+		if (listEl)
+			listEl.innerHTML = searchResultsHtml(
+				state.searchResults,
+				state.team ? authorSet(state.team) : [],
+				state.searchQuery,
+			);
+	}
+
+	// Filter bar while the chat shows a single job: one line with the trimmed job name, an icon opening its
+	// acceptance and usage panel (folded), and an X to show all messages again.
+	function filterbarHtml(titleText, qualityInfo, open) {
+		var usageObj = tr('teams.quality.task_usage'),
+			everything = tr('teams.filter_clear');
+		return (
+			'<span class="tm-fb-ic" aria-hidden="true">' +
+			iconSvg('message-circle') +
+			'</span>' +
+			'<span class="tm-fb-text" title="' +
+			escapeHtml(tr('teams.filter_on', { title: titleText })) +
+			'">' +
+			escapeHtml(tr('teams.filter_short', { title: titleText })) +
+			'</span>' +
+			(qualityInfo
+				? '<button type="button" class="tm-jb-ic tm-fb-q" data-fb-quality="1" aria-expanded="' +
+					(open ? 'true' : 'false') +
+					'" aria-label="' +
+					escapeHtml(usageObj) +
+					'" title="' +
+					escapeHtml(usageObj) +
+					'">' +
+					iconSvg('chart-column') +
+					'</button>'
+				: '') +
+			'<button type="button" class="tm-jb-ic tm-filter-clear" aria-label="' +
+			escapeHtml(everything) +
+			'" title="' +
+			escapeHtml(everything) +
+			'">' +
+			iconSvg('x') +
+			'</button>' +
+			(qualityInfo && open
+				? '<div class="tm-fb-panel">' +
+					qualityInfo.replace(
+						'<details class="tm-task-quality">',
+						'<details class="tm-task-quality" open>',
+					) +
+					'</div>'
+				: '')
+		);
+	}
+
+	function renderFilterbar() {
+		var barEl = state.el.querySelector('.tm-filterbar');
+		if (!barEl) return;
+		barEl.hidden = !state.filterTask || !state.team;
+		if (barEl.hidden) {
+			state.fbQuality = false;
+			barEl.innerHTML = '';
+			return;
+		}
+		var qualityInfo =
+			state.taskDetail && state.taskDetail.task && state.taskDetail.task.id === state.filterTask
+				? taskQualityHtml(state.taskDetail)
+				: '';
+		barEl.innerHTML = filterbarHtml(
+			state.taskTitles[state.filterTask] || state.filterTask,
+			qualityInfo,
+			!!state.fbQuality,
+		);
+	}
+
+	function doSearch() {
+		var field = state.el.querySelector('.tm-search-input');
+		var quoteItem = field ? field.value.trim() : '';
+		if (quoteItem.length < 2) {
+			showNote(tr('teams.search_short'));
+			return;
+		}
+		state.searchQuery = quoteItem;
+		var teamAtStart = state.activeId;
+		request('GET', teamPath('/search?q=' + qv(quoteItem))).then(function (resp) {
+			if (state.activeId !== teamAtStart) return;
+			if (resp.code !== 200) return showError(resp);
+			state.searchResults = resp.j.results || [];
+			renderSearch();
+		});
+	}
+
+	// Jump to an older message: load the page that ends at it, highlight it, and offer a way back to the
+	// latest.
+	function scrollToMsg(msgId, tsVal) {
+		state.filterTask = '';
+		var teamAtStart = state.activeId;
+		return request(
+			'GET',
+			teamPath('/messages?before_ts=' + qv(tsVal) + '&before_id=' + qv(Number(msgId) + 1)),
+		).then(function (resp) {
+			if (state.activeId !== teamAtStart) return;
+			if (resp.code !== 200) return showError(resp);
+			state.msgs = resp.j.messages || [];
+			state.hasMore = !!resp.j.has_more;
+			state.jumped = Number(msgId);
+			renderHeader();
+			renderMessages(false);
+			var match = state.el.querySelector('[data-mid="' + Number(msgId) + '"]');
+			if (match && match.scrollIntoView) match.scrollIntoView({ block: 'center' });
+		});
+	}
+
+	// Active members plus every author in the book (departed too), for places that only need a name.
+	function authorSet(teamObj) {
+		var result = (teamObj.members || []).slice();
+		Object.keys(teamObj.authors || {}).forEach(function (key) {
+			if (!findMember(result, key))
+				result.push(Object.assign({ agent_key: key }, teamObj.authors[key]));
+		});
+		return result;
+	}
+
+	function context(lastAgentName) {
+		var idIndex = {};
+		(state.msgs || []).forEach(function (msg) {
+			idIndex[Number(msg.id)] = msg;
+		});
+		return {
+			members: state.team ? state.team.members : [],
+			authors: state.team ? state.team.authors : null,
+			byId: idIndex,
+			leaderKey: state.team && state.team.leader_key,
+			taskTitles: state.taskTitles,
+			picker: state.picker,
+			jumped: state.jumped,
+			retrying: state.retrying,
+			lastAgent: lastAgentName,
+			unclamped: state.unclamped,
+		};
+	}
+
+	// A redraw must not wipe a half-typed name: read the box first, then restore text and caret.
+	function renameText(rootEl) {
+		var field = rootEl && rootEl.querySelector('.tm-rename-input');
+		return field ? { v: field.value, a: field.selectionStart, b: field.selectionEnd } : null;
+	}
+	function focusRenameInput(rootEl, draftText) {
+		var field = rootEl && rootEl.querySelector('.tm-rename-input');
+		if (!field) return;
+		if (draftText) field.value = draftText.v;
+		if (field === document.activeElement) return;
+		try {
+			field.focus();
+			if (draftText && draftText.a != null) field.setSelectionRange(draftText.a, draftText.b);
+			else field.setSelectionRange(field.value.length, field.value.length);
+		} catch (ev) {}
+	}
+
+	// Saves a pin toggle: disabled while saving, `isDone` on success; on a non-200 or network error the toggle
+	// reverts, re-enables and `hasFailed` is called (with `network` set for network errors).
+	function savePin(boxEl, postFn, isDone, hasFailed) {
+		var wanted = !!boxEl.checked;
+		boxEl.disabled = true;
+		var undoFn = function (resp) {
+			boxEl.checked = !wanted;
+			boxEl.disabled = false;
+			hasFailed(resp);
+		};
+		return Promise.resolve()
+			.then(function () {
+				return postFn(wanted);
+			})
+			.then(
+				function (resp) {
+					if (!resp || resp.code !== 200) return undoFn(resp || { code: 0, j: {} });
+					boxEl.disabled = false;
+					isDone(resp);
+				},
+				function (errObj) {
+					undoFn({
+						code: 0,
+						j: {},
+						network: true,
+						error: String((errObj && errObj.message) || errObj),
+					});
+				},
+			);
+	}
+
+	// ---- keyed message list ---- Rebuilding the whole list on every event used to lose selections, open "Show
+	// more", loaded images, half-filled card fields and a bubble mid-swipe. The list is now keyed items ({key,
+	// html}); unchanged items keep their nodes, changed ones are swapped in place, new ones inserted, removed
+	// ones dropped. Pass previous = null for a full rebuild (first draw, team switch). build(html) turns markup
+	// into nodes. Returns the items with their nodes for the next call. Uses only basic DOM calls so node tests
+	// can run it.
+	function listSync(boxEl, itemList, previous, build) {
+		var isUsable =
+			!!previous &&
+			previous.every(function (entryItem) {
+				return entryItem.nodes.every(function (cnt) {
+					return cnt.parentNode === boxEl;
+				});
+			});
+		var kept =
+			boxEl.lastChild &&
+			boxEl.lastChild.classList &&
+			boxEl.lastChild.classList.contains('nt-new-msg')
+				? boxEl.lastChild
+				: null;
+		// The "@" button must stay the list's first child so its sticky top position works.
+		var leaderMember =
+			boxEl.firstChild &&
+			boxEl.firstChild.classList &&
+			boxEl.firstChild.classList.contains('tm-at-jump')
+				? boxEl.firstChild
+				: null;
+		if (!isUsable) {
+			while (boxEl.firstChild) boxEl.removeChild(boxEl.firstChild);
+			if (leaderMember) boxEl.appendChild(leaderMember);
+			itemList.forEach(function (entryItem) {
+				entryItem.nodes = build(entryItem.html);
+				entryItem.nodes.forEach(function (cnt) {
+					boxEl.appendChild(cnt);
+				});
+			});
+			if (kept) boxEl.appendChild(kept);
+			return itemList;
+		}
+		var oldVal = {},
+			wanted = {};
+		previous.forEach(function (entryItem) {
+			oldVal[entryItem.key] = entryItem;
+		});
+		itemList.forEach(function (entryItem) {
+			wanted[entryItem.key] = true;
+		});
+		previous.forEach(function (entryItem) {
+			if (!wanted[entryItem.key])
+				entryItem.nodes.forEach(function (cnt) {
+					boxEl.removeChild(cnt);
+				});
+		});
+		var caretPos = leaderMember ? leaderMember.nextSibling : boxEl.firstChild;
+		itemList.forEach(function (entryItem) {
+			var wasVal = oldVal[entryItem.key];
+			if (wasVal && wasVal.html === entryItem.html) {
+				entryItem.nodes = wasVal.nodes;
+				if (!entryItem.nodes.length) return;
+				if (entryItem.nodes[0] === caretPos)
+					caretPos = entryItem.nodes[entryItem.nodes.length - 1].nextSibling;
+				else
+					entryItem.nodes.forEach(function (cnt) {
+						boxEl.insertBefore(cnt, caretPos);
+					});
+				return;
+			}
+			if (wasVal && wasVal.nodes.length && wasVal.nodes[0] === caretPos)
+				caretPos = wasVal.nodes[wasVal.nodes.length - 1].nextSibling;
+			entryItem.nodes = build(entryItem.html);
+			entryItem.nodes.forEach(function (cnt) {
+				boxEl.insertBefore(cnt, caretPos);
+			});
+			if (wasVal)
+				wasVal.nodes.forEach(function (cnt) {
+					if (cnt.parentNode === boxEl) boxEl.removeChild(cnt);
+				});
+		});
+		return itemList;
+	}
+
+	// Small loading line with spinner (.pg-loading), as on the Partners page.
+	function loadingMarkup(keyName) {
+		return (
+			'<div class="pg-loading" role="status" aria-live="polite">' +
+			escapeHtml(tr(keyName)) +
+			'</div>'
+		);
+	}
+
+	function nodesFromHtml(htmlText) {
+		if (!htmlText) return [];
+		var tm = document.createElement('template');
+		tm.innerHTML = htmlText;
+		return Array.prototype.slice.call(tm.content.childNodes);
+	}
+
+	// Keyed parts for the open team: bars first, then each message with its reply status rows. The
+	// latest-assistant mark is applied to nodes in renderMessages rather than baked into HTML, otherwise every
+	// new answer would replace the previous answer's nodes and lose a selection.
+	function listEntries() {
+		var listEl = state.msgs.filter(function (msg) {
+			return !state.skipped[msg.id];
+		});
+		var ctr = context(null);
+		var itemList = [
+			{
+				key: 'jumped',
+				html:
+					state.jumped !== null && state.jumped !== undefined
+						? '<div class="tm-jumped">' +
+							escapeHtml(tr('teams.search_viewing')) +
+							' <button type="button" class="ws-btn tm-jump-back">' +
+							iconSvg('chevrons-down') +
+							escapeHtml(tr('teams.search_back')) +
+							'</button></div>'
+						: '',
+			},
+			// Both labels live in the button and the list's tm-older-busy class picks one, because a reused node would
+			// keep a label written into it.
+			{
+				key: 'older',
+				html: state.hasMore
+					? '<button type="button" class="ws-btn tm-older"><span class="tm-older-idle">' +
+						escapeHtml(tr('teams.older')) +
+						'</span><span class="tm-older-wait">' +
+						escapeHtml(tr('teams.older_loading')) +
+						'</span></button>'
+					: '',
+			},
+			// Messages not loaded yet: say that instead of "no messages".
+			{
+				key: 'empty',
+				html:
+					!listEl.length && !state.hasMore
+						? state.msgsFor !== state.activeId
+							? loadingMarkup('teams.loading_chat')
+							: '<div class="tm-empty tm-empty-chat">' +
+								escapeHtml(tr(state.filterTask ? 'teams.chat_empty_job' : 'teams.chat_empty')) +
+								'</div>'
+						: '',
+			},
+		];
+		listEl.forEach(function (msg) {
+			var msgItem = msg;
+			if (state.skipped['p' + msg.id] && msg.meta && msg.meta.proposal)
+				msgItem = Object.assign({}, msg, { meta: Object.assign({}, msg.meta, { proposal: null }) });
+			var markup = messageHtml(msgItem, ctr);
+			// Reply status rows get their own key so a status change leaves the bubble untouched.
+			var rsVal = msgItem.author_kind === 'owner' ? replyStatusHtml(msgItem, ctr) : '';
+			if (rsVal && markup.slice(-rsVal.length) === rsVal) {
+				itemList.push({ key: 'm' + msg.id, html: markup.slice(0, markup.length - rsVal.length) });
+				itemList.push({ key: 'r' + msg.id, html: rsVal });
+			} else itemList.push({ key: 'm' + msg.id, html: markup });
+		});
+		// Owner messages still being sent, at the bottom; the server copy replaces them.
+		pendingRows().forEach(function (part) {
+			itemList.push({ key: 'p' + part.cid, html: pendingHtml(part) });
+		});
+		return { items: itemList, list: listEl };
+	}
+
+	// ---- "@" jump button ---- Read state is stored per team on this device so reopening does not recount.
+	var AT_SEEN_STORE = 'naota.teams.atSeen';
+	function loadAtSeen(teamIdent) {
+		try {
+			var everything = JSON.parse(localStorage.getItem(AT_SEEN_STORE) || '{}') || {},
+				result = {};
+			(everything[teamIdent] || []).forEach(function (ident) {
+				result[ident] = true;
+			});
+			return result;
+		} catch (ev) {
+			return {};
+		}
+	}
+	function readAtSeenMap() {
+		var ident = state.team && state.team.team_id;
+		if (!ident) return {};
+		if (!state.atSeen || state.atSeen.team !== ident)
+			state.atSeen = { team: ident, ids: loadAtSeen(ident) };
+		return state.atSeen.ids;
+	}
+	function markAtRead(msgId) {
+		var seenMap = readAtSeenMap();
+		if (!state.atSeen || seenMap[msgId]) return false;
+		seenMap[msgId] = true;
+		try {
+			var everything = JSON.parse(localStorage.getItem(AT_SEEN_STORE) || '{}') || {};
+			everything[state.atSeen.team] = Object.keys(seenMap)
+				.map(Number)
+				.sort(function (item, other) {
+					return item - other;
+				})
+				.slice(-200);
+			localStorage.setItem(AT_SEEN_STORE, JSON.stringify(everything));
+		} catch (ev) {}
+		return true;
+	}
+	// A message calling the owner counts as read once half of it (or half the viewport for a long one) is
+	// visible.
+	function handleAtSeen(entryList) {
+		var didChange = false;
+		entryList.forEach(function (english) {
+			if (!english.isIntersecting) return;
+			var isTall =
+				english.rootBounds && english.intersectionRect.height >= english.rootBounds.height * 0.5;
+			if (english.intersectionRatio < 0.5 && !isTall) return;
+			if (markAtRead(Number(english.target.getAttribute('data-mid')))) didChange = true;
+			if (state.atObs) state.atObs.unobserve(english.target);
+		});
+		if (didChange) refreshAtJump(false);
+	}
+	// `watchFn` is set after a redraw, when the nodes to observe are new.
+	function refreshAtJump(watchFn) {
+		var button = state.atBtn,
+			boxEl = state.el.querySelector('.tm-msgs');
+		if (!button || !boxEl) return;
+		var ioObserver = typeof IntersectionObserver !== 'undefined' ? IntersectionObserver : null;
+		var askList =
+			state.team && ioObserver
+				? Array.prototype.map.call(
+						boxEl.querySelectorAll('.tm-msg-asks[data-mid]'),
+						function (node) {
+							var ident = Number(node.getAttribute('data-mid')),
+								msg = findMsg(ident);
+							return { id: ident, ts: msg ? msg.ts : 0, el: node };
+						},
+					)
+				: [];
+		var pendingList = (state.atPend = atPending(askList, ownerSaidAt(state.msgs), readAtSeenMap()));
+		// Rewrite the button only when its count changes.
+		if (button.getAttribute('data-n') !== String(pendingList.length)) {
+			button.setAttribute('data-n', String(pendingList.length));
+			button.innerHTML = atJumpHtml(pendingList.length);
+			var labelText = tr('teams.at_jump', { n: pendingList.length });
+			button.title = labelText;
+			button.setAttribute('aria-label', labelText);
+			button.classList.toggle('show', pendingList.length > 0);
+		}
+		if (!watchFn || !ioObserver) return;
+		if (!state.atObs || state.atObs.root !== boxEl)
+			state.atObs = new ioObserver(handleAtSeen, {
+				root: boxEl,
+				threshold: [0, 0.1, 0.25, 0.5, 0.75, 1],
+			});
+		state.atObs.disconnect();
+		askList.forEach(function (item) {
+			if (pendingList.indexOf(item.id) >= 0) state.atObs.observe(item.el);
+		});
+	}
+	// Each press brings the oldest waiting message to the middle and flashes it.
+	function jumpBtn() {
+		var boxEl = state.el.querySelector('.tm-msgs'),
+			ident = (state.atPend || [])[0];
+		var node =
+			ident != null && boxEl ? boxEl.querySelector('.tm-msg[data-mid="' + ident + '"]') : null;
+		if (!node) return refreshAtJump(true);
+		if (state.scroll) state.scroll.setStuck(false);
+		if (node.scrollIntoView) node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+		node.classList.add('tm-msg-flash');
+		setTimeout(function () {
+			node.classList.remove('tm-msg-flash');
+		}, 1600);
+		markAtRead(ident);
+		refreshAtJump(false);
+	}
+
+	function renderMessages(stickToBottom) {
+		var boxEl = state.el.querySelector('.tm-msgs');
+		if (!boxEl) return;
+		renderPins();
+		renderJobs();
+		// pulse-seen.js reads the open team id from here to report seen assistant messages.
+		if (state.team) boxEl.setAttribute('data-seen-team', state.team.team_id);
+		else boxEl.removeAttribute('data-seen-team');
+		if (!state.team) {
+			state.listCache = null;
+			// While a team or the list is still loading show "Loading", not "pick a team".
+			boxEl.innerHTML =
+				state.activeId || !state.loaded
+					? loadingMarkup(state.activeId ? 'teams.loading_chat' : 'teams.loading_list')
+					: state.teams.length
+						? '<div class="tm-empty tm-empty-chat">' + escapeHtml(tr('teams.pick_team')) + '</div>'
+						: '';
+			return;
+		}
+		var made = listEntries();
+		var previous =
+			state.listCache &&
+			state.listCache.team === state.team.team_id &&
+			state.listCache.box === boxEl
+				? state.listCache.items
+				: null;
+		// Alpine scans every added node for x- directives; message nodes have none. As in app.js chatAppend, flag
+		// the list and run the sync inside Alpine.mutateDom.
+		boxEl._x_ignoreMutationObserver = true;
+		var alpine = typeof window !== 'undefined' && window.Alpine;
+		var syncFn = function () {
+			return listSync(boxEl, made.items, previous, nodesFromHtml);
+		};
+		state.listCache = {
+			team: state.team.team_id,
+			box: boxEl,
+			items: alpine && typeof alpine.mutateDom === 'function' ? alpine.mutateDom(syncFn) : syncFn(),
+		};
+		// The newest assistant message keeps its Like visible; older ones show it on hover.
+		var lastAgentName = null;
+		for (var lineIdx = made.list.length - 1; lineIdx >= 0; lineIdx--)
+			if (made.list[lineIdx].author_kind === 'agent') {
+				lastAgentName = made.list[lineIdx].id;
+				break;
+			}
+		Array.prototype.forEach.call(boxEl.querySelectorAll('.tm-rx.is-last'), function (it) {
+			it.classList.remove('is-last');
+		});
+		var lastPattern =
+			lastAgentName !== null
+				? boxEl.querySelector('.tm-msg[data-mid="' + lastAgentName + '"] .tm-rx')
+				: null;
+		if (lastPattern) lastPattern.classList.add('is-last');
+		// chat-scroll.js's jump-to-latest button must stay the last child so it sticks to the bottom.
+		if (state.scroll) {
+			if (boxEl.lastChild !== state.scroll.button) boxEl.appendChild(state.scroll.button);
+			state.scroll.update();
+		}
+		// The "@" button stays the first child, sticky at the top right, because what it leads to is above.
+		if (state.atBtn) {
+			if (boxEl.firstChild !== state.atBtn) boxEl.insertBefore(state.atBtn, boxEl.firstChild);
+			refreshAtJump(true);
+		}
+		runReveal(boxEl);
+		// A panel marked open that was not rendered (message changed or pinned) is closed, otherwise new messages
+		// would stop auto-scrolling.
+		if (state.picker !== null && !boxEl.querySelector('[data-panel="' + state.picker + '"]'))
+			state.picker = null;
+		// Stick to the latest message: `stickToBottom` (team opened, own message sent) jumps there; otherwise
+		// follow only when already at the end, and hold while the pointer is on message buttons.
+		if (state.picker === null) {
+			if (stickToBottom) scrollToLatest(true);
+			else if (!state.scroll || state.scroll.stuck()) scrollToLatest(false);
+		}
+		// Keep what was typed in an approval reply box across redraws.
+		if (APPROVAL_DRAFT.id) restoreApprovalDraft(false);
+		if (state.focusPicker) {
+			// Focus the first button of an opened picker so keyboard and screen readers land in it and Escape closes
+			// it.
+			state.focusPicker = false;
+			var firstEl =
+				boxEl.querySelector('.tm-sheet .tm-rx-pick') || boxEl.querySelector('.tm-sheet button');
+			if (firstEl) firstEl.focus();
+		}
+		if (state.focusBack !== null && state.focusBack !== undefined) {
+			var goBack =
+				boxEl.querySelector('.tm-rx-btn[data-rx-toggle="' + state.focusBack + '"]') ||
+				boxEl.querySelector('.tm-hact[data-reply="' + state.focusBack + '"]');
+			state.focusBack = null;
+			if (goBack) goBack.focus();
+		}
+	}
+
+	// Scroll to the latest message via chat-scroll.js (plain jump if absent). Unforced: only when at the end;
+	// otherwise the button turns into "New messages".
+	function scrollToLatest(forced) {
+		var boxEl = state.el && state.el.querySelector('.tm-msgs');
+		if (!boxEl) return;
+		if (state.scroll) state.scroll.toBottom(forced);
+		else boxEl.scrollTop = boxEl.scrollHeight;
+	}
+
+	function renderJobs() {
+		var barEl = state.el.querySelector('.tm-jobs');
+		if (!barEl) return;
+		// Newest owner message seen in this team; while one job is filtered, an owner message in the full chat
+		// still counts.
+		var seenTime = (state.seenAt = Math.max(state.seenAt || 0, ownerSaidAt(state.msgs)));
+		var stateObj = state.team ? stripState(state.queue, seenTime) : { tone: '' };
+		if (!stateObj.tone) state.stripOpen = false;
+		var markup = stateObj.tone
+			? jobStripHtml(state.queue, state.team.members, { seenAt: seenTime, open: state.stripOpen })
+			: '';
+		barEl.hidden = !markup;
+		barEl.className =
+			'tm-jobs bg-strip' +
+			(stateObj.tone ? ' bg-' + (stateObj.tone === 'ask' ? 'stall' : 'run') : '');
+		if (barEl.innerHTML !== markup) barEl.innerHTML = markup;
+	}
+
+	function applyStrip(open) {
+		if (!state || !!state.stripOpen === !!open) return;
+		state.stripOpen = !!open;
+		renderJobs();
+	}
+
+	function renderComposer() {
+		var boxEl = state.el.querySelector('.tm-composer');
+		if (!boxEl) return;
+		boxEl.hidden = !state.team;
+		if (boxEl.hidden) {
+			boxEl.innerHTML = '';
+			return;
+		}
+		var oldVal = boxEl.querySelector('.tm-input');
+		var draftText = state.pending
+			? state.pending.typed || state.pending.text
+			: oldVal
+				? oldVal.value
+				: '';
+		var isOff = state.team.status === 'archived';
+		boxEl.innerHTML =
+			'<div class="tm-typing" role="status" aria-live="polite" hidden></div>' +
+			'<div class="tm-sug" role="listbox" id="tm-sug" aria-label="' +
+			escapeHtml(tr('teams.mention_list')) +
+			'" hidden></div>' +
+			composerTopMarkup() +
+			'<div class="tm-calls" hidden></div><div class="tm-hint" hidden></div>' +
+			plusMenuMarkup(isOff) +
+			'<div class="tm-row"><button type="button" class="tm-plus" aria-haspopup="menu" aria-expanded="' +
+			(state.plusOpen ? 'true' : 'false') +
+			'" aria-label="' +
+			escapeHtml(tr('teams.plus')) +
+			'" title="' +
+			escapeHtml(tr('teams.plus')) +
+			'"' +
+			(isOff ? ' disabled' : '') +
+			'>' +
+			iconSvg('plus') +
+			'</button>' +
+			'<textarea class="tm-input" rows="1" aria-autocomplete="list" aria-controls="tm-sug" placeholder="' +
+			escapeHtml(tr(state.asJob ? 'teams.placeholder_job' : 'teams.placeholder')) +
+			'"' +
+			(isOff ? ' disabled' : '') +
+			'>' +
+			escapeHtml(draftText) +
+			'</textarea>' +
+			'<button type="button" class="tm-mic' +
+			(state.dictState !== 'idle' ? ' is-rec' : '') +
+			'" aria-pressed="' +
+			(state.dictState === 'listening' ? 'true' : 'false') +
+			'" aria-label="' +
+			escapeHtml(tr(state.dictState === 'idle' ? 'teams.mic' : 'teams.mic_stop')) +
+			'" title="' +
+			escapeHtml(tr(state.dictState === 'idle' ? 'teams.mic' : 'teams.mic_stop')) +
+			'"' +
+			(isOff ? ' disabled' : '') +
+			'>' +
+			iconSvg(state.dictState === 'idle' ? 'mic' : 'square') +
+			'</button>' +
+			'<button type="button" class="tm-send" aria-label="' +
+			escapeHtml(tr('teams.send')) +
+			'" title="' +
+			escapeHtml(tr('teams.send')) +
+			'">' +
+			iconSvg('send') +
+			'</button></div>';
+		autoGrow(boxEl.querySelector('.tm-input'));
+		renderHint();
+		renderTyping();
+		if (state.plusOpen) positionPlusMenu(boxEl);
+		if (suggestTeams) suggestTeams.refresh();
+		if (state.focusComposer && !isOff) {
+			state.focusComposer = false;
+			var field = boxEl.querySelector('.tm-input');
+			if (field) {
+				try {
+					field.focus();
+				} catch (ev) {}
+			}
+		}
+	}
+
+	// Bars above the input: the message being replied to, and the "becomes a job" notice.
+	function composerTopMarkup() {
+		var markup = '';
+		if (state.replyTo) {
+			markup +=
+				'<div class="tm-replying"><span class="tm-replying-ico" aria-hidden="true">' +
+				iconSvg('quote') +
+				'</span><div class="tm-replying-main"><b>' +
+				escapeHtml(tr('teams.replying', { name: state.replyTo.who })) +
+				'</b><span class="tm-replying-text">' +
+				escapeHtml(state.replyTo.preview) +
+				'</span></div><button type="button" class="tm-bar-x" data-reply-cancel="1" aria-label="' +
+				escapeHtml(tr('teams.reply_cancel')) +
+				'" title="' +
+				escapeHtml(tr('teams.reply_cancel')) +
+				'">' +
+				iconSvg('x') +
+				'</button></div>';
+		}
+		markup += chipMarkup();
+		if (state.asJob) {
+			markup +=
+				'<div class="tm-jobmode">' +
+				iconSvg('list-todo') +
+				'<span class="tm-replying-main">' +
+				escapeHtml(tr('teams.as_job_on')) +
+				'</span><button type="button" class="tm-bar-x tm-asjob" aria-label="' +
+				escapeHtml(tr('teams.as_job_off')) +
+				'" title="' +
+				escapeHtml(tr('teams.as_job_off')) +
+				'">' +
+				iconSvg('x') +
+				'</button></div>';
+		}
+		return markup;
+	}
+
+	// Composer "+" menu: Assign as job, Mention, Search, room for more without widening the row. GitHub logo
+	// shared with github-connect.js; a branch icon when that file is absent.
+	function githubLogo() {
+		var GITHUB = typeof window !== 'undefined' && window.NaotaGithubRepos;
+		return GITHUB && GITHUB.logo ? GITHUB.logo : iconSvg('git-branch');
+	}
+
+	// The + menu and its panels sit right above the + button, not above the whole composer, which can grow
+	// tall.
+	function positionPlusMenu(boxEl) {
+		var menuEl = boxEl.querySelector('.tm-plus-menu'),
+			progressBar = boxEl.querySelector('.tm-plus');
+		if (!menuEl || !progressBar || progressBar.offsetParent !== boxEl) return;
+		menuEl.style.bottom = Math.max(0, boxEl.clientHeight - progressBar.offsetTop + 6) + 'px';
+	}
+	function positionAbovePlus(popEl, composerEl) {
+		var resp = composerEl.getBoundingClientRect(),
+			progressBar = composerEl.querySelector('.tm-plus');
+		var topVal =
+			progressBar && progressBar.offsetParent ? progressBar.getBoundingClientRect().top : resp.top;
+		popEl.style.left = Math.max(8, resp.left + 8) + 'px';
+		popEl.style.bottom = Math.max(8, window.innerHeight - topVal + 6) + 'px';
+	}
+
+	function plusMenuMarkup(isOff) {
+		if (!state.plusOpen || isOff) return '';
+		// `iconName` is a name, or ready markup when it starts with "<".
+		var listItem = function (attrText, iconName, labelText, isChecked) {
+			return (
+				'<button type="button" ' +
+				attrText +
+				'>' +
+				(iconName.charAt(0) === '<' ? iconName : iconSvg(iconName)) +
+				'<span>' +
+				escapeHtml(labelText) +
+				'</span>' +
+				(isChecked ? '<span class="tm-plus-on">' + iconSvg('check') + '</span>' : '') +
+				'</button>'
+			);
+		};
+		return (
+			'<div class="tm-plus-menu" role="menu" aria-label="' +
+			escapeHtml(tr('teams.plus')) +
+			'">' +
+			listItem('role="menuitem" data-plus-attach="1"', 'paperclip', tr('teams.attach')) +
+			listItem('role="menuitem" data-plus-folder="1"', 'folder', tr('cp.pin_folder')) +
+			listItem('role="menuitem" data-plus-github="1"', githubLogo(), tr('gh.menu')) +
+			listItem(
+				'role="menuitemcheckbox" aria-checked="' +
+					(state.asJob ? 'true' : 'false') +
+					'" class="tm-asjob" title="' +
+					escapeHtml(tr('teams.as_job_title')) +
+					'"',
+				'list-todo',
+				tr('teams.as_job'),
+				state.asJob,
+			) +
+			listItem('role="menuitem" data-insert-at="1"', 'at-sign', tr('teams.mention_insert')) +
+			listItem('role="menuitem" data-plus-search="1"', 'search', tr('teams.search')) +
+			'</div>'
+		);
+	}
+
+	function setPlusMenu(open) {
+		if (state.plusOpen === open) return;
+		state.plusOpen = open;
+		renderComposer();
+		if (open) {
+			var firstEl = state.el.querySelector('.tm-plus-menu button');
+			if (firstEl) firstEl.focus();
+		}
+	}
+
+	// ---- dictation into the input (dictate.js) ---- Recent messages of the open team, used to polish the
+	// dictated sentence.
+	function dictationContext() {
+		var DICTATE = typeof window !== 'undefined' && window.NaotaDictate;
+		var boxEl = state.el && state.el.querySelector('.tm-msgs');
+		return DICTATE && DICTATE.recentMessages
+			? DICTATE.recentMessages(boxEl, '.tm-msg .tm-text', 4)
+			: [];
+	}
+
+	function switchMic() {
+		var DICTATE = typeof window !== 'undefined' && window.NaotaDictate;
+		if (!DICTATE) {
+			showNote(tr('teams.mic_unsupported'));
+			return;
+		}
+		if (state.dict && state.dict.active()) {
+			state.dict.stop();
+			return;
+		}
+		if (state.dictState === 'transcribing') return;
+		var inputEl = state.el.querySelector('.tm-input');
+		state.dictBase = inputEl ? inputEl.value : '';
+		state.dictSend = false;
+		var teamAtStart = state.activeId,
+			wasHeard = '';
+		// Desktop shows words live in the box; phones wait for the end. The main brain then rewrites the sentence
+		// in context and that text lands (or is sent, see composer-dictate.js).
+		var liveEl = !(DICTATE.isPhoneUA && DICTATE.isPhoneUA());
+		state.dict = DICTATE.create({
+			context: dictationContext,
+			onText: function (textVal, finalText) {
+				wasHeard = String(textVal || '');
+				if (
+					finalText ||
+					!liveEl ||
+					state.dictState !== 'listening' ||
+					state.activeId !== teamAtStart
+				)
+					return;
+				var boxEl = state.el.querySelector('.tm-input');
+				if (boxEl) {
+					boxEl.value = DICTATE.joinText(state.dictBase, wasHeard);
+					autoGrow(boxEl);
+					boxEl.scrollTop = boxEl.scrollHeight;
+				}
+			},
+			onState: function (stateObj) {
+				var wasVal = state.dictState;
+				state.dictState = stateObj;
+				// Send pressed during recording waited for the polished text; send it now.
+				var sendImmediately = stateObj === 'idle' && wasVal !== 'idle' && state.dictSend;
+				if (stateObj === 'idle') state.dictSend = false;
+				if (state.activeId !== teamAtStart) return;
+				var field0 = stateObj === 'idle' && wasHeard ? state.el.querySelector('.tm-input') : null;
+				if (field0) {
+					field0.value = DICTATE.joinText(state.dictBase, wasHeard);
+					wasHeard = '';
+					state.pending = null;
+					autoGrow(field0);
+					renderHint();
+				}
+				var button = state.el.querySelector('.tm-mic');
+				if (!button) return;
+				button.classList.toggle('is-rec', stateObj !== 'idle');
+				button.setAttribute('aria-pressed', stateObj === 'listening' ? 'true' : 'false');
+				var labelEl = tr(
+					stateObj === 'idle'
+						? 'teams.mic'
+						: stateObj === 'transcribing'
+							? 'teams.mic_busy'
+							: 'teams.mic_stop',
+				);
+				button.setAttribute('aria-label', labelEl);
+				button.title = labelEl;
+				button.innerHTML = iconSvg(
+					stateObj === 'idle' ? 'mic' : stateObj === 'transcribing' ? 'loader' : 'square',
+				);
+				if (sendImmediately) {
+					sendFn();
+					return;
+				}
+				if (stateObj === 'idle') {
+					var field = state.el.querySelector('.tm-input');
+					if (field) field.focus();
+				}
+			},
+			onError: function (codeVal) {
+				// Switched-off iOS Dictation gets a note saying where to enable it.
+				var isIOS = DICTATE.isIOS && DICTATE.isIOS();
+				showNote(
+					tr(
+						codeVal === 'denied'
+							? isIOS
+								? 'dict.denied_ios'
+								: 'teams.mic_denied'
+							: codeVal === 'service'
+								? isIOS
+									? 'dict.service_ios'
+									: 'dict.service'
+								: codeVal === 'unsupported'
+									? 'teams.mic_unsupported'
+									: codeVal === 'nothing'
+										? DICTATE.nothingKey
+											? DICTATE.nothingKey()
+											: 'dict.nothing'
+										: 'teams.mic_failed',
+					),
+				);
+			},
+		});
+		state.dict.start();
+	}
+
+	function endMic() {
+		if (state && state.dict && state.dict.active()) state.dict.stop();
+	}
+
+	// ---- replying ---- What replying to `msg` carries: author name, preview for the bar, the quote (only
+	// `piece` when part was selected) and the assistant to call. Replying to an assistant calls it too unless
+	// someone else is mentioned.
+	function replyTo(msg, piece) {
+		if (!msg || !state.team) return null;
+		var isMine = msg.author_kind === 'owner';
+		var authorMember = isMine
+			? null
+			: findMember(state.team.members, msg.author_ref) ||
+				(state.team.authors || {})[msg.author_ref] ||
+				null;
+		var whoVal = isMine
+			? tr('teams.owner')
+			: authorMember
+				? authorMember.name || authorMember.slug || msg.author_ref
+				: msg.author_ref || tr('teams.system');
+		var quotes = quoteModule();
+		var shortPiece = function (cnt) {
+			return quotes ? quotes.xemTruoc(piece, cnt) : piece.replace(/\s+/g, ' ').slice(0, cnt);
+		};
+		var isActive = authorMember && findMember(state.team.members, msg.author_ref);
+		return {
+			id: Number(msg.id),
+			who: whoVal,
+			preview: piece ? shortPiece(160) : plainPreview(msg.content, 160),
+			quote: whoVal + ': ' + (piece || plainPreview(msg.content, 280)),
+			key:
+				!isMine && isActive && (!isActive.status || isActive.status === 'active')
+					? msg.author_ref
+					: '',
+		};
+	}
+
+	// A NAOTA_CARD button inside an assistant message sends its words as the owner's reply in this team.
+	function sendReplyFromCard(button, textVal) {
+		var hostEl = button && button.closest && button.closest('.tm-msg');
+		var targetEl = hostEl ? replyTo(findMsg(Number(hostEl.getAttribute('data-mid'))), '') : null;
+		textVal = String(textVal || '').trim();
+		if (!targetEl || !textVal || state.team.status === 'archived') return;
+		var quotes = quoteModule();
+		var bodyEl = {
+			text: quotes ? quotes.ghep(targetEl.quote, textVal) : textVal,
+			mentions: targetEl.key ? [targetEl.key] : [],
+			as_job: false,
+			client_msg_id: newClientId(),
+		};
+		var teamAtStart = state.activeId;
+		var postFn = function () {
+			return request('POST', teamPath('/messages'), bodyEl)
+				.then(function (resp) {
+					if (state.activeId !== teamAtStart) return;
+					if (resp.code !== 200) {
+						showError(resp);
+						return;
+					}
+					fetchMessages(false);
+					fetchQueue();
+				})
+				.catch(function () {
+					showNote(tr('teams.err_network'), postFn);
+				}); // a retry reuses the client id, so it never posts twice
+		};
+		postFn();
+	}
+
+	function beginReply(msgId) {
+		var msg = findMsg(Number(msgId));
+		if (!msg || !state.team) return;
+		// Quote only the selected part, read before the redraw clears the selection.
+		var acts = msgActions();
+		var node = state.el.querySelector('.tm-msg[data-mid="' + Number(msg.id) + '"]');
+		state.replyTo = replyTo(msg, acts && acts.selectedIn && node ? acts.selectedIn(node) : '');
+		if (!state.replyTo) return;
+		state.picker = null;
+		state.pending = null;
+		renderMessages(false);
+		renderComposer();
+		// The reply bar makes the composer taller; keep the latest message visible if it was.
+		if (!state.scroll || state.scroll.stuck()) scrollToLatest(false);
+		var field = state.el.querySelector('.tm-input');
+		if (field) {
+			try {
+				field.focus();
+			} catch (ev) {}
+		}
+	}
+
+	// Tapping the quote on an owner message scrolls to the quoted words and highlights them briefly
+	// (quote-jump.js). Only the text after "Name: " is searched. Older pages load until it shows; the message
+	// is looked up again after each redraw.
+	function gotoQuoted(button) {
+		var quoteJump = typeof window !== 'undefined' && window.NaotaQuoteJump;
+		var hostEl = button && button.closest && button.closest('.tm-msg');
+		if (!quoteJump || !hostEl || !state) return;
+		var msgId = hostEl.getAttribute('data-mid'),
+			clientId = hostEl.getAttribute('data-cid');
+		var msg = msgId ? findMsg(Number(msgId)) : null;
+		var part =
+			!msg && clientId
+				? state.outbox.filter(function (it) {
+						return it.cid === clientId;
+					})[0]
+				: null;
+		var quotes = quoteModule();
+		var textVal = msg
+			? String(msg.content == null ? '' : msg.content)
+			: part
+				? String(part.text || '')
+				: '';
+		var quoteObj = quotes ? quotes.tach(skillSplit(textVal).rest).quote : '';
+		var selfEl = function () {
+			return state.el.querySelector(
+				msgId
+					? '.tm-msgs [data-mid="' + Number(msgId) + '"]'
+					: '.tm-msgs [data-cid="' + String(clientId).replace(/"/g, '') + '"]',
+			);
+		};
+		quoteJump.go({
+			quote: splitQuote(quoteObj).words,
+			candidates: function () {
+				var boxEl = state.el.querySelector('.tm-msgs');
+				return boxEl ? quoteJump.before(boxEl.querySelectorAll('.tm-msg[data-mid]'), selfEl()) : [];
+			},
+			roots: function (node) {
+				return Array.prototype.slice.call(node.querySelectorAll('.tm-text'));
+			},
+			scroller: function () {
+				return state.el.querySelector('.tm-msgs');
+			},
+			beforeScroll: function () {
+				if (state.scroll) state.scroll.setStuck(false);
+			},
+			loadOlder: function () {
+				return fetchOlder();
+			},
+			flashClass: 'tm-msg-flash',
+		});
+	}
+
+	// Copy text, as in the main chat: an assistant answer as visible markdown without hidden blocks, owner
+	// words without the earlier quote.
+	function copyTextOf(msg) {
+		if (!msg) return '';
+		var textVal = String(msg.content == null ? '' : msg.content);
+		if (msg.author_kind === 'owner') {
+			var quotes = quoteModule();
+			var skillParts = skillSplit(textVal);
+			return quotes ? quotes.tach(skillParts.rest).rest : skillParts.rest;
+		}
+		var viewModel = typeof window !== 'undefined' && window.NaotaVisibleMarkdown;
+		return viewModel ? viewModel(textVal) : textVal;
+	}
+
+	function copyMessage(msgId) {
+		var msg = findMsg(Number(msgId));
+		if (!msg) return;
+		var acts = msgActions();
+		var textVal = copyTextOf(msg);
+		// chat-acts.js copies via the clipboard API or a textarea fallback on plain HTTP; the note reports the
+		// outcome.
+		var runFn = acts && acts.copy ? acts.copy(textVal) : Promise.resolve(false);
+		runFn.then(function (isOk) {
+			if (state) showNote(tr(isOk ? 'teams.copied' : 'common.copy_fail'));
+		});
+		state.picker = null;
+		renderMessages(false);
+	}
+
+	// ---- rename / delete ----
+
+	function findTeam(ident) {
+		if (state.team && state.team.team_id === ident) return state.team;
+		for (var idx = 0; idx < state.teams.length; idx++)
+			if (state.teams[idx].team_id === ident) return state.teams[idx];
+		return null;
+	}
+
+	function storeRename(ident, valueText) {
+		var tm = findTeam(ident);
+		var nameText = String(valueText || '').trim();
+		state.renaming = '';
+		state.renamingHead = false;
+		if (!tm || !nameText || nameText === tm.name) {
+			if (tm && !nameText) showNote(tr('teams.name_empty'));
+			renderList();
+			renderHeader();
+			return;
+		}
+		request('PATCH', '/teams/' + qv(ident), { name: nameText }).then(
+			function (resp) {
+				if (resp.code !== 200) {
+					showError(resp);
+					renderList();
+					renderHeader();
+					return;
+				}
+				state.teams.forEach(function (it) {
+					if (it.team_id === ident) it.name = nameText;
+				});
+				state.teamNames[ident] = nameText;
+				if (state.team && state.team.team_id === ident && resp.j.team) state.team = resp.j.team;
+				renderList();
+				renderHeader();
+				if (state.side) renderSide(true);
+			},
+			function () {
+				showNote(tr('teams.err_network'));
+				renderList();
+				renderHeader();
+			},
+		);
+	}
+
+	// The server deletes only archived teams, so an active team is archived then deleted behind a single
+	// confirmation.
+	function removeTeam(ident) {
+		var tm = findTeam(ident);
+		if (!tm) return;
+		if (typeof confirm === 'function' && !confirm(tr('teams.delete_confirm', { name: tm.name })))
+			return;
+		var archivedRows =
+			tm.status === 'archived'
+				? Promise.resolve({ code: 200, j: {} })
+				: request('PATCH', '/teams/' + qv(ident), { status: 'archived' });
+		archivedRows.then(
+			function (resp) {
+				if (resp.code !== 200) return showError(resp);
+				return request('DELETE', '/teams/' + qv(ident)).then(function (resp2) {
+					if (resp2.code !== 200) {
+						showError(resp2);
+						fetchTeams(false);
+						return;
+					}
+					if (state.activeId === ident) {
+						state.activeId = '';
+						state.team = null;
+						state.queue = null;
+						state.msgs = [];
+						state.view = 'list';
+						state.side = false;
+						state.picker = null;
+						state.picked = [];
+						state.filterTask = '';
+						state.turns = [];
+						state.replyTo = null;
+					}
+					state.teams = state.teams.filter(function (it) {
+						return it.team_id !== ident;
+					});
+					renderAll(false);
+					showNote(tr('teams.deleted', { name: tm.name }));
+					fetchTeams(false);
+				});
+			},
+			function () {
+				showNote(tr('teams.err_network'));
+			},
+		);
+	}
+
+	// Opens the assistant's own settings editor (as on the Assistants page) over the chat.
+	function showAgentSettings(slugVal) {
+		if (!slugVal) return;
+		state.picker = null;
+		var STUDIO = typeof window !== 'undefined' && window.NaotaStudio;
+		if (STUDIO && STUDIO.editAgent) {
+			STUDIO.editAgent(
+				{ slug: slugVal },
+				{
+					chatButton: true,
+					onSaved: function () {
+						fetchTeam();
+						fetchMessages(false);
+					},
+				},
+			);
+			return;
+		}
+		if (window.NaotaWorkspace && window.NaotaWorkspace.openCommand)
+			window.NaotaWorkspace.openCommand('agent', slugVal);
+	}
+
+	// Single-line composer that grows with its text up to about five lines, then scrolls.
+	function autoGrow(inputEl) {
+		if (!inputEl) return;
+		inputEl.style.height = 'auto';
+		inputEl.style.height = Math.min(inputEl.scrollHeight || 0, INPUT_MAX_HEIGHT) + 'px';
+	}
+
+	function scanNow() {
+		var inputEl = state.el.querySelector('.tm-input');
+		return state.team
+			? mentionScan(inputEl ? inputEl.value : '', state.team.members, state.picked)
+			: { keys: [], ambiguous: [] };
+	}
+
+	function mentionsNow() {
+		return scanNow().keys;
+	}
+
+	// ---- typed-out reveal ---- A new assistant message arriving live appears block by block (paragraph, list
+	// item, code block); several arriving together play in order, each hidden until the previous finishes.
+	// History, owner messages, a hidden tab and reduced motion show everything at once. Progress lives in
+	// state.rv so list redraws keep it.
+	var REVEAL_INTERVAL_MS = 110,
+		REVEAL_STEP_LIMIT = 40;
+	function revealDisabled() {
+		try {
+			if (typeof document !== 'undefined' && document.hidden) return true;
+			return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+		} catch (ev) {
+			return true;
+		}
+	}
+	function scheduleReveal(msg) {
+		if (!msg || msg.author_kind !== 'agent' || revealDisabled()) return;
+		state.rv = state.rv || { active: null, shown: 0, queue: [], timer: null };
+		if (state.rv.active === null) {
+			state.rv.active = Number(msg.id);
+			state.rv.shown = 0;
+		} else state.rv.queue.push(Number(msg.id));
+	}
+	function revealChunks(msgNode) {
+		var rootEl = msgNode.querySelector('.tm-text .bubble') || msgNode.querySelector('.tm-text');
+		if (!rootEl) return [];
+		var children = Array.prototype.slice.call(rootEl.children || []);
+		return children.length ? children : [rootEl];
+	}
+	function runReveal(boxEl) {
+		var rvVal = state.rv;
+		if (!rvVal || rvVal.active === null || !boxEl) return;
+		rvVal.queue.forEach(function (ident) {
+			var widthVal = boxEl.querySelector('[data-mid="' + ident + '"]');
+			if (widthVal) widthVal.classList.add('tm-rv-wait');
+		});
+		var node = boxEl.querySelector('[data-mid="' + rvVal.active + '"]');
+		if (!node) {
+			nextRevealStep();
+			return;
+		}
+		var blockList = revealChunks(node);
+		node.classList.add('tm-rv-on');
+		blockList.forEach(function (other, idx) {
+			other.classList.toggle('tm-rv-hide', idx >= rvVal.shown);
+		});
+		if (!rvVal.timer) {
+			rvVal.timer = setTimeout(function () {
+				rvVal.timer = null;
+				if (!state || state.rv !== rvVal) return;
+				// Cap the number of steps so long answers still finish quickly.
+				rvVal.shown += Math.max(1, Math.ceil(blockList.length / REVEAL_STEP_LIMIT));
+				if (rvVal.shown >= blockList.length) {
+					node.classList.remove('tm-rv-on');
+					blockList.forEach(function (other) {
+						other.classList.remove('tm-rv-hide');
+					});
+					nextRevealStep();
+					return;
+				}
+				var msgList = state.el && state.el.querySelector('.tm-msgs');
+				var isAtEnd = !state.scroll || state.scroll.stuck();
+				runReveal(msgList);
+				if (isAtEnd) scrollToLatest(false);
+			}, REVEAL_INTERVAL_MS);
+		}
+	}
+	function nextRevealStep() {
+		var rvVal = state.rv;
+		if (!rvVal) return;
+		if (rvVal.timer) {
+			clearTimeout(rvVal.timer);
+			rvVal.timer = null;
+		}
+		rvVal.active = rvVal.queue.length ? rvVal.queue.shift() : null;
+		rvVal.shown = 0;
+		var msgList = state.el && state.el.querySelector('.tm-msgs');
+		if (!msgList) return;
+		// Follow the reveal downward only when the owner is at the latest message; reading higher up keeps the view
+		// still.
+		var isAtEnd = !state.scroll || state.scroll.stuck();
+		var widthVal =
+			rvVal.active !== null ? msgList.querySelector('[data-mid="' + rvVal.active + '"]') : null;
+		if (widthVal) widthVal.classList.remove('tm-rv-wait');
+		if (rvVal.active !== null) runReveal(msgList);
+		if (isAtEnd) scrollToLatest(false);
+	}
+	function haltReveal() {
+		if (state && state.rv && state.rv.timer) clearTimeout(state.rv.timer);
+		if (state) state.rv = null;
+	}
+
+	function jobView() {
+		return {
+			openFin: state.openFin,
+			archOpen: state.archOpen,
+			members: state.team ? state.team.members : [],
+			accEdit: state.accEdit,
+			leaderKey: state.team ? state.team.leader_key : '',
+			fold: state.jobFold,
+			finPage: state.finPage,
+			archPage: state.archPage,
+			archQuery: state.archQuery,
+			details: state.jobDetails,
+			fullReport: state.fullReport,
+			reply: JOB_REPLY_DRAFT,
+		};
+	}
+
+	// The archive lists jobs without results (there can be hundreds); a job's report loads when opened.
+	function fetchJobDetail(ident) {
+		var listGroups = state.queue || {};
+		var jobItem = (listGroups.archived || [])
+			.concat(listGroups.finished || [])
+			.filter(function (jobRec) {
+				return jobRec.id === ident;
+			})[0];
+		if (!jobItem || jobItem.result !== undefined || !jobItem.task_id) return;
+		var knownSet = state.jobDetails[jobItem.task_id];
+		if (knownSet && knownSet !== 'error') return;
+		state.jobDetails[jobItem.task_id] = 'loading';
+		var teamAtStart = state.activeId;
+		request('GET', teamPath('/tasks/' + qv(jobItem.task_id))).then(function (resp) {
+			if (!state || state.activeId !== teamAtStart) return;
+			var taskItem = resp.code === 200 && resp.j ? resp.j.task : null;
+			state.jobDetails[jobItem.task_id] = taskItem
+				? {
+						result: taskItem.result || '',
+						steps: resp.j.steps || [],
+						created_at: taskItem.created_at,
+						updated_at: taskItem.updated_at,
+					}
+				: 'error';
+			if (state.side && state.tab === 'jobs') renderSide(true);
+		});
+	}
+
+	// Typing in the archive search redraws only rows and pager, so the box keeps focus and caret.
+	function renderArchive() {
+		var rowList = state.el.querySelector('.tm-side-body .tm-jb-archive');
+		if (!rowList) return;
+		var viewObj = jobView();
+		var listEl = jobsFiltered((state.queue || {}).archived || [], viewObj.archQuery);
+		var pageEl = clampPageNo(viewObj.archPage, listEl.length);
+		rowList.innerHTML = archiveListMarkup(listEl, pageEl, viewObj);
+		var headEl = state.el.querySelector('.tm-side-body .tm-qhead-arch');
+		var oldVal = headEl && headEl.querySelector('.tm-jb-pg');
+		if (oldVal) oldVal.parentNode.removeChild(oldVal);
+		if (headEl) headEl.insertAdjacentHTML('beforeend', pagerMarkup('arch', pageEl, listEl.length));
+	}
+
+	function markJobsSeen(idList, stateVal) {
+		return request('POST', '/jobs/marks', {
+			brain: currentBrain(),
+			ids: idList,
+			state: stateVal,
+		}).then(function (resp) {
+			if (resp.code !== 200) return showError(resp);
+			if (stateVal === 'archived' && idList.indexOf(state.openFin) >= 0) state.openFin = null;
+			return fetchQueue();
+		});
+	}
+
+	// ---- pinned messages ---- Pins already feed every member turn (team_runner._context); this strip shows
+	// the newest pin, the count and that the team follows them. Tap a pin to jump, open the list to see or
+	// unpin all.
+	function pinsHtml(pinList, open, context) {
+		pinList = (pinList || []).slice().reverse(); // newest first
+		if (!pinList.length) return '';
+		var whoVal = function (part) {
+			if (part.author_kind === 'owner') return tr('teams.owner');
+			var item =
+				findMember(context.members, part.author_ref) || (context.authors || {})[part.author_ref];
+			return item
+				? item.name || item.slug
+				: part.author_kind === 'agent'
+					? part.author_ref
+					: tr('teams.system');
+		};
+		var pinRowMarkup = function (part, it) {
+			return (
+				'<div class="tm-pin-row"><button type="button" class="tm-pin-go" data-jump="' +
+				escapeHtml(part.id) +
+				'" data-ts="' +
+				escapeHtml(part.ts) +
+				'" title="' +
+				escapeHtml(tr('teams.quote_open')) +
+				'"><b>' +
+				escapeHtml(whoVal(part)) +
+				'</b>' +
+				escapeHtml(plainPreview(part.content, 160)) +
+				'</button>' +
+				(it
+					? '<button type="button" class="tm-bar-x" data-decision="' +
+						escapeHtml(part.id) +
+						'" data-on="0" aria-label="' +
+						escapeHtml(tr('teams.decision_unpin')) +
+						'" title="' +
+						escapeHtml(tr('teams.decision_unpin')) +
+						'">' +
+						iconSvg('x') +
+						'</button>'
+					: '') +
+				'</div>'
+			);
+		};
+		var pinToTop =
+			'<div class="tm-pin-head"><span class="tm-pin-ico" aria-hidden="true">' +
+			iconSvg('pin') +
+			'</span>' +
+			'<span class="tm-pin-title">' +
+			escapeHtml(tr('teams.pins_title', { n: pinList.length })) +
+			'</span>' +
+			'<span class="tm-pin-note">' +
+			escapeHtml(tr('teams.pins_note')) +
+			'</span>' +
+			'<button type="button" class="tm-bar-x tm-pin-toggle" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'" aria-label="' +
+			escapeHtml(tr(open ? 'teams.pins_close' : 'teams.pins_open')) +
+			'" title="' +
+			escapeHtml(tr(open ? 'teams.pins_close' : 'teams.pins_open')) +
+			'">' +
+			iconSvg(open ? 'chevron-up' : 'chevron-down') +
+			'</button></div>';
+		return (
+			pinToTop +
+			(open
+				? '<div class="tm-pin-list">' +
+					pinList
+						.map(function (part) {
+							return pinRowMarkup(part, true);
+						})
+						.join('') +
+					'</div>'
+				: pinRowMarkup(pinList[0], false))
+		);
+	}
+	function renderPins() {
+		var node = state && state.el && state.el.querySelector('.tm-pinbar');
+		if (!node) return;
+		var markup =
+			state.team && !state.filterTask
+				? pinsHtml(state.pinned, !!state.pinsOpen, context(null))
+				: '';
+		node.innerHTML = markup;
+		node.hidden = !markup;
+	}
+
+	// ---- who is typing ---- Strip above the input listing members whose turn is running, with pictures, fed
+	// by team_typing events and GET /teams/{id}. Two or more members fold into one row of overlapping faces
+	// with "N members are working" and an arrow to unfold the full list; a single member keeps its named line.
+	var TYPING_FACE_LIMIT = 5;
+	function typingLines(listEl) {
+		var seenMap = {},
+			rowList = [];
+		(listEl || []).forEach(function (tm) {
+			if (!tm || !tm.agent_key || seenMap[tm.agent_key]) return;
+			seenMap[tm.agent_key] = 1;
+			rowList.push(tm);
+		});
+		return rowList;
+	}
+	function typingHtml(listEl, memberList, open) {
+		var rowList = typingLines(listEl);
+		if (!rowList.length) return '';
+		var dotsEl = '<span class="tm-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
+		function lineText(tm) {
+			var msg = findMember(memberList, tm.agent_key) || { name: tm.agent_key };
+			var nameText = msg.name || msg.slug || tm.agent_key;
+			var replyObj = /reply|volunteer/.test(String(tm.role || ''));
+			return (
+				'<span class="tm-typing-who">' +
+				agentAvatarMarkup(msg, 18) +
+				'<span class="tm-typing-text">' +
+				escapeHtml(tr(replyObj ? 'teams.typing_reply' : 'teams.typing_work', { name: nameText })) +
+				'</span>' +
+				dotsEl +
+				'</span>'
+			);
+		}
+		if (rowList.length === 1) return lineText(rowList[0]);
+		var faceList =
+			rowList
+				.slice(0, TYPING_FACE_LIMIT)
+				.map(function (tm) {
+					return agentAvatarMarkup(
+						findMember(memberList, tm.agent_key) || { name: tm.agent_key },
+						22,
+					);
+				})
+				.join('') +
+			(rowList.length > TYPING_FACE_LIMIT
+				? '<span class="tm-typing-plus">+' + (rowList.length - TYPING_FACE_LIMIT) + '</span>'
+				: '');
+		var labelText = tr(open ? 'teams.typing_fold' : 'teams.typing_unfold');
+		return (
+			(open ? '<div class="tm-typing-list">' + rowList.map(lineText).join('') + '</div>' : '') +
+			'<button type="button" class="tm-typing-sum" data-typing-toggle="1" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'" aria-label="' +
+			escapeHtml(labelText) +
+			'" title="' +
+			escapeHtml(labelText) +
+			'"><span class="tm-typing-faces" aria-hidden="true">' +
+			faceList +
+			'</span><span class="tm-typing-text">' +
+			escapeHtml(tr('teams.typing_many', { n: rowList.length })) +
+			'</span>' +
+			dotsEl +
+			'<span class="tm-typing-chev" aria-hidden="true">' +
+			iconSvg(open ? 'chevron-down' : 'chevron-up') +
+			'</span></button>'
+		);
+	}
+	function renderTyping() {
+		var node = state && state.el && state.el.querySelector('.tm-typing');
+		if (!node) return;
+		// Down to one or zero workers: the next crowd starts folded.
+		if (typingLines(state.typing).length < 2) state.typingOpen = false;
+		var markup = state.team ? typingHtml(state.typing, state.team.members, !!state.typingOpen) : '';
+		node.innerHTML = markup;
+		node.hidden = !markup;
+		node.classList.toggle('is-open', !!state.typingOpen);
+	}
+
+	function renderHint() {
+		var hintNode = state.el.querySelector('.tm-hint');
+		if (!hintNode || !state.team) return;
+		var scanRes = scanNow();
+		var markup = composerHint({
+			mentions: scanRes.keys,
+			all: scanRes.all,
+			ambiguous: scanRes.ambiguous,
+			asJob: state.asJob,
+			cap: (state.team.caps || {}).mentions,
+			members: state.team.members,
+			leaderKey: state.team.leader_key,
+		});
+		hintNode.textContent = markup.text;
+		hintNode.hidden = !markup.text;
+		var callList = state.el.querySelector('.tm-calls');
+		if (callList) {
+			var character = callsHtml(scanRes.keys, state.team.members, scanRes.all);
+			callList.innerHTML = character;
+			callList.hidden = !character;
+		}
+		hintNode.classList.toggle('tm-hint-bad', !markup.ok);
+		var sendFn = state.el.querySelector('.tm-send');
+		if (sendFn) sendFn.disabled = !markup.ok || state.team.status === 'archived';
+	}
+
+	// Typing in a side panel text field (team name, limits, grant box) blocks panel redraws from team events so
+	// input is not lost. Radios and checkboxes do not count.
+	function typingTimer(rootEl) {
+		var item = document.activeElement;
+		if (!item || !rootEl.contains(item)) return false;
+		if (item.tagName === 'TEXTAREA' || item.tagName === 'SELECT') return true;
+		return item.tagName === 'INPUT' && !/^(radio|checkbox|button|submit)$/i.test(item.type || '');
+	}
+
+	function renderSide(forced) {
+		var sidePanel = state.el.querySelector('.tm-side');
+		if (!sidePanel) return;
+		if (!forced && state.side && !sidePanel.hidden && typingTimer(sidePanel)) return;
+		sidePanel.hidden = !state.side || !state.team;
+		var pageEl = state.el.querySelector('.tm-page');
+		if (pageEl) pageEl.setAttribute('data-side', sidePanel.hidden ? '0' : '1');
+		var scrimEl = state.el.querySelector('.tm-scrim');
+		if (scrimEl) scrimEl.hidden = sidePanel.hidden;
+		if (sidePanel.hidden) {
+			sidePanel.innerHTML = '';
+			return;
+		}
+		var kept = sidePanel.querySelector('.tm-side-body');
+		var topVal = kept ? kept.scrollTop : 0;
+		// Forced redraw while typing in the archive search restores the caret.
+		var typingList =
+			typeof document !== 'undefined' &&
+			document.activeElement &&
+			sidePanel.contains(document.activeElement) &&
+			document.activeElement.classList.contains('tm-as-q')
+				? document.activeElement.selectionStart
+				: -1;
+		var tabList = sideTabsHtml(state.tab, state.queue);
+		var bodyEl =
+			state.tab === 'info'
+				? state.assets
+					? assetsHtml(state.assets, (state.info && state.info.counts) || {})
+					: infoTabMarkup(state.team)
+				: state.tab === 'jobs'
+					? queueHtml(state.queue, jobView())
+					: teamTabHtml(state.team, state.agents, {
+							openMember: state.openMember,
+							advOpen: state.advOpen,
+							turns: state.turns,
+							mandateEdit: state.mandateEdit,
+						});
+		sidePanel.innerHTML =
+			'<div class="tm-bar tm-side-bar"><div class="tm-tabs" role="tablist">' +
+			tabList +
+			'</div>' +
+			'<button type="button" class="ws-btn tm-icon tm-close" aria-label="' +
+			escapeHtml(tr('teams.close')) +
+			'" title="' +
+			escapeHtml(tr('teams.close')) +
+			'">' +
+			iconSvg('x') +
+			'</button></div><div class="tm-side-body" role="tabpanel" aria-label="' +
+			escapeHtml(tr(TAB_LABEL_KEYS[state.tab])) +
+			'">' +
+			bodyEl +
+			'</div>';
+		var nbVal = sidePanel.querySelector('.tm-side-body');
+		if (nbVal && kept) nbVal.scrollTop = topVal;
+		var qualityBox = typingList >= 0 ? sidePanel.querySelector('.tm-as-q') : null;
+		if (qualityBox) {
+			try {
+				qualityBox.focus({ preventScroll: true });
+				qualityBox.setSelectionRange(typingList, typingList);
+			} catch (ev) {
+				// older browsers
+			}
+		}
+		wireSideResize(sidePanel);
+		if (window.NaotaPulse) {
+			Array.prototype.forEach.call(
+				sidePanel.querySelectorAll('.tm-pulse[data-pulse-slug]'),
+				function (node) {
+					var nameList = {};
+					nameList[state.team.team_id] = state.team.name || '';
+					window.NaotaPulse.mount(node, {
+						slug: node.getAttribute('data-pulse-slug'),
+						brain: currentBrain(),
+						only: node.getAttribute('data-pulse-ctx'),
+						teamNames: nameList,
+					});
+				},
+			);
+		}
+		if (window.NaotaAgentJudge && window.NaotaAgentJudge.hydrate)
+			window.NaotaAgentJudge.hydrate(sidePanel);
+		restoreJobReplyDraft(false);
+	}
+
+	function renderAll(stickToBottom) {
+		renderPageBody();
+		renderList();
+		renderHeader();
+		renderJobs();
+		renderMessages(stickToBottom);
+		renderComposer();
+		renderSide();
+	}
+
+	// Remember which control opened the panel so closing returns focus to it.
+	function showSidePanel(tabName, openerEl) {
+		if (openerEl && openerEl.matches)
+			state.sideOpener = openerEl.matches('.tm-jobs-chip')
+				? '.tm-jobs-chip'
+				: openerEl.matches('.tm-gear')
+					? '.tm-gear'
+					: openerEl.matches('.tm-ava-btn')
+						? '.tm-ava-btn'
+						: null;
+		state.side = true;
+		state.tab = tabName;
+		state.tabAuto = false;
+		storeSideState(true);
+		renderSide(true);
+		renderHeader();
+		if (tabName === 'team')
+			fetchAgents().then(function () {
+				if (state.side && state.tab === 'team') renderSide();
+			});
+		if (tabName === 'info') {
+			fetchInfo();
+			fetchFolder();
+		}
+		var firstEl = state.el.querySelector('.tm-side .tm-tab[aria-selected="true"]');
+		if (firstEl) firstEl.focus();
+	}
+
+	// Fix-it button on a failed reply row.
+	function replyAction(kindName, slugVal, button) {
+		if (kindName === 'models') {
+			if (typeof window !== 'undefined' && window.NaotaNav && window.NaotaNav.go)
+				window.NaotaNav.go('models');
+			return;
+		}
+		if (kindName === 'agent') {
+			if (
+				typeof window !== 'undefined' &&
+				window.NaotaWorkspace &&
+				window.NaotaWorkspace.openCommand
+			) {
+				window.NaotaWorkspace.openCommand('agent', slugVal);
+			}
+			return;
+		}
+		if (kindName === 'resume')
+			return request('PATCH', teamPath(), { status: 'active' }).then(function (resp) {
+				applyResult(resp, renderAll);
+			});
+		showSidePanel('team', button);
+	}
+
+	function hideSidePanel() {
+		state.side = false;
+		state.assets = null;
+		storeSideState(false);
+		renderSide(true);
+		renderHeader();
+		var goBack =
+			state.el.querySelector(state.sideOpener || '.tm-gear') || state.el.querySelector('.tm-gear');
+		if (goBack) goBack.focus();
+	}
+
+	function lessonTitles(quoteItem) {
+		if (!quoteItem) return;
+		['running', 'waiting', 'blocked'].forEach(function (key) {
+			(quoteItem[key] || []).forEach(function (tm) {
+				state.taskTitles[tm.id] = tm.title;
+			});
+		});
+	}
+
+	function fetchTeams(appendRows) {
+		var urlText = '/teams' + (appendRows && state.next ? '?before=' + qv(state.next) : '');
+		var stateAtCall = state,
+			brainKey = currentBrain();
+		return request('GET', urlText).then(function (resp) {
+			// Drop a list requested by an earlier render or for another brain; a late answer once showed another
+			// brain's teams and opening one said "not found".
+			if (state !== stateAtCall || currentBrain() !== brainKey) return;
+			if (resp.code !== 200) return showError(resp);
+			state.teams = appendRows ? state.teams.concat(resp.j.teams || []) : resp.j.teams || [];
+			state.next = resp.j.next || null;
+			state.loaded = true;
+			state.teams.forEach(function (tm) {
+				state.teamNames[tm.team_id] = tm.name;
+			});
+			renderList();
+			if (!state.team) renderMessages(false);
+			// A team requested from outside the page (inbox click) opens once the list arrives.
+			if (pendingIsOpen) {
+				var wanted = pendingIsOpen,
+					wantedTask = pendingJob;
+				pendingIsOpen = null;
+				pendingJob = '';
+				state.autoOpened = true;
+				selectTeam(wanted, wantedTask);
+			} else if (!appendRows && !state.autoOpened && !state.activeId) {
+				// Land in the most recently used team, once per visit; going back to the list stays there.
+				state.autoOpened = true;
+				var lastTime = lastWorkedTeam(state.teams);
+				if (lastTime) selectTeam(lastTime.team_id);
+			}
+		});
+	}
+
+	var pendingIsOpen = null,
+		pendingJob = '';
+	// Open a team from outside the page (inbox, push notification). If the Teams page is showing with its list
+	// loaded, open right away; otherwise remember the id, navigate, and fetchTeams opens it. `taskIdent` also
+	// filters the chat to that job.
+	function open(teamIdent, taskIdent) {
+		teamIdent = String(teamIdent || '');
+		if (!teamIdent) return;
+		pendingIsOpen = teamIdent;
+		pendingJob = String(taskIdent || '');
+		if (state && state.el && state.el.isConnected && state.loaded) {
+			pendingIsOpen = null;
+			pendingJob = '';
+			selectTeam(teamIdent, taskIdent);
+			return;
+		}
+		if (typeof window !== 'undefined' && window.NaotaNav && window.NaotaNav.go)
+			window.NaotaNav.go('teams');
+	}
+
+	function fetchAgents() {
+		return request('GET', '/resonance/agents').then(function (resp) {
+			if (resp.code === 200) state.agents = resp.j.agents || [];
+		});
+	}
+
+	function fetchQueue() {
+		if (!state.activeId) return Promise.resolve();
+		var teamAtStart = state.activeId;
+		return request('GET', teamPath('/queue')).then(function (resp) {
+			if (resp.code !== 200 || state.activeId !== teamAtStart) return;
+			state.queue = resp.j;
+			lessonTitles(state.queue);
+			renderHeader();
+			renderJobs();
+			if (state.tab === 'jobs') renderSide();
+		});
+	}
+
+	// The open team was deleted (by a tool or another tab): return to the empty state instead of keeping a
+	// composer that can only fail.
+	function dropClosed(ident) {
+		if (!state || state.activeId !== ident) return;
+		state.activeId = '';
+		state.team = null;
+		state.queue = null;
+		state.msgs = [];
+		state.view = 'list';
+		state.side = false;
+		state.picker = null;
+		state.draft = null;
+		state.picked = [];
+		state.filterTask = '';
+		state.turns = [];
+		renderAll(false);
+		showNote(tr('teams.gone'));
+	}
+
+	function fetchTeam() {
+		if (!state.activeId) return Promise.resolve();
+		var teamAtStart = state.activeId;
+		return request('GET', teamPath()).then(function (resp) {
+			if (state.activeId !== teamAtStart) return;
+			if (resp.code === 404) return dropClosed(teamAtStart);
+			if (resp.code !== 200) return showError(resp);
+			state.team = resp.j.team;
+			if (resp.j.typing) state.typing = resp.j.typing;
+			state.pinned = resp.j.pinned || [];
+			renderHeader();
+			renderHint();
+			renderSide();
+			renderTyping();
+			renderPins();
+		});
+	}
+
+	function fetchMessages(olderList) {
+		if (!state.activeId) return Promise.resolve();
+		// Loading the newest page leaves the older-history mode so new messages append again.
+		if (!olderList) state.jumped = null;
+		var urlText = state.filterTask
+			? teamPath('/tasks/' + qv(state.filterTask))
+			: teamPath('/messages');
+		if (olderList && state.msgs.length && !state.filterTask)
+			urlText += '?before_ts=' + qv(state.msgs[0].ts) + '&before_id=' + qv(state.msgs[0].id);
+		var teamAtStart = state.activeId;
+		var taskTarget = state.filterTask;
+		// Only the newest request for the latest page may replace the list; a late older answer would otherwise
+		// wipe a just-stored message.
+		var sequence = olderList ? state.msgsSeq : (state.msgsSeq = (state.msgsSeq || 0) + 1);
+		return request('GET', urlText).then(function (resp) {
+			if (
+				state.activeId !== teamAtStart ||
+				state.filterTask !== taskTarget ||
+				sequence !== state.msgsSeq
+			)
+				return;
+			if (resp.code !== 200) return showError(resp);
+			var received = resp.j.messages || [];
+			if (!olderList && !taskTarget && received.length) {
+				// Socket messages that arrived during this load are newer than the page; keep them.
+				var lastItem = Number(received[received.length - 1].id);
+				received = received.concat(
+					state.msgs.filter(function (msg) {
+						return Number(msg.id) > lastItem;
+					}),
+				);
+			}
+			// Filtering on a finished job that left the queue: take its name from the job record so the bar shows a
+			// name, not an id.
+			if (state.filterTask && resp.j.task && resp.j.task.id) {
+				state.taskDetail = resp.j;
+				state.taskTitles[resp.j.task.id] =
+					resp.j.task.title || state.taskTitles[resp.j.task.id] || '';
+				received.forEach(function (msg) {
+					if (msg.task_id === resp.j.task.id && !msg.task_title)
+						msg.task_title = resp.j.task.title || '';
+				});
+				renderFilterbar();
+			}
+			state.msgs = olderList ? received.concat(state.msgs) : received;
+			state.msgsFor = teamAtStart;
+			state.hasMore = !state.filterTask && !!resp.j.has_more;
+			// Prepending older messages keeps the reader on the same message.
+			if (olderList && state.scroll)
+				state.scroll.keep(function () {
+					renderMessages(false);
+				});
+			else renderMessages(!olderList);
+		});
+	}
+
+	// A team opens on its newest page and older pages load as the owner nears the top. One load at a time,
+	// since two loads from the same cursor used to duplicate messages. Resolves true when something was added.
+	var OLDER_TRIGGER_PX = 240;
+	function fetchOlder() {
+		if (!state || !state.activeId || !state.hasMore || state.filterTask || !state.msgs.length)
+			return Promise.resolve(false);
+		if (state.olderBusy)
+			return state.olderBusy.team === state.activeId ? state.olderBusy.p : Promise.resolve(false);
+		var isMine = { team: state.activeId },
+			cnt = state.msgs.length;
+		var boxEl = state.el.querySelector('.tm-msgs');
+		var isDone = function () {
+			if (state.olderBusy !== isMine) return;
+			state.olderBusy = null;
+			if (boxEl) boxEl.classList.remove('tm-older-busy');
+		};
+		state.olderBusy = isMine;
+		if (boxEl) boxEl.classList.add('tm-older-busy');
+		isMine.p = fetchMessages(true).then(
+			function () {
+				isDone();
+				var hasMore = state.activeId === isMine.team && state.msgs.length > cnt;
+				if (hasMore) topUpOlder();
+				return hasMore;
+			},
+			function () {
+				isDone();
+				return false;
+			},
+		);
+		return isMine.p;
+	}
+
+	// A short newest page may not overflow, so the top is never reached by scrolling; load older pages until
+	// the chat scrolls. A hidden chat or one still loading fetches nothing.
+	function topUpOlder() {
+		var boxEl = state && state.el && state.el.querySelector('.tm-msgs');
+		if (
+			!boxEl ||
+			!state.team ||
+			!state.hasMore ||
+			state.olderBusy ||
+			!boxEl.clientHeight ||
+			boxEl.scrollHeight > boxEl.clientHeight + 40
+		)
+			return;
+		fetchOlder();
+	}
+
+	function handleMsgsScroll(ev) {
+		var boxEl = ev && ev.currentTarget;
+		if (!state || !boxEl || !state.activeId || !state.team || !state.hasMore || state.olderBusy)
+			return;
+		if (boxEl.scrollTop < OLDER_TRIGGER_PX) fetchOlder();
+	}
+
+	function fetchTurns() {
+		if (!state.activeId) return Promise.resolve();
+		var teamAtStart = state.activeId;
+		return request('GET', teamPath('/turns?since=' + (Date.now() / 1000 - 7 * 86400))).then(
+			function (resp) {
+				if (state.activeId !== teamAtStart) return;
+				if (resp.code === 200) {
+					state.turns = resp.j.turns || [];
+					if (state.side && state.tab === 'team') renderSide();
+				}
+			},
+		);
+	}
+
+	// Last known state of recently opened teams (record, queue, newest messages). Reopening one paints from
+	// here at once while the same requests refresh it. Kept outside `state`, which is rebuilt each visit.
+	var TEAM_DATA_CACHE = {},
+		TEAM_DATA_CACHE_MAX = 12,
+		TEAM_DATA_CACHE_MS = 5 * 60 * 1000;
+	function rememberTeam() {
+		if (
+			!state ||
+			!state.activeId ||
+			!state.team ||
+			state.filterTask ||
+			(state.jumped !== null && state.jumped !== undefined)
+		)
+			return;
+		TEAM_DATA_CACHE[state.activeId] = {
+			at: Date.now(),
+			team: state.team,
+			queue: state.queue,
+			msgs: state.msgs.slice(-60),
+			hasMore: state.hasMore || state.msgs.length > 60,
+			pinned: state.pinned || [],
+			taskTitles: Object.assign({}, state.taskTitles),
+		};
+		var idList = Object.keys(TEAM_DATA_CACHE);
+		if (idList.length > TEAM_DATA_CACHE_MAX) {
+			idList.sort(function (item, other) {
+				return TEAM_DATA_CACHE[item].at - TEAM_DATA_CACHE[other].at;
+			});
+			idList.slice(0, idList.length - TEAM_DATA_CACHE_MAX).forEach(function (key) {
+				delete TEAM_DATA_CACHE[key];
+			});
+		}
+	}
+	function applyTeam(ident) {
+		var ctr = TEAM_DATA_CACHE[ident];
+		if (!ctr || state.filterTask) return false;
+		if (Date.now() - ctr.at > TEAM_DATA_CACHE_MS) {
+			delete TEAM_DATA_CACHE[ident];
+			return false;
+		}
+		state.team = ctr.team;
+		state.queue = ctr.queue;
+		state.msgs = ctr.msgs.slice();
+		state.hasMore = ctr.hasMore;
+		state.pinned = ctr.pinned;
+		state.msgsFor = ident;
+		state.taskTitles = Object.assign({}, ctr.taskTitles);
+		return true;
+	}
+
+	function selectTeam(ident, taskIdent) {
+		rememberTeam();
+		clearNextSuggestion();
+		closeFileDock();
+		state.jumped = null;
+		state.searchResults = null;
+		state.searchQuery = '';
+		state.searchOpen = false;
+		state.activeId = ident;
+		state.view = 'chat';
+		state.asJob = false;
+		state.pending = null;
+		state.filterTask = String(taskIdent || '');
+		state.team = null;
+		state.queue = null;
+		state.msgs = [];
+		state.msgsFor = '';
+		state.taskTitles = {};
+		state.openMember = null;
+		state.turns = [];
+		// "More above" and any older load in flight belonged to the previous team.
+		state.hasMore = false;
+		state.olderBusy = null;
+		var msgsEl = state.el.querySelector('.tm-msgs');
+		if (msgsEl) msgsEl.classList.remove('tm-older-busy');
+		state.jobFold = {};
+		state.finPage = 0;
+		state.archPage = 0;
+		state.archQuery = '';
+		state.jobDetails = {};
+		state.fullReport = {};
+		state.openFin = null;
+		state.seenAt = 0;
+		state.fbQuality = false;
+		state.stripOpen = false;
+		// On a wide screen a team opens with the side panel showing unless the owner closed it last time (per
+		// device); phones keep it as a drawer.
+		state.side = sideOpenByDefault();
+		// Re-picked once the jobs are known unless the owner chose a tab first (tabAuto).
+		var listedSet = (state.teams || []).filter(function (it) {
+			return it.team_id === ident;
+		})[0];
+		state.tabAuto = state.side;
+		if (state.side) state.tab = defaultTab(null, listedSet && listedSet.counts);
+		state.picker = null;
+		state.draft = null;
+		state.picked = [];
+		state.retrying = {};
+		state.replyTo = null;
+		state.plusOpen = false;
+		state.renamingHead = false;
+		clearAttachments(state.atts);
+		state.atts = [];
+		state.folder = null;
+		state.repos = [];
+		state.ghIcon = null;
+		state.info = null;
+		state.infoFind = null;
+		state.assets = null;
+		state.typing = [];
+		state.typingOpen = false;
+		state.pinned = [];
+		state.pinsOpen = false;
+		state.unclamped = {};
+		state.listCache = null;
+		state.outbox = [];
+		haltReveal();
+		hideFolderPanel();
+		hideGithubPanel();
+		endMic();
+		var inputEl = state.el.querySelector('.tm-input');
+		if (inputEl) inputEl.value = '';
+		showNote('');
+		applyTeam(ident);
+		// Start the requests before drawing: rendering the page takes noticeable time on slow devices, and the
+		// round trip now overlaps it.
+		var loadCount = Promise.all([fetchTeam(), fetchQueue(), fetchMessages(false)]);
+		renderAll(true);
+		loadCount.then(function () {
+			if (state.activeId !== ident) return;
+			if (state.tabAuto && state.side) state.tab = defaultTab(state.queue);
+			state.tabAuto = false;
+			// The cached view is already on screen; this redraw reuses unchanged message nodes.
+			renderAll(true);
+			rememberTeam();
+			fetchFolder();
+			fetchSkills();
+			if (state.side && state.tab === 'info') fetchInfo();
+			topUpOlder();
+		});
+		markAsOpened(ident);
+	}
+
+	// Whether the side panel is closed on a wide screen, per device; absent means open.
+	var SIDE_CLOSED_STORE = 'naota.teams.sideClosed';
+	function sideOpenByDefault() {
+		var isWide =
+			typeof window !== 'undefined' &&
+			window.matchMedia &&
+			window.matchMedia('(min-width: 1061px)').matches;
+		if (!isWide) return false;
+		try {
+			return localStorage.getItem(SIDE_CLOSED_STORE) !== '1';
+		} catch (ev) {
+			return true;
+		}
+	}
+	function storeSideState(open) {
+		try {
+			localStorage.setItem(SIDE_CLOSED_STORE, open ? '0' : '1');
+		} catch (ev) {
+			// blocked storage just forgets it
+		}
+	}
+
+	// Tell the server the owner is working in this team so any device opens it next (best effort). The open
+	// team is marked read while the page is visible, once per burst of messages.
+	var readDelay = null;
+	function readLater() {
+		clearTimeout(readDelay);
+		readDelay = setTimeout(function () {
+			if (
+				state &&
+				state.activeId &&
+				state.el &&
+				state.el.isConnected &&
+				document.visibilityState !== 'hidden'
+			)
+				markAsOpened(state.activeId);
+		}, 800);
+	}
+	// After being away this long the open team is reloaded, because an iPhone socket can return "open" yet dead
+	// and the chat would look frozen. Short app switches reload nothing.
+	var AWAY_THRESHOLD_MS = 20000,
+		hiddenSince = 0;
+	function handleVisible() {
+		if (document.visibilityState === 'hidden') {
+			hiddenSince = Date.now();
+			return;
+		}
+		var wentAway = hiddenSince && Date.now() - hiddenSince >= AWAY_THRESHOLD_MS;
+		hiddenSince = 0;
+		if (
+			document.visibilityState === 'visible' &&
+			state &&
+			state.activeId &&
+			state.el &&
+			state.el.isConnected
+		) {
+			markAsOpened(state.activeId);
+			renderList();
+			if (wentAway) {
+				if (state.jumped === null || state.jumped === undefined) fetchMessages(false);
+				fetchQueue();
+				fetchTeam();
+			}
+		}
+	}
+
+	function markAsOpened(ident) {
+		var tm = state.teams.filter(function (it) {
+			return it.team_id === ident;
+		})[0];
+		if (tm) {
+			tm.owner_at = Date.now() / 1000;
+			tm.unread = { n: 0, at: 0 };
+		}
+		request('POST', '/teams/' + qv(ident) + '/opened', {}).then(
+			function () {},
+			function () {},
+		);
+	}
+
+	// Tag filter choice is a per-device convenience in localStorage.
+	var TAG_FILTER_STORE = 'naota.teams.tagFilter';
+	function loadTagFilter() {
+		try {
+			return (typeof localStorage !== 'undefined' && localStorage.getItem(TAG_FILTER_STORE)) || '';
+		} catch (ev) {
+			return '';
+		}
+	}
+	function applyTagFilter(tagVal) {
+		state.tagFilter = String(tagVal || '');
+		try {
+			if (typeof localStorage !== 'undefined')
+				localStorage.setItem(TAG_FILTER_STORE, state.tagFilter);
+		} catch (ev) {}
+	}
+
+	// Row menu Tag picker: tapping toggles a tag, the input adds one, and the menu stays open for several
+	// changes.
+	function wireTagPicker(boxEl) {
+		var tagUi = tagPickerModule();
+		var msg = boxEl && state.tagMenu ? boxEl.querySelector('.tm-tag-menu') : null;
+		if (!tagUi || !msg) return;
+		var ident = state.tagMenu;
+		tagUi.bind(
+			msg,
+			{
+				back: function () {
+					state.tagMenu = null;
+					state.focusRowMenu = true;
+					renderList();
+				},
+				add: function (nameKey) {
+					editTags(ident, [nameKey], [], tagUi.FOCUS_INPUT);
+				},
+				toggle: function (nameKey, isOn, keyName) {
+					editTags(ident, isOn ? [] : [nameKey], isOn ? [keyName] : [], keyName);
+				},
+			},
+			state.tagFocus,
+		);
+		state.tagFocus = null;
+	}
+
+	function editTags(ident, addition, dropKeys, focusTarget) {
+		var tm = state.teams.filter(function (it) {
+			return it.team_id === ident;
+		})[0];
+		if (!tm || state.tagBusy) return;
+		var nextVal = (tm.tags || [])
+			.filter(function (grp) {
+				return dropKeys.indexOf(tagStoreKey(grp)) < 0;
+			})
+			.concat(addition);
+		state.tagBusy = true;
+		request('PATCH', '/teams/' + qv(ident), { tags: nextVal }).then(
+			function (resp) {
+				state.tagBusy = false;
+				if (resp.code !== 200 || !resp.j || !resp.j.team) return applyResult(resp);
+				tm.tags = resp.j.team.tags || [];
+				if (state.team && state.team.team_id === ident) state.team.tags = tm.tags;
+				state.tagFocus = focusTarget;
+				renderList();
+			},
+			function () {
+				state.tagBusy = false;
+			},
+		);
+	}
+
+	// ---- files, working folder, info panel ---- A team is a conversation underneath: its documents are that
+	// session's assets (/sessions/{id}/assets) and its working folder is the session's pinned folder
+	// (/coding/session/...). Uploads one file to /upload with progress and chat-upload.js stall detection (30 s
+	// without bytes cuts and retries; a silent server is reported), so chips never spin forever. Resolves
+	// {code, j} like request(); rejects with an Error carrying `kind` when retries run out.
+	function uploadFn(fileItem, item) {
+		var UPLOAD = typeof window !== 'undefined' && window.NaotaUpload;
+		if (!UPLOAD) {
+			var formData0 = new FormData();
+			formData0.append('file', fileItem);
+			formData0.append('brain', currentBrain());
+			return fetch('/upload', { method: 'POST', body: formData0, credentials: 'same-origin' }).then(
+				function (resp) {
+					return resp
+						.json()
+						.catch(function () {
+							return {};
+						})
+						.then(function (jobRec) {
+							return { code: resp.status, j: jobRec || {} };
+						});
+				},
+			);
+		}
+		var attempts = 0;
+		var onceFlag = function () {
+			var formData = new FormData();
+			formData.append('file', fileItem, (item && item.name) || fileItem.name);
+			formData.append('brain', currentBrain());
+			return UPLOAD.send(formData, function (wasLoaded, totalVal) {
+				if (!item) return;
+				item.status =
+					wasLoaded < 0
+						? tr('app.att_saving')
+						: tr('app.att_progress', {
+								pct: totalVal ? Math.min(99, Math.floor((wasLoaded * 100) / totalVal)) : 0,
+							});
+				renderAttachStatus(item);
+			}).then(
+				function (resp) {
+					var jobRec = {};
+					try {
+						jobRec = JSON.parse(resp.text) || {};
+					} catch (ev) {
+						jobRec = {};
+					}
+					return { code: resp.status, j: jobRec };
+				},
+				function (ev) {
+					var kindName = (ev && ev.kind) || 'net';
+					if ((kindName === 'stall' || kindName === 'net') && attempts < UPLOAD.RETRIES) {
+						attempts++;
+						if (item) {
+							item.status = tr('app.att_retrying', { n: attempts + 1 });
+							renderAttachStatus(item);
+						}
+						return new Promise(function (result0) {
+							setTimeout(result0, 1500 * attempts);
+						}).then(onceFlag);
+					}
+					throw ev;
+				},
+			);
+		};
+		return onceFlag();
+	}
+
+	// Chip text for a failed upload, worded as in the main chat.
+	function uploadError(ev) {
+		var kindName = (ev && ev.kind) || 'net';
+		if (kindName === 'server') return tr('app.att_server_slow');
+		if (kindName === 'stall') return tr('app.att_stalled');
+		if (kindName === 'client')
+			return tr('app.att_client_err', {
+				msg: String((ev && (ev.detail || ev.message)) || ev).slice(0, 80),
+			});
+		return tr('teams.err_network');
+	}
+
+	// Progress fires often: update only that chip's status text, since redrawing the composer would steal
+	// focus.
+	function renderAttachStatus(item) {
+		var idx = state.atts.indexOf(item);
+		var stateObj =
+			idx >= 0 && state.el.querySelector('.tm-chip[data-att="' + idx + '"] .tm-chip-st');
+		if (stateObj) stateObj.textContent = item.status || tr('teams.uploading');
+	}
+
+	function beginUpload(item) {
+		item.busy = true;
+		item.err = '';
+		item.status = '';
+		uploadFn(item.file, item)
+			.then(function (resp) {
+				item.busy = false;
+				if (resp.code !== 200 || !resp.j.staged)
+					item.err = (resp.j && (resp.j.error || resp.j.detail)) || tr('teams.attach_err');
+				else {
+					item.path = resp.j.staged;
+					item.file = null;
+				}
+				renderComposer();
+			})
+			.catch(function (ev) {
+				item.busy = false;
+				item.err = uploadError(ev);
+				renderComposer();
+			});
+	}
+
+	// The file input stays attached to the page until a pick completes. A detached input could be garbage
+	// collected while iOS Safari prepared several photos, so the change event never fired. One picker at a
+	// time; a new pick replaces it.
+	var pickerNode = null;
+	function discardPicker() {
+		if (pickerNode && pickerNode.parentNode) pickerNode.parentNode.removeChild(pickerNode);
+		pickerNode = null;
+	}
+	function pickFiles(handleDone, acceptBox) {
+		discardPicker();
+		var field = document.createElement('input');
+		field.type = 'file';
+		if (acceptBox) field.accept = acceptBox;
+		else field.multiple = true;
+		field.className = 'tm-picker';
+		field.style.display = 'none';
+		field.addEventListener('change', function () {
+			var fileList = Array.prototype.slice.call(field.files || []);
+			if (fileList.length) handleDone(fileList);
+		});
+		// Dialog closed without a pick: drop it (browsers without this event drop it at the next pick).
+		field.addEventListener('cancel', function () {
+			if (pickerNode === field) discardPicker();
+		});
+		document.body.appendChild(field);
+		pickerNode = field;
+		field.click();
+		return field;
+	}
+
+	function addAttachments(fileList) {
+		fileList.slice(0, 10).forEach(function (fileObj) {
+			// The File stays on the chip until uploaded so a failed chip can be retried without picking again.
+			var item = {
+				name: fileObj.name,
+				size: fileObj.size,
+				kind: /^image\//.test(fileObj.type || '') ? 'image' : 'file',
+				path: '',
+				busy: true,
+				err: '',
+				file: fileObj,
+			};
+			// pictures preview on their chip
+			if (item.kind === 'image') {
+				try {
+					item.url = URL.createObjectURL(fileObj);
+				} catch (ev) {
+					item.url = '';
+				}
+			}
+			state.atts.push(item);
+			beginUpload(item);
+		});
+		renderComposer();
+	}
+
+	// ---- paste and drop ---- The main chat listens on the whole document, so this page handles paste and drop
+	// first, stops propagation, and marks itself data-localdrop. Long-paste limits and the preview dialog come
+	// from chat-paste.js. File bytes must be read during the event; phones only allow it then.
+	function takeFile(fileObj) {
+		var readStore;
+		try {
+			readStore = fileObj.arrayBuffer();
+		} catch (ev) {
+			return Promise.resolve(fileObj);
+		}
+		return Promise.resolve(readStore)
+			.then(function (chunk) {
+				return chunk && chunk.byteLength
+					? new File([chunk], fileObj.name || 'anh-dan.png', {
+							type: fileObj.type || 'application/octet-stream',
+							lastModified: fileObj.lastModified || Date.now(),
+						})
+					: fileObj;
+			})
+			.catch(function () {
+				return fileObj;
+			});
+	}
+	function attachAllowed() {
+		return !!(
+			state &&
+			state.team &&
+			state.team.status !== 'archived' &&
+			state.el.querySelector('.tm-input')
+		);
+	}
+	function attachDropped(listEl) {
+		Promise.all(listEl.map(takeFile)).then(function (fileList) {
+			if (attachAllowed()) addAttachments(fileList);
+		});
+	}
+	function handlePaste(ev) {
+		if (!attachAllowed()) return;
+		var countdown = ev.clipboardData;
+		var fileList = [];
+		Array.prototype.forEach.call((countdown && countdown.items) || [], function (entryItem) {
+			if (entryItem.kind === 'file') {
+				var fileObj = entryItem.getAsFile();
+				if (fileObj) fileList.push(fileObj);
+			}
+		});
+		if (fileList.length) {
+			ev.preventDefault();
+			ev.stopPropagation();
+			attachDropped(fileList);
+			return;
+		}
+		// Text within the shared limit pastes normally; beyond it the owner picks inline, attach as .txt or cancel
+		// (chat-paste.js).
+		var inputEl = ev.target;
+		if (!(inputEl && inputEl.classList && inputEl.classList.contains('tm-input'))) return;
+		var pasteText = typeof window !== 'undefined' ? window.NaotaPaste : null;
+		var txtVal = (countdown && countdown.getData('text/plain')) || '';
+		if (!pasteText || !pasteText.isLong(txtVal)) return;
+		ev.preventDefault();
+		ev.stopPropagation();
+		var rangeObj = { start: inputEl.selectionStart, end: inputEl.selectionEnd };
+		pasteText.offer(
+			txtVal,
+			function (valueText) {
+				if (attachAllowed()) pasteText.insertAt(inputEl, rangeObj, valueText);
+			},
+			function (valueText) {
+				if (attachAllowed()) addAttachments([pasteText.textFile(valueText)]);
+			},
+		);
+	}
+	var dragDepth = 0;
+	function hasAnyFiles(ev) {
+		return !!(
+			ev.dataTransfer && Array.prototype.indexOf.call(ev.dataTransfer.types || [], 'Files') >= 0
+		);
+	}
+	function setDropState(isOn) {
+		var boxEl = state && state.el && state.el.querySelector('.tm-composer');
+		if (boxEl) boxEl.classList.toggle('is-drop', !!isOn);
+	}
+	function handleDragEnter(ev) {
+		if (hasAnyFiles(ev) && attachAllowed()) {
+			dragDepth++;
+			setDropState(true);
+		}
+	}
+	function handleDragOver(ev) {
+		if (hasAnyFiles(ev) && attachAllowed()) {
+			ev.preventDefault();
+			ev.dataTransfer.dropEffect = 'copy';
+		}
+	}
+	function handleDragLeave() {
+		if (--dragDepth <= 0) {
+			dragDepth = 0;
+			setDropState(false);
+		}
+	}
+	function handleDrop(ev) {
+		dragDepth = 0;
+		setDropState(false);
+		if (!hasAnyFiles(ev)) return;
+		ev.preventDefault();
+		ev.stopPropagation();
+		if (!attachAllowed()) return;
+		attachDropped(Array.prototype.slice.call(ev.dataTransfer.files || []));
+	}
+	function clearAttachments(listEl) {
+		(listEl || []).forEach(function (item) {
+			if (item && item.url) {
+				try {
+					URL.revokeObjectURL(item.url);
+				} catch (ev) {}
+			}
+		});
+	}
+
+	function chipMarkup() {
+		var markup = '';
+		if (state.folder) {
+			markup +=
+				'<span class="tm-chip tm-chip-folder" title="' +
+				escapeHtml(state.folder.path || state.folder.name) +
+				'">' +
+				iconSvg('folder') +
+				'<button type="button" class="tm-chip-name" data-folder-open="1">' +
+				escapeHtml(state.folder.name) +
+				'</button>' +
+				'<button type="button" class="tm-chip-x" data-folder-unpin="1" aria-label="' +
+				escapeHtml(tr('cp.pin_unpin')) +
+				'" title="' +
+				escapeHtml(tr('cp.pin_unpin')) +
+				'">' +
+				iconSvg('x') +
+				'</button></span>';
+		}
+		if (state.repos.length) {
+			// Repo chips of the team chat: the name opens the picker, the status (after a push) opens details, and the
+			// X removes them all.
+			var GITHUB = window.NaotaTeamGithub,
+				nameList = state.repos.map(function (resp) {
+					return resp.full_name;
+				});
+			var stateKey = state.ghIcon && state.ghIcon.state ? 'gh.st_' + state.ghIcon.state : '';
+			var removeLabel =
+				nameList.length > 1
+					? tr('gh.remove_all', { n: nameList.length })
+					: tr('gh.remove_chat', { name: nameList[0] });
+			markup +=
+				'<span class="tm-chip tm-chip-gh' +
+				(state.ghBusy ? ' is-busy' : '') +
+				'" title="' +
+				escapeHtml(tr('gh.chip_label', { names: nameList.join(', ') })) +
+				'">' +
+				githubLogo() +
+				'<button type="button" class="tm-chip-name" data-gh-open="1">' +
+				escapeHtml(GITHUB ? GITHUB.chipText(nameList, 18) : nameList[0]) +
+				'</button>' +
+				(stateKey
+					? '<button type="button" class="tm-chip-st tm-gh-st" data-gh-status="1">' +
+						escapeHtml(tr(stateKey)) +
+						'</button>'
+					: '') +
+				'<button type="button" class="tm-chip-x" data-gh-remove="1" aria-label="' +
+				escapeHtml(removeLabel) +
+				'" title="' +
+				escapeHtml(removeLabel) +
+				'">' +
+				iconSvg('x') +
+				'</button></span>';
+		}
+		state.atts.forEach(function (item, idx) {
+			markup +=
+				'<span class="tm-chip' +
+				(item.err ? ' is-err' : '') +
+				(item.url ? ' has-thumb' : '') +
+				'" data-att="' +
+				idx +
+				'">' +
+				(item.url
+					? '<img class="tm-chip-thumb" src="' + escapeHtml(item.url) + '" alt="">'
+					: iconSvg(item.kind === 'image' ? 'image' : 'paperclip')) +
+				'<span class="tm-chip-name">' +
+				escapeHtml(item.name) +
+				'</span>' +
+				(item.busy
+					? '<span class="tm-chip-st">' +
+						escapeHtml(item.status || tr('teams.uploading')) +
+						'</span>'
+					: item.err
+						? '<span class="tm-chip-st">' + escapeHtml(item.err) + '</span>'
+						: '') +
+				// Failed upload: resend the same file from the chip.
+				(item.err && item.file
+					? '<button type="button" class="tm-chip-x tm-chip-retry" data-att-retry="' +
+						idx +
+						'" aria-label="' +
+						escapeHtml(tr('app.att_retry')) +
+						'" title="' +
+						escapeHtml(tr('app.att_retry')) +
+						'">' +
+						iconSvg('rotate-cw') +
+						'</button>'
+					: '') +
+				'<button type="button" class="tm-chip-x" data-att-x="' +
+				idx +
+				'" aria-label="' +
+				escapeHtml(tr('teams.attach_remove')) +
+				'" title="' +
+				escapeHtml(tr('teams.attach_remove')) +
+				'">' +
+				iconSvg('x') +
+				'</button></span>';
+		});
+		return markup ? '<div class="tm-attach-chips">' + markup + '</div>' : '';
+	}
+
+	function currentSession() {
+		return (state.team && state.team.session_id) || '';
+	}
+
+	function fetchFolder() {
+		var sessId = currentSession();
+		if (!sessId) return Promise.resolve();
+		return fetch('/coding/session/' + qv(sessId) + '?brain=' + qv(currentBrain()), {
+			credentials: 'same-origin',
+		})
+			.then(function (resp) {
+				return resp.json().catch(function () {
+					return {};
+				});
+			})
+			.then(function (data) {
+				if (currentSession() !== sessId) return;
+				state.folder = (data && data.folder) || null;
+				renderComposer();
+				if (state.side && state.tab === 'info') renderSide(true);
+			})
+			.catch(function () {})
+			.then(fetchRepos);
+	}
+
+	// GitHub repos attached to the team chat (team-github.js). Work and Help steps edit them and Naota pushes
+	// when a job finishes.
+	function fetchRepos() {
+		var sessId = currentSession(),
+			GITHUB = window.NaotaTeamGithub;
+		if (!sessId || !GITHUB) return Promise.resolve();
+		return GITHUB.load(sessId, currentBrain()).then(function (data) {
+			if (!data || currentSession() !== sessId) return;
+			applyRepos(data);
+		});
+	}
+	function applyRepos(data) {
+		state.repos = (data && data.repos) || [];
+		state.ghIcon = data && data.icon && data.icon.state ? data.icon : null;
+		renderComposer();
+		if (state.side && state.tab === 'info') renderSide(true);
+	}
+	function hideGithubPanel() {
+		var popEl = document.querySelector('.tm-gh-pop');
+		if (popEl) popEl.remove();
+		document.removeEventListener('mousedown', onGithubOutside, true);
+		document.removeEventListener('keydown', onGithubEscape, true);
+	}
+	// The (i) help opens its own popup (info-tip.js); reading it must not close the picker.
+	function onGithubOutside(ev) {
+		if (!(ev.target.closest && ev.target.closest('.tm-gh-pop, .info-pop, .info-pop-bg')))
+			hideGithubPanel();
+	}
+	function onGithubEscape(ev) {
+		if (ev.key === 'Escape') hideGithubPanel();
+	}
+	// The repo chip X detaches every repo, one request each. A repo holding unsaved work stays and the picker
+	// opens on it asking to keep or force-remove.
+	function unlinkTeamRepos() {
+		var sessId = currentSession(),
+			GITHUB = window.NaotaTeamGithub;
+		if (!sessId || !GITHUB || !GITHUB.detach || state.ghBusy) return;
+		state.ghBusy = true;
+		renderComposer();
+		state.repos
+			.map(function (resp) {
+				return resp.full_name;
+			})
+			.reduce(function (part, nameText) {
+				return part.then(function (stopFn) {
+					if (stopFn) return stopFn;
+					return GITHUB.detach(sessId, currentBrain(), nameText, false).then(function (data) {
+						return data && data.ok !== false ? null : { name: nameText, d: data || {} };
+					});
+				});
+			}, Promise.resolve(null))
+			.then(function (stopFn) {
+				state.ghBusy = false;
+				if (currentSession() !== sessId) return;
+				renderComposer();
+				return fetchRepos().then(function () {
+					if (!stopFn || currentSession() !== sessId) return;
+					if (stopFn.d.code === 'work_at_risk')
+						showGithubPanel({ name: stopFn.name, risk: stopFn.d.risk, count: stopFn.d.count });
+					else showNote(stopFn.d.error || tr('gh.err_net'));
+				});
+			});
+	}
+	function showGithubPanel(askItem) {
+		var GITHUB = window.NaotaTeamGithub;
+		var composerEl = state.el.querySelector('.tm-composer');
+		if (!GITHUB || !composerEl || !state.team || !currentSession()) return;
+		hideGithubPanel();
+		hideFolderPanel();
+		var popEl = document.createElement('div');
+		popEl.className = 'cp-menu tm-folder-pop tm-gh-pop';
+		positionAbovePlus(popEl, composerEl);
+		popEl.innerHTML =
+			'<div class="cp-mi cp-back">' +
+			escapeHtml(tr('gh.menu')) +
+			infoButton() +
+			'</div>' +
+			infoBlock(escapeHtml(tr('teams.gh_how'))) +
+			'<div class="cp-sep"></div><div class="tm-gh-body"></div>';
+		document.body.appendChild(popEl);
+		var sessId = currentSession();
+		GITHUB.panel(popEl.querySelector('.tm-gh-body'), {
+			sid: function () {
+				return currentSession() === sessId ? sessId : '';
+			},
+			brain: currentBrain,
+			current: function () {
+				return state.repos.map(function (it) {
+					return it.full_name;
+				});
+			},
+			changed: function (data) {
+				if (currentSession() === sessId) applyRepos(data);
+			},
+			ask: askItem || null,
+			close: hideGithubPanel,
+			connections: function () {
+				try {
+					window.Alpine.store('nav').go('mcp');
+				} catch (ev) {
+					location.hash = '#p=mcp';
+				}
+			},
+		});
+		setTimeout(function () {
+			document.addEventListener('mousedown', onGithubOutside, true);
+			document.addEventListener('keydown', onGithubEscape, true);
+		}, 0);
+	}
+
+	function pinFolderForTeam(part) {
+		var sessId = currentSession();
+		if (!sessId) return Promise.resolve('');
+		var other = new FormData();
+		other.append('path', part);
+		other.append('brain', currentBrain());
+		return fetch('/coding/session/' + qv(sessId) + '/pin', {
+			method: 'POST',
+			body: other,
+			credentials: 'same-origin',
+		})
+			.then(function (resp) {
+				return resp.json().catch(function () {
+					return {};
+				});
+			})
+			.then(function (data) {
+				if (!data || data.ok === false) return (data && data.error) || tr('cp.pin_failed');
+				if (currentSession() === sessId) {
+					state.folder = data.folder || null;
+					renderComposer();
+					if (state.side && state.tab === 'info') renderSide(true);
+				}
+				return '';
+			})
+			.catch(function () {
+				return tr('teams.err_network');
+			});
+	}
+
+	// Folder picker from the main chat (composer-folder.js) in a small popup above the team composer.
+	function hideFolderPanel() {
+		var popEl = document.querySelector('.tm-folder-pop');
+		if (popEl) popEl.remove();
+		document.removeEventListener('mousedown', onFolderOutside, true);
+		document.removeEventListener('keydown', onFolderEscape, true);
+	}
+	function onFolderOutside(ev) {
+		if (!(ev.target.closest && ev.target.closest('.tm-folder-pop'))) hideFolderPanel();
+	}
+	function onFolderEscape(ev) {
+		if (ev.key === 'Escape') hideFolderPanel();
+	}
+	function showFolderPanel() {
+		var folderPanelFor = window.NaotaPinnedFolder && window.NaotaPinnedFolder.panelFor;
+		var composerEl = state.el.querySelector('.tm-composer');
+		if (!folderPanelFor || !composerEl || !state.team) return;
+		hideFolderPanel();
+		var popEl = document.createElement('div');
+		popEl.className = 'cp-menu tm-folder-pop';
+		positionAbovePlus(popEl, composerEl);
+		popEl.innerHTML =
+			'<div class="cp-mi cp-back">' +
+			escapeHtml(tr('cp.pin_folder')) +
+			'</div><div class="cp-sep"></div><div class="tm-folder-body"></div>';
+		document.body.appendChild(popEl);
+		folderPanelFor({
+			brain: currentBrain,
+			current: function () {
+				return state.folder;
+			},
+			pin: pinFolderForTeam,
+			focus: function () {
+				var idx = state.el.querySelector('.tm-input');
+				if (idx) idx.focus();
+			},
+		})(popEl.querySelector('.tm-folder-body'), { close: hideFolderPanel });
+		setTimeout(function () {
+			document.addEventListener('mousedown', onFolderOutside, true);
+			document.addEventListener('keydown', onFolderEscape, true);
+		}, 0);
+	}
+
+	function fetchInfo() {
+		var sessId = currentSession();
+		if (!sessId) return Promise.resolve();
+		return fetch('/sessions/' + qv(sessId) + '/assets?brain=' + qv(currentBrain()), {
+			credentials: 'same-origin',
+		})
+			.then(function (resp) {
+				return resp.json().catch(function () {
+					return {};
+				});
+			})
+			.then(function (data) {
+				if (currentSession() !== sessId) return;
+				state.info = {
+					files: (data && data.files) || [],
+					links: (data && data.links) || [],
+					counts: (data && data.counts) || null,
+					err: data && data.ok === false ? data.error || '' : '',
+				};
+				// With the archive open, reload its page (a sent or removed file shows) but keep the search.
+				if (state.side && state.tab === 'info') {
+					if (state.assets) fetchAssets();
+					else renderSide(true);
+				}
+			})
+			.catch(function () {
+				state.info = { files: [], links: [], err: tr('teams.err_network') };
+				if (state.side && state.tab === 'info') renderSide(true);
+			});
+	}
+
+	// A file already in the brain can join the team without re-uploading. state.infoFind keeps the query and
+	// hits across panel redraws.
+	var infoFindDelay = null;
+	// /files/search rows where folders end with "/" (team-picker.js owns that rule; the fallback keeps files
+	// only).
+	function searchLines(itemList) {
+		var PICK = tagPickerApi();
+		return PICK && PICK.searchRows
+			? PICK.searchRows(itemList)
+			: (itemList || [])
+					.filter(function (entryItem) {
+						return entryItem.type !== 'dir';
+					})
+					.map(function (entryItem) {
+						return { path: entryItem.path, name: entryItem.name };
+					});
+	}
+	function infoFindLines() {
+		var findState = state.infoFind;
+		if (!findState || !String(findState.q || '').trim()) return '';
+		if (findState.state === 'searching')
+			return (
+				'<p class="tm-sub" role="status">' + escapeHtml(tr('teams.pick.doc_searching')) + '</p>'
+			);
+		if (!(findState.items || []).length)
+			return '<p class="tm-sub">' + escapeHtml(tr('teams.pick.doc_none')) + '</p>';
+		var haveSet = {};
+		((state.info && state.info.files) || []).forEach(function (fileObj) {
+			haveSet[fileObj.path] = true;
+		});
+		return (
+			'<ul class="tm-info-list tm-info-found">' +
+			findState.items
+				.map(function (entryItem, idx) {
+					var isOn = !!haveSet[entryItem.path] || !!(findState.added || {})[entryItem.path];
+					return (
+						'<li><span>' +
+						iconSvg(entryItem.dir ? 'folder' : 'file-text') +
+						'<span title="' +
+						escapeHtml(entryItem.path) +
+						'">' +
+						escapeHtml(entryItem.name) +
+						'</span></span>' +
+						'<button type="button" class="ws-btn" data-info-pick="' +
+						idx +
+						'"' +
+						(isOn ? ' disabled' : '') +
+						'>' +
+						escapeHtml(tr(isOn ? 'teams.pick.doc_added' : 'teams.pick.doc_add')) +
+						'</button></li>'
+					);
+				})
+				.join('') +
+			'</ul>'
+		);
+	}
+	function renderInfoFind() {
+		var boxEl = state.el && state.el.querySelector('.tm-info-fresults');
+		if (boxEl) boxEl.innerHTML = infoFindLines();
+	}
+	function infoQuery(textVal) {
+		var findState = (state.infoFind = state.infoFind || {
+			q: '',
+			items: [],
+			state: 'idle',
+			seq: 0,
+			added: {},
+		});
+		findState.q = textVal;
+		clearTimeout(infoFindDelay);
+		var wordList = String(textVal || '').trim(),
+			sequence = ++findState.seq;
+		if (!wordList) {
+			findState.items = [];
+			findState.state = 'idle';
+			renderInfoFind();
+			return;
+		}
+		findState.state = 'searching';
+		renderInfoFind();
+		infoFindDelay = setTimeout(function () {
+			// include_dirs lets a whole brain folder join as one document.
+			request('GET', '/files/search?mode=name&include_dirs=true&limit=20&q=' + qv(wordList))
+				.then(
+					function (resp) {
+						return resp.code === 200 ? resp.j.items || [] : [];
+					},
+					function () {
+						return [];
+					},
+				)
+				.then(function (itemList) {
+					if (state.infoFind !== findState || findState.seq !== sequence) return;
+					findState.items = searchLines(itemList);
+					findState.state = 'done';
+					renderInfoFind();
+				});
+		}, 280);
+	}
+	function infoChoice(idx) {
+		var findState = state.infoFind,
+			entryItem = findState && (findState.items || [])[idx];
+		if (!entryItem || !state.team) return;
+		findState.added[entryItem.path] = true;
+		renderInfoFind();
+		request('POST', teamPath('/files'), {
+			attachments: [{ brain_path: entryItem.path, name: entryItem.name }],
+		}).then(
+			function (resp) {
+				if (resp.code !== 200) {
+					delete findState.added[entryItem.path];
+					showNote((resp.j && resp.j.error) || tr('teams.attach_err'));
+					renderInfoFind();
+				}
+				fetchInfo();
+			},
+			function () {
+				delete findState.added[entryItem.path];
+				showNote(tr('teams.err_network'));
+				renderInfoFind();
+			},
+		);
+	}
+
+	function postAsset(pathText, formEl) {
+		var sessId = currentSession();
+		if (!sessId) return Promise.resolve();
+		return fetch('/sessions/' + qv(sessId) + '/assets' + pathText, {
+			method: 'POST',
+			body: formEl || new FormData(),
+			credentials: 'same-origin',
+		})
+			.then(function (resp) {
+				return resp.json().catch(function () {
+					return {};
+				});
+			})
+			.then(function (data) {
+				if (data && data.ok === false) showNote(data.error || tr('teams.err_generic'));
+				return fetchInfo();
+			})
+			.catch(function () {
+				showNote(tr('teams.err_network'));
+			});
+	}
+
+	function saveTeamLink() {
+		var field = state.el.querySelector('.tm-info-link');
+		var urlText = field ? field.value.trim() : '';
+		if (!urlText) {
+			if (field) field.focus();
+			return;
+		}
+		if (!/^https?:\/\//i.test(urlText)) urlText = 'https://' + urlText;
+		var fileObj = new FormData();
+		fileObj.append('url', urlText);
+		fileObj.append('label', '');
+		postAsset('/links', fileObj);
+	}
+
+	function uploadTeamDocs(fileList) {
+		if (!fileList.length || !state.team) return;
+		showNote(tr('teams.uploading'));
+		Promise.all(
+			fileList.slice(0, 10).map(function (fileObj) {
+				return uploadFn(fileObj)
+					.then(function (resp) {
+						return resp.code === 200 && resp.j.staged
+							? { path: resp.j.staged, name: fileObj.name }
+							: null;
+					})
+					.catch(function () {
+						return null;
+					});
+			}),
+		).then(function (received) {
+			var attachments = received.filter(Boolean);
+			if (!attachments.length) {
+				showNote(tr('teams.attach_err'));
+				return;
+			}
+			return request('POST', teamPath('/files'), { attachments: attachments }).then(
+				function (resp) {
+					showNote(resp.code === 200 ? '' : (resp.j && resp.j.error) || tr('teams.attach_err'));
+					fetchInfo();
+				},
+			);
+		});
+	}
+
+	// One line describing a team document, read by every member turn. Naota writes it (naota_project team=...)
+	// and the owner edits it with the pencil. Only documents with an id can be described.
+	function describeLine(it) {
+		return it.description
+			? '<span class="tm-info-desc">' + escapeHtml(it.description) + '</span>'
+			: '';
+	}
+	function describeBtn(it, kindName) {
+		if (!(it.manual && it.id)) return '';
+		return (
+			'<button type="button" class="tm-chip-x' +
+			(it.description ? ' on' : '') +
+			'" data-info-desc="' +
+			kindName +
+			'" data-ref="' +
+			escapeHtml(kindName === 'link' ? it.url : it.path) +
+			'" data-desc="' +
+			escapeHtml(it.description || '') +
+			'" aria-label="' +
+			escapeHtml(tr('teams.info_desc')) +
+			'" title="' +
+			escapeHtml(tr('teams.info_desc')) +
+			'">' +
+			iconSvg('pencil') +
+			'</button>'
+		);
+	}
+	// Uses the roomy text-edit-dialog.js editor, with prompt() as fallback when that script is missing.
+	function explainDoc(kindName, refVal, oldVal) {
+		var sendFn = function (textVal) {
+			var fileObj = new FormData();
+			fileObj.append('kind', kindName);
+			fileObj.append('ref', refVal);
+			fileObj.append('description', textVal);
+			return postAsset('/describe', fileObj);
+		};
+		var TEXT_EDIT = window.NaotaTextEdit;
+		if (TEXT_EDIT && TEXT_EDIT.open) {
+			return TEXT_EDIT.open({
+				title: tr('teams.info_desc'),
+				value: oldVal || '',
+				max: 200,
+				placeholder: tr('proj.desc_ph'),
+				hint: String(refVal || '')
+					.split('/')
+					.pop(),
+				allowEmpty: true,
+				save: function (textVal) {
+					return Promise.resolve(sendFn(textVal)).then(function () {
+						return '';
+					});
+				},
+			});
+		}
+		var textVal = window.prompt(tr('teams.info_desc_q'), oldVal || '');
+		if (textVal == null || textVal.trim() === (oldVal || '')) return;
+		return sendFn(textVal.trim());
+	}
+
+	// ---- short lists on Info, full archive ---- Info shows the newest few per kind with "See all"; the
+	// archive opens in the same panel with three tabs, search, day grouping and a pager. It pages from the
+	// server (GET /sessions/{id}/assets?kind=...), so it reaches every file, not just the 200 the panel
+	// receives.
+	var PREVIEW = { image: 6, file: 3, link: 3 };
+	var ASSET_PER_PAGE = { image: 24, file: 20, link: 20 };
+	var ASSET_KIND_LIST = ['image', 'file', 'link'];
+	var ASSET_TAB_KEYS = {
+		image: 'teams.storage_tab_images',
+		file: 'teams.storage_tab_files',
+		link: 'teams.storage_tab_links',
+	};
+	var ASSET_EMPTY_KEYS = {
+		image: 'teams.info_no_images',
+		file: 'teams.info_no_files',
+		link: 'teams.info_no_links',
+	};
+	// Coloured tile per file family; the tile shows the extension.
+	var ACCEPT_FILE_TYPES = {
+		pdf: 'pdf',
+		doc: 'doc',
+		docx: 'doc',
+		txt: 'doc',
+		md: 'doc',
+		rtf: 'doc',
+		odt: 'doc',
+		pages: 'doc',
+		xls: 'sheet',
+		xlsx: 'sheet',
+		csv: 'sheet',
+		ods: 'sheet',
+		numbers: 'sheet',
+		ppt: 'slide',
+		pptx: 'slide',
+		key: 'slide',
+		zip: 'zip',
+		rar: 'zip',
+		'7z': 'zip',
+		tar: 'zip',
+		gz: 'zip',
+		mp3: 'media',
+		wav: 'media',
+		m4a: 'media',
+		ogg: 'media',
+		flac: 'media',
+		mp4: 'media',
+		mov: 'media',
+		webm: 'media',
+		mkv: 'media',
+		html: 'code',
+		htm: 'code',
+		js: 'code',
+		ts: 'code',
+		py: 'code',
+		json: 'code',
+		css: 'code',
+		sh: 'code',
+		yml: 'code',
+		yaml: 'code',
+		xml: 'code',
+	};
+
+	function extOf(nameText) {
+		var msg = /\.([a-z0-9]{1,5})$/i.exec(String(nameText || ''));
+		return msg ? msg[1].toLowerCase() : '';
+	}
+	function uiLanguage() {
+		return (
+			(typeof document !== 'undefined' &&
+				document.documentElement &&
+				document.documentElement.lang) ||
+			'vi'
+		);
+	}
+	// Size like "95,7 KB" using the UI language's decimal mark.
+	function sizeText(cnt) {
+		cnt = Number(cnt) || 0;
+		if (cnt <= 0) return '';
+		var unitList = ['B', 'KB', 'MB', 'GB'],
+			idx = 0;
+		while (cnt >= 1024 && idx < unitList.length - 1) {
+			cnt /= 1024;
+			idx++;
+		}
+		var numVal;
+		try {
+			numVal = cnt.toLocaleString(uiLanguage(), { maximumFractionDigits: idx ? 1 : 0 });
+		} catch (ev) {
+			numVal = String(Math.round(cnt * 10) / 10);
+		}
+		return numVal + ' ' + unitList[idx];
+	}
+	// Day heading in the archive: Today, Yesterday, or a date with the year only when it differs.
+	function dayLabel(seconds) {
+		if (!seconds) return tr('teams.storage_undated');
+		var data = new Date(Number(seconds) * 1000),
+			cnt = new Date(),
+			yVal = new Date(cnt.getFullYear(), cnt.getMonth(), cnt.getDate() - 1);
+		if (data.toDateString() === cnt.toDateString()) return tr('teams.storage_today');
+		if (data.toDateString() === yVal.toDateString()) return tr('teams.storage_yesterday');
+		// Month as a number in Vietnamese ("tháng 10"), short name elsewhere ("Oct 5").
+		var msg = String(data.getMonth() + 1);
+		if (!/^vi/i.test(uiLanguage())) {
+			try {
+				msg = data.toLocaleDateString(uiLanguage(), { month: 'short' });
+			} catch (ev) {
+				// keep the number
+			}
+		}
+		return tr(
+			data.getFullYear() === cnt.getFullYear() ? 'teams.storage_day' : 'teams.storage_day_year',
+			{ d: data.getDate(), m: msg, y: data.getFullYear() },
+		);
+	}
+	// Month heading for pictures, with the year only when it differs.
+	function monthLabel(seconds) {
+		if (!seconds) return tr('teams.storage_undated');
+		var data = new Date(Number(seconds) * 1000),
+			msg = String(data.getMonth() + 1);
+		if (!/^vi/i.test(uiLanguage())) {
+			try {
+				msg = data.toLocaleDateString(uiLanguage(), { month: 'long' });
+			} catch (ev) {
+				// keep the number
+			}
+		}
+		return tr(
+			data.getFullYear() === new Date().getFullYear()
+				? 'teams.storage_month'
+				: 'teams.storage_month_year',
+			{ m: msg, y: data.getFullYear() },
+		);
+	}
+	// Splits a page into days (files, links) or months (pictures), newest first as served.
+	function byDay(itemList, monthList) {
+		var result = [],
+			current = null;
+		(itemList || []).forEach(function (it) {
+			var data = it.ts ? new Date(Number(it.ts) * 1000) : null;
+			var keyName = !data
+				? ''
+				: monthList
+					? data.getFullYear() + '-' + data.getMonth()
+					: data.toDateString();
+			if (!current || current.key !== keyName) {
+				current = {
+					key: keyName,
+					label: monthList ? monthLabel(it.ts) : dayLabel(it.ts),
+					items: [],
+				};
+				result.push(current);
+			}
+			current.items.push(it);
+		});
+		return result;
+	}
+	// Unnamed link: strip "https://" and "www." so pages of one site stay distinguishable.
+	function prettyUrl(urlText) {
+		return String(urlText || '')
+			.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+			.replace(/^www\./i, '')
+			.replace(/\/$/, '');
+	}
+	function sortNewest(listEl) {
+		return (listEl || []).slice().sort(function (item, other) {
+			return (Number(other.ts) || 0) - (Number(item.ts) || 0);
+		});
+	}
+	function hostnameOf(urlText) {
+		var msg = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(String(urlText || ''));
+		return msg ? msg[1].replace(/^www\./i, '') : '';
+	}
+
+	// One file row shared by Info and the archive: extension tile, name, size (plus day on Info), description,
+	// then pencil and X for team documents.
+	function fileRowHtml(fileObj, withDayLabel) {
+		var whereVal = fileObj.brain_path || fileObj.path;
+		var extension = extOf(fileObj.name || fileObj.label || whereVal);
+		var tileEl = fileObj.dir
+			? '<span class="tm-as-type" data-ft="dir">' + iconSvg('folder') + '</span>'
+			: '<span class="tm-as-type" data-ft="' +
+				(ACCEPT_FILE_TYPES[extension] || 'other') +
+				'"' +
+				(extension.length > 3 ? ' data-long="1"' : '') +
+				'>' +
+				escapeHtml((extension || '?').toUpperCase()) +
+				'</span>';
+		var metaObj = [];
+		if (fileObj.size) metaObj.push(escapeHtml(sizeText(fileObj.size)));
+		if (fileObj.exists === false)
+			metaObj.push(
+				'<span class="tm-as-gone">' +
+					iconSvg('circle-alert') +
+					escapeHtml(tr('teams.storage_gone')) +
+					'</span>',
+			);
+		if (withDayLabel && fileObj.ts) metaObj.push(escapeHtml(shortTime(fileObj.ts)));
+		// Folder documents open on the Files page; there is no raw file. It is a <button> because the page click
+		// handler only looks at buttons.
+		var nameText = fileObj.dir
+			? '<button type="button" class="tm-info-dir tm-as-name" data-info-open-dir="' +
+				escapeHtml(whereVal) +
+				'" title="' +
+				escapeHtml(whereVal) +
+				'"><span>' +
+				escapeHtml(fileObj.label || fileObj.name) +
+				'</span></button>'
+			: '<a class="tm-as-name" href="' +
+				escapeHtml(fileRawUrl(whereVal)) +
+				'" target="_blank" rel="noopener" title="' +
+				escapeHtml(whereVal) +
+				'"><span>' +
+				escapeHtml(fileObj.label || fileObj.name) +
+				'</span></a>';
+		return (
+			'<li class="tm-as-row">' +
+			tileEl +
+			'<span class="tm-as-main">' +
+			nameText +
+			(metaObj.length
+				? '<span class="tm-as-meta">' + metaObj.join('<span class="tm-as-dot">·</span>') + '</span>'
+				: '') +
+			describeLine(fileObj) +
+			'</span>' +
+			describeBtn(fileObj, 'file') +
+			(fileObj.manual && fileObj.id
+				? '<button type="button" class="tm-chip-x" data-info-del-file="' +
+					escapeHtml(fileObj.id) +
+					'" aria-label="' +
+					escapeHtml(tr('teams.info_remove')) +
+					'" title="' +
+					escapeHtml(tr('teams.info_remove')) +
+					'">' +
+					iconSvg('x') +
+					'</button>'
+				: '') +
+			'</li>'
+		);
+	}
+
+	// Link row: name (or address without the scheme), the site when it has a name, and the day on Info.
+	function linkRowHtml(ln, withDayLabel) {
+		var hostEl = hostnameOf(ln.url);
+		var metaObj = [];
+		if (hostEl && ln.label) metaObj.push(escapeHtml(hostEl));
+		if (withDayLabel && ln.ts) metaObj.push(escapeHtml(shortTime(ln.ts)));
+		return (
+			'<li class="tm-as-row"><span class="tm-as-type" data-ft="link">' +
+			iconSvg('globe') +
+			'</span><span class="tm-as-main">' +
+			'<a class="tm-as-name" href="' +
+			escapeHtml(ln.url) +
+			'" target="_blank" rel="noopener" title="' +
+			escapeHtml(ln.url) +
+			'"><span>' +
+			escapeHtml(ln.label || prettyUrl(ln.url)) +
+			'</span></a>' +
+			(metaObj.length
+				? '<span class="tm-as-meta">' + metaObj.join('<span class="tm-as-dot">·</span>') + '</span>'
+				: '') +
+			describeLine(ln) +
+			'</span>' +
+			describeBtn(ln, 'link') +
+			(ln.manual && ln.id
+				? '<button type="button" class="tm-chip-x" data-info-del-link="' +
+					escapeHtml(ln.id) +
+					'" aria-label="' +
+					escapeHtml(tr('teams.info_remove')) +
+					'" title="' +
+					escapeHtml(tr('teams.info_remove')) +
+					'">' +
+					iconSvg('x') +
+					'</button>'
+				: '') +
+			'</li>'
+		);
+	}
+
+	function imageTileMarkup(fileObj) {
+		var srcVal = fileRawUrl(fileObj.brain_path || fileObj.path);
+		return (
+			'<a class="nt-img-link" href="' +
+			escapeHtml(srcVal) +
+			'" data-img-ten="' +
+			escapeHtml(fileObj.name) +
+			'" target="_blank" rel="noopener" title="' +
+			escapeHtml(fileObj.name) +
+			'"><img src="' +
+			escapeHtml(srcVal) +
+			'" alt="" loading="lazy" onerror="ntImgGone(this)"></a>'
+		);
+	}
+
+	// "See all" appears only when the list holds more than it shows.
+	function seeAllHtml(kindName, totalVal) {
+		if (totalVal <= PREVIEW[kindName]) return '';
+		return (
+			'<button type="button" class="ws-btn tm-info-all" data-as-open="' +
+			kindName +
+			'">' +
+			escapeHtml(tr('teams.storage_see_all')) +
+			'</button>'
+		);
+	}
+
+	// Archive view: back row, three tabs with totals, search, pager, then one page grouped by day.
+	function assetsHtml(assetView, tally) {
+		tally = tally || {};
+		var tabList = ASSET_KIND_LIST.map(function (key) {
+			var cnt = key === 'image' ? tally.images : key === 'file' ? tally.files : tally.links;
+			return (
+				'<button type="button" class="tm-tab" role="tab" data-as-kind="' +
+				key +
+				'" aria-selected="' +
+				(assetView.kind === key ? 'true' : 'false') +
+				'"><span>' +
+				escapeHtml(tr(ASSET_TAB_KEYS[key])) +
+				'</span>' +
+				(cnt ? '<span class="tm-tab-n">' + cnt + '</span>' : '') +
+				'</button>'
+			);
+		}).join('');
+		var placeholder = tr(
+			assetView.kind === 'image'
+				? 'teams.storage_search_images'
+				: assetView.kind === 'link'
+					? 'teams.storage_search_links'
+					: 'teams.storage_search_files',
+		);
+		return (
+			'<div class="tm-as"><div class="tm-as-head">' +
+			'<button type="button" class="tm-as-back" data-as-back="1" aria-label="' +
+			escapeHtml(tr('teams.storage_back')) +
+			'" title="' +
+			escapeHtml(tr('teams.storage_back')) +
+			'">' +
+			iconSvg('chevron-left') +
+			'<span>' +
+			escapeHtml(tr('teams.storage_title')) +
+			'</span></button>' +
+			'<div class="tm-as-tabs" role="tablist">' +
+			tabList +
+			'</div>' +
+			'<div class="tm-as-tools"><label class="tm-jb-search tm-as-search">' +
+			iconSvg('search') +
+			'<input type="search" class="tm-as-q" value="' +
+			escapeHtml(assetView.q || '') +
+			'" placeholder="' +
+			escapeHtml(placeholder) +
+			'" aria-label="' +
+			escapeHtml(placeholder) +
+			'" enterkeyhint="search"></label>' +
+			'<span class="tm-as-pg">' +
+			assetPagerMarkup(assetView) +
+			'</span></div></div>' +
+			// data-lb-scope lets the viewer page through every picture on this page across days.
+			'<div class="tm-as-body" data-lb-scope="1">' +
+			assetsBodyHtml(assetView) +
+			'</div></div>'
+		);
+	}
+
+	function assetPagerMarkup(assetView) {
+		return assetView.total
+			? pagerMarkup('assets', assetView.page || 0, assetView.total, ASSET_PER_PAGE[assetView.kind])
+			: '';
+	}
+
+	function assetsBodyHtml(assetView) {
+		if (assetView.state === 'error')
+			return '<p class="tm-sub">' + escapeHtml(assetView.err || tr('teams.err_network')) + '</p>';
+		if (!assetView.items)
+			return '<p class="tm-sub pg-loading">' + escapeHtml(tr('common.loading')) + '</p>';
+		if (!assetView.items.length)
+			return (
+				'<p class="tm-sub tm-as-empty">' +
+				escapeHtml(
+					tr(
+						String(assetView.q || '').trim()
+							? 'teams.storage_no_match'
+							: ASSET_EMPTY_KEYS[assetView.kind],
+					),
+				) +
+				'</p>'
+			);
+		return byDay(assetView.items, assetView.kind === 'image')
+			.map(function (grp) {
+				var rowList =
+					assetView.kind === 'image'
+						? '<div class="tm-as-imgs">' + grp.items.map(imageTileMarkup).join('') + '</div>'
+						: '<ul class="tm-info-list tm-as-list">' +
+							grp.items
+								.map(function (it) {
+									return assetView.kind === 'link' ? linkRowHtml(it) : fileRowHtml(it);
+								})
+								.join('') +
+							'</ul>';
+				return (
+					'<section class="tm-as-day"><h5>' +
+					escapeHtml(grp.label) +
+					'</h5>' +
+					rowList +
+					'</section>'
+				);
+			})
+			.join('');
+	}
+
+	// Open the archive on a tab or switch tabs: back to page one, search kept while open.
+	function showAssets(kindName) {
+		if (ASSET_KIND_LIST.indexOf(kindName) < 0) kindName = 'file';
+		var bodyEl = state.el && state.el.querySelector('.tm-side-body');
+		var kept = state.assets ? state.assets.infoTop : bodyEl ? bodyEl.scrollTop : 0;
+		state.assets = {
+			kind: kindName,
+			q: state.assets ? state.assets.q : '',
+			page: 0,
+			items: null,
+			total: 0,
+			state: 'loading',
+			seq: 0,
+			infoTop: kept,
+		};
+		renderSide(true);
+		var nbVal = state.el && state.el.querySelector('.tm-side-body');
+		if (nbVal) nbVal.scrollTop = 0;
+		fetchAssets();
+	}
+
+	function closeAssetView() {
+		var topVal = state.assets ? state.assets.infoTop : 0;
+		state.assets = null;
+		clearTimeout(assetSearchTimer);
+		renderSide(true);
+		var nbVal = state.el && state.el.querySelector('.tm-side-body');
+		if (nbVal) nbVal.scrollTop = topVal || 0;
+		var goBack = state.el && state.el.querySelector('.tm-info-all');
+		if (goBack && typeof goBack.focus === 'function') {
+			try {
+				goBack.focus({ preventScroll: true });
+			} catch (ev) {
+				// older browsers
+			}
+		}
+	}
+
+	var assetSearchTimer = null;
+	function fetchAssets() {
+		var assetView = state.assets,
+			sessId = currentSession();
+		if (!assetView || !sessId) return Promise.resolve();
+		var sequence = (assetView.seq = (assetView.seq || 0) + 1);
+		var perPage = ASSET_PER_PAGE[assetView.kind];
+		var urlText =
+			'/sessions/' +
+			qv(sessId) +
+			'/assets?brain=' +
+			qv(currentBrain()) +
+			'&kind=' +
+			qv(assetView.kind) +
+			'&q=' +
+			qv(String(assetView.q || '').trim()) +
+			'&offset=' +
+			(assetView.page || 0) * perPage +
+			'&limit=' +
+			perPage;
+		return fetch(urlText, { credentials: 'same-origin' })
+			.then(function (resp) {
+				return resp.json().catch(function () {
+					return {};
+				});
+			})
+			.then(function (data) {
+				if (state.assets !== assetView || assetView.seq !== sequence || currentSession() !== sessId)
+					return;
+				if (!data || data.ok === false || !Array.isArray(data.items)) {
+					assetView.state = 'error';
+					assetView.err = (data && data.error) || '';
+					renderAssets();
+					return;
+				}
+				// Rows removed on the last page: step back to the new last page.
+				if (!data.items.length && assetView.page > 0 && data.total > 0) {
+					assetView.page = Math.ceil(data.total / perPage) - 1;
+					return fetchAssets();
+				}
+				assetView.items = data.items;
+				assetView.total = data.total || 0;
+				assetView.state = 'done';
+				assetView.err = '';
+				renderAssets();
+			})
+			.catch(function () {
+				if (state.assets !== assetView || assetView.seq !== sequence) return;
+				assetView.state = 'error';
+				assetView.err = tr('teams.err_network');
+				renderAssets();
+			});
+	}
+
+	// Redraw rows, pager and totals in place; the search box stays so focus and phone keyboard remain.
+	function renderAssets() {
+		var assetView = state.assets,
+			sidePanel = state.el && state.el.querySelector('.tm-side');
+		var boxEl = sidePanel && sidePanel.querySelector('.tm-as');
+		if (!assetView || !boxEl || !(state.side && state.tab === 'info')) {
+			if (state.side && state.tab === 'info') renderSide(true);
+			return;
+		}
+		boxEl.querySelector('.tm-as-body').innerHTML = assetsBodyHtml(assetView);
+		boxEl.querySelector('.tm-as-pg').innerHTML = assetPagerMarkup(assetView);
+		var ctr = (state.info && state.info.counts) || {};
+		Array.prototype.forEach.call(boxEl.querySelectorAll('[data-as-kind]'), function (other) {
+			var key = other.getAttribute('data-as-kind'),
+				cnt = key === 'image' ? ctr.images : key === 'file' ? ctr.files : ctr.links;
+			if (key === assetView.kind && !String(assetView.q || '').trim()) cnt = assetView.total; // the freshly read total is authoritative
+			var spanEl = other.querySelector('.tm-tab-n');
+			if (cnt && !spanEl)
+				other.insertAdjacentHTML('beforeend', '<span class="tm-tab-n">' + cnt + '</span>');
+			else if (spanEl && cnt) spanEl.textContent = cnt;
+			else if (spanEl) spanEl.parentNode.removeChild(spanEl);
+		});
+	}
+
+	function assetQuery(textVal) {
+		var assetView = state.assets;
+		if (!assetView) return;
+		assetView.q = textVal;
+		assetView.page = 0;
+		clearTimeout(assetSearchTimer);
+		assetSearchTimer = setTimeout(fetchAssets, 280);
+	}
+
+	function assetPageNo(folder) {
+		var assetView = state.assets;
+		if (!assetView) return;
+		var pageCount = Math.max(1, Math.ceil((assetView.total || 0) / ASSET_PER_PAGE[assetView.kind]));
+		var nextVal = Math.min(Math.max(0, (assetView.page || 0) + folder), pageCount - 1);
+		if (nextVal === assetView.page) return;
+		assetView.page = nextVal;
+		fetchAssets().then(function () {
+			var nbVal = state.el && state.el.querySelector('.tm-side-body');
+			if (nbVal) nbVal.scrollTop = 0;
+		});
+	}
+
+	// Info panel: members, working folder, then pictures, files and links shared in the team.
+	function infoTabMarkup(tm) {
+		if (!tm) return '';
+		var INFO = state.info;
+		var memberList = (tm.members || []).filter(function (msg) {
+			return msg.status !== 'left';
+		});
+		// description goes into the (i) beside the name to keep the head short
+		var markup =
+			'<div class="tm-info-head">' +
+			teamAvatarHtml(tm, 64) +
+			'<div class="tm-info-name"><span class="tm-info-title"><strong>' +
+			escapeHtml(tm.name) +
+			'</strong>' +
+			(tm.description ? infoButton() : '') +
+			'</span>' +
+			(tm.description ? infoBlock(escapeHtml(tm.description).replace(/\n/g, '<br>')) : '') +
+			'</div></div>';
+		markup +=
+			'<section class="tm-info-sec"><h4>' +
+			escapeHtml(tr('teams.info_members', { n: memberList.length + 1 })) +
+			'</h4><ul class="tm-info-members">' +
+			// The empty slot for the private-chat button keeps both badges aligned.
+			'<li>' +
+			avatarMarkup(tr('teams.you')) +
+			'<span>' +
+			escapeHtml(tr('teams.you')) +
+			'</span><span class="tm-info-badge tm-info-lead">' +
+			escapeHtml(tr('teams.lead_badge')) +
+			'</span><span class="tm-bar-x tm-info-chat tm-info-gap" aria-hidden="true"></span></li>' +
+			memberList
+				.map(function (msg) {
+					return (
+						'<li>' +
+						agentAvatarMarkup(msg, 28) +
+						'<span>' +
+						escapeHtml(msg.name || msg.slug) +
+						'</span>' +
+						(msg.agent_key && msg.agent_key === tm.leader_key
+							? '<span class="tm-info-badge">' + escapeHtml(tr('teams.leader_badge')) + '</span>'
+							: '') +
+						(msg.slug
+							? '<button type="button" class="tm-bar-x tm-info-chat" data-agent-chat="' +
+								escapeHtml(msg.slug) +
+								'" aria-label="' +
+								escapeHtml(tr('teams.chat_private')) +
+								'" title="' +
+								escapeHtml(tr('teams.chat_private')) +
+								'">' +
+								iconSvg('message-circle') +
+								'</button>'
+							: '') +
+						'</li>'
+					);
+				})
+				.join('') +
+			'</ul></section>';
+		markup +=
+			'<section class="tm-info-sec"><h4>' +
+			escapeHtml(tr('teams.info_folder')) +
+			'</h4>' +
+			(state.folder
+				? '<div class="tm-info-row">' +
+					iconSvg('folder') +
+					'<span class="tm-info-grow" title="' +
+					escapeHtml(state.folder.path) +
+					'">' +
+					escapeHtml(state.folder.name) +
+					'</span><button type="button" class="ws-btn" data-folder-open="1">' +
+					escapeHtml(tr('teams.change')) +
+					'</button></div>'
+				: '<button type="button" class="ws-btn" data-folder-open="1">' +
+					iconSvg('folder') +
+					' ' +
+					escapeHtml(tr('cp.pin_folder')) +
+					'</button>') +
+			'</section>';
+		markup +=
+			'<section class="tm-info-sec"><h4>' +
+			escapeHtml(tr('gh.menu')) +
+			'</h4>' +
+			(state.repos.length
+				? state.repos
+						.map(function (resp) {
+							return (
+								'<div class="tm-info-row">' +
+								githubLogo() +
+								'<span class="tm-info-grow" title="' +
+								escapeHtml(resp.worktree || resp.full_name) +
+								'">' +
+								escapeHtml(resp.full_name) +
+								(resp.branch
+									? ' <span class="tm-sub">' + escapeHtml(resp.branch) + '</span>'
+									: '') +
+								'</span></div>'
+							);
+						})
+						.join('') +
+					'<button type="button" class="ws-btn" data-gh-open="1">' +
+					escapeHtml(tr('teams.change')) +
+					'</button>'
+				: '<button type="button" class="ws-btn" data-gh-open="1">' +
+					githubLogo() +
+					' ' +
+					escapeHtml(tr('teams.gh_attach')) +
+					'</button>') +
+			'</section>';
+		if (!INFO)
+			return markup + '<p class="tm-sub pg-loading">' + escapeHtml(tr('common.loading')) + '</p>';
+		var imageList = sortNewest(
+			INFO.files.filter(function (fileObj) {
+				return fileObj.image;
+			}),
+		);
+		var docList = sortNewest(
+			INFO.files.filter(function (fileObj) {
+				return !fileObj.image;
+			}),
+		);
+		var linkList = sortNewest(INFO.links);
+		// Real totals (the server only sends the newest 200 per list); older servers fall back to lengths.
+		var ctr = INFO.counts || {
+			images: imageList.length,
+			files: docList.length,
+			links: linkList.length,
+		};
+		if (ctr.images) {
+			markup +=
+				'<section class="tm-info-sec"><h4>' +
+				escapeHtml(tr('teams.info_images', { n: ctr.images })) +
+				'</h4><div class="tm-info-imgs">' +
+				imageList.slice(0, PREVIEW.image).map(imageTileMarkup).join('') +
+				'</div>' +
+				seeAllHtml('image', ctr.images) +
+				'</section>';
+		}
+		// the (i) by each heading explains access and sources; empty lines stay short
+		markup +=
+			'<section class="tm-info-sec"><div class="tm-info-sechead"><h4>' +
+			escapeHtml(tr('teams.info_files', { n: ctr.files })) +
+			infoButton() +
+			'</h4>' +
+			'<button type="button" class="ws-btn" data-info-add-file="1">' +
+			iconSvg('plus') +
+			' ' +
+			escapeHtml(tr('teams.info_add_file')) +
+			'</button></div>' +
+			infoBlock(escapeHtml(tr('teams.info_files_help'))) +
+			'<div class="tm-info-addlink"><input type="search" class="tm-info-fsearch" value="' +
+			escapeHtml((state.infoFind && state.infoFind.q) || '') +
+			'" placeholder="' +
+			escapeHtml(tr('teams.pick.doc_search_ph')) +
+			'" aria-label="' +
+			escapeHtml(tr('teams.pick.doc_search_ph')) +
+			'"></div>' +
+			'<div class="tm-info-fresults">' +
+			infoFindLines() +
+			'</div>' +
+			(docList.length
+				? '<ul class="tm-info-list tm-as-list">' +
+					docList
+						.slice(0, PREVIEW.file)
+						.map(function (fileObj) {
+							return fileRowHtml(fileObj, true);
+						})
+						.join('') +
+					'</ul>' +
+					seeAllHtml('file', ctr.files)
+				: '<p class="tm-sub">' + escapeHtml(tr('teams.info_no_files')) + '</p>') +
+			'</section>';
+		markup +=
+			'<section class="tm-info-sec"><h4>' +
+			escapeHtml(tr('teams.info_links', { n: ctr.links })) +
+			infoButton() +
+			'</h4>' +
+			infoBlock(escapeHtml(tr('teams.info_links_help'))) +
+			'<div class="tm-info-addlink"><input type="url" class="tm-info-link" placeholder="' +
+			escapeHtml(tr('teams.info_link_ph')) +
+			'">' +
+			'<button type="button" class="ws-btn" data-info-add-link="1">' +
+			escapeHtml(tr('teams.info_add')) +
+			'</button></div>' +
+			(linkList.length
+				? '<ul class="tm-info-list tm-as-list">' +
+					linkList
+						.slice(0, PREVIEW.link)
+						.map(function (ln) {
+							return linkRowHtml(ln, true);
+						})
+						.join('') +
+					'</ul>' +
+					seeAllHtml('link', ctr.links)
+				: '<p class="tm-sub">' + escapeHtml(tr('teams.info_no_links')) + '</p>') +
+			'</section>';
+		if (INFO.err) markup += '<p class="tm-sub">' + escapeHtml(INFO.err) + '</p>';
+		return markup;
+	}
+
+	// ---- approval reply box ---- Opens the reply box of card `ident` (falsy closes), optionally quoting a
+	// line in a given mode.
+	function approvalOpenSet(ident, quoteObj, modeVal) {
+		if (ident !== APPROVAL_DRAFT.id) APPROVAL_DRAFT.draft = '';
+		else keepApprovalDraft();
+		APPROVAL_DRAFT.id = ident || '';
+		APPROVAL_DRAFT.quote = quoteObj === undefined ? -1 : quoteObj;
+		if (modeVal) APPROVAL_DRAFT.mode = modeVal;
+		else if (!ident) APPROVAL_DRAFT.mode = 'ask';
+		renderMessages(false);
+		restoreApprovalDraft(!!ident);
+	}
+
+	function approvalBox() {
+		return APPROVAL_DRAFT.id && state.el
+			? state.el.querySelector('.tm-ap-rp[data-ap-rp="' + APPROVAL_DRAFT.id + '"]')
+			: null;
+	}
+	function keepApprovalDraft() {
+		var boxEl = approvalBox(),
+			areaEl = boxEl && boxEl.querySelector('.tm-ap-ta');
+		if (areaEl) APPROVAL_DRAFT.draft = areaEl.value;
+	}
+	// After a redraw restore the typed words, and the caret when the box had focus.
+	function restoreApprovalDraft(focusEl) {
+		var boxEl = approvalBox(),
+			areaEl = boxEl && boxEl.querySelector('.tm-ap-ta');
+		if (!areaEl) return;
+		if (!areaEl.value && APPROVAL_DRAFT.draft) areaEl.value = APPROVAL_DRAFT.draft;
+		if (
+			focusEl &&
+			!(
+				typeof matchMedia === 'function' &&
+				matchMedia('(pointer: coarse)').matches &&
+				!areaEl.value
+			)
+		) {
+			try {
+				areaEl.focus();
+				areaEl.setSelectionRange(areaEl.value.length, areaEl.value.length);
+			} catch (ev) {}
+		}
+	}
+
+	// Approve, Change or Reject via POST .../approvals/{id}/decide. One key per decision per tab, so a retry
+	// after a lost connection replays the same answer; another tab gets "already decided".
+	function decideApproval(button, approvalId, revision, decimals, noteEl) {
+		state.apKeys = state.apKeys || {};
+		var subKey = approvalId + '|' + decimals;
+		var dayKey =
+			state.apKeys[subKey] ||
+			(state.apKeys[subKey] =
+				'ap-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
+		button.disabled = true;
+		return request('POST', teamPath('/approvals/' + qv(approvalId) + '/decide'), {
+			decision: decimals,
+			note: (noteEl || '').trim(),
+			decision_key: dayKey,
+			expected_rev: revision ? Number(revision) : null,
+		})
+			.then(function (resp) {
+				button.disabled = false;
+				if (resp.code !== 200) {
+					showError(resp);
+					return;
+				}
+				if (APPROVAL_DRAFT.id === approvalId) {
+					APPROVAL_DRAFT.id = '';
+					APPROVAL_DRAFT.draft = '';
+					APPROVAL_DRAFT.quote = -1;
+					APPROVAL_DRAFT.mode = 'ask';
+				}
+				fetchMessages(false);
+				fetchQueue();
+			})
+			.catch(function () {
+				button.disabled = false;
+				showNote(tr('teams.err_network'));
+			});
+	}
+
+	// Card owning a reply box, from the loaded messages.
+	function approvalOfMsg(approvalId) {
+		for (var idx = (state.msgs || []).length - 1; idx >= 0; idx--) {
+			var item = (state.msgs[idx].meta || {}).approval || null;
+			if (item && item.approval_id === approvalId) return item;
+		}
+		return null;
+	}
+
+	// Send from the reply box. Ask: a chat message quoting the card (or the chosen line) calling the requester;
+	// the card keeps waiting. Change / Reject: the decision with the words as its note.
+	function sendApproval(button, data) {
+		var boxEl = button.closest('.tm-ap-rp'),
+			areaEl = boxEl && boxEl.querySelector('.tm-ap-ta');
+		var wordList = areaEl ? areaEl.value.trim() : '';
+		if (!wordList) {
+			if (areaEl) areaEl.focus();
+			showNote(tr('teams.ap.need_words'));
+			return;
+		}
+		if (data.apSend !== 'ask')
+			return decideApproval(button, data.ap, data.apRev, data.apSend, wordList);
+		var approval = approvalOfMsg(data.ap);
+		if (!approval || !state.team) return;
+		var rowEl = approvalRows(approval)[APPROVAL_DRAFT.quote];
+		var quoteObj = rowEl
+			? tr('teams.ap.title') +
+				' · ' +
+				tr(rowEl[0]) +
+				': ' +
+				String(rowEl[1]).replace(/\s+/g, ' ').slice(0, 280)
+			: tr('teams.ap.title') + ': ' + (approval.title || '');
+		var quotes = quoteModule();
+		var whoVal = String(approval.requested_by || '');
+		var memberItem =
+			whoVal && whoVal.indexOf('mandate:') !== 0 ? findMember(state.team.members, whoVal) : null;
+		var bodyEl = {
+			text: quotes ? quotes.ghep(quoteObj, wordList) : quoteObj + '\n\n' + wordList,
+			mentions:
+				memberItem && (!memberItem.status || memberItem.status === 'active') ? [whoVal] : [],
+			as_job: false,
+			client_msg_id: APPROVAL_DRAFT.cid || (APPROVAL_DRAFT.cid = newClientId()),
+			// answering the card clears its bell notice on the server
+			approval_id: data.ap,
+		};
+		var teamAtStart = state.activeId;
+		button.disabled = true;
+		return request('POST', teamPath('/messages'), bodyEl)
+			.then(function (resp) {
+				button.disabled = false;
+				if (state.activeId !== teamAtStart) return;
+				if (resp.code !== 200) {
+					showError(resp);
+					return;
+				}
+				APPROVAL_DRAFT.id = '';
+				APPROVAL_DRAFT.draft = '';
+				APPROVAL_DRAFT.quote = -1;
+				APPROVAL_DRAFT.mode = 'ask';
+				APPROVAL_DRAFT.cid = '';
+				fetchMessages(false).then(function () {
+					renderMessages(true);
+				});
+				fetchQueue();
+			})
+			.catch(function () {
+				button.disabled = false;
+				showNote(tr('teams.err_network'));
+			}); // a retry reuses the client id
+	}
+
+	// ---- job reply box (browser part) ----
+
+	function jobReplyBox() {
+		return JOB_REPLY_DRAFT.id && state.el
+			? state.el.querySelector('.tm-jr-rp[data-jr-rp="' + JOB_REPLY_DRAFT.id + '"]')
+			: null;
+	}
+	function keepJobReplyDraft() {
+		var areaEl = jobReplyBox() && jobReplyBox().querySelector('.tm-jr-ta');
+		if (areaEl) JOB_REPLY_DRAFT.draft = areaEl.value;
+	}
+	function restoreJobReplyDraft(focusEl) {
+		var areaEl = jobReplyBox() && jobReplyBox().querySelector('.tm-jr-ta');
+		if (!areaEl) return;
+		if (!areaEl.value && JOB_REPLY_DRAFT.draft) areaEl.value = JOB_REPLY_DRAFT.draft;
+		if (
+			focusEl &&
+			!(
+				typeof matchMedia === 'function' &&
+				matchMedia('(pointer: coarse)').matches &&
+				!areaEl.value
+			)
+		) {
+			try {
+				areaEl.focus();
+				areaEl.setSelectionRange(areaEl.value.length, areaEl.value.length);
+			} catch (ev) {}
+		}
+	}
+
+	// Opens the reply box of job `ident`; the same id or "" closes it. From the composer pill, the Jobs tab
+	// opens with the box ready.
+	function jobReplyOpen(ident, button) {
+		var viaStrip = !!(button && button.closest && button.closest('.tm-jobs'));
+		var nextVal = ident && (viaStrip || ident !== JOB_REPLY_DRAFT.id) ? ident : '';
+		if (nextVal !== JOB_REPLY_DRAFT.id) {
+			JOB_REPLY_DRAFT.draft = '';
+			JOB_REPLY_DRAFT.cid = '';
+			JOB_REPLY_DRAFT.mode = 'answer';
+		} else keepJobReplyDraft();
+		JOB_REPLY_DRAFT.id = nextVal;
+		if (nextVal && !(state.side && state.tab === 'jobs')) showSidePanel('jobs', button);
+		else renderSide(true);
+		restoreJobReplyDraft(!!nextVal);
+	}
+
+	function blockedTask(ident) {
+		return (
+			((state.queue && state.queue.blocked) || []).filter(function (it) {
+				return it.id === ident;
+			})[0] || null
+		);
+	}
+
+	function sendJobReply(button, data) {
+		var areaEl = jobReplyBox() && jobReplyBox().querySelector('.tm-jr-ta');
+		var wordList = areaEl ? areaEl.value.trim() : '';
+		if (!wordList) {
+			if (areaEl) areaEl.focus();
+			showNote(tr('teams.ap.need_words'));
+			return;
+		}
+		var jobItem = blockedTask(data.jrTask);
+		if (!jobItem || !state.team) return;
+		var part = jobReplyPayload(
+			jobItem,
+			data.jrSend,
+			wordList,
+			state.team.members,
+			JOB_REPLY_DRAFT.cid || (JOB_REPLY_DRAFT.cid = newClientId()),
+		);
+		var teamAtStart = state.activeId;
+		button.disabled = true;
+		return request('POST', teamPath(part.path), part.body)
+			.then(function (resp) {
+				button.disabled = false;
+				if (state.activeId !== teamAtStart) return;
+				if (resp.code !== 200) {
+					showError(resp);
+					return;
+				}
+				JOB_REPLY_DRAFT.id = '';
+				JOB_REPLY_DRAFT.draft = '';
+				JOB_REPLY_DRAFT.cid = '';
+				JOB_REPLY_DRAFT.mode = 'answer';
+				showNote(tr(part.mode === 'ask' ? 'teams.jr.asked' : 'teams.jr.answered'));
+				renderSide(true);
+				fetchMessages(false).then(function () {
+					renderMessages(true);
+				});
+				fetchQueue();
+			})
+			.catch(function () {
+				button.disabled = false;
+				showNote(tr('teams.err_network'));
+			}); // a retry reuses the client id
+	}
+
+	function sendFn() {
+		var inputEl = state.el.querySelector('.tm-input');
+		if (!inputEl || !state.team) return;
+		// While recording: stop, wait for the final words, then send them.
+		if (state.dict && state.dictState !== 'idle') {
+			state.dictSend = true;
+			if (state.dict.active()) state.dict.stop();
+			return;
+		}
+		var typedText = inputEl.value.trim();
+		if (
+			state.atts.some(function (item) {
+				return item.busy;
+			})
+		) {
+			showNote(tr('teams.attach_wait'));
+			return;
+		}
+		// Failed uploads are never dropped silently: remove or resend them first.
+		if (
+			state.atts.some(function (item) {
+				return item.err;
+			})
+		) {
+			showNote(tr('app.att_failed_send'));
+			return;
+		}
+		var attachments = state.atts.filter(function (item) {
+			return item.path && !item.err;
+		});
+		if (!typedText && !attachments.length) return;
+		endMic();
+		clearNextSuggestion();
+		var scanVal = mentionScan(typedText, state.team.members, state.picked);
+		if (scanVal.ambiguous.length) {
+			renderHint();
+			return;
+		}
+		var mentionList = scanVal.keys;
+		// A reply puts the quoted message on top as a markdown quote, readable by every engine, and calls the
+		// replied-to assistant when nobody is mentioned.
+		var quotes = quoteModule();
+		// A /skill call leads as the skill block, followed by the quote and the words.
+		var SLASH = window.NaotaSlash;
+		var skillUse =
+			SLASH && SLASH.buildSkillInvocation
+				? skillCall(
+						typedText,
+						(state.skills || []).map(function (key) {
+							return key.slug;
+						}),
+					)
+				: null;
+		var wordList = skillUse ? skillUse.rest : typedText;
+		var textVal = state.replyTo && quotes ? quotes.ghep(state.replyTo.quote, wordList) : wordList;
+		if (skillUse) textVal = SLASH.buildSkillInvocation(skillUse.cmd, textVal, skillUse.mid);
+		if (state.replyTo && state.replyTo.key && !mentionList.length)
+			mentionList = [state.replyTo.key];
+		// Shows immediately as a pending bubble keyed by its client id until the server copy arrives. Retries reuse
+		// the id so the server returns the stored message instead of adding a turn.
+		var outboxEntry = {
+			cid: newClientId(),
+			text: textVal,
+			typed: typedText,
+			atts: attachments,
+			replyTo: state.replyTo,
+			asJob: state.asJob,
+			picked: state.picked,
+			ts: Date.now() / 1000,
+			state: 'sending',
+			err: '',
+		};
+		var bodyEl = {
+			text: textVal,
+			mentions: mentionList,
+			as_job: state.asJob,
+			client_msg_id: outboxEntry.cid,
+		};
+		if (scanVal.all) bodyEl.mention_all = true;
+		if (attachments.length)
+			bodyEl.attachments = attachments.map(function (item) {
+				return { path: item.path, name: item.name, kind: item.kind };
+			});
+		outboxEntry.body = bodyEl;
+		// Sending while filtered to one job: the message belongs to the full chat, so return to it.
+		if (state.filterTask) {
+			state.filterTask = '';
+			state.taskDetail = null;
+			renderFilterbar();
+		}
+		state.outbox.push(outboxEntry);
+		// The composer is free again immediately.
+		state.pending = null;
+		state.asJob = false;
+		state.picked = [];
+		state.replyTo = null;
+		state.plusOpen = false;
+		inputEl.value = '';
+		state.atts = [];
+		renderComposer();
+		var retryAgain = state.el.querySelector('.tm-input');
+		if (retryAgain) retryAgain.focus();
+		renderMessages(true);
+		sendOutboxEntry(outboxEntry);
+	}
+
+	// POSTs one outbox message. 200: kept as sent until the server copy appears. 4xx with an empty composer:
+	// the draft returns to the composer with the error. Network error, timeout or 5xx: the bubble shows "Not
+	// sent" with Retry.
+	function sendOutboxEntry(outboxEntry) {
+		var teamAtStart = state.activeId;
+		outboxEntry.state = 'sending';
+		outboxEntry.err = '';
+		var hasFailed = function (whyVal) {
+			if (state.activeId !== teamAtStart || state.outbox.indexOf(outboxEntry) < 0) return;
+			outboxEntry.state = 'failed';
+			outboxEntry.err = whyVal;
+			renderMessages(false);
+		};
+		request('POST', teamPath('/messages'), outboxEntry.body)
+			.then(function (resp) {
+				if (state.activeId !== teamAtStart || state.outbox.indexOf(outboxEntry) < 0) return;
+				if (resp.code === 200) {
+					outboxEntry.state = 'sent';
+					outboxEntry.mid = resp.j.message_id;
+					if (outboxEntry.atts.length && state.side && state.tab === 'info') fetchInfo();
+					showNote(
+						resp.j.notes && resp.j.notes.length
+							? resp.j.notes
+									.filter(function (cnt) {
+										return !/^[a-z_]+$/.test(cnt);
+									})
+									.join(' · ')
+							: '',
+					);
+					if ((resp.j.notes || []).indexOf('daily_cap') >= 0) showNote(tr('teams.daily_cap'));
+					// The bubble goes only after the server copy is on screen; a failed or late load no longer removes the
+					// message.
+					fetchMessages(false).then(function () {
+						trimOutbox();
+						renderMessages(false);
+					});
+					fetchQueue();
+					return;
+				}
+				var field = state.el.querySelector('.tm-input');
+				if (
+					resp.code >= 400 &&
+					resp.code < 500 &&
+					field &&
+					!field.value.trim() &&
+					!state.atts.length &&
+					!state.replyTo
+				) {
+					discardEntry(outboxEntry, false);
+					field.value = outboxEntry.typed;
+					state.atts = outboxEntry.atts;
+					state.replyTo = outboxEntry.replyTo;
+					state.asJob = outboxEntry.asJob;
+					state.picked = outboxEntry.picked;
+					renderComposer();
+					renderMessages(false);
+					showError(resp);
+					renderHint();
+					return;
+				}
+				hasFailed(tr('teams.err', { e: (resp.j && resp.j.error) || resp.code || '?' }));
+			})
+			.catch(function () {
+				hasFailed(tr('teams.err_network'));
+			});
+	}
+
+	// Removes a message from the outbox; `isDone` means delivered, so picture previews are released.
+	function discardEntry(outboxEntry, isDone) {
+		var idx = state.outbox.indexOf(outboxEntry);
+		if (idx >= 0) state.outbox.splice(idx, 1);
+		if (isDone) clearAttachments(outboxEntry.atts);
+	}
+
+	// Delivered messages whose server copy is in the list leave the outbox and free their previews.
+	function trimOutbox() {
+		var haveSet = {},
+			idList = {};
+		state.msgs.forEach(function (msg) {
+			if (msg.client_msg_id) haveSet[msg.client_msg_id] = true;
+			idList[Number(msg.id)] = true;
+		});
+		state.outbox.slice().forEach(function (part) {
+			if (part.state === 'sent' && (haveSet[part.cid] || (part.mid && idList[Number(part.mid)])))
+				discardEntry(part, true);
+		});
+	}
+
+	// Outbox messages not yet replaced by the server copy (which may arrive by socket before the POST answers).
+	function pendingRows() {
+		var haveSet = {},
+			idList = {};
+		state.msgs.forEach(function (msg) {
+			if (msg.client_msg_id) haveSet[msg.client_msg_id] = true;
+			idList[Number(msg.id)] = true;
+		});
+		return state.outbox.filter(function (part) {
+			return !haveSet[part.cid] && !(part.mid && idList[Number(part.mid)]);
+		});
+	}
+
+	// Pending owner message: same bubble as sent, with "Sending..." or "Not sent" plus Retry and Remove.
+	function pendingHtml(part) {
+		var hasFailed = part.state === 'failed';
+		var fakeEl = { id: '', ts: part.ts, author_kind: 'owner', content: part.text, meta: {} };
+		var fileList = (part.atts || [])
+			.map(function (item) {
+				return (
+					'<span class="tm-file' +
+					(item.url ? ' is-img' : '') +
+					'">' +
+					(item.url ? '<img src="' + escapeHtml(item.url) + '" alt="">' : iconSvg('file-text')) +
+					'<span>' +
+					escapeHtml(item.name) +
+					'</span></span>'
+				);
+			})
+			.join('');
+		var stateObj = hasFailed
+			? // short label; the reason sits in the tooltip
+				iconSvg('triangle-alert') +
+				'<span class="tm-pending-why" title="' +
+				escapeHtml(part.err || '') +
+				'">' +
+				escapeHtml(tr('teams.send_failed')) +
+				'</span>' +
+				'<button type="button" class="ws-btn tm-pending-retry" data-out-retry="' +
+				escapeHtml(part.cid) +
+				'">' +
+				escapeHtml(tr('teams.retry_action')) +
+				'</button><button type="button" class="tm-bar-x" data-out-drop="' +
+				escapeHtml(part.cid) +
+				'" aria-label="' +
+				escapeHtml(tr('teams.send_remove')) +
+				'" title="' +
+				escapeHtml(tr('teams.send_remove')) +
+				'">' +
+				iconSvg('x') +
+				'</button>'
+			: // delivered but the server copy is not shown yet; never "Sending..." forever
+				'<span>' +
+				escapeHtml(tr(part.state === 'sent' ? 'teams.sent_ok' : 'app.sending')) +
+				'</span>';
+		return (
+			'<div class="tm-msg tm-msg-owner tm-msg-pending' +
+			(hasFailed ? ' is-failed' : '') +
+			'" data-cid="' +
+			escapeHtml(part.cid) +
+			'">' +
+			'<div class="tm-col"><div class="tm-bubble">' +
+			bodyHtml(fakeEl, true) +
+			(fileList ? '<div class="tm-files">' + fileList + '</div>' : '') +
+			'</div><div class="tm-pending-st" role="status">' +
+			stateObj +
+			'</div></div></div>'
+		);
+	}
+
+	// An "@" right after a letter or digit is an email address: no suggestions, no mention.
+	function emailBefore(beforeVal) {
+		var msg = String(beforeVal || '').match(/(^|[\s\S])@[^\s@]*$/);
+		if (!msg) return false;
+		return !!msg[1] && /[\p{L}\p{N}_.+-]/u.test(msg[1]);
+	}
+
+	function suggestionQuery(inputEl) {
+		var beforeVal = inputEl.value.slice(0, inputEl.selectionStart || 0);
+		var msg = beforeVal.match(/@([^\s@]*)$/);
+		if (!msg || emailBefore(beforeVal)) return null;
+		return msg[1];
+	}
+
+	// "/" lists the brain's skills in the @ suggestion box. Session commands like /new or /model act on private
+	// chats and are not offered.
+	function fetchSkills() {
+		var other = currentBrain();
+		if (state.skills && state.skillsBrain === other) return Promise.resolve(state.skills);
+		return fetch('/skills?brain=' + qv(other), { credentials: 'same-origin' })
+			.then(function (resp) {
+				return resp.json().catch(function () {
+					return {};
+				});
+			})
+			.catch(function () {
+				return {};
+			})
+			.then(function (data) {
+				state.skills = (data && data.skills) || [];
+				state.skillsBrain = other;
+				return state.skills;
+			});
+	}
+	function suggestSkills(inputEl, boxEl, token) {
+		if (!state.skills || state.skillsBrain !== currentBrain()) {
+			hideSuggestions();
+			fetchSkills().then(function () {
+				if (state && state.el && state.el.isConnected && state.skills) suggestFn();
+			});
+			return;
+		}
+		var EXTRA = window.NaotaSlash;
+		var itemList = state.skills
+			.filter(function (key) {
+				return key && key.slug;
+			})
+			.map(function (key) {
+				return {
+					kind: 'skill',
+					cmd: key.slug,
+					name: key.name || key.slug,
+					group: key.group || '',
+					desc: key.description || '',
+				};
+			});
+		var listEl = (
+			EXTRA && EXTRA.filterItems ? EXTRA.filterItems(itemList, token.query) : itemList
+		).slice(0, 8);
+		state.sugKeys = listEl.map(function (key) {
+			return '/' + key.cmd;
+		});
+		if (state.sugIdx == null || state.sugIdx >= listEl.length) state.sugIdx = 0;
+		boxEl.hidden = !listEl.length;
+		inputEl.setAttribute('aria-expanded', listEl.length ? 'true' : 'false');
+		boxEl.innerHTML = listEl
+			.map(function (key, idx) {
+				var isOn = idx === state.sugIdx;
+				return (
+					'<button type="button" class="tm-sug-item tm-sug-skill' +
+					(isOn ? ' is-active' : '') +
+					'" role="option" id="tm-sug-' +
+					idx +
+					'" aria-selected="' +
+					(isOn ? 'true' : 'false') +
+					'" data-skill="' +
+					escapeHtml(key.cmd) +
+					'">' +
+					'<span class="tm-sug-all" aria-hidden="true">' +
+					iconSvg('sparkles') +
+					'</span>' +
+					'<span class="tm-sug-text"><span class="tm-sug-name">/' +
+					escapeHtml(key.cmd) +
+					(key.name !== key.cmd
+						? ' <span class="tm-sug-slug">' + escapeHtml(key.name) + '</span>'
+						: '') +
+					'</span>' +
+					(key.desc ? '<span class="tm-sug-role">' + escapeHtml(key.desc) + '</span>' : '') +
+					'</span></button>'
+				);
+			})
+			.join('');
+		if (listEl.length) inputEl.setAttribute('aria-activedescendant', 'tm-sug-' + state.sugIdx);
+		else inputEl.removeAttribute('aria-activedescendant');
+	}
+	function chooseSkill(slugVal) {
+		var inputEl = state.el.querySelector('.tm-input');
+		if (!inputEl || !slugVal) return;
+		var position = inputEl.selectionStart || inputEl.value.length;
+		var beforeVal = inputEl.value
+			.slice(0, position)
+			.replace(/\/([\p{L}\p{M}0-9_-]*)$/u, '/' + slugVal + ' ');
+		inputEl.value = beforeVal + inputEl.value.slice(position);
+		try {
+			inputEl.setSelectionRange(beforeVal.length, beforeVal.length);
+		} catch (ev) {}
+		inputEl.focus();
+		autoGrow(inputEl);
+		state.pending = null;
+		hideSuggestions();
+		renderHint();
+	}
+
+	function suggestFn() {
+		var inputEl = state.el.querySelector('.tm-input');
+		var boxEl = state.el.querySelector('.tm-sug');
+		if (!inputEl || !boxEl || !state.team) return;
+		var EXTRA = window.NaotaSlash;
+		var token =
+			EXTRA && EXTRA.tokenAtCaret
+				? EXTRA.tokenAtCaret(inputEl.value, inputEl.selectionStart || 0)
+				: null;
+		if (token) return suggestSkills(inputEl, boxEl, token);
+		var queryText = suggestionQuery(inputEl);
+		if (queryText === null) {
+			hideSuggestions();
+			return;
+		}
+		var listEl = mentionMatches(
+			state.team.members,
+			queryText,
+			mentionsFromText(inputEl.value, state.team.members, state.picked),
+		);
+		var seenMap = {};
+		(state.team.members || []).forEach(function (item) {
+			if (item.status && item.status !== 'active') return;
+			var cnt = foldName(item.name || item.slug).trim();
+			seenMap[cnt] = (seenMap[cnt] || 0) + 1;
+		});
+		var activeCount = (state.team.members || []).filter(function (item) {
+			return !item.status || item.status === 'active';
+		}).length;
+		var withEveryone = activeCount > 1 && EVERYONE_TOKEN.indexOf(foldName(queryText).trim()) === 0;
+		if (withEveryone)
+			listEl = [
+				{
+					agent_key: '*all',
+					name: '@' + EVERYONE_TOKEN,
+					title: tr('teams.mention_all', { n: activeCount }),
+					all: true,
+				},
+			].concat(listEl);
+		state.sugKeys = listEl.map(function (item) {
+			return item.agent_key;
+		});
+		if (state.sugIdx == null || state.sugIdx >= listEl.length) state.sugIdx = 0;
+		boxEl.hidden = !listEl.length;
+		inputEl.setAttribute('aria-expanded', listEl.length ? 'true' : 'false');
+		boxEl.innerHTML = listEl
+			.map(function (item, idx) {
+				// Duplicate names get the short slug to tell them apart; the assistant role sits under the name.
+				var isDuplicate = !item.all && seenMap[foldName(item.name || item.slug).trim()] > 1;
+				var isOn = idx === state.sugIdx;
+				return (
+					'<button type="button" class="tm-sug-item' +
+					(isOn ? ' is-active' : '') +
+					'" role="option" id="tm-sug-' +
+					idx +
+					'" aria-selected="' +
+					(isOn ? 'true' : 'false') +
+					'" data-mention="' +
+					escapeHtml(item.agent_key) +
+					'">' +
+					(item.all
+						? '<span class="tm-sug-all" aria-hidden="true">' + iconSvg('users') + '</span>'
+						: agentAvatarMarkup(item, 28)) +
+					'<span class="tm-sug-text"><span class="tm-sug-name">' +
+					escapeHtml(item.name || item.slug) +
+					(isDuplicate ? ' <span class="tm-sug-slug">' + escapeHtml(item.slug) + '</span>' : '') +
+					'</span>' +
+					(item.title ? '<span class="tm-sug-role">' + escapeHtml(item.title) + '</span>' : '') +
+					'</span></button>'
+				);
+			})
+			.join('');
+		if (listEl.length) inputEl.setAttribute('aria-activedescendant', 'tm-sug-' + state.sugIdx);
+		else inputEl.removeAttribute('aria-activedescendant');
+	}
+
+	function hideSuggestions() {
+		var boxEl = state.el.querySelector('.tm-sug');
+		if (boxEl) boxEl.hidden = true;
+		state.sugKeys = [];
+		state.sugIdx = 0;
+		var inputEl = state.el.querySelector('.tm-input');
+		if (inputEl) {
+			inputEl.setAttribute('aria-expanded', 'false');
+			inputEl.removeAttribute('aria-activedescendant');
+		}
+	}
+
+	// Keys while suggestions are open: up/down move, Enter or Tab insert, Escape closes. Returns true when
+	// handled. IME composition is left alone.
+	function handleSuggestKey(ev) {
+		var boxEl = state.el.querySelector('.tm-sug');
+		if (
+			!boxEl ||
+			boxEl.hidden ||
+			!(state.sugKeys || []).length ||
+			ev.isComposing ||
+			ev.keyCode === 229
+		)
+			return false;
+		var cnt = state.sugKeys.length;
+		if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+			ev.preventDefault();
+			state.sugIdx = ((state.sugIdx || 0) + (ev.key === 'ArrowDown' ? 1 : cnt - 1)) % cnt;
+			suggestFn();
+			return true;
+		}
+		if ((ev.key === 'Enter' && !ev.shiftKey) || ev.key === 'Tab') {
+			ev.preventDefault();
+			chooseMention(state.sugKeys[state.sugIdx || 0]);
+			return true;
+		}
+		if (ev.key === 'Escape') {
+			ev.preventDefault();
+			hideSuggestions();
+			return true;
+		}
+		return false;
+	}
+
+	function chooseMention(keyName) {
+		if (String(keyName || '').charAt(0) === '/') return chooseSkill(String(keyName).slice(1));
+		var inputEl = state.el.querySelector('.tm-input');
+		if (inputEl && keyName === '*all') {
+			// @all is read straight from the text (mentionScan), no pick needed.
+			var atPos = inputEl.selectionStart || inputEl.value.length;
+			var uptoVal = inputEl.value
+				.slice(0, atPos)
+				.replace(/@([^\s@]*)$/, '@' + EVERYONE_TOKEN + ' ');
+			inputEl.value = uptoVal + inputEl.value.slice(atPos);
+			try {
+				inputEl.setSelectionRange(uptoVal.length, uptoVal.length);
+			} catch (ev) {}
+			inputEl.focus();
+			autoGrow(inputEl);
+			keyName = '';
+		}
+		if (inputEl && keyName) {
+			var labelText = displayName(state.team.members, keyName);
+			var position = inputEl.selectionStart || inputEl.value.length;
+			var beforeVal = inputEl.value
+				.slice(0, position)
+				.replace(/@([^\s@]*)$/, '@' + labelText + ' ');
+			inputEl.value = beforeVal + inputEl.value.slice(position);
+			try {
+				inputEl.setSelectionRange(beforeVal.length, beforeVal.length);
+			} catch (ev) {}
+			inputEl.focus();
+			autoGrow(inputEl);
+			// Store the chosen key with the token text: same-name members stay distinct and editing the token cancels.
+			// Picks whose token vanished are dropped so they cannot claim a new token.
+			var lowered = (
+				inputEl.value.normalize ? inputEl.value.normalize('NFC') : inputEl.value
+			).toLowerCase();
+			state.picked = (state.picked || [])
+				.filter(function (part) {
+					if (!part || typeof part !== 'object') return true;
+					var ln = String(part.label || '');
+					return (
+						lowered.indexOf('@' + (ln.normalize ? ln.normalize('NFC') : ln).toLowerCase()) >= 0
+					);
+				})
+				.concat([{ key: keyName, label: labelText }]);
+		}
+		state.pending = null;
+		hideSuggestions();
+		renderHint();
+	}
+
+	function dropMention(keyName) {
+		var inputEl = state.el.querySelector('.tm-input');
+		if (!inputEl || !state.team) return;
+		if (keyName === '*all') {
+			inputEl.value = inputEl.value.replace(
+				new RegExp('(^|\\s)@' + EVERYONE_TOKEN + '(?![\\p{L}\\p{M}\\p{N}_])\\s?', 'giu'),
+				'$1',
+			);
+			state.pending = null;
+			autoGrow(inputEl);
+			inputEl.focus();
+			renderHint();
+			return;
+		}
+		var resp = removeMention(inputEl.value, state.team.members, state.picked, keyName);
+		inputEl.value = resp.text;
+		state.picked = resp.picked;
+		state.pending = null;
+		autoGrow(inputEl);
+		inputEl.focus();
+		renderHint();
+	}
+
+	function applyResult(resp, afterVal) {
+		if (resp.code === 409 && resp.j && resp.j.queue) {
+			state.queue = resp.j.queue;
+			lessonTitles(state.queue);
+			showNote(tr('teams.queue_changed'));
+			renderJobs();
+			renderSide();
+			return;
+		}
+		if (resp.code !== 200) return showError(resp);
+		if (resp.j && resp.j.team) state.team = resp.j.team;
+		if (resp.j && resp.j.queue) state.queue = resp.j.queue;
+		if (afterVal) afterVal();
+		fetchQueue();
+		fetchTeam();
+		fetchTeams(false);
+	}
+
+	function applyLevel(cnt, inputEl) {
+		if (!state.team) return;
+		var wasVal = levelOf(state.team);
+		if (cnt === 3 && typeof confirm === 'function' && !confirm(tr('teams.level_3_confirm'))) {
+			if (inputEl) inputEl.checked = false;
+			renderSide();
+			return;
+		}
+		var bodyEl =
+			cnt === 1
+				? { mode: 'limited', reason: 'owner_level_1' }
+				: { mode: 'full', grant: grantFor(cnt) };
+		if (cnt === 1 && wasVal === 1) return;
+		request('POST', teamPath('/authority'), bodyEl).then(function (resp) {
+			// On error redraw so the selection reflects the level actually applied.
+			if (resp.code !== 200) {
+				showError(resp);
+				renderSide(true);
+				return;
+			}
+			showNote(tr('teams.saved'));
+			applyResult(resp, renderSide);
+		});
+	}
+
+	// Pin / Unpin row menu (long press or right click). Escape (focus back to the row), outside click or a
+	// choice closes it.
+	function showRowMenu(ident) {
+		state.rowMenu = ident;
+		state.tagMenu = null;
+		state.focusRowMenu = true;
+		renderList();
+	}
+
+	function hideRowMenu(focusListRow) {
+		var ident = state.rowMenu;
+		state.rowMenu = null;
+		state.tagMenu = null;
+		renderList();
+		if (focusListRow && ident) {
+			var rowEl = state.el.querySelector('.tm-team[data-team="' + ident + '"]');
+			if (rowEl) rowEl.focus();
+		}
+	}
+
+	// Pin from the list, saved like the switch in the Team tab. Dependencies are injected for tests: postFn(on)
+	// sends, notify(text, retry) reports, reload() refreshes on success. HTTP or network errors show a visible
+	// note with Retry.
+	function pinTeamWith(ident, isOn, button, dependsOn) {
+		var boxEl = { checked: isOn, disabled: false };
+		if (button) button.disabled = true;
+		var retryAgain = function () {
+			return pinTeamWith(ident, isOn, null, dependsOn);
+		};
+		return savePin(
+			boxEl,
+			function (wanted) {
+				return dependsOn.post(wanted);
+			},
+			function () {
+				if (button) button.disabled = false;
+				dependsOn.reload();
+			},
+			function (resp) {
+				if (button) button.disabled = false;
+				dependsOn.notify(
+					resp && resp.network
+						? tr('teams.err_network')
+						: tr('teams.err', {
+								e: (resp && resp.j && resp.j.error) || (resp && resp.code) || '?',
+							}),
+					retryAgain,
+				);
+			},
+		);
+	}
+
+	function togglePinTeam(ident, isOn, button) {
+		return pinTeamWith(ident, isOn, button, {
+			post: function (wanted) {
+				return request('POST', '/teams/' + qv(ident) + '/pin', { on: wanted });
+			},
+			notify: showNote,
+			reload: function () {
+				fetchTeams(false);
+				if (ident === state.activeId) fetchTeam();
+			},
+		});
+	}
+
+	// Download the team bundle. Chat history, keys, model choices and Auto switches are never included.
+	function exportTeam(ident) {
+		var item = document.createElement('a');
+		item.href = '/teams/' + qv(ident) + '/export?brain=' + qv(currentBrain());
+		item.rel = 'noopener';
+		document.body.appendChild(item);
+		item.click();
+		item.remove();
+		showNote(tr('teams.share_note'));
+	}
+
+	// Import a team bundle: preview who joins and how many skills, then one confirmation.
+	function importTeamFile() {
+		// Same in-page picker as attachments so iOS keeps it alive.
+		pickFiles(function (fileList) {
+			var fileObj = fileList[0];
+			if (!fileObj) return;
+			var sendFn = function (previewText0) {
+				var formData = new FormData();
+				formData.append('file', fileObj);
+				formData.append('brain', currentBrain());
+				formData.append('preview', previewText0 ? '1' : '0');
+				return fetch('/teams/import', {
+					method: 'POST',
+					credentials: 'same-origin',
+					body: formData,
+				}).then(function (resp) {
+					return resp.json().catch(function () {
+						return {};
+					});
+				});
+			};
+			sendFn(true).then(function (pvVal) {
+				if (!pvVal || !pvVal.ok) {
+					showNote((pvVal && pvVal.error) || tr('teams.import_bad'));
+					return;
+				}
+				var askItem = tr('teams.import_confirm', {
+					name: pvVal.name,
+					n: (pvVal.members || []).length,
+					s: (pvVal.skills || []).length,
+				});
+				if (typeof confirm === 'function' && !confirm(askItem)) return;
+				sendFn(false).then(function (resp) {
+					if (!resp || !resp.ok) {
+						showNote((resp && resp.error) || tr('teams.import_bad'));
+						return;
+					}
+					showNote(
+						tr('teams.imported', {
+							name: (resp.team && resp.team.name) || pvVal.name,
+							kept: (resp.kept || []).length,
+						}),
+					);
+					fetchTeams(false);
+				});
+			});
+		}, '.zip,application/zip');
+	}
+
+	function toggleMute(ident, isOn, button) {
+		return pinTeamWith(ident, isOn, button, {
+			post: function (wanted) {
+				return request('POST', '/teams/' + qv(ident) + '/mute', { on: wanted });
+			},
+			notify: showNote,
+			reload: function () {
+				fetchTeams(false);
+			},
+		});
+	}
+
+	// ---- member picker (team-picker.js) ----
+
+	function tagPickerApi() {
+		return (typeof window !== 'undefined' && window.NaotaTeamPicker) || null;
+	}
+
+	// Assistants from the Partners page (name, role, tags, picture), the same source as its left column.
+	function fetchRoster() {
+		if (state.pickSt) state.pickSt.rosterState = 'loading';
+		return request('GET', '/agents?prompt=0').then(
+			function (resp) {
+				if (resp.code === 200) state.roster = resp.j.agents || [];
+				if (state.pickSt) state.pickSt.rosterState = resp.code === 200 ? 'ok' : 'error';
+			},
+			function () {
+				if (state.pickSt) state.pickSt.rosterState = 'error';
+			},
+		);
+	}
+
+	function showPicker(modeVal, openerEl) {
+		if (!tagPickerApi()) return;
+		var excluded =
+			modeVal === 'add' && state.team
+				? (state.team.members || [])
+						.filter(function (msg) {
+							return !msg.status || msg.status === 'active';
+						})
+						.map(function (msg) {
+							return msg.slug;
+						})
+				: [];
+		// `reqId` is unique per open of the create box, so a double click or a resend returns the team already
+		// created.
+		state.pickSt = {
+			mode: modeVal,
+			query: '',
+			tag: '',
+			selected: [],
+			leader: '',
+			leaderTouched: false,
+			leaderDropped: false,
+			name: '',
+			desc: '',
+			descOpen: false,
+			exclude: excluded,
+			saving: false,
+			error: '',
+			rosterState: (state.roster || []).length ? 'ok' : 'loading',
+			// documents picked in the create box (docs, links, brain file search)
+			docs: [],
+			links: [],
+			docQuery: '',
+			docResults: [],
+			docState: 'idle',
+			docsOpen: false,
+			linkDraft: '',
+			linkBad: false,
+			// GitHub repos picked in the create box, attached to the team chat once created
+			repos: [],
+			repoOpen: false,
+			reqId: newClientId(),
+		};
+		state.pickOpener = openerEl || null;
+		document.removeEventListener('keydown', onPickerEscape, true);
+		document.addEventListener('keydown', onPickerEscape, true);
+		renderPicker('all');
+		fetchRoster().then(function () {
+			if (state.pickSt) renderPicker('all');
+		});
+	}
+
+	// Escape closes the picker even if focus left the overlay.
+	function onPickerEscape(ev) {
+		if (ev.key === 'Escape' && state && state.pickSt) {
+			ev.preventDefault();
+			hidePicker();
+		}
+	}
+
+	function hidePicker() {
+		document.removeEventListener('keydown', onPickerEscape, true);
+		state.pickSt = null;
+		if (state.pickHost) {
+			state.pickHost.remove();
+			state.pickHost = null;
+		}
+		var goBack = state.pickOpener;
+		state.pickOpener = null;
+		if (goBack && goBack.isConnected) {
+			try {
+				goBack.focus();
+			} catch (ev) {}
+		}
+	}
+
+	// Redraw only what changed: search or tag change replaces the list (caret kept); a pick replaces chips,
+	// list, coordinator field and footer; "all" rebuilds everything.
+	function renderPicker(piece) {
+		var PICK = tagPickerApi();
+		var stateObj = state.pickSt;
+		if (!PICK || !stateObj) return;
+		// The overlay attaches to <body>: the page sits in .cview, a lower stacking context, so the app bar would
+		// cover the close button on phones. Events bind on the overlay directly.
+		var hostEl = state.pickHost;
+		if (!hostEl || !hostEl.isConnected) {
+			hostEl = document.createElement('div');
+			hostEl.className = 'tmp-host';
+			document.body.appendChild(hostEl);
+			hostEl.addEventListener('click', handleClick);
+			hostEl.addEventListener('change', handleChange);
+			hostEl.addEventListener('input', handleInput);
+			hostEl.addEventListener('keydown', handleKey);
+			state.pickHost = hostEl;
+		}
+		var rosterList = state.roster || [];
+		if (piece === 'all' || !hostEl.firstChild) {
+			hostEl.innerHTML = PICK.html(stateObj, rosterList);
+			var firstEl = hostEl.querySelector(
+				stateObj.mode === 'create' ? '.tmp-name-input' : '.tmp-search-input',
+			);
+			if (firstEl && !(typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches))
+				firstEl.focus();
+			pickerMountRepos(); // the repo picker is live DOM lost by a full redraw, so remount it
+			return;
+		}
+		var putFn = function (selector, markup) {
+			var boxEl = hostEl.querySelector(selector);
+			if (boxEl) boxEl.innerHTML = markup;
+		};
+		putFn('.tmp-tags-box', PICK.tagsHtml(rosterList, stateObj));
+		putFn('.tmp-list', PICK.listHtml(rosterList, stateObj));
+		if (piece === 'filter') return;
+		putFn('.tmp-selected-box', PICK.selectedHtml(rosterList, stateObj));
+		putFn('.tmp-preview-box', PICK.previewHtml(rosterList, stateObj));
+		putFn('.tmp-foot-box', PICK.footerHtml(stateObj));
+		var errObj = hostEl.querySelector('.tmp-error');
+		if (errObj && !stateObj.error) errObj.remove();
+	}
+
+	function pickerToggle(slugVal) {
+		var wasVal = document.activeElement;
+		var viaChip = wasVal && wasVal.classList && wasVal.classList.contains('tmp-sel-x');
+		state.pickSt = tagPickerApi().toggle(state.pickSt, slugVal);
+		state.pickSt.error = '';
+		renderPicker('pick');
+		// A redraw replaced the focused node: refocus the same control (or the search after a chip x) so the
+		// keyboard flow and Escape keep working.
+		var hostEl = state.pickHost;
+		var goBack =
+			hostEl &&
+			(viaChip
+				? hostEl.querySelector('.tmp-search-input')
+				: hostEl.querySelector(
+						'.tmp-check[data-pick-slug="' +
+							(window.CSS && CSS.escape ? CSS.escape(slugVal) : slugVal) +
+							'"]',
+					));
+		// preventScroll: the row is already visible, do not let focus scroll the picker.
+		if (goBack) {
+			try {
+				goBack.focus({ preventScroll: true });
+			} catch (ev) {}
+		}
+	}
+
+	function pickerFail(msgText) {
+		if (!state.pickSt) return;
+		state.pickSt.saving = false;
+		state.pickSt.error = msgText;
+		renderPicker('all');
+	}
+
+	// ---- documents in the create box ---- Nothing is attached while the box is open; picks live in
+	// state.pickSt and go with POST /teams. Only changed parts redraw so the inputs keep their caret.
+	function renderDocPicker(wholeText) {
+		var PICK = tagPickerApi(),
+			stateObj = state.pickSt,
+			hostEl = state.pickHost;
+		if (!PICK || !stateObj || !hostEl) return;
+		var putFn = function (selector, markup) {
+			var boxEl = hostEl.querySelector(selector);
+			if (boxEl) boxEl.innerHTML = markup;
+		};
+		if (wholeText) {
+			putFn('.tmp-docs-box', PICK.docsHtml(stateObj));
+			pickerMountRepos();
+		} else {
+			putFn('.tmp-docs-chips', PICK.docChipsHtml(stateObj));
+			putFn('.tmp-doc-results', PICK.docResultsHtml(stateObj));
+			putFn('.tmp-docs-sum', PICK.docsSummaryHtml(stateObj));
+		}
+		putFn('.tmp-foot-box', PICK.footerHtml(stateObj));
+	}
+
+	// GitHub repos in the create box, same picker as the Info tab, but ticks only change state.pickSt.repos;
+	// submitPickerForm attaches them to the new team. Remounted after each full redraw of the documents block.
+	function pickerToggleRepos() {
+		var stateObj = state.pickSt;
+		if (!stateObj) return;
+		stateObj.repoOpen = !stateObj.repoOpen;
+		var hostEl = state.pickHost,
+			boxEl = hostEl && hostEl.querySelector('.tmp-repo-box'),
+			button = hostEl && hostEl.querySelector('.tmp-repo-open');
+		if (button) button.setAttribute('aria-expanded', stateObj.repoOpen ? 'true' : 'false');
+		if (boxEl) {
+			boxEl.hidden = !stateObj.repoOpen;
+			if (!stateObj.repoOpen) boxEl.innerHTML = '';
+		}
+		pickerMountRepos();
+	}
+	function pickerMountRepos() {
+		var stateObj = state.pickSt,
+			hostEl = state.pickHost,
+			GITHUB = window.NaotaTeamGithub;
+		var boxEl = hostEl && hostEl.querySelector('.tmp-repo-box');
+		if (!stateObj || !stateObj.repoOpen || !boxEl || !GITHUB || stateObj.mode !== 'create') return;
+		boxEl.hidden = false;
+		GITHUB.panel(boxEl, {
+			brain: currentBrain,
+			current: function () {
+				return (state.pickSt && state.pickSt.repos) || [];
+			},
+			save: function (nameList) {
+				if (!state.pickSt) return { ok: false };
+				state.pickSt = tagPickerApi().setRepos(state.pickSt, nameList);
+				return {
+					ok: true,
+					repos: state.pickSt.repos.map(function (cnt) {
+						return { full_name: cnt };
+					}),
+				};
+			},
+			changed: function () {
+				renderDocPicker();
+			},
+			close: function () {
+				if (state.pickSt) {
+					state.pickSt.repoOpen = false;
+					renderDocPicker(true);
+				}
+			},
+			connections: function () {
+				hidePicker();
+				try {
+					window.Alpine.store('nav').go('mcp');
+				} catch (ev) {
+					location.hash = '#p=mcp';
+				}
+			},
+		});
+	}
+	// After POST /teams attach the picked repos to the new team chat. Cloning can be slow, so the team opens
+	// first; failures are reported on the team where Info can retry.
+	function linkReposToNewTeam(teamObj, nameList, isQuiet) {
+		var sessId = teamObj && teamObj.session_id;
+		if (!sessId || !(nameList || []).length) return;
+		var other = new FormData();
+		other.append('brain', currentBrain());
+		other.append('repos', nameList.join(','));
+		if (!isQuiet) showNote(tr('gh.cloning')); // isQuiet: a documents note is already showing
+		fetch('/github/session/' + qv(sessId) + '/repos', {
+			method: 'POST',
+			body: other,
+			credentials: 'same-origin',
+		})
+			.then(function (resp) {
+				return resp.json().catch(function () {
+					return {};
+				});
+			})
+			.then(
+				function (data) {
+					if (!data || data.ok === false) {
+						showNote((data && data.error) || tr('gh.err_net'));
+						return;
+					}
+					if (state.note === tr('gh.cloning')) showNote('');
+					if (currentSession() === sessId) applyRepos(data);
+				},
+				function () {
+					showNote(tr('gh.err_net'));
+				},
+			);
+	}
+
+	var pickerDocDelay = null;
+	function pickerDocSearch(textVal) {
+		var stateObj = state.pickSt;
+		if (!stateObj) return;
+		stateObj.docQuery = textVal;
+		clearTimeout(pickerDocDelay);
+		var wordList = String(textVal || '').trim();
+		var sequence = (stateObj.docSeq = (stateObj.docSeq || 0) + 1);
+		if (!wordList) {
+			stateObj.docResults = [];
+			stateObj.docState = 'idle';
+			renderDocPicker();
+			return;
+		}
+		stateObj.docState = 'searching';
+		renderDocPicker();
+		pickerDocDelay = setTimeout(function () {
+			request('GET', '/files/search?mode=name&include_dirs=true&limit=20&q=' + qv(wordList))
+				.then(
+					function (resp) {
+						return resp.code === 200 ? resp.j.items || [] : [];
+					},
+					function () {
+						return [];
+					},
+				)
+				.then(function (itemList) {
+					if (!state.pickSt || state.pickSt.docSeq !== sequence) return; // stale search, or the box closed
+					state.pickSt.docResults = searchLines(itemList);
+					state.pickSt.docState = 'done';
+					renderDocPicker();
+				});
+		}, 280);
+	}
+
+	function pickerAddDoc(idx) {
+		var PICK = tagPickerApi(),
+			stateObj = state.pickSt;
+		var resp = stateObj && (stateObj.docResults || [])[idx];
+		if (!PICK || !resp) return;
+		state.pickSt = PICK.addDoc(stateObj, {
+			name: resp.name,
+			brain_path: resp.path,
+			dir: !!resp.dir,
+		});
+		renderDocPicker();
+	}
+
+	function pickerUploadDocs(fileList) {
+		var PICK = tagPickerApi();
+		if (!PICK || !state.pickSt || !fileList.length) return;
+		fileList.slice(0, PICK.DOCS_MAX).forEach(function (fileObj) {
+			if (!state.pickSt || (state.pickSt.docs || []).length >= PICK.DOCS_MAX) return;
+			var docItem = { name: fileObj.name, path: '', uid: newClientId(), busy: true, err: '' };
+			state.pickSt = PICK.addDoc(state.pickSt, docItem);
+			uploadFn(fileObj)
+				.then(
+					function (resp) {
+						return resp.code === 200 && resp.j.staged ? resp.j.staged : '';
+					},
+					function () {
+						return '';
+					},
+				)
+				.then(function (stagedList) {
+					// The box may have closed, or the file been removed, during the upload.
+					if (!state.pickSt || (state.pickSt.docs || []).indexOf(docItem) < 0) return;
+					docItem.busy = false;
+					docItem.path = stagedList;
+					docItem.err = stagedList ? '' : '1';
+					renderDocPicker();
+				});
+		});
+		state.pickSt.docsOpen = true;
+		renderDocPicker();
+	}
+
+	function pickerAddLink() {
+		var PICK = tagPickerApi(),
+			hostEl = state.pickHost;
+		if (!PICK || !state.pickSt) return;
+		var field = hostEl && hostEl.querySelector('.tmp-link-input');
+		var received = PICK.addLink(state.pickSt, field ? field.value : state.pickSt.linkDraft);
+		state.pickSt = received.st;
+		if (!received.ok) state.pickSt.linkDraft = field ? field.value : state.pickSt.linkDraft;
+		renderDocPicker(true);
+		var goBack = hostEl && hostEl.querySelector('.tmp-link-input');
+		if (goBack) {
+			try {
+				goBack.focus({ preventScroll: true });
+			} catch (ev) {}
+		}
+	}
+
+	function submitPickerForm() {
+		var PICK = tagPickerApi(),
+			stateObj = state.pickSt;
+		if (!PICK || !stateObj || !PICK.canSubmit(stateObj)) return;
+		if (
+			stateObj.mode === 'create' &&
+			(stateObj.docs || []).some(function (data) {
+				return data.err;
+			})
+		)
+			return pickerFail(tr('teams.pick.doc_fix'));
+		stateObj.saving = true;
+		stateObj.error = '';
+		renderPicker('pick');
+		if (stateObj.mode === 'create') {
+			var nameText =
+				String(stateObj.name || '').trim() || PICK.autoName(stateObj, state.roster || []);
+			var docList = PICK.docPayload(stateObj);
+			request('POST', '/teams', {
+				name: nameText,
+				description: stateObj.desc || '',
+				members: stateObj.selected.slice(),
+				leader_slug: stateObj.leader || '',
+				client_req_id: stateObj.reqId,
+				attachments: docList.attachments,
+				links: docList.links,
+			}).then(
+				function (resp) {
+					if (resp.code !== 200)
+						return pickerFail((resp.j && resp.j.error) || tr('teams.err', { e: resp.code }));
+					// Created: go straight into the new team's chat with the caret in the composer.
+					hidePicker();
+					// The team exists either way; documents the server rejected are reported once with where to add them.
+					var wasMissed = (resp.j.documents && resp.j.documents.failed) || 0;
+					var repoList = (stateObj.repos || []).slice();
+					state.focusComposer = true;
+					fetchTeams(false).then(function () {
+						selectTeam(resp.j.team.team_id);
+						if (wasMissed) showNote(tr('teams.pick.docs_partial', { n: wasMissed }));
+						linkReposToNewTeam(resp.j.team, repoList, wasMissed > 0);
+					});
+				},
+				function () {
+					pickerFail(tr('teams.pick.err_network'));
+				},
+			);
+			return;
+		}
+		// Adding several people runs one by one; failures stay selected for another try, successes leave the list.
+		var teamAtStart = state.activeId,
+			isDone = [],
+			hasFailed = [],
+			lastError = '';
+		var nameForSlug = function (slugVal) {
+			var item = (state.roster || []).filter(function (it) {
+				return it.slug === slugVal;
+			})[0];
+			return item ? item.name || item.slug : slugVal;
+		};
+		stateObj.selected
+			.slice()
+			.reduce(function (part, slugVal) {
+				return part.then(function () {
+					return request('POST', '/teams/' + qv(teamAtStart) + '/members', { slug: slugVal }).then(
+						function (resp) {
+							if (resp.code === 200) isDone.push(slugVal);
+							else {
+								hasFailed.push(slugVal);
+								lastError = (resp.j && resp.j.error) || '';
+							}
+						},
+						function () {
+							hasFailed.push(slugVal);
+							lastError = tr('teams.err_network');
+						},
+					);
+				});
+			}, Promise.resolve())
+			.then(function () {
+				if (state.activeId === teamAtStart) {
+					fetchTeam();
+				}
+				if (!hasFailed.length) {
+					hidePicker();
+					return;
+				}
+				state.pickSt = Object.assign({}, stateObj, {
+					selected: hasFailed,
+					exclude: (stateObj.exclude || []).concat(isDone),
+				});
+				pickerFail(
+					tr('teams.pick.add_partial', {
+						done: isDone.map(nameForSlug).join(', ') || '0',
+						failed: hasFailed.map(nameForSlug).join(', '),
+					}) + (lastError ? ' (' + lastError + ')' : ''),
+				);
+			});
+	}
+
+	function handleClick(ev) {
+		var tm = ev.target.closest
+			? ev.target.closest('button, [data-team], summary, .tm-scrim, .tmp-scrim')
+			: null;
+		// Any click outside the pin menu closes it.
+		if (
+			state.rowMenu &&
+			!(ev.target.closest && ev.target.closest('.tm-row-menu')) &&
+			!(tm && tm.dataset && tm.dataset.pinTeam)
+		) {
+			if (!(tm && tm.dataset && tm.dataset.team && state.swallowClick)) hideRowMenu();
+		}
+		// Outside clicks close the "+" menu and the long-press sheet.
+		var isInside = function (selector) {
+			return !!(ev.target.closest && ev.target.closest(selector));
+		};
+		if (state.stripOpen && !isInside('.tm-jobs')) applyStrip(false);
+		if (tm && tm.dataset && tm.dataset.strip) {
+			applyStrip(!state.stripOpen);
+			return;
+		}
+		// Pill details links (job title, "Open the Jobs tab") close the details after this click is handled,
+		// otherwise the redraw removed the button and the click was lost.
+		if (
+			state.stripOpen &&
+			tm &&
+			tm.dataset &&
+			(tm.dataset.openJobs || tm.dataset.viewTask || tm.dataset.jrOpen) &&
+			isInside('.tm-jobs')
+		) {
+			state.stripOpen = false;
+			setTimeout(renderJobs, 0);
+		}
+		if (state.plusOpen && !isInside('.tm-plus-menu') && !isInside('.tm-plus')) setPlusMenu(false);
+		if (
+			state.picker !== null &&
+			!isInside('.tm-sheet') &&
+			Date.now() - (state.sheetAt || 0) > 600
+		) {
+			state.picker = null;
+			renderMessages(false);
+		}
+		if (!tm || !(state.el.contains(tm) || (state.pickHost && state.pickHost.contains(tm)))) return;
+		// NAOTA_CARD buttons also carry data-reply (their words); chat-card.js sends them.
+		if (tm.classList && tm.classList.contains('nt-card-btn')) return;
+		// "Show more" on an owner message is toggled by chat-acts.js; remember it so redraws keep it open.
+		if (tm.classList && tm.classList.contains('clamp-more')) {
+			var colMark = tm.closest('.tm-msg');
+			var currentUnit = colMark && colMark.querySelector('.utext');
+			if (colMark && currentUnit)
+				state.unclamped[colMark.getAttribute('data-mid')] =
+					currentUnit.classList.contains('clamped');
+			return;
+		}
+		var data = tm.dataset || {};
+		if (data.rowMenu) {
+			if (state.rowMenu === data.rowMenu) return hideRowMenu(true);
+			return showRowMenu(data.rowMenu);
+		}
+		if (data.renameTeam) {
+			state.rowMenu = null;
+			state.renaming = data.renameTeam;
+			renderList();
+			return;
+		}
+		if (data.tagTeam) {
+			state.tagMenu = data.tagTeam;
+			state.tagFocus = null;
+			renderList();
+			return;
+		}
+		if (tm.classList && tm.classList.contains('cs-proj-cur') && tm.closest('.tm-tagbar')) {
+			var colStyle = typeof window !== 'undefined' && window.NaotaChatSide;
+			if (colStyle && colStyle.menu)
+				colStyle.menu(
+					tm,
+					tagMenuRows(state.teams, state.tagFilter, function (key) {
+						applyTagFilter(key);
+						renderList();
+					}),
+				);
+			return;
+		}
+		if (tm.classList && tm.classList.contains('cs-proj-x') && tm.closest('.tm-tagbar')) {
+			applyTagFilter('');
+			renderList();
+			return;
+		}
+		if (data.deleteTeam) {
+			if (state.rowMenu) hideRowMenu();
+			return removeTeam(data.deleteTeam);
+		}
+		if (data.renameHead) {
+			state.renamingHead = true;
+			renderHeader();
+			return;
+		}
+		// A click on a Jobs tab control first leaves the archive search box, so the redraw is not held back as
+		// typing (Safari keeps focus in the box).
+		var typedText = typeof document !== 'undefined' ? document.activeElement : null;
+		if (
+			typedText &&
+			typedText !== tm &&
+			typedText.classList &&
+			typedText.classList.contains('tm-jb-q') &&
+			tm.closest('.tm-side-body')
+		)
+			typedText.blur();
+		if (data.finOpen) {
+			state.openFin = state.openFin === data.finOpen ? null : data.finOpen;
+			if (state.openFin) fetchJobDetail(state.openFin);
+			renderSide(true);
+			return;
+		}
+		if (data.jobFold) {
+			state.jobFold[data.jobFold] = data.open !== '1';
+			renderSide(true);
+			return;
+		}
+		if (data.jobPage === 'assets') return assetPageNo(Number(data.dir));
+		if (data.jobPage) {
+			var inArchive = data.jobPage === 'arch';
+			var pagedList = inArchive
+				? jobsFiltered((state.queue || {}).archived || [], state.archQuery)
+				: (state.queue || {}).finished || [];
+			var nextVal = clampPageNo(
+				clampPageNo(inArchive ? state.archPage : state.finPage, pagedList.length) +
+					Number(data.dir),
+				pagedList.length,
+			);
+			if (inArchive) state.archPage = nextVal;
+			else state.finPage = nextVal;
+			renderSide(true);
+			return;
+		}
+		if (data.repMore) {
+			state.fullReport[data.repMore] = !state.fullReport[data.repMore];
+			renderSide(true);
+			return;
+		}
+		if (tm.classList.contains('tm-arch-toggle')) {
+			state.archOpen = !state.archOpen;
+			renderSide(true);
+			return;
+		}
+		if (data.jobArchive) return markJobsSeen([data.jobArchive], 'archived');
+		if (data.jobUnarchive) return markJobsSeen([data.jobUnarchive], '');
+		if (data.jobDelete) return markJobsSeen([data.jobDelete], 'deleted');
+		if (data.jobDeleteAll) {
+			var everything = ((state.queue || {}).archived || []).map(function (jobRec) {
+				return jobRec.id;
+			});
+			if (
+				!everything.length ||
+				!window.confirm(tr('teams.archive_clear_confirm', { n: everything.length }))
+			)
+				return;
+			return markJobsSeen(everything, 'deleted');
+		}
+		if (data.agentEdit) return showAgentSettings(data.agentEdit);
+		// private chat with a member, straight from the team
+		if (data.agentChat) {
+			if (window.NaotaWorkspace && window.NaotaWorkspace.openCommand)
+				window.NaotaWorkspace.openCommand('agent', data.agentChat);
+			return;
+		}
+		if (data.rxToggle) {
+			var removeBtn = findMsg(Number(data.rxToggle));
+			return postReaction(
+				Number(data.rxToggle),
+				jobReplies.cornerToggle(removeBtn && removeBtn.reaction),
+			);
+		}
+		if (data.react && data.mid) {
+			var current = findMsg(Number(data.mid));
+			return postReaction(
+				Number(data.mid),
+				nextReaction(current && current.reaction && current.reaction.value, data.react),
+			);
+		}
+		if (data.reply) return beginReply(data.reply);
+		if (data.copy) return copyMessage(data.copy);
+		if (data.typingToggle) {
+			state.typingOpen = !state.typingOpen;
+			renderTyping();
+			return;
+		}
+		if (data.replyCancel) {
+			state.replyTo = null;
+			state.pending = null;
+			renderComposer();
+			var rowIdx = state.el.querySelector('.tm-input');
+			if (rowIdx) rowIdx.focus();
+			return;
+		}
+		if (tm.classList.contains('tm-plus')) return setPlusMenu(!state.plusOpen);
+		if (data.teamInfo)
+			return state.side && state.tab === 'info' ? hideSidePanel() : showSidePanel('info', tm);
+		if (data.plusAttach) {
+			setPlusMenu(false);
+			return pickFiles(addAttachments);
+		}
+		if (data.plusFolder || data.folderOpen) {
+			setPlusMenu(false);
+			return showFolderPanel();
+		}
+		if (data.folderUnpin) return pinFolderForTeam('');
+		if (data.ghRemove) return unlinkTeamRepos();
+		if (data.plusGithub || data.ghOpen) {
+			setPlusMenu(false);
+			return showGithubPanel();
+		}
+		if (data.ghStatus) {
+			var groupSet = currentSession();
+			if (groupSet && window.NaotaTeamGithub) window.NaotaTeamGithub.openStatus(groupSet);
+			return;
+		}
+		if (data.attX !== undefined) {
+			clearAttachments(state.atts.splice(+data.attX, 1));
+			renderComposer();
+			return;
+		}
+		if (data.outRetry) {
+			var openEl = state.outbox.filter(function (part) {
+				return part.cid === data.outRetry;
+			})[0];
+			if (openEl && openEl.state === 'failed') {
+				sendOutboxEntry(openEl);
+				renderMessages(false);
+			}
+			return;
+		}
+		if (data.outDrop) {
+			// Removing an unsent message puts its words back into an empty composer.
+			var openDetails = state.outbox.filter(function (part) {
+				return part.cid === data.outDrop;
+			})[0];
+			if (!openDetails) return;
+			discardEntry(openDetails, false);
+			var optIdx = state.el.querySelector('.tm-input');
+			if (optIdx && !optIdx.value.trim() && !state.atts.length && !state.replyTo) {
+				optIdx.value = openDetails.typed;
+				state.atts = openDetails.atts;
+				state.replyTo = openDetails.replyTo;
+				state.asJob = openDetails.asJob;
+				state.picked = openDetails.picked;
+				renderComposer();
+			} else clearAttachments(openDetails.atts);
+			renderMessages(false);
+			return;
+		}
+		if (data.attRetry !== undefined) {
+			var reactAgents = state.atts[+data.attRetry];
+			if (reactAgents && reactAgents.file && !reactAgents.busy) {
+				beginUpload(reactAgents);
+				renderComposer();
+			}
+			return;
+		}
+		if (data.asOpen) return showAssets(data.asOpen);
+		if (data.asBack) return closeAssetView();
+		if (data.asKind) {
+			if (!state.assets || state.assets.kind !== data.asKind) showAssets(data.asKind);
+			return;
+		}
+		if (data.infoAddFile) return pickFiles(uploadTeamDocs);
+		if (data.infoPick !== undefined) return infoChoice(Number(data.infoPick));
+		if (data.infoOpenDir) {
+			if (typeof window.NaotaOpenFiles === 'function') window.NaotaOpenFiles(data.infoOpenDir);
+			return;
+		}
+		if (data.infoDelFile) return postAsset('/files/' + qv(data.infoDelFile) + '/delete');
+		if (data.infoDelLink) return postAsset('/links/' + qv(data.infoDelLink) + '/delete');
+		if (data.infoDesc) return explainDoc(data.infoDesc, data.ref || '', data.desc || '');
+		if (data.infoAddLink) return saveTeamLink();
+		if (tm.classList.contains('tm-mic')) return switchMic();
+		if (data.insertAt) {
+			setPlusMenu(false);
+			var indexA = state.el.querySelector('.tm-input');
+			if (indexA) {
+				var position = indexA.selectionStart != null ? indexA.selectionStart : indexA.value.length;
+				var prefix = indexA.value.slice(0, position);
+				var addition = (prefix && !/\s$/.test(prefix) ? ' ' : '') + '@';
+				indexA.value = prefix + addition + indexA.value.slice(position);
+				indexA.focus();
+				try {
+					indexA.setSelectionRange(position + addition.length, position + addition.length);
+				} catch (it) {}
+				autoGrow(indexA);
+				suggestFn();
+				renderHint();
+			}
+			return;
+		}
+		if (data.plusSearch) {
+			setPlusMenu(false);
+			state.searchOpen = true;
+			renderHeader();
+			var pStr = state.el.querySelector('.tm-search-input');
+			if (pStr) pStr.focus();
+			return;
+		}
+		// A long press that just opened the pin menu must not open the team on release.
+		if (data.team && state.swallowClick) {
+			state.swallowClick = false;
+			return;
+		}
+		if (data.pinTeam) {
+			if (state.rowMenu) hideRowMenu();
+			return togglePinTeam(data.pinTeam, data.on === '1', state.el.contains(tm) ? tm : null);
+		}
+		if (data.muteTeam) {
+			if (state.rowMenu) hideRowMenu();
+			return toggleMute(data.muteTeam, data.on === '1', null);
+		}
+		if (data.shareTeam) {
+			if (state.rowMenu) hideRowMenu();
+			return exportTeam(data.shareTeam);
+		}
+		if (data.team) return selectTeam(data.team);
+		if (tm.classList.contains('tm-scrim')) return hideSidePanel();
+		if (tm.classList.contains('tm-note-close')) {
+			showNote('');
+			return;
+		}
+		if (tm.classList.contains('tm-note-retry')) {
+			var runFn = state.noteRetry;
+			showNote('');
+			if (runFn) runFn();
+			return;
+		}
+		if (tm.classList.contains('tm-adv-sum')) {
+			// Remember the open Advanced block across redraws; opening it loads the turn log.
+			var detailsEl = tm.parentNode;
+			state.advOpen = !(detailsEl && detailsEl.open);
+			if (state.advOpen) fetchTurns();
+			return;
+		}
+		if (tm.classList.contains('tm-new')) return showPicker('create', tm);
+		if (tm.classList.contains('tm-import')) return importTeamFile();
+		if (tm.classList.contains('tm-add-open')) return showPicker('add', tm);
+		if (data.pickTag !== undefined) {
+			state.pickSt.tag = data.pickTag;
+			renderPicker('filter');
+			return;
+		}
+		if (data.pickToggle) {
+			pickerToggle(data.pickToggle);
+			return;
+		}
+		if (data.pickLeader) {
+			state.pickSt = tagPickerApi().setLeader(state.pickSt, data.pickLeader);
+			renderPicker('pick');
+			return;
+		}
+		if (tm.classList.contains('tmp-reload')) {
+			fetchRoster().then(function () {
+				if (state.pickSt) renderPicker('all');
+			});
+			renderPicker('filter');
+			return;
+		}
+		if (tm.classList.contains('tmp-desc-sum')) {
+			var dayDiff = tm.parentNode;
+			if (state.pickSt) state.pickSt.descOpen = !(dayDiff && dayDiff.open);
+			return;
+		}
+		if (tm.classList.contains('tmp-docs-sum')) {
+			var dropZone = tm.parentNode;
+			if (state.pickSt) state.pickSt.docsOpen = !(dropZone && dropZone.open);
+			return;
+		}
+		if (tm.classList.contains('tmp-doc-upload')) return pickFiles(pickerUploadDocs);
+		if (tm.classList.contains('tmp-link-add')) return pickerAddLink();
+		if (data.docAdd !== undefined) return pickerAddDoc(Number(data.docAdd));
+		if (data.docDel !== undefined) {
+			if (state.pickSt) {
+				state.pickSt = tagPickerApi().removeDoc(state.pickSt, data.docDel);
+				renderDocPicker();
+			}
+			return;
+		}
+		if (data.linkDel !== undefined) {
+			if (state.pickSt) {
+				state.pickSt = tagPickerApi().removeLink(state.pickSt, data.linkDel);
+				renderDocPicker();
+			}
+			return;
+		}
+		if (tm.classList.contains('tmp-repo-open')) return pickerToggleRepos();
+		if (data.repoDel !== undefined) {
+			if (state.pickSt) {
+				state.pickSt = tagPickerApi().removeRepo(state.pickSt, data.repoDel);
+				renderDocPicker();
+				pickerMountRepos();
+			}
+			return;
+		}
+		if (tm.classList.contains('tmp-cancel')) return hidePicker();
+		if (tm.classList.contains('tmp-submit')) return submitPickerForm();
+		if (tm.classList.contains('tm-more-teams')) return fetchTeams(true);
+		if (tm.classList.contains('tm-back')) {
+			state.view = 'list';
+			state.side = false;
+			if (!state.team) state.activeId = '';
+			renderAll(false);
+			return;
+		}
+		if (tm.classList.contains('tm-gear')) {
+			if (state.side && state.tab === 'team') return hideSidePanel();
+			return showSidePanel('team', tm);
+		}
+		if (data.openJobs) {
+			if (state.side && state.tab === 'jobs') return hideSidePanel();
+			return showSidePanel('jobs', tm);
+		}
+		if (data.openTeam) return showSidePanel('team', tm);
+		if (tm.classList.contains('tm-close')) return hideSidePanel();
+		if (data.tab) {
+			// Pressing Info from the archive returns to Info itself.
+			if (data.tab === 'info') state.assets = null;
+			state.tab = data.tab;
+			state.tabAuto = false;
+			renderSide(true);
+			renderHeader();
+			if (data.tab === 'team')
+				fetchAgents().then(function () {
+					if (state.side && state.tab === 'team') renderSide();
+				});
+			// A team that opened on Jobs never loaded its files and links; load them now.
+			if (data.tab === 'info') {
+				fetchInfo();
+				fetchFolder();
+			}
+			return;
+		}
+		if (data.expand) {
+			state.openMember = state.openMember === data.expand ? null : data.expand;
+			renderSide(true);
+			return;
+		}
+		if (data.judgeHint) {
+			state.openMember = data.judgeHint;
+			return showSidePanel('team', tm);
+		}
+		if (tm.classList.contains('tm-asjob')) {
+			state.asJob = !state.asJob;
+			// Switching message type makes a different message; the old client id would return the previous one.
+			state.pending = null;
+			state.plusOpen = false;
+			renderComposer();
+			var field = state.el.querySelector('.tm-input');
+			if (field) field.focus();
+			return;
+		}
+		if (tm.classList.contains('tm-send')) return sendFn();
+		if (tm.classList.contains('tm-older')) return fetchOlder();
+		if (data.mention) return chooseMention(data.mention);
+		if (data.skill) return chooseSkill(data.skill);
+		if (data.unmention) return dropMention(data.unmention);
+		if (tm.classList.contains('tm-search-btn')) {
+			state.searchOpen = !state.searchOpen;
+			if (!state.searchOpen) {
+				state.searchResults = null;
+				state.searchQuery = '';
+			}
+			renderHeader();
+			var sIdx = state.el.querySelector('.tm-search-input');
+			if (sIdx && state.searchOpen) sIdx.focus();
+			return;
+		}
+		if (tm.classList.contains('tm-search-go')) return doSearch();
+		if (data.quoteSrc) return gotoQuoted(tm);
+		if (data.jump) {
+			var hereEl = state.el.querySelector('.tm-msgs [data-mid="' + Number(data.jump) + '"]');
+			if (hereEl && hereEl.scrollIntoView) {
+				hereEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+				hereEl.classList.add('tm-msg-flash');
+				setTimeout(function () {
+					hereEl.classList.remove('tm-msg-flash');
+				}, 1600);
+				return;
+			}
+			return scrollToMsg(data.jump, data.ts);
+		}
+		if (tm.classList.contains('tm-jump-back')) {
+			state.jumped = null;
+			fetchMessages(false);
+			return;
+		}
+		if (tm.classList.contains('tm-at-jump')) return jumpBtn();
+		if (tm.classList.contains('tm-filter-clear')) {
+			state.filterTask = '';
+			renderFilterbar();
+			fetchMessages(false);
+			return;
+		}
+		if (tm.dataset && tm.dataset.fbQuality) {
+			state.fbQuality = !state.fbQuality;
+			renderFilterbar();
+			return;
+		}
+		if (data.reactClose) {
+			state.focusBack = state.picker;
+			state.picker = null;
+			renderMessages(false);
+			return;
+		}
+		if ((data.task && tm.classList.contains('tm-tag')) || data.viewTask) {
+			state.filterTask = data.task || data.viewTask;
+			if (data.viewTask && window.matchMedia && window.matchMedia('(max-width: 1060px)').matches)
+				state.side = false;
+			renderSide();
+			renderFilterbar();
+			fetchMessages(false);
+			return;
+		}
+		if (data.replyAct) return replyAction(data.replyAct, data.slug || '', tm);
+		if (data.retry && data.retryKey) {
+			var rankKey = data.retry + '|' + data.retryKey;
+			if (state.retrying[rankKey]) return;
+			state.retrying[rankKey] = true;
+			renderMessages(false);
+			return request(
+				'POST',
+				teamPath('/messages/' + qv(data.retry) + '/replies/' + qv(data.retryKey) + '/retry'),
+			)
+				.then(function (resp) {
+					if (resp.code !== 200) {
+						delete state.retrying[rankKey];
+						showError(resp);
+						renderMessages(false);
+						return;
+					}
+					if (!resp.j.retried) {
+						delete state.retrying[rankKey];
+						showNote(tr('teams.reply.retry_none'));
+					}
+					// The server accepted Retry: this member's new state unlocks the button without waiting for the socket
+					// event.
+					(resp.j.replies || []).forEach(function (it) {
+						if (it.agent_key === data.retryKey && it.status !== 'error')
+							delete state.retrying[rankKey];
+					});
+					var key = state.msgs.findIndex(function (msg) {
+						return Number(msg.id) === Number(data.retry);
+					});
+					if (key >= 0)
+						state.msgs[key] = Object.assign({}, state.msgs[key], { replies: resp.j.replies || [] });
+					renderMessages(false);
+				})
+				.catch(function () {
+					delete state.retrying[rankKey];
+					showNote(tr('teams.err_network'));
+					renderMessages(false);
+				});
+		}
+		if (data.accept)
+			return request('POST', teamPath('/messages/' + qv(data.accept) + '/accept')).then(
+				function (resp) {
+					applyResult(resp);
+				},
+			);
+		if (data.skip) {
+			return request('POST', teamPath('/messages/' + qv(data.skip) + '/reject')).then(
+				function (resp) {
+					if (resp.code !== 200) return showError(resp);
+					fetchMessages(false);
+				},
+			);
+		}
+		if (data.decision) {
+			return request('POST', teamPath('/messages/' + qv(data.decision) + '/decision'), {
+				on: data.on === '1',
+			}).then(function (resp) {
+				if (resp.code !== 200) return showError(resp);
+				state.picker = null;
+				state.draft = null;
+				fetchMessages(false);
+				fetchTeam();
+			});
+		}
+		if (tm.classList.contains('tm-pin-toggle')) {
+			state.pinsOpen = !state.pinsOpen;
+			renderPins();
+			return;
+		}
+		if (data.prio) {
+			return request('POST', teamPath('/queue/' + qv(data.prio) + '/priority'), {
+				on: data.on === '1',
+				expected_queue_version: (state.queue && state.queue.version) || 0,
+			}).then(function (resp) {
+				applyResult(resp);
+			});
+		}
+		if (data.cancel) {
+			var contentType = state.taskTitles[data.cancel] || data.cancel;
+			if (
+				typeof confirm === 'function' &&
+				!confirm(tr('teams.cancel_confirm', { title: contentType }))
+			)
+				return;
+			return request('POST', teamPath('/tasks/' + qv(data.cancel) + '/cancel')).then(
+				function (resp) {
+					applyResult(resp);
+				},
+			);
+		}
+		if (data.apReply) {
+			approvalOpenSet(APPROVAL_DRAFT.id === data.apReply ? '' : data.apReply, -1);
+			return;
+		}
+		if (data.apQuote !== undefined && data.ap) {
+			approvalOpenSet(data.ap, Number(data.apQuote), 'ask');
+			return;
+		}
+		if (data.apClose) {
+			approvalOpenSet('', -1);
+			return;
+		}
+		if (data.apUnquote) {
+			keepApprovalDraft();
+			APPROVAL_DRAFT.quote = -1;
+			renderMessages(false);
+			restoreApprovalDraft(true);
+			return;
+		}
+		if (data.apMode) {
+			keepApprovalDraft();
+			APPROVAL_DRAFT.mode = data.apMode;
+			renderMessages(false);
+			restoreApprovalDraft(true);
+			return;
+		}
+		if (data.apSug) {
+			var areaEl = tm.closest('.tm-ap-rp') && tm.closest('.tm-ap-rp').querySelector('.tm-ap-ta');
+			if (areaEl) {
+				areaEl.value = (areaEl.value.trim() ? areaEl.value.trim() + ' ' : '') + tr(data.apSug);
+				APPROVAL_DRAFT.draft = areaEl.value;
+				areaEl.focus();
+			}
+			return;
+		}
+		if (data.apSend) return sendApproval(tm, data);
+		if (data.apDecide) {
+			if (
+				data.apDecide === 'revoke' &&
+				typeof confirm === 'function' &&
+				!confirm(tr('teams.ap.revoke_confirm'))
+			)
+				return;
+			return decideApproval(tm, data.ap, data.apRev, data.apDecide, '');
+		}
+		if (data.mandateEdit !== undefined) {
+			state.mandateEdit = data.mandateEdit === '1';
+			renderSide();
+			return;
+		}
+		if (data.accEdit !== undefined) {
+			state.accEdit = data.accEdit || null;
+			renderSide();
+			return;
+		}
+		if (tm.classList.contains('tm-acc-save')) {
+			var attachFile = tm.closest('.tm-acc-form');
+			var parsedVal = parseCriteria((attachFile.querySelector('[name="tm-acc-text"]') || {}).value);
+			if (parsedVal.bad.length || !parsedVal.criteria.length) {
+				showNote(tr('teams.acc.bad', { line: parsedVal.bad[0] || '' }));
+				return;
+			}
+			return request(
+				'PUT',
+				teamPath('/tasks/' + qv(attachFile.getAttribute('data-acc-task')) + '/acceptance'),
+				{
+					criteria: parsedVal.criteria,
+					fix_rounds: Number((attachFile.querySelector('[name="tm-acc-rounds"]') || {}).value || 2),
+				},
+			).then(function (resp) {
+				if (resp.code !== 200) return showError(resp);
+				state.accEdit = null;
+				showNote(tr('teams.saved'));
+				applyResult(resp, renderSide);
+			});
+		}
+		if (data.accDecide) {
+			var apNote = '';
+			if (data.accDecide === 'reject') {
+				apNote = typeof prompt === 'function' ? prompt(tr('teams.acc.reject_prompt')) : '';
+				if (!apNote || !apNote.trim()) return;
+			}
+			tm.disabled = true;
+			// Sends the card's revision and round, so the server refuses a click on an outdated card.
+			return request(
+				'POST',
+				teamPath('/tasks/' + qv(data.acc) + '/acceptance/decide'),
+				acceptanceDecisionPayload(data, data.accDecide, apNote),
+			)
+				.then(function (resp) {
+					if (resp.code !== 200) {
+						tm.disabled = false;
+						showError(resp);
+					}
+					fetchMessages(false);
+					fetchQueue();
+				})
+				.catch(function () {
+					tm.disabled = false;
+					showNote(tr('teams.err_network'));
+				});
+		}
+		if (tm.classList.contains('tm-quality-save')) {
+			var qualityForm = tm.closest('.tm-quality-form');
+			var qualityPolicy = qualityPolicyPayload({
+				enabled: qualityForm.querySelector('.tm-quality-enabled').checked,
+				limit_migration: qualityForm.querySelector('.tm-quality-migration').value,
+				reference_usd: qualityForm.querySelector('.tm-quality-reference').value,
+			});
+			if (!qualityPolicy.ok) return showNote(tr('teams.quality.invalid'));
+			tm.disabled = true;
+			return request('PUT', teamPath('/quality-policy'), qualityPolicy.body)
+				.then(function (resp) {
+					if (resp.code !== 200) {
+						tm.disabled = false;
+						return showError(resp);
+					}
+					showNote(tr('teams.saved'));
+					fetchTeam();
+				})
+				.catch(function () {
+					tm.disabled = false;
+					showNote(tr('teams.err_network'));
+				});
+		}
+		if (tm.classList.contains('tm-template-save')) {
+			var teamForm = tm.closest('.tm-template-form');
+			var parsedVal = parseCriteria(teamForm.querySelector('.tm-template-criteria').value);
+			if (parsedVal.bad.length || !parsedVal.criteria.length) return showNote(tr('teams.acc.bad'));
+			tm.disabled = true;
+			return request(
+				'PUT',
+				teamPath('/acceptance-template'),
+				qualityTemplatePayload(
+					state.team.acceptance_template,
+					teamForm.dataset.templateVersion,
+					parsedVal.criteria,
+				),
+			)
+				.then(function (resp) {
+					if (resp.code !== 200) {
+						tm.disabled = false;
+						return showError(resp);
+					}
+					showNote(tr('teams.saved'));
+					fetchTeam();
+				})
+				.catch(function () {
+					tm.disabled = false;
+					showNote(tr('teams.err_network'));
+				});
+		}
+		if (tm.classList.contains('tm-md-save')) {
+			var mandateForm = state.el.querySelector('.tm-md-form');
+			if (!mandateForm) return;
+			return request('PUT', teamPath('/mandate'), readMandateForm(mandateForm)).then(
+				function (resp) {
+					if (resp.code !== 200) return showError(resp);
+					state.mandateEdit = false;
+					showNote(tr('teams.saved'));
+					applyResult(resp, renderSide);
+				},
+			);
+		}
+		if (data.mandateStatus) {
+			if (
+				data.mandateStatus === 'revoked' &&
+				typeof confirm === 'function' &&
+				!confirm(tr('teams.md.revoke_confirm'))
+			)
+				return;
+			return request('POST', teamPath('/mandate/status'), { status: data.mandateStatus }).then(
+				function (resp) {
+					applyResult(resp, renderSide);
+				},
+			);
+		}
+		if (data.oppDecide) {
+			tm.disabled = true;
+			return request('POST', teamPath('/mandate/opportunities/' + qv(data.opp) + '/decide'), {
+				decision: data.oppDecide,
+			})
+				.then(function (resp) {
+					if (resp.code !== 200) {
+						tm.disabled = false;
+						showError(resp);
+					}
+					fetchMessages(false);
+					fetchQueue();
+				})
+				.catch(function () {
+					tm.disabled = false;
+					showNote(tr('teams.err_network'));
+				});
+		}
+		if (data.jrOpen !== undefined) return jobReplyOpen(data.jrOpen, tm);
+		if (data.jrMode) {
+			keepJobReplyDraft();
+			if (JOB_REPLY_DRAFT.mode !== data.jrMode) JOB_REPLY_DRAFT.cid = '';
+			JOB_REPLY_DRAFT.mode = data.jrMode;
+			renderSide(true);
+			restoreJobReplyDraft(true);
+			return;
+		}
+		if (data.jrSug) {
+			var jobTextArea = jobReplyBox() && jobReplyBox().querySelector('.tm-jr-ta');
+			if (jobTextArea) {
+				jobTextArea.value =
+					(jobTextArea.value.trim() ? jobTextArea.value.trim() + ' ' : '') + tr(data.jrSug);
+				JOB_REPLY_DRAFT.draft = jobTextArea.value;
+				jobTextArea.focus();
+			}
+			return;
+		}
+		if (data.jrSend) return sendJobReply(tm, data);
+		if (data.amend) {
+			var atPos = state.taskTitles[data.amend] || data.amend;
+			var textVal =
+				typeof prompt === 'function' ? prompt(tr('teams.amend_prompt', { title: atPos })) : '';
+			if (!textVal || !textVal.trim()) return;
+			return request('POST', teamPath('/tasks/' + qv(data.amend) + '/amend'), {
+				text: textVal.trim(),
+			}).then(function (resp) {
+				applyResult(resp);
+			});
+		}
+		if (data.extend) {
+			tm.disabled = true;
+			return request('POST', teamPath('/tasks/' + qv(data.extend) + '/extend')).then(
+				function (resp) {
+					if (resp.code !== 200) {
+						showError(resp);
+						renderJobs();
+						fetchQueue();
+						return;
+					}
+					// A paused team only queues jobs; say it must be resumed instead of promising it continues.
+					showNote(
+						tr(
+							state.team && state.team.status === 'paused'
+								? 'teams.extended_paused'
+								: 'teams.extended',
+						),
+					);
+					applyResult(resp);
+				},
+			);
+		}
+		if (data.unblock) {
+			return request('POST', teamPath('/tasks/' + qv(data.unblock) + '/unblock'), {
+				action: data.action,
+			}).then(function (resp) {
+				applyResult(resp);
+			});
+		}
+		if (data.teamResume)
+			return request('PATCH', teamPath(), { status: 'active' }).then(function (resp) {
+				applyResult(resp, renderAll);
+			});
+		if (data.leader !== undefined && tm.hasAttribute('data-leader')) {
+			return request('POST', teamPath('/leader'), { agent_key: data.leader || null }).then(
+				function (resp) {
+					applyResult(resp, renderAll);
+				},
+			);
+		}
+		if (data.remove) {
+			var nameStr = displayName(state.team && state.team.members, data.remove);
+			if (typeof confirm === 'function' && !confirm(tr('teams.remove_confirm', { name: nameStr })))
+				return;
+			return request('DELETE', teamPath('/members/' + qv(data.remove))).then(function (resp) {
+				state.openMember = null;
+				applyResult(resp, renderAll);
+			});
+		}
+		if (tm.closest && tm.closest('.tm-ava-set')) {
+			var avatarSet = tm.closest('.tm-ava-set');
+			if (tm.hasAttribute('data-aa-upload')) {
+				var field = avatarSet.querySelector('[data-aa-file]');
+				if (field) field.click();
+				return;
+			}
+			if (tm.hasAttribute('data-aa-zoom')) {
+				if (state.team && window.NaotaAvatar && window.NaotaAvatar.zoom)
+					window.NaotaAvatar.zoom(state.team.avatar_image, state.team.name);
+				return;
+			}
+			if (tm.hasAttribute('data-aa-unimg')) {
+				return request('PATCH', teamPath(), { avatar_image: '' }).then(function (resp) {
+					applyResult(resp, renderAll);
+				});
+			}
+		}
+		if (data.teamArchive) return changeTeamStatus('archived', tm);
+		if (data.teamUnarchive) return changeTeamStatus('active', tm);
+		if (tm.classList.contains('tm-caps-save')) return storeCaps();
+		if (tm.classList.contains('tm-auth-save')) {
+			var seconds = state.el.querySelector('.tm-auth');
+			return request('POST', teamPath('/authority'), {
+				mode: 'full',
+				grant: readGrant(seconds),
+			}).then(function (resp) {
+				if (resp.code === 200) showNote(tr('teams.saved'));
+				applyResult(resp, renderSide);
+			});
+		}
+		if (tm.classList.contains('tm-auth-revoke')) {
+			if (typeof confirm === 'function' && !confirm(tr('teams.auth.revoke_confirm'))) return;
+			return request('POST', teamPath('/authority'), { mode: 'limited' }).then(function (resp) {
+				applyResult(resp, renderSide);
+			});
+		}
+	}
+
+	function findMsg(ident) {
+		for (var idx = 0; idx < state.msgs.length; idx++)
+			if (Number(state.msgs[idx].id) === ident) return state.msgs[idx];
+		return null;
+	}
+
+	// Reaction: records feedback only (no turn, no model call). seen_sha is the content the UI shows. The nonce
+	// is per action (reactionNonces) so a retry after a drop sends the same one and the server returns current
+	// state without duplicating.
+	function postReaction(msgId, valueText, reasonList, axisName, commentText) {
+		var firstMsg = findMsg(msgId);
+		var bodyEl = jobReplies.payload(
+			valueText,
+			reasonList,
+			axisName,
+			commentText,
+			firstMsg && firstMsg.content_sha,
+		);
+		var keyName = String(msgId);
+		bodyEl.nonce = reactionNonces.take(keyName, bodyEl);
+		var retryFn = function () {
+			return postReaction(msgId, valueText, reasonList, axisName, commentText);
+		};
+		return request('POST', teamPath('/messages/' + qv(msgId) + '/reaction'), bodyEl).then(
+			function (resp) {
+				reactionNonces.settle(keyName, resp.code);
+				if (resp.code >= 500)
+					return showNote(tr('teams.err', { e: (resp.j && resp.j.error) || resp.code }), retryFn);
+				if (resp.code !== 200) return showError(resp);
+				var msg = findMsg(msgId);
+				if (msg) msg.reaction = resp.j.reaction || null;
+				state.focusBack = state.picker;
+				state.picker = null;
+				renderMessages(false);
+			},
+			function () {
+				reactionNonces.settle(keyName, 0);
+				showNote(tr('teams.err_network'), retryFn);
+			},
+		);
+	}
+
+	function readValue(nameText) {
+		var it = state.el.querySelector('[name="' + nameText + '"]');
+		return it ? it.value : '';
+	}
+
+	// Saves one Team tab change by itself. `patchObj` is part of PATCH /teams/{id}. On refusal or offline the
+	// tab redraws from saved data and the note explains why.
+	function storeTeamPatch(patchObj, inputEl) {
+		if (inputEl) inputEl.disabled = true;
+		return request('PATCH', teamPath(), patchObj)
+			.then(function (resp) {
+				if (inputEl) inputEl.disabled = false;
+				if (resp.code === 200) showNote(tr('teams.saved'));
+				applyResult(resp, renderAll);
+			})
+			.catch(function () {
+				if (inputEl) inputEl.disabled = false;
+				showNote(tr('teams.err_network'));
+				renderAll();
+			});
+	}
+
+	function storeTeamField(inputEl) {
+		var keyName = inputEl.getAttribute('data-team-field');
+		var val = String(inputEl.value || '').trim();
+		if (keyName === 'name' && !val) {
+			inputEl.value = state.team.name || '';
+			return;
+		} // a team always has a name
+		if (val === String(state.team[keyName] || '').trim()) return;
+		var patchObj = {};
+		patchObj[keyName] = val;
+		storeTeamPatch(patchObj, inputEl);
+	}
+
+	function changeTeamStatus(statusVal, inputEl) {
+		if (
+			statusVal === 'archived' &&
+			typeof confirm === 'function' &&
+			!confirm(tr('teams.archive_confirm'))
+		)
+			return;
+		storeTeamPatch({ status: statusVal }, inputEl);
+	}
+
+	// Builds the POST /caps body from the form (pure, testable under node). readStore(k) returns {checked:
+	// bool|null, value: string}; checked null means that cap has no unlimited box. Returns {caps, missing};
+	// when an unlimited box was cleared without a number, `missing` lists it and nothing should be sent.
+	function capsPayload(curVal, readStore) {
+		var capMap = {};
+		var missingList = null;
+		OWNER_CAP_FIELDS.forEach(function (key) {
+			var current = (curVal || {})[key];
+			var fileObj = readStore(key) || {};
+			if (fileObj.checked === true) {
+				if (current !== null) capMap[key] = { unlimited: true };
+				return;
+			}
+			var val = fileObj.value == null ? '' : String(fileObj.value);
+			if (val === '' && current === null && fileObj.checked === false && !missingList)
+				missingList = key;
+			if (val !== '' && (current === null || Number(val) !== Number(current)))
+				capMap[key] = Number(val);
+		});
+		CAP_MODE_FIELDS.forEach(function (key) {
+			var fileObj = readStore(key) || {};
+			var val = fileObj.value == null ? '' : String(fileObj.value);
+			var current = (curVal || {})[key];
+			if (val !== '' && Number(val) !== Number(current === undefined ? 1 : current))
+				capMap[key] = Number(val);
+		});
+		return missingList ? { caps: {}, missing: missingList } : { caps: capMap, missing: null };
+	}
+
+	// Save flow for limits, DOM-free for tests: form.read(k), ui.note(text), ui.focus(k), ui.post(caps) returns
+	// a Promise. A missing number prompts, focuses that field and sends nothing.
+	function saveCapsFlow(curVal, readStore, uiObj) {
+		var made = capsPayload(curVal, readStore);
+		if (made.missing) {
+			uiObj.note(tr('teams.cap_need_number', { name: tr(CAP_LABEL_KEYS[made.missing]) }));
+			uiObj.focus(made.missing);
+			return null;
+		}
+		if (!Object.keys(made.caps).length) {
+			uiObj.note(tr('teams.saved'));
+			return null;
+		}
+		return uiObj.post(made.caps);
+	}
+
+	function storeCaps() {
+		saveCapsFlow(
+			state.team.caps,
+			function (key) {
+				var boxEl = state.el.querySelector('[name="tm-cap-' + key + '-unl"]');
+				return { checked: boxEl ? !!boxEl.checked : null, value: readValue('tm-cap-' + key) };
+			},
+			{
+				note: showNote,
+				focus: function (key) {
+					var missCount = state.el.querySelector('[name="tm-cap-' + key + '"]');
+					if (missCount && missCount.focus) missCount.focus();
+				},
+				post: function (capMap) {
+					return request('POST', teamPath('/caps'), { caps: capMap }).then(function (resp) {
+						if (resp.code === 200) showNote(tr('teams.saved'));
+						applyResult(resp, renderSide);
+					});
+				},
+			},
+		);
+	}
+
+	// After picking a team picture: shrink, upload (agent-avatar.js) and attach it; errors show under the
+	// button.
+	function uploadAvatar(field) {
+		var fileObj = field.files && field.files[0];
+		field.value = '';
+		if (!fileObj || !window.NaotaAvatar) return;
+		// Look nodes up on every step: a team event may redraw the form while the crop dialog is open, leaving a
+		// kept node detached.
+		var node = function (selector) {
+			var boxEl = document.querySelector('.tm-ava-set');
+			return boxEl && boxEl.querySelector(selector);
+		};
+		var sayText = function (textVal, invalid) {
+			var msgText = node('.aa-upload-msg');
+			if (msgText) {
+				msgText.textContent = textVal;
+				msgText.classList.toggle('loi', !!invalid);
+			}
+		};
+		var button = node('[data-aa-upload]');
+		if (button) button.disabled = true;
+		sayText('');
+		window.NaotaAvatar.uploadImage(fileObj, function () {
+			sayText(tr('ws.avatar_uploading'));
+		})
+			.then(function (nameText) {
+				return request('PATCH', teamPath(), { avatar_image: nameText }).then(function (resp) {
+					applyResult(resp, renderAll);
+				});
+			})
+			.catch(function (errObj) {
+				var other = node('[data-aa-upload]');
+				if (other) other.disabled = false;
+				// Cancelled in the crop dialog: nothing to report.
+				if (window.NaotaAvatar.isCancel && window.NaotaAvatar.isCancel(errObj)) {
+					sayText('');
+					return;
+				}
+				sayText(
+					errObj && errObj.message && errObj.message !== 'decode' && errObj.message !== 'encode'
+						? errObj.message
+						: tr('ws.avatar_upload_fail'),
+					true,
+				);
+			});
+	}
+
+	function handleChange(ev) {
+		if (
+			ev.target.hasAttribute &&
+			ev.target.hasAttribute('data-work-mode') &&
+			state &&
+			state.activeId
+		) {
+			// outside-action switch; the server logs it and posts a line in the chat
+			return request('POST', teamPath('/work_mode'), {
+				mode: ev.target.getAttribute('data-work-mode'),
+			}).then(function (resp) {
+				if (resp.code === 200) showNote(tr('teams.saved'));
+				applyResult(resp, renderSide);
+			});
+		}
+		if (
+			ev.target.hasAttribute &&
+			ev.target.hasAttribute('data-aa-file') &&
+			ev.target.closest &&
+			ev.target.closest('.tm-ava-set')
+		) {
+			uploadAvatar(ev.target);
+			return;
+		}
+		if (state.pickSt && ev.target.classList && ev.target.classList.contains('tmp-check')) {
+			pickerToggle(ev.target.getAttribute('data-pick-slug'));
+			return;
+		}
+		if (state.pickSt && ev.target.classList && ev.target.classList.contains('tmp-leader-pick')) {
+			state.pickSt = Object.assign({}, state.pickSt, {
+				leader: ev.target.value,
+				leaderTouched: true,
+			});
+			return;
+		}
+		if (ev.target.name === 'tm-level') {
+			applyLevel(Number(ev.target.value), ev.target);
+			return;
+		}
+		if (ev.target.getAttribute && ev.target.getAttribute('data-team-field')) {
+			storeTeamField(ev.target);
+			return;
+		}
+		if (ev.target.classList.contains('tm-pause-toggle')) {
+			changeTeamStatus(ev.target.checked ? 'paused' : 'active', ev.target);
+			return;
+		}
+		if (ev.target.classList.contains('tm-pin-toggle')) {
+			// Pin the team to the top: on success applyResult reloads team and list; on failure the switch reverts,
+			// re-enables and reports.
+			savePin(
+				ev.target,
+				function (isOn) {
+					return request('POST', teamPath('/pin'), { on: isOn });
+				},
+				function (resp) {
+					applyResult(resp, renderSide);
+				},
+				function (resp) {
+					if (resp && resp.network) showNote(tr('teams.err_network'));
+					else showError(resp);
+				},
+			);
+			return;
+		}
+		if (ev.target.name && /^tm-(auth-(cap|ceil)|cap)-[a-z_]+-unl$/.test(ev.target.name)) {
+			// Checking unlimited disables the number field (stored as null plus a flag).
+			var numVal = state.el.querySelector('[name="' + ev.target.name.slice(0, -4) + '"]');
+			if (numVal) numVal.disabled = ev.target.checked;
+			return;
+		}
+		if (ev.target.classList.contains('tm-managed-toggle')) {
+			var mbVal = ev.target;
+			var wanted = mbVal.checked;
+			mbVal.checked = !wanted;
+			mbVal.disabled = true;
+			request('POST', teamPath('/members/' + qv(mbVal.getAttribute('data-key')) + '/managed'), {
+				on: wanted,
+			}).then(function (resp) {
+				applyResult(resp, renderSide);
+			});
+			return;
+		}
+		if (ev.target.classList.contains('tm-rs-toggle')) {
+			var boxEl = ev.target;
+			var isOn = boxEl.checked;
+			boxEl.checked = !isOn;
+			boxEl.disabled = true;
+			var RESONANCE_AGENTS = window.NaotaResonanceAgent;
+			var part =
+				RESONANCE_AGENTS && RESONANCE_AGENTS.toggleAgent
+					? RESONANCE_AGENTS.toggleAgent(boxEl.getAttribute('data-slug'), isOn)
+					: request('POST', '/resonance/agents/toggle', {
+							slug: boxEl.getAttribute('data-slug'),
+							enabled: isOn,
+						}).then(function (resp) {
+							return { ok: resp.code === 200, error: resp.j && resp.j.error };
+						});
+			part.then(function (result0) {
+				if (!result0 || !result0.ok)
+					showNote(tr('teams.err', { e: (result0 && result0.error) || '?' }));
+				fetchTeam();
+			});
+		}
+	}
+
+	// Likely next message shown grey in the empty box after an assistant answers; Tab or ">" accepts it, Right
+	// Arrow takes one word, and it adapts while the owner types. Shared chat-suggest.js controller.
+	var suggestTeams = null,
+		suggestDelay = null,
+		suggestionsFor = 0;
+	function nextSuggestion() {
+		if (!suggestTeams && typeof window !== 'undefined' && window.NaotaSuggest) {
+			suggestTeams = window.NaotaSuggest.attach({
+				input: function () {
+					return state && state.el ? state.el.querySelector('.tm-input') : null;
+				},
+				composing: function () {
+					return !!(state && state.composing && state.composing());
+				},
+				maxHeight: function () {
+					return INPUT_MAX_HEIGHT;
+				},
+				quiet: function () {
+					return !!(state && state.dictState && state.dictState !== 'idle');
+				},
+			});
+		}
+		return suggestTeams;
+	}
+	function clearNextSuggestion() {
+		clearTimeout(suggestDelay);
+		suggestionsFor = 0;
+		if (suggestTeams) suggestTeams.clear();
+	}
+	// Asked shortly after the last assistant message so a team answering in turns gets one suggestion at the
+	// end.
+	function queueNextSuggestion(msgId) {
+		clearTimeout(suggestDelay);
+		suggestDelay = setTimeout(function () {
+			var suggestion = nextSuggestion();
+			if (!suggestion || !state || !state.team || (state.typing || []).length || state.filterTask)
+				return;
+			var lastItem = state.msgs[state.msgs.length - 1];
+			if (
+				!lastItem ||
+				Number(lastItem.id) !== Number(msgId) ||
+				lastItem.author_kind !== 'agent' ||
+				suggestionsFor === Number(msgId)
+			)
+				return;
+			suggestionsFor = Number(msgId);
+			var teamObj = state.activeId;
+			var context = state.msgs
+				.slice(-6)
+				.filter(function (msg) {
+					return msg.author_kind === 'owner' || msg.author_kind === 'agent';
+				})
+				.map(function (msg) {
+					var nameText =
+						msg.author_kind === 'agent' ? displayName(state.team.members, msg.author_ref) : '';
+					return {
+						role: msg.author_kind === 'owner' ? 'user' : 'assistant',
+						text:
+							(nameText ? nameText + ': ' : '') + String(msg.content == null ? '' : msg.content),
+					};
+				});
+			suggestion.request(context).then(function () {
+				if (!state || state.activeId !== teamObj) clearNextSuggestion();
+			});
+		}, 2500);
+	}
+
+	function handleKey(ev) {
+		// Job reply box: Ctrl/Cmd+Enter sends, Escape closes.
+		if (ev.target.classList && ev.target.classList.contains('tm-jr-ta')) {
+			if (ev.key === 'Escape') {
+				ev.preventDefault();
+				jobReplyOpen('');
+				return;
+			}
+			if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+				ev.preventDefault();
+				var jobBtn = jobReplyBox() && jobReplyBox().querySelector('[data-jr-send]');
+				if (jobBtn && !jobBtn.disabled) jobBtn.click();
+			}
+			return;
+		}
+		// Approval reply box: Ctrl/Cmd+Enter sends, Escape closes.
+		if (ev.target.classList && ev.target.classList.contains('tm-ap-ta')) {
+			if (ev.key === 'Escape') {
+				ev.preventDefault();
+				approvalOpenSet('', -1);
+				return;
+			}
+			if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+				ev.preventDefault();
+				var sbVal =
+					ev.target.closest('.tm-ap-rp') &&
+					ev.target.closest('.tm-ap-rp').querySelector('[data-ap-send]');
+				if (sbVal && !sbVal.disabled) sbVal.click();
+				return;
+			}
+			return;
+		}
+		if (ev.key === 'Escape' && state.stripOpen) {
+			applyStrip(false);
+			var pillEl = state.el.querySelector('.tm-jobs .bg-pill');
+			if (pillEl) pillEl.focus();
+			return;
+		}
+		if (
+			ev.target.classList &&
+			ev.target.classList.contains('tm-search-input') &&
+			ev.key === 'Enter'
+		) {
+			ev.preventDefault();
+			doSearch();
+			return;
+		}
+		if (ev.key === 'Escape' && state.pickSt) {
+			hidePicker();
+			return;
+		}
+		// Archive search: Enter searches now; Escape clears, then leaves the archive.
+		if (ev.target.classList && ev.target.classList.contains('tm-as-q') && state.assets) {
+			if (ev.key === 'Enter') {
+				ev.preventDefault();
+				clearTimeout(assetSearchTimer);
+				state.assets.q = ev.target.value;
+				state.assets.page = 0;
+				fetchAssets();
+				return;
+			}
+			if (ev.key === 'Escape') {
+				ev.preventDefault();
+				if (ev.target.value) {
+					ev.target.value = '';
+					assetQuery('');
+				} else closeAssetView();
+				return;
+			}
+		}
+		if (ev.target.classList && ev.target.classList.contains('tm-input') && handleSuggestKey(ev))
+			return;
+		if (
+			ev.target.classList &&
+			ev.target.classList.contains('tm-input') &&
+			suggestTeams &&
+			suggestTeams.onKeydown(ev)
+		)
+			return;
+		// Enter in the link box adds the link; in the file search it does nothing so it never triggers Create.
+		if (
+			ev.target.classList &&
+			ev.target.classList.contains('tmp-link-input') &&
+			ev.key === 'Enter'
+		) {
+			ev.preventDefault();
+			pickerAddLink();
+			return;
+		}
+		if (
+			ev.target.classList &&
+			ev.target.classList.contains('tmp-doc-search') &&
+			ev.key === 'Enter'
+		) {
+			ev.preventDefault();
+			return;
+		}
+		if (
+			ev.target.classList &&
+			ev.target.classList.contains('tmp-name-input') &&
+			ev.key === 'Enter'
+		) {
+			ev.preventDefault();
+			var searchVal = state.pickHost && state.pickHost.querySelector('.tmp-search-input');
+			if (searchVal) searchVal.focus();
+			return;
+		}
+		if (ev.key === 'Escape' && state.rowMenu) {
+			hideRowMenu(true);
+			return;
+		}
+		if (ev.target.classList && ev.target.classList.contains('tm-rename-input')) {
+			if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
+				ev.preventDefault();
+				storeRename(ev.target.getAttribute('data-rename-for'), ev.target.value);
+			} else if (ev.key === 'Escape') {
+				ev.preventDefault();
+				state.renaming = '';
+				state.renamingHead = false;
+				renderList();
+				renderHeader();
+			}
+			return;
+		}
+		if (ev.key === 'Escape' && state.plusOpen) {
+			setPlusMenu(false);
+			var progressBar = state.el.querySelector('.tm-plus');
+			if (progressBar) progressBar.focus();
+			return;
+		}
+		if (ev.key === 'Escape' && state.picker !== null) {
+			state.focusBack = state.picker;
+			state.picker = null;
+			renderMessages(false);
+			return;
+		}
+		if (
+			ev.key === 'Escape' &&
+			state.replyTo &&
+			ev.target.classList &&
+			ev.target.classList.contains('tm-input')
+		) {
+			state.replyTo = null;
+			state.pending = null;
+			renderComposer();
+			var rowIdx = state.el.querySelector('.tm-input');
+			if (rowIdx) rowIdx.focus();
+			return;
+		}
+		if (ev.key === 'Escape' && state.side) {
+			hideSidePanel();
+			return;
+		}
+		// Enter rules match the main chat: never during IME composition, and touch screens keep Enter as newline.
+		var acts = msgActions();
+		// While recording, focus usually sits on the mic button; Enter there sends too.
+		var handleMic =
+			state.dictState !== 'idle' && ev.target.classList && ev.target.classList.contains('tm-mic');
+		if (
+			ev.target.classList &&
+			(handleMic || ev.target.classList.contains('tm-input')) &&
+			acts &&
+			acts.enterSends(ev, state.composing && state.composing())
+		) {
+			ev.preventDefault();
+			sendFn();
+		}
+	}
+
+	function handleInput(ev) {
+		if (ev.target.classList.contains('tm-ap-ta')) {
+			APPROVAL_DRAFT.draft = ev.target.value;
+			return;
+		}
+		if (ev.target.classList.contains('tm-jr-ta')) {
+			JOB_REPLY_DRAFT.draft = ev.target.value;
+			return;
+		}
+		if (ev.target.classList.contains('tm-jb-q')) {
+			state.archQuery = ev.target.value;
+			state.archPage = 0;
+			renderArchive();
+			return;
+		}
+		if (state.pickSt && ev.target.classList.contains('tmp-search-input')) {
+			state.pickSt.query = ev.target.value;
+			renderPicker('filter');
+			return;
+		}
+		if (state.pickSt && ev.target.classList.contains('tmp-name-input')) {
+			state.pickSt.name = ev.target.value;
+			return;
+		}
+		if (state.pickSt && ev.target.classList.contains('tmp-desc-input')) {
+			state.pickSt.desc = ev.target.value;
+			return;
+		}
+		if (state.pickSt && ev.target.classList.contains('tmp-doc-search')) {
+			pickerDocSearch(ev.target.value);
+			return;
+		}
+		if (state.pickSt && ev.target.classList.contains('tmp-link-input')) {
+			state.pickSt.linkDraft = ev.target.value;
+			return;
+		}
+		if (ev.target.classList.contains('tm-info-fsearch')) {
+			infoQuery(ev.target.value);
+			return;
+		}
+		if (ev.target.classList.contains('tm-as-q')) {
+			assetQuery(ev.target.value);
+			return;
+		}
+		if (ev.target.classList.contains('tm-input')) {
+			state.pending =
+				state.pending && (state.pending.typed || state.pending.text) === ev.target.value.trim()
+					? state.pending
+					: null;
+			autoGrow(ev.target);
+			suggestFn();
+			renderHint();
+			if (suggestTeams) suggestTeams.onInput();
+		}
+	}
+
+	var refreshDelay = null,
+		refreshOpenTeam = '';
+	function handleTeamEvent(evt) {
+		if (!state || !state.el || !state.el.isConnected) return;
+		var data = (evt && evt.detail) || {};
+		if (data.type === 'team_resync') {
+			// Socket reconnected: reload what arrived while disconnected.
+			fetchTeams(false);
+			if (state.activeId) {
+				fetchMessages(false);
+				fetchQueue();
+				fetchTeam();
+			}
+			return;
+		}
+		if (data.type === 'team_typing') {
+			if (data.team_id === state.activeId) {
+				state.typing = data.typing || [];
+				renderTyping();
+			}
+			return;
+		}
+		if (data.type === 'team_state' && data.deleted && data.team_id === state.activeId)
+			dropClosed(data.team_id);
+		if (data.type === 'team_replies' && data.team_id === state.activeId) {
+			// Reply outcome changed: redraw the messages only.
+			var key = state.msgs.findIndex(function (msg) {
+				return Number(msg.id) === Number(data.message_id);
+			});
+			if (key >= 0) {
+				state.msgs[key] = Object.assign({}, state.msgs[key], { replies: data.replies || [] });
+				(data.replies || []).forEach(function (it) {
+					if (it.status !== 'error') delete state.retrying[data.message_id + '|' + it.agent_key];
+				});
+				renderMessages(false);
+			}
+			return;
+		}
+		// a message landing in the visible team is read; tell the server so badges clear everywhere
+		if (
+			data.type === 'team_message' &&
+			data.team_id === state.activeId &&
+			data.message &&
+			data.message.author_kind !== 'owner'
+		)
+			readLater();
+		if (data.type === 'team_message' && data.team_id === state.activeId && data.message) {
+			var idx = state.msgs.findIndex(function (msg) {
+				return Number(msg.id) === Number(data.message.id);
+			});
+			// Events without reactions (relabel, job result) keep the reactions already known.
+			var nameStr = data.message;
+			if (idx >= 0 && !('reaction' in nameStr))
+				nameStr = Object.assign({}, nameStr, { reaction: state.msgs[idx].reaction });
+			if (idx >= 0 && !('agent_reactions' in nameStr) && state.msgs[idx].agent_reactions) {
+				nameStr = Object.assign({}, nameStr, { agent_reactions: state.msgs[idx].agent_reactions });
+			}
+			if (idx >= 0 && !('replies' in nameStr) && state.msgs[idx].replies)
+				nameStr = Object.assign({}, nameStr, { replies: state.msgs[idx].replies });
+			// In the job-filtered view only redraw messages already shown; new ones are not inserted there.
+			if (idx >= 0)
+				state.msgs[idx] = state.filterTask ? Object.assign({}, state.msgs[idx], nameStr) : nameStr;
+			// A message not on screen is appended only if newer than the latest shown, so updates to unloaded old
+			// messages do not land at the bottom.
+			else if (
+				!state.filterTask &&
+				(state.jumped === null || state.jumped === undefined) &&
+				(!state.msgs.length || Number(nameStr.id) > Number(state.msgs[state.msgs.length - 1].id))
+			) {
+				state.msgs.push(nameStr);
+				scheduleReveal(nameStr);
+			}
+			if (idx >= 0 || !state.filterTask) renderMessages(false);
+			// New message while reading higher up: the jump button becomes "New messages".
+			if (idx < 0 && state.scroll && !state.scroll.stuck()) scrollToLatest(false);
+			if (idx < 0 && nameStr.author_kind === 'agent') queueNextSuggestion(nameStr.id);
+		}
+		// team_read only touches the unread badge; it used to trigger the heaviest reloads after every switch.
+		// Merged events keep the team refetch if any asked for it.
+		if (data.type !== 'team_read' && data.team_id === state.activeId)
+			refreshOpenTeam = data.team_id;
+		clearTimeout(refreshDelay);
+		refreshDelay = setTimeout(function () {
+			var isFull = !!refreshOpenTeam && !!state && refreshOpenTeam === state.activeId;
+			refreshOpenTeam = '';
+			fetchTeams(false);
+			if (isFull) {
+				fetchQueue();
+				fetchTeam();
+			}
+		}, 300);
+	}
+
+	// Leaving the page (console.js _pageLeave): close panels and timers; the next visit rebuilds from scratch.
+	function leave() {
+		rememberTeam();
+		clearTimeout(refreshDelay);
+		if (columnResize()) columnResize().miniTip.hide();
+		if (state && state.pickSt) hidePicker();
+		if (state) {
+			state.side = false;
+			state.picker = null;
+			endMic();
+			haltReveal();
+			if (state.unpress) {
+				state.unpress();
+				state.unpress = null;
+			}
+			if (state.unswipe) {
+				state.unswipe();
+				state.unswipe = null;
+			}
+			if (state.uncard) {
+				state.uncard();
+				state.uncard = null;
+			}
+		}
+	}
+
+	// ---- column widths ---- Drag column edges like on the Partners page; narrow enough, the list folds to a
+	// strip of team pictures (hover shows a card) and the side panel folds away. Uses col-resize.js (attach
+	// with snap/collapse, miniTip).
+	var LIST_COMPACT_WIDTH = 72; // matches the Partners page avatar strip (workspace.js MINI_W)
+
+	function columnResize() {
+		return typeof window !== 'undefined' ? window.NaotaColResize : null;
+	}
+
+	function listResizeConfig(pageEl) {
+		var COL_RESIZE = columnResize();
+		var sidePanel = function () {
+			var it = pageEl.querySelector('.tm-side');
+			return it && !it.hidden ? it.getBoundingClientRect().width : 0;
+		};
+		return {
+			host: pageEl,
+			varName: '--tm-list-w',
+			key: 'naota_tm_list_w',
+			min: 220,
+			max: 480,
+			edge: 'right',
+			label: 'teams.resize_list',
+			keep: 420,
+			total: function () {
+				return pageEl.clientWidth;
+			},
+			other: sidePanel,
+			snap: {
+				below: COL_RESIZE.FOLD_AT(220),
+				to: LIST_COMPACT_WIDTH,
+				onSnap: function (isOn) {
+					pageEl.classList.toggle('tm-mini', !!isOn);
+					if (!isOn) COL_RESIZE.miniTip.hide();
+				},
+			},
+		};
+	}
+
+	function sideResizeConfig(pageEl) {
+		var COL_RESIZE = columnResize();
+		var listEl = function () {
+			var it = pageEl.querySelector('.tm-list');
+			return it ? it.getBoundingClientRect().width : 0;
+		};
+		return {
+			host: pageEl,
+			varName: '--tm-side-w',
+			key: 'naota_tm_side_w',
+			min: 300,
+			max: 640,
+			edge: 'left',
+			label: 'teams.resize_side',
+			keep: 420,
+			total: function () {
+				return pageEl.clientWidth;
+			},
+			other: listEl,
+			collapse: {
+				below: COL_RESIZE.FOLD_AT(300),
+				run: function () {
+					hideSidePanel();
+				},
+			},
+		};
+	}
+
+	function wireListResize() {
+		var COL_RESIZE = columnResize(),
+			pageEl = state.el.querySelector('.tm-page'),
+			listEl = state.el.querySelector('.tm-list');
+		if (!COL_RESIZE || !pageEl || !listEl) return;
+		var opt = listResizeConfig(pageEl);
+		COL_RESIZE.apply(opt);
+		COL_RESIZE.attach(listEl, opt);
+	}
+
+	// The side panel content is redrawn whole, so its handle is reattached after each draw (attach ignores
+	// duplicates).
+	function wireSideResize(sidePanel) {
+		var COL_RESIZE = columnResize(),
+			pageEl = state.el.querySelector('.tm-page');
+		if (!COL_RESIZE || !pageEl || !sidePanel || sidePanel.hidden) return;
+		var opt = sideResizeConfig(pageEl);
+		COL_RESIZE.apply(opt);
+		COL_RESIZE.attach(sidePanel, opt);
+	}
+
+	// Card beside a team picture in strip mode: name, time, last line and badge.
+	function miniCardMarkup(rowEl) {
+		var COL_RESIZE = columnResize(),
+			pageEl = state.el.querySelector('.tm-page');
+		if (!COL_RESIZE || !pageEl || !pageEl.classList.contains('tm-mini')) return;
+		var avatarEl = rowEl.querySelector('.tm-gava, .tm-ava');
+		var txtVal = function (selector) {
+			var it = rowEl.querySelector(selector);
+			return it ? it.textContent.trim() : '';
+		};
+		var badgeEl = rowEl.querySelector('.tm-team-bottom .tm-badge');
+		// Same job-state colours as elsewhere (needs you red, running blue).
+		var stateObj = badgeEl
+			? badgeEl.classList.contains('tm-badge-owner')
+				? 'need'
+				: badgeEl.classList.contains('tm-badge-run')
+					? 'run'
+					: ''
+			: '';
+		// without a job state the card shows the unread count
+		var unVal = rowEl.querySelector('.tm-team-bottom .tm-unread');
+		COL_RESIZE.miniTip.show(rowEl, {
+			ava: avatarEl ? avatarEl.outerHTML : '',
+			name: txtVal('.tm-team-name'),
+			time: txtVal('.tm-team-time'),
+			sub: txtVal('.tm-team-sub'),
+			stText: badgeEl ? badgeEl.textContent.trim() : unVal ? unVal.getAttribute('title') : '',
+			st: badgeEl ? stateObj : unVal ? 'need' : '',
+		});
+	}
+
+	// Create and Import stay on one row. When the column lacks room for both labels the bar gets .tm-chi-icon
+	// and shows icons only (title keeps the name). Measured at runtime because font and language decide the
+	// width.
+	function fitTagBar() {
+		var barEl = state && state.el && state.el.querySelector('.tm-list-bar');
+		if (!barEl) return;
+		barEl.classList.remove('tm-chi-icon');
+		if (barEl.clientWidth && barEl.scrollWidth > barEl.clientWidth + 1)
+			barEl.classList.add('tm-chi-icon');
+	}
+	function watchTagBar() {
+		var listEl = state && state.el && state.el.querySelector('.tm-list');
+		if (!listEl) return;
+		fitTagBar();
+		if (typeof ResizeObserver === 'function') {
+			state.barRO = new ResizeObserver(fitTagBar);
+			state.barRO.observe(listEl);
+		}
+	}
+
+	function render(node) {
+		if (state && state.scroll) state.scroll.detach();
+		if (state && state.barRO) state.barRO.disconnect();
+		state = freshNow(node);
+		shellEl();
+		watchTagBar();
+		var COLUMN_STATE = typeof window !== 'undefined' && window.NaotaChatScroll;
+		var msgsEl = node.querySelector('.tm-msgs');
+		state.scroll =
+			COLUMN_STATE && msgsEl
+				? COLUMN_STATE.attach(msgsEl, {
+						buttonClass: 'nt-new-msg tm-new-msg',
+						msg: '.tm-msg',
+						hold: '.tm-hacts:hover, .tm-rx:hover',
+						key: 'data-mid',
+						followLoads: true,
+					})
+				: null;
+		// Nearing the top loads the next older page.
+		if (msgsEl) msgsEl.addEventListener('scroll', handleMsgsScroll, { passive: true });
+		state.atBtn = document.createElement('button');
+		state.atBtn.type = 'button';
+		state.atBtn.className = 'tm-at-jump';
+		wireListResize();
+		node.addEventListener('mouseover', function (ev) {
+			var rowEl = ev.target.closest && ev.target.closest('.tm-team');
+			if (rowEl && !rowEl.contains(ev.relatedTarget)) miniCardMarkup(rowEl);
+		});
+		node.addEventListener('mouseout', function (ev) {
+			var rowEl = ev.target.closest && ev.target.closest('.tm-team');
+			if (rowEl && !rowEl.contains(ev.relatedTarget) && columnResize())
+				columnResize().miniTip.hide();
+		});
+		node.addEventListener('focusin', function (ev) {
+			if (ev.target.classList && ev.target.classList.contains('tm-team')) miniCardMarkup(ev.target);
+		});
+		node.addEventListener('focusout', function (ev) {
+			if (ev.target.classList && ev.target.classList.contains('tm-team') && columnResize())
+				columnResize().miniTip.hide();
+		});
+		node.addEventListener('click', handleClick);
+		node.addEventListener('change', handleChange);
+		node.addEventListener('input', handleInput);
+		node.addEventListener('keydown', handleKey);
+		var attachCtl = msgActions();
+		state.composing =
+			attachCtl && attachCtl.trackComposition ? attachCtl.trackComposition(node) : null;
+		// paste and drop belong to this team, not the hidden main chat
+		node.setAttribute('data-localdrop', '');
+		node.addEventListener('paste', handlePaste);
+		node.addEventListener('dragenter', handleDragEnter);
+		node.addEventListener('dragover', handleDragOver);
+		node.addEventListener('dragleave', handleDragLeave);
+		node.addEventListener('drop', handleDrop);
+		// Leaving an inline rename saves it (unless a redraw already removed the box).
+		node.addEventListener('focusout', function (ev) {
+			var it = ev.target;
+			if (!it.classList || !it.classList.contains('tm-rename-input')) return;
+			setTimeout(function () {
+				if (!it.isConnected || it === document.activeElement) return;
+				if (state.renaming || state.renamingHead)
+					storeRename(it.getAttribute('data-rename-for'), it.value);
+			}, 0);
+		});
+		// Phone: long press on a team row opens Pin / Unpin. Message long press (msg-press.js) and swipe to reply
+		// (msg-swipe.js) are bound below.
+		var holdTimer = null,
+			hoverX = 0,
+			hoverY = 0,
+			heldItems = false;
+		var cancelHold = function () {
+			clearTimeout(holdTimer);
+			holdTimer = null;
+		};
+		node.addEventListener('pointerdown', function (ev) {
+			state.swallowClick = false;
+			if (ev.pointerType === 'mouse') return; // mice have hover buttons; a held mouse selects text
+			// Long press a row: open its pin menu and swallow the click fired on release.
+			var rowEl = ev.target.closest && ev.target.closest('.tm-team');
+			if (!rowEl) return;
+			cancelHold();
+			hoverX = ev.clientX;
+			hoverY = ev.clientY;
+			holdTimer = setTimeout(function () {
+				holdTimer = null;
+				heldItems = true;
+				state.swallowClick = true;
+				showRowMenu(rowEl.getAttribute('data-team'));
+			}, 500);
+		});
+		// After a long press opened the menu, suppress the native touch context menu.
+		node.addEventListener('contextmenu', function (ev) {
+			if (heldItems) {
+				ev.preventDefault();
+				heldItems = false;
+				return;
+			}
+			// Right click on a row (desktop): pin menu instead of the browser menu.
+			var rowEl = ev.target.closest && ev.target.closest('.tm-team');
+			if (rowEl) {
+				ev.preventDefault();
+				showRowMenu(rowEl.getAttribute('data-team'));
+			}
+		});
+		node.addEventListener('pointermove', function (ev) {
+			if (holdTimer && (Math.abs(ev.clientX - hoverX) > 10 || Math.abs(ev.clientY - hoverY) > 10))
+				cancelHold();
+		});
+		node.addEventListener('pointerup', cancelHold);
+		['pointercancel', 'pointerleave'].forEach(function (cnt) {
+			node.addEventListener(cnt, cancelHold);
+		});
+		// Phone: swipe a message left to reply (msg-swipe.js, same gesture as the main chat). NAOTA_CARD buttons
+		// answer in this team (chat-card.js).
+		var CARD_UI = typeof window !== 'undefined' && window.NaotaCard;
+		if (CARD_UI && CARD_UI.onSend)
+			state.uncard = CARD_UI.onSend(node, function (textVal, button) {
+				sendReplyFromCard(button, textVal);
+			});
+		var SWIPE = typeof window !== 'undefined' && window.NaotaMsgSwipe;
+		if (SWIPE) {
+			state.unswipe = SWIPE.bind(node, {
+				selector: '.tm-msg',
+				bubble: '.tm-bubble',
+				can: function (msg) {
+					return !msg.classList.contains('is-sheet') && !msg.classList.contains('tm-msg-pending');
+				},
+				run: function (msg) {
+					beginReply(msg.getAttribute('data-mid'));
+				},
+			});
+		}
+		// Phone: hold a message for the msg-press.js menu: emoji above the finger and Reply / Copy / Pin below.
+		var MSG_PRESS = typeof window !== 'undefined' && window.NaotaMsgPress;
+		if (MSG_PRESS) {
+			state.unpress = MSG_PRESS.bind(node, {
+				selector: '.tm-msg',
+				bubble: '.tm-bubble',
+				holdOn: '.tm-rx-btn',
+				emoji: REACTIONS,
+				canReact: function (msg) {
+					return msg.classList.contains('tm-msg-agent');
+				},
+				current: function (msg) {
+					var it = findMsg(Number(msg.getAttribute('data-mid')));
+					return it && it.reaction && it.reaction.value !== 'none' ? it.reaction.value : '';
+				},
+				react: function (msg, valueText) {
+					var msgId = Number(msg.getAttribute('data-mid'));
+					var it = findMsg(msgId);
+					postReaction(msgId, nextReaction(it && it.reaction && it.reaction.value, valueText));
+				},
+				actions: function (msg) {
+					var msgId = msg.getAttribute('data-mid');
+					var it = findMsg(Number(msgId));
+					if (!it) return [];
+					var result = [
+						{
+							icon: 'reply',
+							label: tr('teams.msg_reply'),
+							run: function () {
+								beginReply(msgId);
+							},
+						},
+						{
+							icon: 'copy',
+							label: tr('teams.copy'),
+							run: function () {
+								copyMessage(msgId);
+							},
+						},
+					];
+					if (!(it.meta || {}).decision) {
+						result.push({
+							icon: 'pin',
+							label: tr('teams.decision_pin'),
+							run: function () {
+								request('POST', teamPath('/messages/' + qv(msgId) + '/decision'), {
+									on: true,
+								}).then(function (resp) {
+									if (resp.code !== 200) return showError(resp);
+									fetchMessages(false);
+								});
+							},
+						});
+					}
+					return result;
+				},
+			});
+		}
+		renderAll(false);
+		fetchTeams(false);
+	}
+
+	if (typeof window !== 'undefined' && window.addEventListener) {
+		window.addEventListener('naota:team-event', handleTeamEvent);
+		// returning to the tab with a team open marks new arrivals read
+		if (typeof document !== 'undefined' && document.addEventListener)
+			document.addEventListener('visibilitychange', handleVisible);
+		// Tag order changed here or in another tab: redraw the list and tag bar. The listener after it reloads
+		// members when Auto is toggled elsewhere.
+		window.addEventListener('naota:order-changed', function () {
+			if (state && state.el && state.el.isConnected) renderList();
+		});
+		window.addEventListener('naota:resonance-agents-changed', function () {
+			if (!state || !state.el || !state.el.isConnected || !state.activeId) return;
+			fetchTeam();
+			if (state.side && state.tab === 'team')
+				fetchAgents().then(function () {
+					if (state.side && state.tab === 'team') renderSide();
+				});
+		});
+	}
+
+	var publicApi = {
+		render: render,
+		leave: leave,
+		open: open,
+		teamListHtml: teamListHtml,
+		messageHtml: messageHtml,
+		queueHtml: queueHtml,
+		jobStripHtml: jobStripHtml,
+		filterbarHtml: filterbarHtml,
+		stripState: stripState,
+		defaultTab: defaultTab,
+		ownerSaidAt: ownerSaidAt,
+		sideTabsHtml: sideTabsHtml,
+		blockedAction: blockedAction,
+		approvalCardHtml: approvalCardHtml,
+		apDueText: apDueText,
+		apShortRef: apShortRef,
+		workModeHtml: workModeHtml,
+		mandateHtml: mandateHtml,
+		opportunityCardHtml: opportunityCardHtml,
+		readMandateForm: readMandateForm,
+		parseCriteria: parseCriteria,
+		acceptanceCardHtml: acceptanceCardHtml,
+		acceptanceDecisionPayload: acceptanceDecisionPayload,
+		qualityPolicyHtml: qualityPolicyHtml,
+		qualityPolicyPayload: qualityPolicyPayload,
+		qualityTemplatePayload: qualityTemplatePayload,
+		qualityUsageHtml: qualityUsageHtml,
+		taskQualityHtml: taskQualityHtml,
+		jobsChip: jobsChip,
+		jobsChipHtml: jobsChipHtml,
+		timeShort: timeShort,
+		mentionMatches: mentionMatches,
+		mentionsFromText: mentionsFromText,
+		mentionScan: mentionScan,
+		removeMention: removeMention,
+		callsHtml: callsHtml,
+		foldName: foldName,
+		emailBefore: emailBefore,
+		composerHint: composerHint,
+		newClientId: newClientId,
+		membersHtml: membersHtml,
+		memberModelText: memberModelText,
+		atPending: atPending,
+		atJumpHtml: atJumpHtml,
+		settingsFormHtml: settingsFormHtml,
+		dangerZoneHtml: dangerZoneHtml,
+		capsFormHtml: capsFormHtml,
+		capsPayload: capsPayload,
+		saveCapsFlow: saveCapsFlow,
+		teamTabHtml: teamTabHtml,
+		limitsHtml: limitsHtml,
+		levelOf: levelOf,
+		grantFor: grantFor,
+		teamAvatarHtml: teamAvatarHtml,
+		savePin: savePin,
+		pinTeamWith: pinTeamWith,
+		noteHtml: noteHtml,
+		levelsHtml: levelsHtml,
+		turnsHtml: turnsHtml,
+		bannersHtml: bannersHtml,
+		reactCornerHtml: reactCornerHtml,
+		reactBarHtml: reactBarHtml,
+		sheetHtml: sheetHtml,
+		hoverActsHtml: hoverActsHtml,
+		bodyHtml: bodyHtml,
+		skillSplit: skillSplit,
+		skillCall: skillCall,
+		listSync: listSync,
+		pendingHtml: pendingHtml,
+		copyTextOf: copyTextOf,
+		fileChipHtml: fileChipHtml,
+		uploadError: uploadError,
+		pickFiles: pickFiles,
+		plainPreview: plainPreview,
+		previewText: previewText,
+		nextReaction: nextReaction,
+		REACTIONS: REACTIONS,
+		authorityHtml: authorityHtml,
+		readGrant: readGrant,
+		searchResultsHtml: searchResultsHtml,
+		replyStatusHtml: replyStatusHtml,
+		headLine: headLine,
+		typingHtml: typingHtml,
+		pinsHtml: pinsHtml,
+		markMentions: markMentions,
+		replyRefHtml: replyRefHtml,
+		allTags: allTags,
+		filterTeams: filterTeams,
+		tagBarHtml: tagBarHtml,
+		tagMenuRows: tagMenuRows,
+		tagPickRows: tagPickRows,
+		lastWorkedTeam: lastWorkedTeam,
+		TAG_NONE: TAG_NONE,
+		unreadHtml: unreadHtml,
+		jobReplyPayload: jobReplyPayload,
+		canAnswer: canAnswer,
+		fileRowHtml: fileRowHtml,
+		linkRowHtml: linkRowHtml,
+		assetsHtml: assetsHtml,
+		assetsBodyHtml: assetsBodyHtml,
+		seeAllHtml: seeAllHtml,
+		byDay: byDay,
+		dayLabel: dayLabel,
+		monthLabel: monthLabel,
+		prettyUrl: prettyUrl,
+		sizeText: sizeText,
+		PREVIEW: PREVIEW,
+		ASSET_PER_PAGE: ASSET_PER_PAGE,
+	};
+	if (typeof window !== 'undefined') window.NaotaTeams = publicApi;
+	if (typeof module !== 'undefined' && module.exports) module.exports = publicApi;
 })();

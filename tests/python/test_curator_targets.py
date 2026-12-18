@@ -23,6 +23,7 @@ Phủ:
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
 import os
+import re
 import sys
 import tempfile
 import time
@@ -111,8 +112,8 @@ check('brain chua co conversations thi khong bi loai oan', b_new in run1)
 
 # Cấu hình mặc định phải khai stale_days, và curator_tick phải đi qua bộ lọc này
 src = SERVER.joinpath('learn.py').read_text(encoding='utf-8')
-check('config mac dinh co stale_days', '"stale_days": 14' in src)
-check('curator_tick dung bo loc', '_curator_targets(cfg)' in src)
+check('config mac dinh co stale_days', re.search(r'["\']stale_days["\']: 14', src) is not None)
+check('curator_tick dung bo loc', 'self._curator_targets(conf)' in src)
 
 print()
 if fails:

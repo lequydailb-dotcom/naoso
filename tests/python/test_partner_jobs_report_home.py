@@ -400,13 +400,13 @@ check(
 tasks_src = (SERVER / 'tasks.py').read_text(encoding='utf-8')
 check(
     'a blocked Kanban job tells the desk its chat',
-    'chat=str(task.get("chat_id") or "")' in tasks_src,
+    "chat=str(task.get('chat_id') or '')" in tasks_src,
 )
 js = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
 check(
     'Tasks page files reminders and loops under their assistant',
     'if (agent && known[agent]) return agent;' in js
-    and 'whoOf("l:" + lp.slug, "", lp.agent)' in js,
+    and "whoOf(`l:${loop.slug}`, '', loop.agent)" in js,
 )
 
 if _fails:

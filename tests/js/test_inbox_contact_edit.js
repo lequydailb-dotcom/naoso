@@ -17,55 +17,57 @@ function check(name, ok, extra) {
 }
 const fn = (src, head) => {
   const i = src.indexOf(head);
-  return i < 0 ? '' : src.slice(i, src.indexOf('\n  }\n', i) + 4);
+  return i < 0 ? '' : src.slice(i, src.indexOf('\n\t}\n', i) + 4);
 };
-const line = fn(CV, '  function contactLine(c, f, value) {');
+const line = fn(CV, '\tfunction contactLine(conv, field, current) {');
 check(
   'two lines, phone then email, instead of one contact line',
-  /contactLine\(c, "phone", phone\) : ""\) \+\s*\(c\.chat_type !== "group" \|\| email \? contactLine\(c, "email", email\)/.test(
+  /contactLine\(conv, 'phone', phoneNo\) : ''\) \+\s*\(conv\.chat_type !== 'group' \|\| mail \? contactLine\(conv, 'email', mail\)/.test(
     CV,
   ) && !/ib\.i_no_contact/.test(CV),
 );
 check(
   'the phone keeps its icon, the email is marked with @',
-  /f === "phone" \? ic\("phone"\) : '<span class="ib-at" aria-hidden="true">@<\/span>'/.test(line),
+  /field === 'phone' \? ic\('phone'\) : '<span class="ib-at" aria-hidden="true">@<\/span>'/.test(
+    line,
+  ),
 );
 check(
   'each line has its pencil, named for screen readers',
-  /ib-ct-edit" title="' \+ esc\(lbl\) \+ '" aria-label="' \+ esc\(lbl\)/.test(line) &&
-    /ic\("pencil"\)/.test(line),
+  /ib-ct-edit" title="' \+\s*esc\(caption\) \+\s*'" aria-label="' \+\s*esc\(caption\)/.test(line) &&
+    /ic\('pencil'\)/.test(line),
 );
 check(
   'the pencil turns the value into a box right there (tel / email keyboards)',
-  /class="ib-ct-in" type="' \+ \(f === "phone" \? "tel" : "email"\)/.test(line),
+  /class="ib-ct-in" type="' \+\s*\(field === 'phone' \? 'tel' : 'email'\)/.test(line),
 );
-const wire = fn(CV, '  function wireContact(p, c, focusAt) {');
+const wire = fn(CV, '\tfunction wireContact(panel, conv, caret) {');
 check(
   'Enter saves, Escape puts it back, leaving the box saves',
-  /e\.key === "Enter" && !e\.isComposing\) \{ e\.preventDefault\(\); saveContact\(c\.id\); \}/.test(
+  /evt\.key === 'Enter' && !evt\.isComposing\) \{\s*evt\.preventDefault\(\);\s*saveContact\(conv\.id\);\s*\}/.test(
     wire,
   ) &&
-    /e\.key === "Escape"\) \{ e\.preventDefault\(\); _ctEdit = null; paintInfo\(\); \}/.test(
+    /evt\.key === 'Escape'\) \{\s*evt\.preventDefault\(\);\s*_ctEdit = null;\s*paintInfo\(\);\s*\}/.test(
       wire,
     ) &&
-    /inp\.onblur = /.test(wire),
+    /input\.onblur = /.test(wire),
 );
-const save = fn(CV, '  async function saveContact(id) {');
+const save = fn(CV, '\tasync function saveContact(convId) {');
 check(
   'saving posts the one field to /contact',
-  /"\/conversations\/" \+ id \+ "\/contact", \{ method: "POST", body: fd\(\{ field: ed\.f, value:/.test(
+  /'\/conversations\/' \+ convId \+ '\/contact', \{\s*method: 'POST',\s*body: fd\(\{ field: editing\.f, value:/.test(
     save,
   ),
 );
 check(
   'a refused value keeps the box open with what was typed',
-  /ed\.busy = false;\s*toast\(e\.message\);/.test(save),
+  /editing\.busy = false;\s*toast\(err\.message\);/.test(save),
 );
 check(
   "what is typed survives the panel's redraws and is dropped when another chat opens",
-  /_noteEdit = null; _ctEdit = null;/.test(CV) &&
-    /c\.contact \|\| "", c\.email \|\| ""/.test(CV) &&
-    /inp\.value = _ctEdit\.text;/.test(wire),
+  /_noteEdit = null;\s*_ctEdit = null;/.test(CV) &&
+    /conv\.contact \|\| '',\s*conv\.email \|\| ''/.test(CV) &&
+    /input\.value = _ctEdit\.text;/.test(wire),
 );
 check(
   'the @ mark and the box are styled',

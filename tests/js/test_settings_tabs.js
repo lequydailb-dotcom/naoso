@@ -9,7 +9,7 @@ const src = fs.readFileSync(path.join(__dirname, '../../dashboard/console.js'), 
 const railCtx = { ICON: {}, GICON: {}, t: (k) => k };
 vm.createContext(railCtx);
 vm.runInContext(
-  src.slice(src.indexOf('  const RAIL_ITEMS ='), src.indexOf('  // icon lấy từ VIEW_ICON')) +
+  src.slice(src.indexOf('\tconst RAIL_ITEMS ='), src.indexOf('\tconst VIEW_META =')) +
     '\nglobalThis.groups = railGroups(); globalThis.menu = railMenu();',
   railCtx,
 );
@@ -37,9 +37,9 @@ assert.ok(
   'menu pages must not show twice',
 );
 function fn(name) {
-  const start = src.search(new RegExp('  (?:async )?function ' + name + '\\('));
+  const start = src.search(new RegExp('\t(?:async )?function ' + name + '\\('));
   assert.ok(start >= 0, 'missing ' + name);
-  return src.slice(start, src.indexOf('\n  }', start) + 4);
+  return src.slice(start, src.indexOf('\n\t}', start) + 3);
 }
 const nav = { active: 'home', settingsTab: 'general' };
 const rendered = [];

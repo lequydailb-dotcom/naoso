@@ -25,6 +25,7 @@ Phủ:
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
 import asyncio
 import os
+import re
 import sys
 import tempfile
 
@@ -213,7 +214,10 @@ check(
     'UI: khong con khoa cung vao anthropic-cli',
     'providers.find(p => p.id === "anthropic-cli") || {}).models' not in console,
 )
-check('UI: luu kem ca provider', 'auxiliary: { provider: prov, model: mod }' in console)
+check(
+    'UI: luu kem ca provider',
+    re.search(r'\{ auxiliary: \{ provider: (\w+), model: (\w+) \} \}', console) is not None,
+)
 check("UI: bo nhan 'metrics' da go", 'loop · metrics · ingest' not in console)
 
 # Không phơi hết model thành chip nữa: riêng OpenRouter đã 345 model (đo live), dán ra trang
@@ -227,7 +231,8 @@ check('UI: co hang tom tat lua chon hien tai', 'class="aux-now"' in console)
 check(
     'UI: nut mo picker',
     'id="auxChange"' in console
-    and 'openModelPicker(c.connList, { provider: c.bgCfg.provider' in console,
+    and re.search(r'openModelPicker\(\s*c\.connList,\s*\{ provider: c\.bgCfg\.provider', console)
+    is not None,
 )
 check('UI: khong con nut ve mac dinh', 'id="auxReset"' not in console)
 check(
@@ -238,13 +243,18 @@ check('UI: picker luu qua SAVE cua nguoi goi', 'await SAVE(selProv, selModel)' i
 # Bấm provider là draw() dựng lại DOM - trước đây chữ đang lọc bị mất, phải gõ lại từ đầu.
 check(
     'UI: o loc giu chu qua moi lan ve lai',
-    'value="${esc(filterQ)}"' in console and 'applyFilter();   //' in console,
+    'value="${esc(filterQ)}"' in console
+    and re.search(r'applyFilter\(\);\s*//', console) is not None,
 )
 # is_main do server tính cho MODEL CHÍNH - dùng nó ở chế độ model nền là đánh dấu nhầm.
 check(
     "UI: nhan 'dang dung' theo lua chon truyen vao, khong theo is_main",
     # chữ dời vào từ điển i18n - vẫn phải bám theo main.provider truyền vào.
-    'p.id === main.provider ? " · " + esc(t("models.mp_using"))' in console,
+    re.search(
+        r"\w+\.id === main\.provider \? ['\"] · ['\"] \+ esc\(t\(['\"]models\.mp_using['\"]\)\)",
+        console,
+    )
+    is not None,
 )
 
 print()

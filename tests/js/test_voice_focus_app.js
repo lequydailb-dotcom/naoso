@@ -21,7 +21,7 @@ const sent = [],
 const button = {};
 const noop = () => {};
 const box = {
-  adaptive: {
+  adaptUi: {
     cancel() {},
     running: () => false,
     input: () => false,
@@ -31,8 +31,8 @@ const box = {
     start() {},
     save() {},
   },
-  adaptiveOutbox: new Map(),
-  adaptiveContinuation: '',
+  adaptivePending: new Map(),
+  adaptiveCarry: '',
 
   window: {
     NaotaVoiceAttention: {
@@ -92,11 +92,11 @@ const box = {
   Date: { now: () => now },
   document: { getElementById: () => button },
   voiceBtn: { classList: { add: noop, remove: noop, toggle: noop } },
-  handsFree: true,
-  voiceMode: 'standard',
-  isProcessing: false,
-  savedSessionId: 'session-A',
-  turn: {
+  talkMode: true,
+  callMode: 'standard',
+  isBusyTurn: false,
+  activeSid: 'session-A',
+  turnTaker: {
     micOn: () => [],
     micOff: () => [],
     endpoint: () => [],
@@ -106,51 +106,51 @@ const box = {
     ttsEnd: () => [],
     interim: () => [],
   },
-  _tinChoTimer: null,
-  _tinChoLuot: null,
-  _tinDutMangTimer: null,
-  _tinDutMang: [],
-  _choTaiLen: null,
-  _sendEpoch: 0,
-  _tuGiong: false,
-  _theoLoi: null,
-  _liveCtxTimer: null,
-  _callSid: null,
-  runActions: noop,
-  petReact: noop,
+  fillerTimer: null,
+  queuedFiller: null,
+  offlineQueueTimer: null,
+  offlineQueue: [],
+  uploadWait: null,
+  sendGeneration: 0,
+  fromVoice: false,
+  followState: null,
+  liveContextTimer: null,
+  callSessionId: null,
+  applyActions: noop,
+  petReaction: noop,
   nhapGiong: (t) => drafts.push(t),
-  veTinTuGiong: (t) => t,
+  drawVoiceMsg: (t) => t,
   sendMessage: (t) => sent.push(t),
-  capNhatOrb: noop,
+  refreshOrb: noop,
   appendUserMessage: noop,
-  recordTurn: (role, text) => stored.push([role, text]),
+  logTurn: (role, text) => stored.push([role, text]),
   currentBrainPath: () => 'brain',
-  persistSession: noop,
-  guiNguCanhLive: noop,
+  saveSession: noop,
+  pushLiveContext: noop,
   setInterval: () => 1,
   clearInterval: noop,
   clearTimeout: noop,
-  capNhatThanhGoi: noop,
+  refreshCallBar: noop,
   setTimeout: (fn) => {
     timers.push(fn);
     return timers.length;
   },
-  chuyenSangCoBan: () => {
+  fallBackToStandard: () => {
     basicCalls++;
     return true;
   },
-  ghiChuThoang: (k) => notes.push(k),
+  flashNote: (k) => notes.push(k),
 };
 vm.createContext(box);
 vm.runInContext(
   source.slice(
-    source.indexOf('const attention ='),
-    source.indexOf('// ============================================\n// Voice V1 -'),
+    source.indexOf('const listenGate ='),
+    source.indexOf('// == Voice: conversation director'),
   ),
   box,
 );
-const start = source.indexOf('let _liveStartSeq');
-const end = source.indexOf('// Ngữ cảnh giao diện vào phiên Live', start);
+const start = source.indexOf('let liveStartCounter');
+const end = source.indexOf('// UI context for the Live session', start);
 vm.runInContext(source.slice(start, end), box);
 function load(name) {
   const p = source.indexOf('function ' + name + '(');
@@ -160,10 +160,8 @@ function load(name) {
     box,
   );
 }
-['batLive', 'tatRanhTay'].forEach(load);
-// tatLive is a one-line function, not suitable for the function extractor.
-vm.runInContext(source.match(/^function tatLive\(\).*$/m)[0], box);
-vm.runInContext(source.match(/^function cuocGoiTrenManHinh\(\).*$/m)[0], box);
+// stopLive and callOnScreen are no longer one-liners, so the function extractor takes them too.
+['startLive', 'stopHandsFree', 'stopLive', 'callOnScreen'].forEach(load);
 const run = (s) => vm.runInContext(s, box);
 function final(text) {
   if (voiceOptions.acceptTranscript(text)) voiceOptions.onTranscript(text);
@@ -171,8 +169,8 @@ function final(text) {
 (async () => {
   // đường Cơ bản không có rào im lâu (app.js datCheDoGiong tắt rào khi không phải Live):
   // cuộc gọi nghe suốt, câu nói sau 30 giây im vẫn được gửi như thường.
-  run('attention.enabled = false');
-  run('attention.start()');
+  run('listenGate.enabled = false');
+  run('listenGate.start()');
   final('đưa anh về trò chuyện');
   assert.deepEqual(sent, ['đưa anh về trò chuyện']);
   sent.length = 0;
@@ -183,14 +181,14 @@ function final(text) {
   sent.length = 0;
 
   // Đường Live: im 30 giây thì ngắt nhà cung cấp; câu nói THẬT đầu tiên là nối lại, không cần tên.
-  run('attention.enabled = true');
-  run('attention.start()');
-  box.voiceMode = 'live';
+  run('listenGate.enabled = true');
+  run('listenGate.start()');
+  box.callMode = 'live';
   now += 29999;
-  box.tickVoiceFocus();
+  box.voiceFocusTick();
   assert.equal(stopCount, 0, 'Live stays connected before 30 seconds');
   now += 2;
-  box.tickVoiceFocus();
+  box.voiceFocusTick();
   assert.equal(stopCount, 1, 'provider closed on idle');
   assert.equal(events.at(-1), 'wake-listen');
   wakeOptions.onInterim('ừ');
@@ -210,7 +208,7 @@ function final(text) {
   wakeOptions.onTranscript('ừ');
   assert.equal(drafts.at(-1), '');
   assert.equal(stopCount, 2, 'the final was only a grunt: the early connection is closed');
-  assert.equal(run('_liveSom'), null);
+  assert.equal(run('earlyLiveSession'), null);
   wakeOptions.onInterim('mở trò');
   await new Promise(setImmediate);
   assert.equal(events.filter((e) => e === 'live-start').length, 2);
@@ -235,67 +233,67 @@ function final(text) {
     'the waking sentence becomes the first message, once',
   );
   assert.deepEqual(stored, [['user', 'mở trò chuyện giúp anh']]);
-  run('_liveNaotaText = "Latest answer"');
+  run('liveReplyText = "Latest answer"');
   liveOptions.onStopped();
   liveOptions.onStopped();
   assert.deepEqual(stored.at(-1), ['naota', 'Latest answer']);
   assert.equal(stored.length, 2, 'reply without turn_done is saved exactly once on sleep');
   sent.length = 0;
   stored.length = 0;
-  await box.batLive('Naota câu của phiên A');
+  await box.startLive('Naota câu của phiên A');
   const stale = liveOptions;
-  box.tatRanhTay();
-  box.savedSessionId = 'session-B';
+  box.stopHandsFree();
+  box.activeSid = 'session-B';
   stale.onReady({ session_id: 'session-A' });
   wakeOptions.onTranscript('Naota câu cũ của phiên trước');
   assert.equal(sent.length, 0);
   assert.equal(stored.length, 0);
-  assert.equal(run('attention.running'), false);
+  assert.equal(run('listenGate.running'), false);
   assert.equal(button.hidden, true);
-  box.handsFree = true;
-  run('attention.enabled = true; attention.start()');
-  await box.batLive();
+  box.talkMode = true;
+  run('listenGate.enabled = true; listenGate.start()');
+  await box.startLive();
   liveOptions.onReady({});
   liveOptions.onTool('ask_naota', 'running');
   liveOptions.onTool('ask_naota', 'running');
   liveOptions.onSpeakEnd();
   liveOptions.onTurnDone();
   now += 29000;
-  box.tickVoiceFocus();
+  box.voiceFocusTick();
   now += 2000;
-  box.tickVoiceFocus();
+  box.voiceFocusTick();
   assert.equal(
-    run('_liveWaitingWake'),
+    run('liveAwaitingWake'),
     false,
     'a spoken acknowledgement must not cancel the running tool',
   );
   liveOptions.onTool('ask_naota', 'done');
   for (let i = 0; i < 8; i++) {
     now += 29000;
-    box.tickVoiceFocus();
+    box.voiceFocusTick();
   }
   assert.equal(
-    run('_liveWaitingWake'),
+    run('liveAwaitingWake'),
     false,
     'a legitimate long-running tool is not cancelled by an idle timer',
   );
   now += 29000;
-  box.tickVoiceFocus();
-  assert.equal(run('_liveWaitingWake'), false, 'one tool finishing must not clear another');
+  box.voiceFocusTick();
+  assert.equal(run('liveAwaitingWake'), false, 'one tool finishing must not clear another');
   liveOptions.onTool('ask_naota', 'done');
   now += 29000;
-  box.tickVoiceFocus();
-  assert.equal(run('_liveWaitingWake'), false);
+  box.voiceFocusTick();
+  assert.equal(run('liveAwaitingWake'), false);
   now += 1001;
-  box.tickVoiceFocus();
-  assert.equal(run('_liveWaitingWake'), true, 'new silent Live sleeps after 30s, not 60s');
+  box.voiceFocusTick();
+  assert.equal(run('liveAwaitingWake'), true, 'new silent Live sleeps after 30s, not 60s');
   let release;
   captureEnd = new Promise((resolve) => {
     release = resolve;
   });
   const starts = events.filter((e) => e === 'live-start').length;
-  const opening = box.batLive('câu đang chờ nhả mic');
-  box.tatRanhTay();
+  const opening = box.startLive('câu đang chờ nhả mic');
+  box.stopHandsFree();
   release(true);
   await opening;
   assert.equal(
@@ -306,17 +304,17 @@ function final(text) {
   // nối lại hỏng GIỮA cuộc gọi không chuyển sang đường Cơ bản (giọng Edge khác hẳn, người dùng
   // nghe như Naota tự đổi giọng nữ sang nam). Thử lại một lần đúng câu đó, rồi quay về chờ và báo.
   captureEnd = Promise.resolve(true);
-  box.handsFree = true;
-  box.voiceMode = 'live';
+  box.talkMode = true;
+  box.callMode = 'live';
   run(
-    'attention.enabled = true; attention.start(); _liveWaitingWake = false; _liveSom = null; _cuocGoiDaNoi = true',
+    'listenGate.enabled = true; listenGate.start(); liveAwaitingWake = false; earlyLiveSession = null; callConnected = true',
   );
   startResult = false;
   timers.length = 0;
   notes.length = 0;
   basicCalls = 0;
   const before = events.filter((e) => e === 'live-start').length;
-  await box.batLive('câu sau khi tạm ngắt');
+  await box.startLive('câu sau khi tạm ngắt');
   assert.equal(basicCalls, 0, 'a mid-call reconnect failure never switches to the Basic path');
   assert.equal(timers.length, 1, 'one retry is scheduled');
   timers.shift()();
@@ -325,43 +323,43 @@ function final(text) {
   assert.equal(basicCalls, 0);
   assert.equal(timers.length, 0, 'no endless retry loop');
   assert.equal(
-    run('_liveWaitingWake'),
+    run('liveAwaitingWake'),
     true,
     'after the retry fails the call goes back to waiting',
   );
   assert.deepEqual(notes, ['call.reconnect_failed']);
   // Đầu cuộc gọi (chưa nối lần nào) vẫn chuyển đường Cơ bản như trước.
-  run('_liveWaitingWake = false; _cuocGoiDaNoi = false');
-  await box.batLive('');
+  run('liveAwaitingWake = false; callConnected = false');
+  await box.startLive('');
   assert.equal(basicCalls, 1, 'a first-connect failure still falls back to Basic');
   startResult = true;
 
   // a Live connection that drops AFTER ready no longer hangs the call up: the call waits and speaking
   // reopens it. Only Hang up, the mascot or Esc end the call.
-  run('_liveWaitingWake = false; _cuocGoiDaNoi = true');
-  box.handsFree = true;
-  box.voiceMode = 'live';
+  run('liveAwaitingWake = false; callConnected = true');
+  box.talkMode = true;
+  box.callMode = 'live';
   notes.length = 0;
-  await box.batLive('');
+  await box.startLive('');
   liveOptions.onReady({});
   liveOptions.onClosed();
-  assert.equal(box.handsFree, true, 'a dropped Live line keeps the call');
-  assert.equal(run('_liveWaitingWake'), true, 'the call goes back to waiting for speech');
+  assert.equal(box.talkMode, true, 'a dropped Live line keeps the call');
+  assert.equal(run('liveAwaitingWake'), true, 'the call goes back to waiting for speech');
   assert.deepEqual(notes, ['call.dropped']);
   // A late close from an older Live session is ignored.
-  run('_liveWaitingWake = false');
+  run('liveAwaitingWake = false');
   notes.length = 0;
   const oldClosed = liveOptions.onClosed;
-  await box.batLive('');
+  await box.startLive('');
   liveOptions.onReady({});
   oldClosed();
-  assert.equal(run('_liveWaitingWake'), false, 'a stale session close does not touch the new one');
+  assert.equal(run('liveAwaitingWake'), false, 'a stale session close does not touch the new one');
   assert.deepEqual(notes, []);
 
   // The call is pinned to its conversation: Live reconnects reuse it even after another conversation was opened.
-  run("_callSid = 'session-call'");
-  box.savedSessionId = 'session-agent';
-  await box.batLive('');
+  run("callSessionId = 'session-call'");
+  box.activeSid = 'session-agent';
+  await box.startLive('');
   assert.equal(
     liveOptions.sessionId(),
     'session-call',
@@ -370,15 +368,15 @@ function final(text) {
   stored.length = 0;
   liveOptions.onTranscript('user', 'xin chào', true);
   assert.deepEqual(stored, [], 'no bubble of the call is drawn into another conversation');
-  box.savedSessionId = 'session-call';
+  box.activeSid = 'session-call';
   liveOptions.onTranscript('user', 'xin chào', true);
   assert.deepEqual(
     stored,
     [['user', 'xin chào']],
     'back on the call conversation, bubbles show again',
   );
-  box.tatRanhTay();
-  assert.equal(run('_callSid'), null, 'hang-up forgets the pinned conversation');
+  box.stopHandsFree();
+  assert.equal(run('callSessionId'), null, 'hang-up forgets the pinned conversation');
   console.log(
     'voice focus app: basic listens through the call, Live sleeps at 30 s and wakes on real speech, duplicate ready, stale handoff, no mid-call voice switch pass',
   );

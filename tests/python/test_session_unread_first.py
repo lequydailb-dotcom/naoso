@@ -117,7 +117,7 @@ js = (Path(ROOT) / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
 check('the history column asks for unread_first', '&unread_first=1' in js)
 check(
     'the history column labels the group with the unread text',
-    'window.t("sess.unread")' in js and 'laChuaDoc' in js,
+    "isUnreadRow(chat)\n\t\t\t\t\t? window.t('sess.unread')" in js,
 )
 
 print('\nFAIL:' if fails else '\nOK - session_unread_first', fails or '')

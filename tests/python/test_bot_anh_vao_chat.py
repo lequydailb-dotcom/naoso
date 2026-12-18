@@ -223,7 +223,9 @@ check(
 esrc = (SERVER / 'engine.py').read_text(encoding='utf-8')
 check(
     'both Anthropic paths (plain and tool loop) convert images',
-    esrc.count('vision_input.to_anthropic(m.get("content", ""))') == 2,
+    # both build their turns with _anthropic_conversation, the one place that converts images
+    esrc.count("vision_input.to_anthropic(m.get('content', ''))") == 1
+    and esrc.count('= _anthropic_conversation(messages') == 2,
 )
 csrc = (SERVER / 'claude_sdk_engine.py').read_text(encoding='utf-8')
 check(

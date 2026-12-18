@@ -246,14 +246,14 @@ check(
 src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check(
     "the live reply and the inbox 'reply for me' both attach the photos to the turn",
-    'cfg["_anh"]' in src
-    and 'text_engine = gan_nhan_anh(' not in src
+    "cfg['_anh']" in src
+    and '= gan_nhan_anh(' not in src
     # Both look at the photo next to the document lookup (asyncio.gather, in the inbox turn and
     # the live reply).
-    and src.count('(text_engine, cfg["_anh"])') == 2
+    and src.count("(prompt_text, cfg['_anh'])") == 2
     and src.count('= await asyncio.gather(') >= 2
-    and 'anh_cho_bot(text_engine, gan_anh_cho(bot_id, meta, text), cfg))' in src
-    and 'anh_cho_bot(text_engine, meta, cfg) if chu_khach else no_media(),' in src,
+    and 'anh_cho_bot(prompt_text, gan_anh_cho(bot_id, meta, text), cfg),' in src
+    and 'anh_cho_bot(prompt_text, meta, cfg) if customer_said else without_media(),' in src,
 )
 for f in (Path(__file__), SERVER / 'image_vision.py'):
     check(f'no em dash in {f.name}', chr(0x2014) not in f.read_text(encoding='utf-8'))

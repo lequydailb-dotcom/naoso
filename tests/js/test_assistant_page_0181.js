@@ -74,20 +74,20 @@ check(
 );
 check(
   'the list passes the Auto map to the filter',
-  /loc\(danhSach\(\), S\.q, S\.nhom, laTag, S\.rs\)/.test(src),
+  /filterItems\(currentList\(\), view\.q, view\.nhom, byTag, view\.rs\)/.test(src),
 );
 check(
   'the pseudo filters are never turned into a tag key or reset as a missing tag',
-  /S\.nhom && !laLocGia\(S\.nhom\)\) S\.nhom = laKhoa/.test(src) &&
-    /if \(S\.nhom && !laLocGia\(S\.nhom\)\) \{\s*var kLoc/.test(src),
+  /view\.nhom && !isPseudoFilter\(view\.nhom\)\)\s*view\.nhom = resolveTagKey/.test(src) &&
+    /if \(view\.nhom && !isPseudoFilter\(view\.nhom\)\) \{\s*var filterKey/.test(src),
 );
 check(
   'tag menu row: Auto on with its count and a bolt icon, only when the Auto module is loaded',
-  /if \(window\.NaotaResonanceAgent\) \{\s*var soAuto = danhSach\(\)\.filter\(function \(x\) \{ return autoBat\(S\.rs, x\.slug\); \}\)\.length;/.test(
+  /if \(window\.NaotaResonanceAgent\) \{\s*var autoCount = currentList\(\)\.filter\(function \(member\) \{\s*return autoIsOn\(view\.rs, member\.slug\);\s*\}\)\.length;/.test(
     src,
   ) &&
-    /label: t\("ws\.tag_auto"\), icon: "zap", right: String\(soAuto\)/.test(src) &&
-    /S\.nhom === TAG_AUTO \? "zap"/.test(src),
+    /label: t\('ws\.tag_auto'\),\s*icon: 'zap',\s*right: String\(autoCount\)/.test(src) &&
+    /view\.nhom === AUTO_ON\) barIcon = 'zap'/.test(src),
 );
 check(
   'label in vi and en',

@@ -307,7 +307,7 @@ def test_settings_do_not_hold_the_loop_and_a_save_shows_at_once(tmp_path, monkey
 def test_the_account_check_of_every_signed_in_request_uses_the_same_kept_signature():
     src = (SERVER / 'config.py').read_text(encoding='utf-8')
     check = src.split('def auth_guard_check(', 1)[1].split('\ndef ', 1)[0]
-    assert 'sig = _SETTINGS_SIG.get()' in check and 'SETTINGS_PATH.stat()' not in check
+    assert '_SETTINGS_SIG.get()' in check and 'SETTINGS_PATH.stat()' not in check
 
 
 def test_channel_accounts_do_not_hold_the_loop_and_a_save_shows_at_once(

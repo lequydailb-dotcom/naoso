@@ -60,7 +60,7 @@ check(
 
 // Danh sách trang khớp ba nơi
 const railM = consoleJs.match(/const RAIL_ITEMS = \[\s*([\s\S]*?)\]\.map/);
-const rail = railM ? railM[1].match(/"([a-z]+)"/g).map((x) => x.replace(/"/g, '')) : [];
+const rail = railM ? railM[1].match(/['"]([a-z]+)['"]/g).map((x) => x.replace(/['"]/g, '')) : [];
 check(
   'PAGES của ui-actions == RAIL_ITEMS của console.js',
   JSON.stringify(rail) === JSON.stringify(A.PAGES),
@@ -87,9 +87,9 @@ check(
 );
 check('sidebar target lạ: chặn', !A.validate({ action: 'sidebar', target: 'half' }).ok);
 // Ba nơi phải cùng danh sách nhóm, y như PAGES.
-const grM = consoleJs.match(/const RAIL_GROUPS = \[([\s\S]*?)\n  \];/);
+const grM = consoleJs.match(/const RAIL_GROUPS = \[([\s\S]*?)\n\t\];/);
 const grail = grM
-  ? (grM[1].match(/id: "([a-z_]+)"/g) || []).map((x) => x.replace(/id: "|"/g, ''))
+  ? (grM[1].match(/id: ['"]([a-z_]+)['"]/g) || []).map((x) => x.replace(/id: ['"]|['"]/g, ''))
   : [];
 check(
   'GROUPS của ui-actions == RAIL_GROUPS của console.js',
@@ -102,22 +102,22 @@ check('GROUPS của ui_targets.py == RAIL_GROUPS', JSON.stringify(grail) === JSO
 // mới có dòng `this.openGroup = gl`), gọi thẳng navigateTo thì thanh bên vẫn gập.
 check(
   'NaotaNav.go đi qua store Alpine để bung nhóm',
-  /go\(id\) \{ const s = _navStore\(\);/.test(consoleJs),
+  /go\((\w+)\) \{\s*const \w+ = _navStore\(\);/.test(consoleJs),
 );
 check(
   'console.js xuất NaotaNav.openGroup và setCollapsed',
-  /openGroup\(groupId\)/.test(consoleJs) && /setCollapsed\(thu\)/.test(consoleJs),
+  /openGroup\(groupId\)/.test(consoleJs) && /setCollapsed\(\w+\) \{/.test(consoleJs),
 );
 
 // Dây nối: app.js chuyển frame ui_action sang NaotaUiActions, tasks.js xuất NaotaTasks.show (việc Kanban
 // nằm ở trang Nhiệm vụ), server có nhánh ui_result.
 check(
   'app.js xử lý frame ui_action',
-  /data\.type === "ui_action"/.test(app) && /NaotaUiActions\.handle\(/.test(app),
+  /pkt\.type === 'ui_action'/.test(app) && /NaotaUiActions\.handle\(/.test(app),
 );
 check(
   'tasks.js xuất NaotaTasks.show và ready',
-  /window\.NaotaTasks = \{[^}]*show: show, ready:/.test(tasksJs),
+  /window\.NaotaTasks = \{[^}]*show: showJob,\s*ready:/.test(tasksJs),
 );
 check(
   'open_task mở trang Nhiệm vụ rồi gọi NaotaTasks.show',

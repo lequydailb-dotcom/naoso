@@ -24,17 +24,17 @@ function check(name, cond) {
 // ---- 1. Dây nối ----
 check(
   'thả file: chụp bản sao NGAY rồi mới tải lên',
-  /\[\.\.\.e\.dataTransfer\.files\]\.map\(chupFile\)\.forEach\(p => p\.then\(f => uploadFile\(f\)\)\);/.test(
+  /\[\.\.\.ev\.dataTransfer\.files\]\s*\.map\(snapshotFile\)\s*\.forEach\(\(prog\) => prog\.then\(\(fileObj\) => sendFile\(fileObj\)\)\);/.test(
     app,
   ),
 );
 check(
   'dán ảnh cũng chép ngay',
-  /if \(f\) \{ chupFile\(f\)\.then\(uploadFile\); e\.preventDefault\(\); \}/.test(app),
+  /if \(fileObj\) \{\s*snapshotFile\(fileObj\)\.then\(sendFile\);\s*ev\.preventDefault\(\);\s*\}/.test(app),
 );
 check(
   'file 0 byte báo lỗi ngay trên chip, không gửi lên máy chủ',
-  /if \(!file\.size\) \{[\s\S]{0,120}att\.loi = true; att\.statusText = window\.t\("app\.att_empty"\);/.test(
+  /if \(!upFile\.size\) \{[\s\S]{0,120}attEntry\.loi = true;\s*attEntry\.statusText = window\.t\('app\.att_empty'\);/.test(
     app,
   ),
 );
@@ -46,9 +46,9 @@ check(
 );
 
 // ---- 2. Chạy thật chupFile lấy từ nguồn ----
-const src = (app.match(/function chupFile\(f\) \{[\s\S]*?\n\}/) || [''])[0];
-check('nhấc được hàm chupFile', src.length > 0);
-const chupFile = new Function('File', 'Promise', 'Date', src + '\nreturn chupFile;')(
+const src = (app.match(/function snapshotFile\(fileObj\) \{[\s\S]*?\n\}/) || [''])[0];
+check('nhấc được hàm snapshotFile (tên cũ chupFile)', src.length > 0);
+const chupFile = new Function('File', 'Promise', 'Date', src + '\nreturn snapshotFile;')(
   class {
     constructor(parts, name, opts) {
       this.parts = parts;

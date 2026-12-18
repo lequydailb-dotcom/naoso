@@ -86,19 +86,19 @@ def _fn(name):
 
 
 def test_page_stops_resending_after_a_few_sockets():
-    assert 'u.tries = (u.tries || 0) + 1;' in _fn('_sendUnacked')
-    resend = _fn('_resendUnacked')
-    assert 'u.tries >= MAX_RESENDS' in resend
-    assert 'window.t("app.ws_tin_loi")' in resend
+    assert 'entry.tries = (entry.tries || 0) + 1;' in _fn('transmitUnacked')
+    resend = _fn('resendPending')
+    assert 'entry.tries >= RESEND_LIMIT' in resend
+    assert "window.t('app.ws_tin_loi')" in resend
 
 
 def test_refused_handshake_checks_the_login():
-    i = APP.index('ws.onclose = (e) => {')
+    i = APP.index('chatSocket.onclose = (ev) => {')
     onclose = APP[i : APP.index('};', i)]
-    assert 'if (!_wsMoLuc) _checkLoginAfterRefusal();' in onclose
-    check = _fn('_checkLoginAfterRefusal')
-    assert '_fetchAuthStatus(1' in check and 's.auth_required && !s.authed' in check
-    assert 'initAuthGate()' in check
+    assert 'if (!socketOpenedAt) recheckLoginAfterRefusal();' in onclose
+    check = _fn('recheckLoginAfterRefusal')
+    assert 'fetchAuthState(1' in check and 'str.auth_required && !str.authed' in check
+    assert 'setupAuthGate()' in check
 
 
 def test_new_text_is_in_both_languages():

@@ -50,8 +50,10 @@ check(
     const than = CON.slice(i, CON.indexOf('window.NaotaNeoCotTrai', i));
     return (
       /max-width: 860px/.test(than) &&
-      /hep\(\)\)\s*\{\s*page\.classList\.toggle\("side-open"\)/.test(than) &&
-      /toggle\("side-thu", thu\)/.test(than)
+      /hep\(\)\)\s*\{\s*page\.classList\.toggle\(['"]side-open['"]\)/.test(than) &&
+      /const (\w+) = !page\.classList\.contains\(['"]side-thu['"]\);\s*page\.classList\.toggle\(['"]side-thu['"], \1\)/.test(
+        than,
+      )
     );
   })(),
 );

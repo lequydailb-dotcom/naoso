@@ -278,7 +278,8 @@ check(
 // `filterItems`, so both pickers find the same agents for the same words.
 check(
   "the bot form searches agents with this module's matching",
-  CHATBOTS.includes('AP.filterItems(items, q)') && CHATBOTS.includes('window.NaotaAgentPicker'),
+  CHATBOTS.includes('picker.filterItems(items, text)') &&
+    CHATBOTS.includes('window.NaotaAgentPicker'),
 );
 check(
   'workflow steps enhance both agent selects',

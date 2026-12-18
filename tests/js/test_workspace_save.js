@@ -9,8 +9,8 @@ const path = require('path');
 const root = path.join(__dirname, '../..');
 const src = fs.readFileSync(path.join(root, 'dashboard/workspace.js'), 'utf8');
 const code = src.slice(
-  src.indexOf('  function thuGonCaiDat('),
-  src.indexOf('  // ---------- cột phải'),
+  src.indexOf('\tfunction foldRight('),
+  src.indexOf('\tfunction rightTabForKind('),
 );
 (async () => {
   for (const narrow of [true, false]) {
@@ -21,11 +21,11 @@ const code = src.slice(
     const ctx = {
       dongBoNhomForm() {}, // đồng bộ ô nhóm của form cột phải, ngoài đoạn được bóc
       // chủ đã chọn hiện cột phải ở màn rộng thì lưu xong không thu cột (hàm ngoài đoạn được bóc).
-      manRong: () => !narrow,
-      nhoPhaiHien: () => false,
-      active: true,
-      ready: false,
-      S: {
+      isWide: () => !narrow,
+      rightRemembered: () => false,
+      pageShown: true,
+      chatUsable: false,
+      view: {
         loai: 'agent',
         chon: { agent: 'a' },
         el: {
@@ -38,11 +38,11 @@ const code = src.slice(
           }),
         },
       },
-      taiDanhSach: async () => {},
-      veTrai() {},
-      veGiua() {},
-      dangChon: () => ({ slug: 'a' }),
-      moPhien: async () => {
+      fetchLists: async () => {},
+      drawLeft() {},
+      drawHeader() {},
+      selectedItem: () => ({ slug: 'a' }),
+      openChat: async () => {
         opens++;
         return success;
       },
@@ -51,15 +51,15 @@ const code = src.slice(
     };
     vm.createContext(ctx);
     vm.runInContext(code, ctx);
-    await ctx.sauLuu({ slug: 'a' }, 'agent');
+    await ctx.afterSave({ slug: 'a' }, 'agent');
     assert.equal(opens, 1);
     assert.equal(focused, 1);
     assert.equal(collapsed, !narrow);
     success = false;
-    await ctx.sauLuu({ slug: 'a' }, 'agent');
+    await ctx.afterSave({ slug: 'a' }, 'agent');
     assert.equal(focused, 1);
-    ctx.S.chon.agent = 'b';
-    await ctx.sauLuu({ slug: 'a' }, 'agent');
+    ctx.view.chon.agent = 'b';
+    await ctx.afterSave({ slug: 'a' }, 'agent');
     assert.equal(opens, 2);
   }
 
@@ -68,10 +68,8 @@ const code = src.slice(
   // cũng không có câu nào giải thích.
   {
     const phan =
-      src.slice(
-        src.indexOf('  function chonMacDinh('),
-        src.indexOf('  // ---------- phiên ----------'),
-      ) + src.slice(src.indexOf('  function veGiua('), src.indexOf('  function thuGonCaiDat('));
+      src.slice(src.indexOf('\tfunction openDefault('), src.indexOf('\tasync function openChat(')) +
+      src.slice(src.indexOf('\tfunction drawHeader('), src.indexOf('\tfunction foldRight('));
     let ds = [],
       opens = 0;
     const o = { disabled: false, placeholder: 'cũ' },
@@ -79,41 +77,41 @@ const code = src.slice(
     const ctx = {
       // daTai: danh sách đã tải xong (chỉ là rỗng thật). veGiua() đọc cờ này để biết có bày màn
       // khởi đầu hay không; khung #wsOnboard không có trong DOM giả nên veKhoiDau() tự lui ra.
-      daTai: true,
-      taoMoi() {},
-      danhSach: () => ds,
-      veDanhSach() {},
-      vePhai() {},
-      moPhien: async () => {
+      listLoaded: true,
+      createNew() {},
+      currentList: () => ds,
+      drawList() {},
+      drawRight() {},
+      openChat: async () => {
         opens++;
         return true;
       },
-      docViTri: () => null,
-      chatReady(v) {
+      readSpot: () => null,
+      setChatUsable(v) {
         o.disabled = !v;
       },
-      esc: (s) => String(s),
+      escapeHtml: (s) => String(s),
       t: (k) => k,
-      avatar: () => '',
-      ic: () => '',
-      S: {
+      avatarHtml: () => '',
+      iconHtml: () => '',
+      view: {
         loai: 'agent',
         chon: { agent: null },
         el: { querySelector: (sel) => (sel === '#wsIdentity' ? iden : null) },
       },
-      dangChon: () => ds[0] || null,
-      cacBuoc: () => [],
+      selectedItem: () => ds[0] || null,
+      stepsOf: () => [],
       document: { getElementById: () => o },
     };
     vm.createContext(ctx);
     vm.runInContext(phan, ctx);
-    ctx.chonMacDinh();
+    ctx.openDefault();
     assert.equal(o.disabled, true, 'empty list must disable the chat box');
     assert.equal(opens, 0);
     assert.ok(iden.innerHTML.includes('ws.none_yet'), 'empty list explains itself');
     assert.equal(o.placeholder, 'ws.none_yet');
     ds = [{ slug: 'a', name: 'X' }];
-    await ctx.chonMacDinh();
+    await ctx.openDefault();
     assert.equal(opens, 1, 'a non-empty list still opens the first session');
   }
 

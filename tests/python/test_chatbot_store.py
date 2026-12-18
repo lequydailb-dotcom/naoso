@@ -615,7 +615,7 @@ check(
 )
 check(
     'bộ giám sát nối chốt chặn vào poller của bot',
-    'precheck_fn=_gan_tai_khoan(_make_precheck_fn(bot_id)'
+    "'precheck_fn': _gan_tai_khoan(_make_precheck_fn(bot_id)"
     in (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8'),
 )
 check(
@@ -648,15 +648,15 @@ check(
     'if not self.bot_id and time.monotonic() - self._lan_hoi_danh_tinh > 60' in _TG,
 )
 _RT = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
-check('trạng thái phơi lý do mất danh tính ra giao diện', '"loi_danh_tinh"' in _RT)
+check('trạng thái phơi lý do mất danh tính ra giao diện', "'loi_danh_tinh'" in _RT)
 check(
     "'đã hỏi được Telegram' đo bằng danh tính, không bằng trạng thái poll",
-    '"da_hoi_telegram": bool(getattr(tb, "bot_id", 0))' in _RT,
+    "'da_hoi_telegram': bool(getattr(tb, 'bot_id', 0))" in _RT,
 )
 check(
     'lệnh nhận được meta để chẩn đoán đúng nhóm đang đứng',
     'res = await self.command_fn(cmd, arg, chat, meta)' in _GW
-    and 'async def _cmd(cmd, arg, chat, meta=None)' in _RT,
+    and 'async def _cmd(cmd: str, arg: str, chat: Any, meta: Optional[TurnMeta] = None)' in _RT,
 )
 
 # ---- The bot's name when its partner changes ------------------------------------------------------------

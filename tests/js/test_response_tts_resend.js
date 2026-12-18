@@ -27,16 +27,16 @@ function check(name, cond) {
   if (!cond) fails.push(name);
 }
 
-const iResp = APP.indexOf('else if (data.type === "response")');
+const iResp = APP.indexOf("else if (pkt.type === 'response')");
 check('tìm được nhánh xử lý data.type === "response"', iResp !== -1);
-const iErr = APP.indexOf('else if (data.type === "error")', iResp);
+const iErr = APP.indexOf("else if (pkt.type === 'error')", iResp);
 check('tìm được điểm kết thúc nhánh (nhánh error kế tiếp)', iErr !== -1 && iErr > iResp);
 const than = APP.slice(iResp, iErr);
 
 // ---- 1. Khối TTS phải bỏ qua khi data.tts === false, như nhánh "stream" đã làm ----
 check(
   'CANARY: khối TTS của nhánh response bị chặn bởi data.tts === false',
-  /voice\.ttsEnabled\s*&&\s*t\s*&&\s*data\.tts\s*!==\s*false/.test(than),
+  /voice\.ttsEnabled\s*&&\s*run\s*&&\s*pkt\.tts\s*!==\s*false/.test(than),
 );
 
 // ---- 2. Sau lần gọi voice.speak() dự phòng phải set t.spoke = true ngay ----
@@ -44,7 +44,7 @@ check(
 // không quan tâm nó nằm trong khối {..} hay nối bằng "&&" - chỉ cần t.spoke = true đứng
 // SAU lời gọi voice.speak(finalText) trong đúng câu lệnh đó.
 const mSpeak = than.match(
-  /if\s*\(!t\.spoke\s*&&\s*finalText\)\s*\{?\s*voice\.speak\(finalText\);[^\n]*?t\.spoke\s*=\s*true;/,
+  /if\s*\(!run\.spoke\s*&&\s*answerText\)\s*\{?\s*voice\.speak\(answerText\);\s*run\.spoke\s*=\s*true;/,
 );
 check(
   'CANARY: sau voice.speak(finalText) dự phòng có set t.spoke = true ngay trong câu đó',

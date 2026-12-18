@@ -265,53 +265,57 @@ check(
 );
 check(
   'đọc facets, bot, who_counts từ server, dùng cho cả nhịp làm mới',
-  /_facets = d\.facets \|\| null/.test(CV) &&
-    /_botList = d\.bots \|\| \[\]/.test(CV) &&
-    /if \(d\.who_counts\) _whoCounts = d\.who_counts/.test(CV) &&
-    /JSON\.stringify\(\[_items, _stats, _facets, _botList, _conDS, _tags, _whoCounts\]\)/.test(CV),
+  /_facets = data\.facets \|\| null/.test(CV) &&
+    /_botList = data\.bots \|\| \[\]/.test(CV) &&
+    /if \(data\.who_counts\) _whoCounts = data\.who_counts/.test(CV) &&
+    /JSON\.stringify\(\[\s*_items,\s*_stats,\s*_facets,\s*_botList,\s*_listHasMore,\s*_tags,\s*_whoCounts,?\s*\]\)/.test(
+      CV,
+    ),
 );
 check(
   "the popovers redraw only on the owner's own actions, never on the 5-second refresh",
   /function paintPops\(\)/.test(CV) &&
-    !/function tai\(im\)[\s\S]*?paintPops\(\)[\s\S]*?\n  }\n/.test(
-      CV.slice(CV.indexOf('async function tai(im)'), CV.indexOf('async function taiThem')),
+    !/paintPops\(\)/.test(
+      CV.slice(CV.indexOf('async function load(quiet'), CV.indexOf('async function loadMore')),
     ),
 );
 check(
   'a who choice, a picker tick, a menu choice or a chip x saves the filters and reloads',
-  /function onFilterChange\(\) \{ saveFilters\(\); paintHead\(\); tai\(\); \}/.test(CV) &&
-    /_who = b\.dataset\.who \|\| "";\s*setPop\(""\);\s*onFilterChange\(\)/.test(CV) &&
-    /dropFilter\(b\.dataset\.k, b\.dataset\.v\);\s*onFilterChange\(\)/.test(CV) &&
+  /function onFilterChange\(\) \{\s*saveFilters\(\);\s*paintHead\(\);\s*load\(\);\s*\}/.test(CV) &&
+    /_who = option\.dataset\.who \|\| '';\s*setPop\(''\);\s*onFilterChange\(\)/.test(CV) &&
+    /dropFilter\(chipBtn\.dataset\.k, chipBtn\.dataset\.v\);\s*onFilterChange\(\)/.test(CV) &&
     (CV.match(/onFilterChange\(\);\n\s*paintPops\(\);/g) || []).length >= 1 &&
     /clearMenuFilters\(\);\n\s*paintPops\(\);/.test(CV),
 );
 check(
   'ticking a channel ticks every nick or Page of it, not only the ones the search shows',
-  /accList\(\)\.filter\(function \(a\) \{ return a\.channel === t\.dataset\.ch; \}\)/.test(CV),
+  /accList\(\)\s*\.filter\(function \(account\) \{\s*return account\.channel === target\.dataset\.ch;\s*\}\)/.test(
+    CV,
+  ),
 );
 check(
   'khôi phục bộ lọc đã lưu khi mở hòm thư; mở từ nơi khác thì bỏ mọi bộ lọc có thể giấu cuộc chat',
-  /NaotaConvFilters\.load\(\)|F\.load\(\)/.test(CV) &&
-    /_who = ""; _statusLoc = ""; _typeLoc = ""; _tagsAny = \[\]; _tagsNone = \[\]; _contactLoc = ""; _q = "";/.test(
+  /NaotaConvFilters\.load\(\)|filters\.load\(\)/.test(CV) &&
+    /_who = '';\s*_statusLoc = '';\s*_typeLoc = '';\s*_tagsAny = \[\];\s*_tagsNone = \[\];\s*_contactLoc = '';\s*_q = '';/.test(
       CV,
     ) &&
-    /_accs = _cho\.account_key \? \[_cho\.account_key\] : \[\]/.test(CV),
+    /_accs = _pendingOpen\.account_key \? \[_pendingOpen\.account_key\] : \[\]/.test(CV),
 );
 check(
   "Filter menu 'Clear' resets every filter of the menu",
-  /_tagsAny = \[\]; _tagsNone = \[\]; _typeLoc = _botLoc = _statusLoc = _contactLoc = _lastBy = _pinned = ""; _when = null;/.test(
+  /_tagsAny = \[\];\s*_tagsNone = \[\];\s*_typeLoc = _botFilter = _statusLoc = _contactLoc = _lastBy = _pinned = '';\s*_when = null;/.test(
     CV,
   ),
 );
 check(
   'Escape or a click outside closes a popover and gives focus back to its button',
   /function watchPopOutside\(\)/.test(CV) &&
-    /ev\.key !== "Escape"/.test(CV) &&
-    /focusOpener\(from\)/.test(CV),
+    /evt\.key !== 'Escape'/.test(CV) &&
+    /focusOpener\(openerSel\)/.test(CV),
 );
 check(
   "trạng thái rỗng tính cả bộ lọc mới, and only the quick filter hiding everything offers 'Show all'",
-  /var loc = !!\(_q \|\| _kenhLoc \|\| _botLoc \|\| _accs\.length \|\| _statusLoc \|\| _typeLoc \|\| _tagsAny\.length \|\| _tagsNone\.length \|\| _contactLoc \|\|\s+_when \|\| _lastBy \|\| _pinned\)/.test(
+  /var filtered = !!\(\s*_q \|\|\s*_channelFilter \|\|\s*_botFilter \|\|\s*_accs\.length \|\|\s*_statusLoc \|\|\s*_typeLoc \|\|\s*_tagsAny\.length \|\|\s*_tagsNone\.length \|\|\s*_contactLoc \|\|\s*_when \|\|\s*_lastBy \|\|\s*_pinned\s*\)/.test(
     CV,
   ) &&
     /EMPTY_WHO\[_who\]/.test(CV) &&
@@ -335,7 +339,7 @@ check(
 // ---- 3. từ điển ----
 const used = new Set();
 [MOD, V5, CV].forEach((t) =>
-  [...t.matchAll(/"((?:ib|ht\.f)[._][a-z_]+)"/g)].forEach((m) =>
+  [...t.matchAll(/["']((?:ib|ht\.f)[._][a-z_]+)["']/g)].forEach((m) =>
     used.add(m[1].replace(/^ht_/, 'ht.')),
   ),
 );
@@ -348,7 +352,9 @@ check(
   thieu.join(','),
 );
 const htf = new Set(
-  [...V5.matchAll(/"(ht\.f_[a-z_]+)"/g), ...CV.matchAll(/"(ht\.f_[a-z_]+)"/g)].map((m) => m[1]),
+  [...V5.matchAll(/"(ht\.f_[a-z_]+)"/g), ...CV.matchAll(/["'](ht\.f_[a-z_]+)["']/g)].map(
+    (m) => m[1],
+  ),
 );
 check(
   'không khoá ht.f_* nào mồ côi',

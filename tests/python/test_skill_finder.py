@@ -179,7 +179,7 @@ check(
 )
 check(
     'the API engine loop notes the request without the block',
-    'skill_finder.strip_suggestions(c)' in (SERVER / 'engine.py').read_text(encoding='utf-8'),
+    'skill_finder.strip_suggestions(text)' in (SERVER / 'engine.py').read_text(encoding='utf-8'),
 )
 many = [skill_finder.Match(f's{i}', f'S{i}', 'G', 'x' * 3000, 9.0, 1.0) for i in range(3)]
 check(

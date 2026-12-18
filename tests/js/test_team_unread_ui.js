@@ -94,7 +94,7 @@ for (const k of [
 }
 check(
   'no dynamic i18n key for the mute item',
-  src.includes('tw(t.muted ? "teams.unmute_team" : "teams.mute_team")'),
+  src.includes("tr(tm.muted ? 'teams.unmute_team' : 'teams.mute_team')"),
 );
 
 // the @ badge has its own class; sharing ".tm-at" with message mentions drew every mention as a 20px circle.

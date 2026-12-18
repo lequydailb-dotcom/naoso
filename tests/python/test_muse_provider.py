@@ -20,6 +20,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +55,14 @@ def check(name: str, condition: bool, more='') -> None:
 
 CONSOLE_JS = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 LOGOS_JS = (ROOT / 'dashboard' / 'provider-logos.js').read_text(encoding='utf-8')
+
+
+def _mcp_providers(src):
+    """Provider ids listed in console.js's MCP_PROVIDERS array, in order."""
+    m = re.search(r'const MCP_PROVIDERS = \[([^\]]*)\];', src)
+    return re.findall(r'[\'"]([\w-]+)[\'"]', m.group(1)) if m else []
+
+
 VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 EN = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
 
@@ -118,12 +127,19 @@ check(
 )
 check('chat key: empty when not connected', main._provider_key({'muse_key': 'k1'}, _d) == '')
 
-check("dashboard: no 'no tools' banner for Muse", '"anthropic-compat", "muse"];' in CONSOLE_JS)
+check(
+    "dashboard: no 'no tools' banner for Muse",
+    _mcp_providers(CONSOLE_JS)[-2:] == ['anthropic-compat', 'muse'],
+)
 check(
     'dashboard: the Muse card is drawn',
-    'if (p.id === "muse") return museCard(p, ord);' in CONSOLE_JS,
+    re.search(r'if \(p\.id === [\'"]muse[\'"]\) return museCard\(p, \w+\);', CONSOLE_JS)
+    is not None,
 )
-check('dashboard: Muse has no Effort chip', 'p.id === "muse" ? "" : effChip(' in CONSOLE_JS)
+check(
+    'dashboard: Muse has no Effort chip',
+    re.search(r'\w+\.id === [\'"]muse[\'"] \? (\'\'|"") : effChip\(', CONSOLE_JS) is not None,
+)
 check(
     "dashboard: the card's routes",
     all(
@@ -146,7 +162,7 @@ check(
     len(_keys) > 15 and all(k in EN for k in _keys),
     [k for k in _keys if k not in EN],
 )
-_used = set(__import__('re').findall(r't\("(models\.muse_[a-z0-9_]+)"', CONSOLE_JS))
+_used = set(__import__('re').findall(r't\([\'"](models\.muse_[a-z0-9_]+)[\'"]', CONSOLE_JS))
 check('every Muse key the page uses exists', _used and _used <= set(VI), sorted(_used - set(VI)))
 
 # ─────────── 2. Tools through text ───────────

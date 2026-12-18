@@ -56,7 +56,7 @@ check(
     in STYLE,
 )
 check(
-    'nhãn Terminal cho câu lệnh shell vẫn còn (orb dùng)', 'label: "Terminal", cat: "Local"' in APP
+    'nhãn Terminal cho câu lệnh shell vẫn còn (orb dùng)', "label: 'Terminal', cat: 'Local'" in APP
 )
 # Bỏ hẳn dải VỪA GỌI. Bước tool đã hiện trong khung chat
 # (khối bước + chip đang chạy), dải xanh lá cạnh ô model chỉ lặp lại thứ đã thấy.

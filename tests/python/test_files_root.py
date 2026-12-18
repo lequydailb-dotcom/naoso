@@ -8,6 +8,7 @@ parent=None khi ở trần (ẩn nút Lên).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+import re
 import asyncio
 import json
 import os
@@ -165,7 +166,7 @@ try:
     check(
         'UI gửi mode thật xuống /files/search',
         '/files/search?brain=${encodeURIComponent(fbrain())}' in console_js
-        and '&mode=${searchMode}' in console_js,
+        and '&mode=${findMode}' in console_js,
     )
     # Chữ trên nút đã vào từ điển i18n: console.js gọi khoá, câu tiếng Việt nằm
     # trong vi.json. Kiểm CẢ HAI vế (giao diện gọi đúng khoá + khoá mang đúng câu) để gỡ nút
@@ -174,20 +175,22 @@ try:
     check(
         'UI Tệp tin có nút Tải về ở danh sách thường và kết quả tìm kiếm',
         console_js.count('data-act="dl"') >= 2
-        and console_js.count('title="${window.t("cs.fm_dl_title")}"') >= 2
+        and console_js.count('title="${window.t(\'cs.fm_dl_title\')}"') >= 2
         and VI.get('cs.fm_dl_title') == 'Tải file về máy',
     )
     # 2026-11-11: the tree row keeps ONE "..." button; download is a line of the menu it opens (_vtRowMenu), worded
     # "Download" for a file and "Download folder" for a folder.
     check(
         'UI cây file Naota có nút tải cạnh file và trong editor',
-        '{ icon: "download", label: window.t(isDir ? "cs.fm_zip_btn" : "common.download"), '
-        'run: () => { if (isDir) _dlFolder(rel, it.name); else _dlFile(rel); } }'
-        in console_js
+        re.search(
+            r"\{\s*icon: 'download',\s*label: window\.t\(folder \? 'cs\.fm_zip_btn' : 'common\.download'\),\s*"
+            r'run: \(\) => \{\s*if \(folder\) _dlFolder\(relPath, entry\.name\);\s*else _dlFile\(relPath\);\s*\},?\s*\}',
+            console_js,
+        )
         and VI.get('common.download') == 'Tải về'
         and VI.get('cs.fm_zip_btn') == 'Tải thư mục'
-        and '"cs.fm_dl_title"' in console_js
-        and 'mk("⤓ " + esc(window.t("cs.fm_dl")), window.t("cs.fm_dl_title")' in console_js
+        and "'cs.fm_dl_title'" in console_js
+        and "mk('⤓ ' + esc(window.t('cs.fm_dl')), window.t('cs.fm_dl_title')" in console_js
         and VI.get('cs.fm_dl') == 'Tải'
         and VI.get('cs.fm_dl_title') == 'Tải file về máy',
     )
@@ -195,11 +198,12 @@ try:
         'UI có nút tải CẢ thư mục (nén .zip): danh sách, thanh công cụ, cây file',
         'data-act="zip"' in console_js
         and 'id="fmZipCur"' in console_js
-        and console_js.count('_dlFolder(rel, it.name)') >= 2,
+        and console_js.count('_dlFolder(relPath, entry.name)') >= 2,
     )
     check(
         'UI tải bằng thẻ <a download> (không dính chặn popup)',
-        'function _dlGo(' in console_js and 'window.open(rawUrl(rel, 1)' not in console_js,
+        'function _dlGo(' in console_js
+        and not re.search(r'window\.open\(rawUrl\(\w+, 1\)', console_js),
     )
 
     # ---- 6. Tải CẢ thư mục về dạng .zip (/files/zip) ----

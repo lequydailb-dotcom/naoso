@@ -48,7 +48,7 @@ check('có đường cho mượn panel Vault', /window\.NaotaVaultPanel\s*=\s*\{
 // dưới cột trái, khác hẳn chỗ nó vốn đứng.
 check(
   'mượn thì nhớ đúng chỗ cũ để trả',
-  /_vaultSlot = \{ node: n, parent: n\.parentNode, next: n\.nextSibling \}/.test(CON),
+  /_vaultSlot = \{ node: (\w+), parent: \1\.parentNode, next: \1\.nextSibling \}/.test(CON),
 );
 check(
   'CANARY: rời trang Trò chuyện thì trả panel Vault về',
@@ -64,7 +64,7 @@ check(
 check('có chỗ đứng riêng cho trình sửa trong trang Trò chuyện', /id="chatPageEdit"/.test(CON));
 check(
   'mở file khi đang ở trang Trò chuyện thì trình sửa dọn sang đó',
-  /document\.body\.classList\.contains\("on-chat"\)\) _borrowNoteEditor\(\)/.test(CON),
+  /document\.body\.classList\.contains\(['"]on-chat['"]\)\) _borrowNoteEditor\(\)/.test(CON),
 );
 check(
   'CANARY: đóng trình sửa thì trả chỗ lại cho khung chat',
@@ -78,11 +78,11 @@ check(
 );
 check(
   'trình sửa mượn chính #noteEditor, không dựng bản thứ hai',
-  /_borrowNoteEditor[\s\S]{0,300}getElementById\("noteEditor"\)/.test(CON),
+  /_borrowNoteEditor[\s\S]{0,300}getElementById\(['"]noteEditor['"]\)/.test(CON),
 );
 check(
   'nhớ đúng chỗ cũ của trình sửa để trả',
-  /_neSlot = \{ node: ed, parent: ed\.parentNode, next: ed\.nextSibling \}/.test(CON),
+  /_neSlot = \{ node: (\w+), parent: \1\.parentNode, next: \1\.nextSibling \}/.test(CON),
 );
 check(
   'khung chat bị ẩn khi trình sửa đang chiếm chỗ',
@@ -91,7 +91,7 @@ check(
 // Ẩn bằng display:none chứ không xoá: đóng trình sửa ra phải còn nguyên đoạn chat đang dở.
 check(
   'CANARY: khung chat chỉ bị ẩn chứ không bị dựng lại',
-  !/edit-on[\s\S]{0,200}innerHTML\s*=\s*""/.test(CON),
+  !/edit-on[\s\S]{0,200}innerHTML\s*=\s*(""|'')/.test(CON),
 );
 // Nút phóng to trình sửa (.ne-full) phải còn tác dụng: hai selector cùng độ ưu tiên, khối CSS
 // của trang chat nạp sau nên sẽ THẮNG và vô hiệu hoá nút đó nếu quên :not().
@@ -115,8 +115,12 @@ check('trang Cộng sự có chỗ đứng riêng cho trình sửa', /id="wsEdit
 // thêm rằng danh sách cứng không quay lại.
 check(
   'CANARY: _borrowNoteEditor dò khung bằng dấu khai, không bằng danh sách id',
-  /into = into \|\| document\.querySelector\("\[data-ne-host\]"\)/.test(CON) &&
-    !/getElementById\("chatPageEdit"\) \|\| document\.getElementById\("wsEdit"\)/.test(CON),
+  /function _borrowNoteEditor\((\w+)\) \{[^}]*\1 = \1 \|\| document\.querySelector\(['"]\[data-ne-host\]['"]\)/.test(
+    CON,
+  ) &&
+    !/getElementById\(['"]chatPageEdit['"]\) \|\| document\.getElementById\(['"]wsEdit['"]\)/.test(
+      CON,
+    ),
 );
 check(
   'CANARY: mọi trang mượn khung chat đều khai khung trình sửa của mình',
@@ -154,17 +158,21 @@ check(
 // chuyện; trang Cộng sự không mượn nó nữa, nhưng vẫn trả về phòng phiên cũ còn giữ.
 check(
   'cột phải trang Cộng sự có tab Công việc thay Thư mục',
-  /data-rtab="cai"/.test(WS) && /data-rtab="viec"/.test(WS) && !/data-rtab="files"/.test(WS),
+  /data-rtab="\$\{name\}"/.test(WS) &&
+    /tab\('cai', /.test(WS) &&
+    /tab\('viec', /.test(WS) &&
+    !/tab\('files', /.test(WS) &&
+    !/data-rtab="files"/.test(WS),
 );
 check('trang Cộng sự không còn mượn panel Vault', !/NaotaVaultPanel\.borrow\(/.test(WS));
 check(
   'CANARY: rời tab / rời trang Cộng sự đều trả cây Vault về',
-  /function traCayThuMuc\(\)[^\n]*NaotaVaultPanel\.giveBack\(\)/.test(WS) &&
-    /function roi\(\)[\s\S]{0,200}traCayThuMuc\(\)/.test(WS),
+  /function returnVaultTree\(\) \{[\s\S]{0,160}NaotaVaultPanel\.giveBack\(\)/.test(WS) &&
+    /function leavePage\(\)[\s\S]{0,200}returnVaultTree\(\)/.test(WS),
 );
 check(
   'CANARY: vẽ lại cột phải cũng trả cây về trước khi ghi đè',
-  /function vePhai\(item\)[\s\S]{0,600}traCayThuMuc\(\)/.test(WS),
+  /function drawRight\(entry\)[\s\S]{0,600}returnVaultTree\(\)/.test(WS),
 );
 
 // ============================================================
@@ -175,16 +183,25 @@ check('kết quả tìm kiếm có nút Vị trí', /class="vr-loc"/.test(CON));
 // note bị mở ra - đúng thứ người dùng KHÔNG muốn khi họ chỉ hỏi "file này nằm đâu".
 check(
   'CANARY: bấm Vị trí không mở luôn note',
-  /vr-loc"\)\.onclick = \(e\) => \{ e\.stopPropagation\(\); _vtRevealInTree/.test(CON),
+  /vr-loc['"]\)\.onclick = \((\w+)\) => \{\s*\1\.stopPropagation\(\);\s*_vtRevealInTree/.test(CON),
 );
 check(
   'Vị trí xổ cây bằng cơ chế sẵn có, không đẻ cơ chế thứ hai',
-  /_vtRevealInTree[\s\S]{0,900}await _vtRebuildReExpand\(dir\)/.test(CON),
+  /_vtRevealInTree\(\w+, \w+ = false\) \{\s*const \w+ = [^;]+;\s*const (\w+) =[\s\S]{0,900}await _vtRebuildReExpand\(\1\)/.test(
+    CON,
+  ),
 );
-check('và tô sáng đúng file đó', /_vtRevealInTree[\s\S]{0,1000}_vtMarkActive\(p\)/.test(CON));
+check(
+  'và tô sáng đúng file đó',
+  /_vtRevealInTree\(\w+, \w+ = false\) \{\s*const (\w+) =[\s\S]{0,1000}_vtMarkActive\(\1\)/.test(
+    CON,
+  ),
+);
 check(
   'xổ xong thì tắt khung kết quả để thấy cây',
-  /_vtRevealInTree[\s\S]{0,600}results\.hidden = true/.test(CON),
+  /_vtRevealInTree[\s\S]{0,600}(\w+) = document\.getElementById\(['"]vaultResults['"]\);\s*if \(\1\) \1\.hidden = true/.test(
+    CON,
+  ),
 );
 check('có style cho nút Vị trí', /\.vr-loc \{/.test(CSS));
 check(

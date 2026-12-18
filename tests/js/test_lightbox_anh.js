@@ -65,31 +65,39 @@ check('CANARY: link file thường VẪN là tải về', /nt-fdownload/.test(pd
 check('link file thường không bị biến thành link ảnh', !/nt-img-link/.test(pdf), pdf);
 
 // ---- 4. Lightbox có đủ ba việc: xem, tải, đóng ----
-check('có hàm mở lightbox', /function moLightbox\(/.test(SRC));
-check('có hàm đóng lightbox', /function dongLightbox\(/.test(SRC));
+check('có hàm mở lightbox', /const openOverlay = \(/.test(SRC));
+check('có hàm đóng lightbox', /const closeOverlay = \(/.test(SRC));
 check(
   'có nút Tải về',
-  /data-lb="tai"/.test(SRC) &&
+  /data-lb="\$\{action\}"/.test(SRC) &&
+    /lightboxButton\('tai', 'crender\.lb_dl_title', 'download'\)/.test(SRC) &&
     SRC.includes('common.download') &&
     VI['common.download'].includes('Tải về'),
 );
-check('có nút mở tab mới', /data-lb="tab"/.test(SRC));
-check('có nút đóng', /data-lb="dong"/.test(SRC));
-check('Esc đóng lightbox', /e\.key === "Escape"/.test(SRC) && /dongLightbox\(\)/.test(SRC));
+check('có nút mở tab mới', /lightboxButton\('tab', /.test(SRC));
+check('có nút đóng', /lightboxButton\('dong', /.test(SRC));
+check(
+  'Esc đóng lightbox',
+  /overlay && event\.key === 'Escape'\) \{\s*event\.preventDefault\(\);\s*closeOverlay\(\);/.test(
+    SRC,
+  ),
+);
 // Nút Tải về phải đi đường dl=1 của server: đường đó ép tải kèm ĐÚNG tên file (cả tên tiếng
 // Việt). Chỉ đặt thuộc tính download trên link cross-origin là trình duyệt bỏ qua tên.
-check('nút Tải về dùng đường dl=1 của server', /_lbUrl \+ "&dl=1"/.test(SRC));
+check('nút Tải về dùng đường dl=1 của server', /shownUrl \+ '&dl=1'/.test(SRC));
 
 // ---- 5. Hai chỗ dễ làm hỏng ----
 // Tên file do người dùng đặt -> phải đi textContent, nối vào innerHTML là mở đường HTML lạ.
 check(
   'CANARY: tên file đặt bằng textContent, không nối vào innerHTML',
-  /querySelector\("\.nt-lb-ten"\)\.textContent = /.test(SRC),
+  /querySelector\('\.nt-lb-ten'\)\.textContent = /.test(SRC) && !/nt-lb-ten">\$\{/.test(SRC),
 );
 // Ctrl/Cmd/giữa chuột phải để trình duyệt tự xử -> mở ảnh gốc ra tab mới như mọi link khác.
 check(
   'CANARY: Ctrl/Cmd/Shift/giữa chuột KHÔNG bị nuốt',
-  /e\.ctrlKey \|\| e\.metaKey \|\| e\.shiftKey \|\| e\.altKey \|\| e\.button > 0/.test(SRC),
+  /event\.ctrlKey \|\| event\.metaKey \|\| event\.shiftKey \|\| event\.altKey \|\| event\.button > 0/.test(
+    SRC,
+  ) && /if \(!link \|\| !isPlainClick\(event\)\) return;/.test(SRC),
 );
 // Đang soạn note thì bấm ảnh là để sửa, không phải để xem.
 check(
@@ -99,7 +107,7 @@ check(
 // Module còn phải require được dưới node -> mọi thứ chạm `window` phải nằm trong khối có DOM.
 check(
   'CANARY: gán window.NaotaLightbox nằm TRONG khối kiểm tra DOM',
-  SRC.indexOf('window.NaotaLightbox') > SRC.indexOf('if (typeof document !== "undefined")'),
+  SRC.indexOf('window.NaotaLightbox') > SRC.indexOf("if (typeof document !== 'undefined')"),
 );
 
 // ---- 6. CSS ----
@@ -157,20 +165,20 @@ check(
 check('nghe popstate để cử vuốt cạnh / nút Back đóng được ảnh', /popstate/.test(SRC));
 check(
   'popstate KHÔNG gọi back() lần nữa (bước vừa gỡ chính là bước mình chèn)',
-  /_lbDayLichSu = false;[^]{0,200}dongLightbox\(\)/.test(SRC),
+  /pushedHistory = false;[^]{0,200}closeOverlay\(\)/.test(SRC),
   'thiếu cờ chặn back() kép',
 );
 check(
   'đóng bằng X/Esc/nền đen cũng nhả bước lịch sử (khỏi phải bấm Back một cái vô nghĩa)',
-  /if \(_lbDayLichSu\) \{[^]{0,140}history\.back\(\)/.test(SRC),
+  /if \(!pushedHistory\) return;\s*pushedHistory = false;[^]{0,60}history\.back\(\)/.test(SRC),
   'dongLightbox không nhả bước lịch sử',
 );
 // Mở ảnh thứ hai khi đang xem ảnh thứ nhất: phải GIỮ bước lịch sử cũ, không back-rồi-push.
 // Nếu không, popstate chậm chân sinh ra sau đó sẽ đóng đúng cái ảnh vừa mở.
 check(
   'thay ảnh này bằng ảnh khác thì không đụng vào lịch sử',
-  /function _goLopPhu\(/.test(SRC) &&
-    /function moLightbox\([^)]*\) \{\s*\n\s*_goLopPhu\(\);/.test(SRC),
+  /const removeOverlay = \(/.test(SRC) &&
+    /const openOverlay = \([^)]*\) => \{\s*\n\s*removeOverlay\(\);/.test(SRC),
   'moLightbox phải gọi _goLopPhu, không gọi dongLightbox',
 );
 

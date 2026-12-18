@@ -93,19 +93,19 @@ check(
 
 // Info panel (not exported): the description goes in the (i) beside the name; files and links explain themselves there too.
 const info = src.slice(
-  src.indexOf('function infoTabHtml(t)'),
-  src.indexOf('\n  function ', src.indexOf('function infoTabHtml(t)') + 10),
+  src.indexOf('function infoTabMarkup(tm)'),
+  src.indexOf('\n\tfunction ', src.indexOf('function infoTabMarkup(tm)') + 10),
 );
 check(
   'info panel: description in the (i) beside the team name, no line under it',
-  info.includes('(t.description ? infoBtn() : "")') &&
-    info.includes('(t.description ? infoBody(esc(t.description)') &&
-    !info.includes('\'<span class="tm-sub">\' + esc(t.description)'),
+  info.includes("(tm.description ? infoButton() : '')") &&
+    info.includes('(tm.description ? infoBlock(escapeHtml(tm.description)') &&
+    !/'<span class="tm-sub">'\s*\+\s*escapeHtml\(tm\.description\)/.test(info),
 );
 check(
   'info panel: files and links headings carry an (i) with their help',
-  info.includes('infoBody(esc(tw("teams.info_files_help")))') &&
-    info.includes('infoBody(esc(tw("teams.info_links_help")))'),
+  info.includes("infoBlock(escapeHtml(tr('teams.info_files_help')))") &&
+    info.includes("infoBlock(escapeHtml(tr('teams.info_links_help')))"),
 );
 
 // Dictionaries: the empty lines are short now, the help lives in its own key, both languages.

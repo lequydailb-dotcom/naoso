@@ -134,7 +134,7 @@ check(
 src = (SERVER / 'resonance.py').read_text(encoding='utf-8')
 check(
     "the rule this follows still stands: text-only accepts Claude's gate or an API engine's no_tools",
-    'getattr(first, "no_tools", False) is not True' in src,
+    "getattr(head, 'no_tools', False) is True" in src,
 )
 
 print()

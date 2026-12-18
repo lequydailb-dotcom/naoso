@@ -127,7 +127,7 @@ check(
 src = (SERVER / 'zalo_personal_channel.py').read_text(encoding='utf-8')
 check(
     'vòng đọc dùng mo_ta_loi thay cho cắt 300 ký tự đầu',
-    'tt["loi"] = mo_ta_loi(f"{type(e).__name__}: {e}")' in src and '{e}"[:300]' not in src,
+    "state['loi'] = mo_ta_loi(f'{type(err).__name__}: {err}')" in src and '{err}"[:300]' not in src,
 )
 
 print()

@@ -80,24 +80,30 @@ check(
     and box.count('<div id="cliTokMsg" class="prov-msg">') == 3,
 )
 check('buttons sit in their own row', (card + box).count('<div class="prov-action">') >= 4)
-check('the status line no longer prints the raw CLI error', '"○ " + esc(d.error)' not in card)
+check(
+    'the status line no longer prints the raw CLI error',
+    re.search(r"['\"]○ ['\"] \+ esc\(\w+\.error\)", card) is None,
+)
 check(
     'the update row hides when there is no CLI',
-    'box.style.display = d.cli_missing ? "none" : ""' in card,
+    "pane.style.display = data.cli_missing ? 'none' : ''" in card,
 )
-warn = js[js.index('const cliWarn = (ten) => {') : js.index('if (p.kind === "oauth") {')]
+warn = js[js.index('const cliWarn = (label) => {') : js.index("if (p.kind === 'oauth') {")]
 check(
     'install box: one path, Docker or manual',
     'p.docker' in warn and 'models.cliw_docker' in warn and 'models.cliw_manual' in warn,
 )
 check(
     "install box no longer claims 'sign-in is done' on the Claude card",
-    'cli_missing2' not in warn and 'on && p.kind === "oauth"' in warn,
+    'cli_missing2' not in warn and "on && p.kind === 'oauth'" in warn,
 )
 check(
     'the PATH and Windows detail is folded away', '<details' in warn and 'models.cliw_help' in warn
 )
-check('the Grok card shows one install hint, not two', 'cliWarn("grok")' not in js)
+check(
+    'the Grok card shows one install hint, not two',
+    re.search(r"cliWarn\(['\"]grok['\"]\)", js) is None,
+)
 # the shield became the provider's logo with a state dot; the dot stays grey.
 check(
     'the state dot is not green on a card whose CLI is missing',

@@ -116,10 +116,12 @@ check('mở ra đọc thì hết chưa đọc', rows[ids[3]]['unread'] is False)
 # ---- 4. The column ----
 js = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
 css = (ROOT / 'dashboard' / 'style.css').read_text(encoding='utf-8')
+import re  # noqa: E402
+
 check(
     'menu của hàng có đủ mục',
     all(
-        f'"{a}"' in js
+        re.search(rf"(?:'{a}'|\b{a}): ", js) is not None
         for a in (
             'pin',
             'proj',
@@ -136,22 +138,25 @@ check(
 )
 check(
     'xoá hỏi lại ngay trong menu, không dùng confirm()',
-    'if (act === "delete") { _sm.view = "del"; return veMenuDong(true); }' in js
-    and 'confirm(window.t("sess.del_q"' not in js,
+    "delete: ['del', false]," in js
+    and 'rowMenu.view = view[0];' in js
+    and "confirm(window.t('sess.del_q'" not in js,
 )
-check('đổi tên ngay tại hàng', 'function doiTenTaiDong(s)' in js and 'class="ci-ren-in"' in js)
+check('đổi tên ngay tại hàng', 'function renameInline(chat)' in js and 'class="ci-ren-in"' in js)
 check(
     'xuất .md dùng chung với lệnh /export',
-    'window.NaotaLenh.xuatHoiThoai(s.id)' in js
+    'window.NaotaLenh.xuatHoiThoai(chat.id)' in js
     and 'xuatHoiThoai: xuatHoiThoai'
     in (ROOT / 'dashboard' / 'chat-lenh.js').read_text(encoding='utf-8'),
 )
 check(
-    'chia sẻ link mở đúng hội thoại của hàng', 'moChiaSeHoiThoai(nut || document.body, s.id)' in js
+    'chia sẻ link mở đúng hội thoại của hàng',
+    'share: (chat, trigger) => openSharePopup(trigger, chat.id),' in js
+    and "const trigger = (menuRowEl && menuRowEl.querySelector('.ci-more')) || document.body;" in js,
 )
 check(
     'mục Đã lưu trữ ghim ở đáy cột, có số đếm',
-    'function ganChanLuuTru()' in js and '"&archived=1"' in js and 'archived_count' in js,
+    'function attachArchivedFooter()' in js and "'&archived=1'" in js and 'archived_count' in js,
 )
 check(
     'bỏ nút Xem thêm: tự tải khi cuộn tới cuối',
@@ -159,11 +164,11 @@ check(
 )
 check(
     'hội thoại đang mở đã lưu trữ: thanh tiêu đề có nhãn và nút đưa trở lại',
-    'class="cs-arch-chip"' in js and 'luuTru({ id: sidNay }, false)' in js,
+    'class="cs-arch-chip"' in js and 'setArchived({ id: sidOpen }, false)' in js,
 )
 check(
     'menu dùng chung kiểu với hòm thư bot (ht-rmenu, tấm trượt trên điện thoại)',
-    'm.className = "ht-rmenu cs-rmenu" + (phone ? " ht-rsheet" : "")' in js,
+    "menu.className = `ht-rmenu cs-rmenu${narrow ? ' ht-rsheet' : ''}`" in js,
 )
 check(
     'CSS: nhãn project chữ thường, không viền',
@@ -175,7 +180,7 @@ for lang in ('vi', 'en'):
     dd = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
     import re
 
-    keys = set(re.findall(r'"(sess\.[a-z_]+)"', js))
+    keys = set(re.findall(r"'(sess\.[a-z_]+)'", js))
     need = [k for k in keys if not dd.get(k)]
     check(f'{lang}: đủ chữ cho cột hội thoại', not need, need)
 

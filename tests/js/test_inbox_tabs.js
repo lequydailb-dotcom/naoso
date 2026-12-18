@@ -278,7 +278,8 @@ check(
 );
 check(
   'the account card (record, import, edit, delete) is the same one, from conversations.js',
-  /C\.accountCard\(a\)/.test(KN) && /accountCard: function \(a\) \{ return theTK\(a\); \}/.test(CV),
+  /C\.accountCard\(a\)/.test(KN) &&
+    /accountCard: function \(account\) \{\s*return accountCard\(account\);\s*\}/.test(CV),
 );
 //: the card took the top of the pane; it now opens from an Info button in a popup.
 const PANE = KN.slice(KN.indexOf('function paintPane('), KN.indexOf('function chatRows('));
@@ -348,18 +349,18 @@ check(
 // ---- 3. wiring ----
 check(
   "four tabs in the owner's order: Conversations, Bot, Channels, Stats",
-  /var TABS = \["inbox", "bot", "kenh", "thongke"\];/.test(CV) &&
-    /var TAB_CU = \{ chatbot: "bot" \};/.test(CV),
+  /var TABS = \['inbox', 'bot', 'kenh', 'thongke'\];/.test(CV) &&
+    /var LEGACY_TABS = \{ chatbot: 'bot' \};/.test(CV),
 );
 check(
   'each tab has an icon and a word',
-  /kenh: \["ib\.tab_kenh", "plug"\]/.test(CV) &&
-    /thongke: \["ib\.tab_stats", "chart-column"\]/.test(CV),
+  /kenh: \['ib\.tab_kenh', 'plug'\]/.test(CV) &&
+    /thongke: \['ib\.tab_stats', 'chart-column'\]/.test(CV),
 );
 check(
   'the Channels and Stats tabs draw from one context (no second copy of the channel logic)',
-  /if \(_tab === "kenh"\) return renderSub\(body, window\.NaotaInboxChannels/.test(CV) &&
-    /if \(_tab === "thongke"\) return renderSub\(body, window\.NaotaInboxStats/.test(CV) &&
+  /if \(_tab === 'kenh'\) return renderSub\(pane, window\.NaotaInboxChannels/.test(CV) &&
+    /if \(_tab === 'thongke'\) return renderSub\(pane, window\.NaotaInboxStats/.test(CV) &&
     ['accounts:', 'reloadAccounts:', 'openChat:', 'openBot:', 'goWho:', 'addAccount:'].every(
       (k) => CV.indexOf(k) > 0,
     ),
@@ -370,8 +371,8 @@ check(
 );
 check(
   "'Open chat' puts filters aside and opens that chat on the Conversations tab",
-  /openChat: function \(id\) \{ _cho = \{\}; _chon = id;/.test(CV) &&
-    /if \(_chon\) body\.querySelector\("\.ht-wrap"\)\.classList\.add\("thread-on"\)/.test(CV),
+  /openChat: function \(convId\) \{\s*_pendingOpen = \{\};\s*_chon = convId;/.test(CV) &&
+    /if \(_chon\) pane\.querySelector\('\.ht-wrap'\)\.classList\.add\('thread-on'\)/.test(CV),
 );
 check(
   'index.html loads both tabs before conversations.js',
@@ -396,7 +397,7 @@ check(
 // ---- 4. words ----
 const used = new Set();
 [KN, ST, CV].forEach((t) =>
-  [...t.matchAll(/"(ib\.(?:kn|st|tab)_[a-z0-9_]+)"/g)].forEach((m) => used.add(m[1])),
+  [...t.matchAll(/["'](ib\.(?:kn|st|tab)_[a-z0-9_]+)["']/g)].forEach((m) => used.add(m[1])),
 );
 const miss = [...used].filter((k) => !VI[k] || !EN[k]);
 check(

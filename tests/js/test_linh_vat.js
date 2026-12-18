@@ -40,26 +40,26 @@ function check(name, cond) {
 // ---- 1. Trạng thái: app.js bắn gì thì pet.js phải đỡ được cái đó ----
 check(
   'app.js đẩy trạng thái orb sang pet',
-  /NaotaPet\.setState\(petState \|\| state \|\| "idle"\)/.test(app),
+  /NaotaPet\.setState\(petMood \|\| orbMode \|\| 'idle'\)/.test(app),
 );
 // pet tách "ĐÃ BẮT ĐƯỢC giọng" (user_speaking) khỏi "đang chờ nghe", orb thì không.
 check(
   'mic bắt được giọng thì pet sang hearing',
-  /setOrbState\(cls, label, cls === "listening" && turn\.state === "user_speaking" \? "hearing" : cls\)/.test(
+  /setOrbState\(\s*cssClass,\s*labelText,\s*cssClass === 'listening' && turnTaker\.state === 'user_speaking' \? 'hearing' : cssClass,?\s*\)/.test(
     app,
   ),
 );
 check(
   'app.js báo pet: gật khi có chữ, viết khi chữ chảy về, vui khi xong',
-  /petReact\("nghe"\)/.test(app) &&
-    /petReact\("viet"\)/.test(app) &&
-    /petReact\("xong"\)/.test(app),
+  /petReaction\('nghe'\)/.test(app) &&
+    /petReaction\('viet'\)/.test(app) &&
+    /petReaction\('xong'\)/.test(app),
 );
 // ORB_LABEL trong app.js là NGUỒN của mọi lớp trạng thái. Đọc thẳng từ đó thay vì chép lại:
 // chép là tạo ra chỗ thứ ba để lệch.
-const orbBlock = app.slice(app.indexOf('const ORB_LABEL = {'));
+const orbBlock = app.slice(app.indexOf('const ORB_TEXT = {'));
 const orbClasses = [
-  ...orbBlock.slice(0, orbBlock.indexOf('\n};')).matchAll(/:\s*\["([a-z_]*)"/g),
+  ...orbBlock.slice(0, orbBlock.indexOf('\n};')).matchAll(/:\s*\['([a-z_]*)'/g),
 ].map((m) => m[1] || 'idle');
 check('đọc được danh sách lớp orb từ app.js (' + orbClasses.length + ')', orbClasses.length >= 8);
 const petStates = pet.slice(pet.indexOf('var STATES = {'));
@@ -205,14 +205,14 @@ function trongDanhSach(src, moc, ten) {
   const khoi = src.slice(i, i + 900);
   const het = [khoi.indexOf(']'), khoi.indexOf(')')].filter((x) => x >= 0);
   if (!het.length) return false;
-  return new RegExp('"' + ten + '"').test(khoi.slice(0, Math.min.apply(null, het) + 1));
+  return new RegExp('["\']' + ten + '["\']').test(khoi.slice(0, Math.min.apply(null, het) + 1));
 }
 check('console.js: pet trong RAIL_ITEMS', trongDanhSach(console_js, 'const RAIL_ITEMS', 'pet'));
 // Navigation to the mascot tab is exercised in test_settings_tabs.js.
 check('console.js: pet có trong VIEW_META', trongDanhSach(console_js, 'const VIEW_META', 'pet'));
 check(
   'console.js: renderPage định tuyến pet',
-  /if \(id === "pet"\) return renderPetPage\(el\);/.test(console_js),
+  /if \((\w+) === ['"]pet['"]\) return renderPetPage\(\w+\);/.test(console_js),
 );
 check('ui-actions.js: pet trong PAGES', trongDanhSach(uiActions, 'PAGES', 'pet'));
 check('ui_targets.py: pet trong PAGES', trongDanhSach(uiTargets, 'PAGES', 'pet'));
@@ -227,7 +227,7 @@ check(
 check('console.js: không còn nhóm tro_ly', !/id: "tro_ly"/.test(console_js));
 check(
   'console.js: home và chat nằm trong nhóm Bộ não',
-  /ids: \["home", "chat", "files", "learn"\]/.test(console_js),
+  /ids: \[['"]home['"], ['"]chat['"], ['"]files['"], ['"]learn['"]\]/.test(console_js),
 );
 check(
   'i18n: không còn khoá nhóm tro_ly',
@@ -320,32 +320,32 @@ check(
 // và trạng thái "ĐANG KẾT NỐI LẠI" nằm trên orb - orb thì bị ẩn hẳn ở trang Trò chuyện.
 check(
   'socket đứt thì GIỮ tin lại, không return trần',
-  /if \(!ws \|\| ws\.readyState !== WebSocket\.OPEN\) \{[^\n]*giuTinKhiDutMang\(msg\); return; \}/.test(
+  /if \(!chatSocket \|\| chatSocket\.readyState !== WebSocket\.OPEN\) \{\s*if \(options && options\.adaptive\) \{[^}]*\}\s*holdWhileOffline\(note\);\s*return;\s*\}/.test(
     app,
   ),
 );
-check('không còn nhánh vứt tin lặng lẽ', !/WebSocket\.OPEN\) return;/.test(app));
+check('không còn nhánh vứt tin lặng lẽ', !/WebSocket\.OPEN\)\s*return;/.test(app));
 check(
   'nối lại được thì gửi hàng đợi',
-  /guiTinDutMang\(\);/.test(app) && /turn\.wsUp\(\)\);[\s\S]{0,80}baoDutMang\(false\);/.test(app),
+  /flushOffline\(\);/.test(app) && /turnTaker\.wsUp\(\)\);[\s\S]{0,80}showOffline\(false\);/.test(app),
 );
 check(
   'chờ mãi không nối lại thì TRẢ CHỮ về ô nhập',
-  /function traTinDutMang\(\)[\s\S]{0,400}chatInput\.value = ds\.concat/.test(app),
+  /function returnOffline\(\)[\s\S]{0,400}chatInput\.value = list\.concat/.test(app),
 );
 check(
   'hàng đợi có trần, không phình vô hạn',
-  /if \(_tinDutMang\.length >= 5\) _tinDutMang\.shift\(\);/.test(app),
+  /if \(offlineQueue\.length >= 5\) offlineQueue\.shift\(\);/.test(app),
 );
 check(
   'mất mạng được báo NGAY TRONG khung chat (orb bị ẩn ở trang Trò chuyện)',
-  /function baoDutMang\(dut\)/.test(app) &&
-    /showActivity\(Icons\.warn\(window\.t\("app\.ws_mat_ket_noi"\)\)\)/.test(app),
+  /function showOffline\(isOffline\)/.test(app) &&
+    /showActivity\(Icons\.warn\(window\.t\('app\.ws_mat_ket_noi'\)\)\)/.test(app),
 );
 check('chờ một nhịp mới báo, khỏi nhấp nháy khi iOS ẩn trang', /\}, 2500\);/.test(app));
 check(
-  'ws.onclose gọi baoDutMang',
-  /ws\.onclose = \(e?\) => \{[\s\S]{0,320}baoDutMang\(true\);/.test(app),
+  'chatSocket.onclose gọi showOffline',
+  /chatSocket\.onclose = \((?:ev)?\) => \{[\s\S]{0,320}showOffline\(true\);/.test(app),
 );
 ['app.ws_mat_ket_noi', 'app.ws_giu_tin', 'app.ws_tra_tin'].forEach((k) => {
   check('i18n vi+en có ' + k, typeof vi[k] === 'string' && typeof en[k] === 'string');
@@ -397,8 +397,8 @@ check(
   );
   check(
     'trang Linh vật dùng bộ chỉnh chung của pet.js',
-    /P\.editorHtml\(cur, OPTS_ED\)/.test(console_js) &&
-      /P\.editorBind\(host\.querySelector\("\[data-pet-editor\]"\), cur, \(patch, tam\) => P\.setCfg\(patch, tam\), OPTS_ED\)/.test(
+    /P\.editorHtml\((\w+), OPTS_ED\)/.test(console_js) &&
+      /P\.editorBind\(\s*host\.querySelector\(['"]\[data-pet-editor\]['"]\),\s*(\w+),\s*\((\w+), (\w+)\) => P\.setCfg\(\2, \3\),\s*OPTS_ED,?\s*\)/.test(
         console_js,
       ),
   );
@@ -408,7 +408,10 @@ check(
       pet,
     ),
   );
-  check('Đặt lại trả màu mắt về đen', /eye: "den", eyeSize: 1, enabled: true/.test(console_js));
+  check(
+    'Đặt lại trả màu mắt về đen',
+    /eye: ['"]den['"],\s*eyeSize: 1,\s*enabled: true/.test(console_js),
+  );
   ['settings.pet_eye', 'pet.eye.den', 'pet.eye.trang'].forEach((k) => {
     check('i18n vi+en có ' + k, typeof vi[k] === 'string' && typeof en[k] === 'string');
   });
@@ -576,7 +579,7 @@ check(
   // ...nhưng đường TẮT linh vật phải còn: nút "Tắt linh vật" ở trang Linh vật gọi setEnabled.
   check(
     'vẫn tắt được linh vật ở trang Linh vật',
-    /setEnabled: setEnabled,/.test(pet) && /P\.setEnabled\(!cur\.enabled\)/.test(console_js),
+    /setEnabled: setEnabled,/.test(pet) && /P\.setEnabled\(!(\w+)\.enabled\)/.test(console_js),
   );
   // Năm mục cao hơn 200px, mà pet đứng được sát mép trên/dưới: phải ghìm menu lại trong màn
   // hình, không thì mục đầu hay mục cuối nằm ngoài màn và không bấm được.
@@ -587,8 +590,8 @@ check(
   );
   check(
     'workspace.js có openTab và phơi ra ngoài',
-    /function openTab\(kind\)/.test(read('dashboard/workspace.js')) &&
-      /openTab: openTab/.test(read('dashboard/workspace.js')),
+    /function requestTab\(kind\)/.test(read('dashboard/workspace.js')) &&
+      /openTab: requestTab/.test(read('dashboard/workspace.js')),
   );
 }
 
@@ -606,7 +609,10 @@ check(
     'trang Linh vật có nút Lưu và ô trạng thái',
     /id="setPetSave"/.test(console_js) && /id="setPetStatus"/.test(console_js),
   );
-  check('lưu hỏng thì GỌI TÊN khoá không vào được', /r\.lech\.join\(", "\)/.test(console_js));
+  check(
+    'lưu hỏng thì GỌI TÊN khoá không vào được',
+    /\w+\.lech\.join\(['"], ['"]\)/.test(console_js),
+  );
 }
 
 // ---- 10d. Icon trang Linh vật là chính khuôn mặt linh vật ----
@@ -623,7 +629,7 @@ check(
   );
   check(
     'console.js: trang Avatar dùng icon chân dung',
-    /pet: "user-square-rounded",/.test(console_js),
+    /pet: ['"]user-square-rounded['"],/.test(console_js),
   );
 }
 
@@ -674,7 +680,7 @@ check(
     'bộ chỉnh có thanh trượt cỡ mắt',
     /truot\("data-pet-eye-size"/.test(pet) && /settings\.pet_eye_size/.test(pet),
   );
-  check('nút Đặt lại trả cỡ mắt về mặc định', /eyeSize: 1, enabled: true/.test(console_js));
+  check('nút Đặt lại trả cỡ mắt về mặc định', /eyeSize: 1,\s*enabled: true/.test(console_js));
   ['settings.pet_eye_size', 'pet.eyesize.thuong', 'pet.eyesize.to', 'pet.eyesize.rat_to'].forEach(
     (k) => {
       check('khoá dịch ' + k + ' đủ hai thứ tiếng', !!vi[k] && !!en[k]);

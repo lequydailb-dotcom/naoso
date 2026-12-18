@@ -29,11 +29,11 @@ function check(name, cond) {
 
 // 1. app.js đi qua đạo diễn
 check('app.js dựng đạo diễn từ voice-turn.js', /new window\.NaotaVoiceTurn\.VoiceTurn\(/.test(app));
-check("app.js không còn setOrbState('thinking') rải rác", !/setOrbState\("thinking"/.test(app));
-check("app.js không còn setOrbState('speaking') rải rác", !/setOrbState\("speaking"/.test(app));
+check("app.js không còn setOrbState('thinking') rải rác", !/setOrbState\(['"]thinking['"]/.test(app));
+check("app.js không còn setOrbState('speaking') rải rác", !/setOrbState\(['"]speaking['"]/.test(app));
 check(
   "app.js không còn setOrbState('', ready) rải rác",
-  !/setOrbState\("", window\.t\("orb\.ready"\)\)/.test(app),
+  !/setOrbState\((""|''), window\.t\(['"]orb\.ready['"]\)\)/.test(app),
 );
 check(
   'capNhatOrb là nơi duy nhất gọi setOrbState',
@@ -41,26 +41,26 @@ check(
 ); // định nghĩa + capNhatOrb
 
 // 2. sự kiện thật
-check('mất WS -> turn.wsDown', /ws\.onclose = \(e?\) => \{[\s\S]{0,240}turn\.wsDown\(\)/.test(app));
-check('hello -> turn.wsUp', /runActions\(turn\.wsUp\(\)\)/.test(app));
-check('tool_call -> turn.toolCall(data.tool)', /turn\.toolCall\(data\.tool/.test(app));
+check('mất WS -> turn.wsDown', /chatSocket\.onclose = \((?:ev)?\) => \{[\s\S]{0,240}turnTaker\.wsDown\(\)/.test(app));
+check('hello -> turn.wsUp', /applyActions\(turnTaker\.wsUp\(\)\)/.test(app));
+check('tool_call -> turn.toolCall(data.tool)', /turnTaker\.toolCall\(pkt\.tool/.test(app));
 check(
   'turn_done -> turn.turnDone',
-  /data\.type === "turn_done"[\s\S]{0,1400}runActions\(turn\.turnDone\(\)\)/.test(app),
+  /pkt\.type === 'turn_done'[\s\S]{0,1600}applyActions\(turnTaker\.turnDone\(\)\)/.test(app),
 );
 check(
   'sendMessage -> turn.turnStart',
-  /setSessionRunning\(sid, true\);\s*\n\s*runActions\(turn\.turnStart\(\)\);/.test(app),
+  /markSessionRunning\(chatId, true\);\s*\n\s*applyActions\(turnTaker\.turnStart\(\)\);/.test(app),
 );
 check(
   'tin nền: đọc ngay khi rảnh, hoãn khi bận',
-  /turn\.canSpeakNow\(\)\) voice\.enqueueSpeak/.test(app) && /turn\.defer\(/.test(app),
+  /turnTaker\.canSpeakNow\(\)\) voice\.enqueueSpeak/.test(app) && /turnTaker\.defer\(/.test(app),
 );
-check('nghe xong đi qua veTinTuGiong (luật CHỜ/DỪNG)', /text = veTinTuGiong\(text\);/.test(app));
-check('stop_turn bấm hộ nút Dừng', /case "stop_turn": stopCurrent\(\)/.test(app));
+check('nghe xong đi qua veTinTuGiong (luật CHỜ/DỪNG)', /txt = drawVoiceMsg\(txt\);/.test(app));
+check('stop_turn bấm hộ nút Dừng', /case 'stop_turn':\s*stopTurn\(\)/.test(app));
 check(
   'pause_tts đặt đồng hồ chen ngang giả theo falseInterruptMs',
-  /case "pause_tts":[\s\S]{0,300}turn\.opts\.falseInterruptMs/.test(app),
+  /case 'pause_tts':[\s\S]{0,300}turnTaker\.opts\.falseInterruptMs/.test(app),
 );
 check('orb nhãn tool dùng app.orb_tool', /app\.orb_tool/.test(app));
 check(

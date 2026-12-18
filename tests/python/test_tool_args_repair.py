@@ -216,7 +216,7 @@ check(
 )
 check(
     'the Responses loop parses through tool_args_repair',
-    'tool_args_repair.parse_tool_arguments(fc.get("arguments"))' in src,
+    "tool_args_repair.parse_tool_arguments(call.get('arguments'))" in src,
 )
 
 _srv.shutdown()

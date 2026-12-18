@@ -25,12 +25,7 @@ const check = (name, cond) => {
 };
 
 const start = JS.indexOf('function _injectPluginCss() {');
-const page = JS.slice(
-  start,
-  JS.indexOf('async function renderSelfImprove(el) {', start) > 0
-    ? JS.indexOf('async function renderSelfImprove(el) {', start)
-    : JS.indexOf('// Trang Webhook:', start),
-);
+const page = JS.slice(start, JS.indexOf('async function renderWebhooks(', start));
 check(
   'found the plugin CSS and renderPlugins',
   start > 0 && page.includes('async function renderPlugins(el) {'),
@@ -40,20 +35,21 @@ check(
 check('the page has a search box', /id="plSearch"/.test(page) && /type="search"/.test(page));
 check(
   'search is accent-insensitive (shared _vtNoAccent)',
-  /_vtNoAccent\(\[p\.name, p\.slug, p\.description/.test(page),
+  /_vtNoAccent\(\s*\[\s*(\w+)\.name,\s*\1\.slug,\s*\1\.description/.test(page),
 );
 check(
   'search also matches tool and hook names',
-  /\(p\.tools \|\| \[\]\)\.join\(" "\)/.test(page) &&
-    /\(p\.hooks \|\| \[\]\)\.join\(" "\)/.test(page),
+  /_vtNoAccent\(\s*\[[^\]]*\((\w+)\.tools \|\| \[\]\)\.join\(['"] ['"]\),\s*\(\1\.hooks \|\| \[\]\)\.join\(['"] ['"]\)/.test(
+    page,
+  ),
 );
 check(
   'every typed word must match (AND, not OR)',
-  /words\.every\(w => h\.includes\(w\)\)/.test(page),
+  /(\w+)\.every\(\((\w+)\) => (\w+)\.includes\(\2\)\)/.test(page),
 );
 check(
   'Escape clears the search',
-  /e\.key === "Escape" && inp\.value/.test(page) && /setQuery\(""\)/.test(page),
+  /(\w+)\.key === ['"]Escape['"] && (\w+)\.value\) \{[^}]*setQuery\(['"]['"]\)/.test(page),
 );
 check(
   'no match shows a message with a clear button',
@@ -65,10 +61,12 @@ check(
 );
 
 // ---- 2. A toggle must not wipe the search ----
-const load = (page.match(/async function load\(\) \{[\s\S]*?\n    \}/) || [''])[0];
+const load = (page.match(/async function load\(\) \{[\s\S]*?\n\t\t\}/) || [''])[0];
 check(
   'load() builds the shell only on the first load',
-  /if \(first \|\| !document\.getElementById\("plCards"\)\) buildShell\(\)/.test(load),
+  /const (\w+) = !ui\.data;[\s\S]*if \(\1 \|\| !document\.getElementById\(['"]plCards['"]\)\) buildShell\(\)/.test(
+    load,
+  ),
 );
 check(
   'load() redraws the list, not the page',
@@ -76,21 +74,26 @@ check(
 );
 check(
   "after a toggle the focus returns to the same plugin's switch",
-  /ui\.refocus = p\.slug/.test(page) && /\.pl-sw`\);/.test(page),
+  /ui\.refocus = \w+\.slug/.test(page) && /\.pl-sw`\);/.test(page),
 );
 
 // ---- 3. Tasks-page layout: a left column that filters, chips on a phone ----
 check(
   'left column lists status, source and machine views',
   ['all', 'on', 'off', 'err', 'mine', 'pack', 'bundled', 'machine'].every((k) =>
-    page.includes(`{ k: "${k}",`),
+    new RegExp('\\{\\s*k: [\'"]' + k + '[\'"],').test(page),
   ),
 );
 check(
   'Errors and Software-on-this-machine only show when they have something',
-  /\(v\.k === "err" \|\| v\.k === "machine"\) && !count\(v\.k\)/.test(page),
+  /\((\w+)\.k === ['"]err['"] \|\| \1\.k === ['"]machine['"]\) && !count\(\1\.k\)/.test(page),
 );
-check('the same views draw the phone chips', /chips\.innerHTML = views\.map/.test(page));
+check(
+  'the same views draw the phone chips',
+  /(\w+) = el\.querySelector\(['"]#plChips['"]\)[\s\S]*const (\w+) = VIEWS\.filter[\s\S]*\1\.innerHTML = \2\s*\.map/.test(
+    page,
+  ),
+);
 check(
   'the left column shows on desktop, the chips on a phone',
   /@media \(max-width: 860px\)\{[\s\S]*?\.pl-side\{display:none\}[\s\S]*?\.pl-chips\{display:flex/.test(
@@ -99,32 +102,38 @@ check(
 );
 check(
   'the page hides the shared header, its title sits in the left column',
-  /cv\.classList\.toggle\("cview-pl", id === "plugins"\)/.test(JS) &&
+  /(\w+)\.classList\.toggle\(['"]cview-pl['"], (\w+) === ['"]plugins['"]\)/.test(JS) &&
     /\.cview\.cview-pl \.cview-head \{ display: none; \}/.test(CSS) &&
-    /pl-title">\$\{esc\(tt\("page\.plugins\.label"\)\)\}/.test(page),
+    /pl-title">\$\{esc\(tt\(['"]page\.plugins\.label['"]\)\)\}/.test(page),
 );
-check('the view survives leaving and coming back', /let _plView = "all";/.test(JS));
+check('the view survives leaving and coming back', /let _plView = ['"]all['"];/.test(JS));
 check(
   'the Connections page lands on Software on this machine',
-  /_plView = "machine";[^\n]*\n\s*try \{ Alpine\.store\("nav"\)\.go\("plugins"\)/.test(JS),
+  /_plView = ['"]machine['"];[^\n]*\n\s*try \{\s*Alpine\.store\(['"]nav['"]\)\.go\(['"]plugins['"]\)/.test(
+    JS,
+  ),
 );
 
 // ---- 4. One flat list with source tags (no groups) ----
 check(
   'rows are sorted by name in one list',
-  /localeCompare\(b\.name \|\| "", LOC\(\)\)/.test(page) &&
-    /host\.innerHTML = `<div class="pl-list">\$\{shown\.map\(rowHtml\)/.test(page),
+  /\.sort\(\((\w+), (\w+)\) => \(\1\.name \|\| ['"]['"]\)\.localeCompare\(\2\.name \|\| ['"]['"], LOC\(\)\)\)/.test(
+    page,
+  ) &&
+    /const (\w+) = \w+\.filter\([\s\S]{0,2000}?\w+\.innerHTML = `<div class="pl-list">\$\{\1\.map\(rowHtml\)/.test(
+      page,
+    ),
 );
 check('no per-source group headings any more', !/GROUPS/.test(page) && !/pl-group/.test(page));
 check(
   'mixed views tag your tools and store tools, built-in gets no tag',
-  /const MIXED = new Set\(\["all", "on", "off", "err"\]\)/.test(page) &&
-    /srcOf\(p\) === "mine"\) return `<span class="pl-tag mine">/.test(page) &&
-    /srcOf\(p\) === "pack"\) return `<span class="pl-tag pack">/.test(page),
+  /const MIXED = new Set\(\[['"]all['"], ['"]on['"], ['"]off['"], ['"]err['"]\]\)/.test(page) &&
+    /srcOf\(\w+\) === ['"]mine['"]\)\s*return `<span class="pl-tag mine">/.test(page) &&
+    /srcOf\(\w+\) === ['"]pack['"]\)\s*return `<span class="pl-tag pack">/.test(page),
 );
 check(
   'a brain-only plugin always says so',
-  /p\.source === "vault"\) return `<span class="pl-tag mine">\$\{esc\(tt\("cs\.pl_src_vault"\)\)\}/.test(
+  /\w+\.source === ['"]vault['"]\)\s*return `<span class="pl-tag mine">\$\{esc\(tt\(['"]cs\.pl_src_vault['"]\)\)\}/.test(
     page,
   ),
 );
@@ -143,7 +152,9 @@ check(
 check('the switch has a 44px tap area', /\.pl-sw\{[^}]*height:44px/.test(page));
 check(
   "store plugins are managed in the store: 'By pack' instead of a switch",
-  /p\.source === "pack"\s*\? `<button type="button" class="pl-bypack" data-open=/.test(page),
+  /\w+\.source === ['"]pack['"]\s*\? `<button type="button" class="pl-bypack" data-open=/.test(
+    page,
+  ),
 );
 check(
   'tapping a row opens the drawer with commands, slug and version',
@@ -154,9 +165,9 @@ check(
 );
 check(
   'remove sits alone at the end of the drawer and asks first in the page',
-  /const danger = /.test(page) &&
-    /\+ danger \+ `<\/aside>`/.test(page) &&
-    /confirmSheet\(tt\("cs\.pl_rm_q"/.test(page),
+  /const (\w+) =\s*\w+\.source === ['"]pack['"] \|\| \w+\.removed\s*\?\s*['"]['"]\s*:\s*`<div class="pl-blk"><div class="pl-acts"><button type="button" class="pl-btn ghost danger" data-rm=[\s\S]*\+\s*\1 \+\s*`<\/aside>`/.test(
+    page,
+  ) && /confirmSheet\(\s*tt\(['"]cs\.pl_rm_q['"]/.test(page),
 );
 check(
   'no browser confirm() on this page (it is silent in some app views)',
@@ -164,7 +175,7 @@ check(
 );
 check(
   'remove can be undone from the toast',
-  /toast\(tt\("cs\.pl_t_removed", \{ ten: p\.name \}\), \(\) => setRemoved\(p, false\)\)/.test(
+  /toast\(tt\(['"]cs\.pl_t_removed['"], \{ ten: (\w+)\.name \}\), \(\) => setRemoved\(\1, false\)\)/.test(
     page,
   ),
 );
@@ -174,7 +185,7 @@ check(
 );
 check(
   'layers and the toast are cleaned up when the page is left',
-  /_pageLeave = \(\) => \{[\s\S]*?closeLayer\(true\);[\s\S]*?removeEventListener\("keydown", onKey\)/.test(
+  /_pageLeave = \(\) => \{[\s\S]*?closeLayer\(true\);[\s\S]*?removeEventListener\(['"]keydown['"], onKey\)/.test(
     page,
   ),
 );
@@ -189,11 +200,13 @@ check(
 );
 check(
   'the .zip button also stands on its own in the header',
-  /<button type="button" class="pl-btn" data-zip>\$\{ic\("file-up"\)\}/.test(page),
+  /<button type="button" class="pl-btn" data-zip>\$\{ic\(['"]file-up['"]\)\}/.test(page),
 );
 check(
   'the .zip picker opens inside the click (no await before it)',
-  /if \(d\.zip !== undefined\) \{ closeLayer\(true\); pickZip\(\); return; \}/.test(page),
+  /if \((\w+)\.zip !== undefined\) \{\s*closeLayer\(true\);\s*pickZip\(\);\s*return;\s*\}/.test(
+    page,
+  ),
 );
 check(
   'a phone gets a round + in the corner',
@@ -201,11 +214,11 @@ check(
 );
 check(
   'Ask in chat never overwrites a draft',
-  /if \(!inp\.value\.trim\(\)\) \{ inp\.value = tt\("cs\.pl_chat_prompt"\)/.test(page),
+  /if \(!(\w+)\.value\.trim\(\)\) \{\s*\1\.value = tt\(['"]cs\.pl_chat_prompt['"]\)/.test(page),
 );
 check(
   "the folder help stays reachable in the Add sheet's (i)",
-  /infoPair\(`\$\{esc\(tt\("cs\.pl_dir_a"\)\)\}/.test(page) &&
+  /infoPair\(`\$\{esc\(tt\(['"]cs\.pl_dir_a['"]\)\)\}/.test(page) &&
     /plzip\.btn_info/.test(page) &&
     /cs\.pl_dir_a/.test(page),
 );

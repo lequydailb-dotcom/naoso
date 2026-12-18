@@ -22,17 +22,17 @@ function check(name, cond) {
 
 check(
   'defaults stay Full for loops and task reminders',
-  /lmode: lp\.mode \|\| "full"/.test(cs) &&
-    /var lv = f\.mq \|\| "full";/.test(cs) &&
-    /muc_quyen: f\.mq \|\| "full"/.test(cs) &&
+  /lmode: loop\.mode \|\| 'full'/.test(cs) &&
+    /const lv = file\.mq \|\| 'full';/.test(cs) &&
+    /muc_quyen: file\.mq \|\| 'full'/.test(cs) &&
     /_LOOP_MODE_MAC_DINH = "full"/.test(plug),
 );
 check('a note sits under both level rows', (cs.match(/class="nv-hint/g) || []).length === 2);
 check(
   'the note follows the picked level in both forms',
-  /tw\(LP_NOTE\[f\.lmode\] \|\| LP_NOTE\.full\)/.test(cs) &&
-    /tw\(LP_NOTE\[lv\]\)/.test(cs) &&
-    /LP_NOTE = \{ suggest: "cs\.si_level_note_suggest", auto: "cs\.si_level_note_auto", full: "cs\.si_level_note_full" \}/.test(
+  /phrase\(LEVEL_NOTES\[file\.lmode\] \|\| LEVEL_NOTES\.full\)/.test(cs) &&
+    /phrase\(LEVEL_NOTES\[lv\]\)/.test(cs) &&
+    /LEVEL_NOTES = \{\s*suggest: 'cs\.si_level_note_suggest',\s*auto: 'cs\.si_level_note_auto',\s*full: 'cs\.si_level_note_full',\s*\}/.test(
       cs,
     ),
 );

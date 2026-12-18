@@ -44,19 +44,17 @@ def check(name, cond, detail=''):
         _fails.append(name)
 
 
-def poller(start_marker):
+def poller(start_pattern):
     """Thân hàm onclick của một nút Cập nhật ngay, từ lúc bắt đầu dò tới hết setInterval."""
-    i = CONSOLE.index(start_marker)
+    i = re.search(start_pattern, CONSOLE).start()
     j = CONSOLE.index('}, 3000);', i)
     return CONSOLE[i:j]
 
 
-SETTINGS = poller(
-    'status.innerHTML = ic("loader", { cls: "ic-spin" }) + " " + window.t("cs.upd_running_now");'
-)
-OVERVIEW = poller(
-    'st.innerHTML = ic("loader", { cls: "ic-spin" }) + " " + esc(window.t("cs.upd_running_now"));'
-)
+Q = r"""['"]"""
+SPIN = rf'ic\({Q}loader{Q}, \{{ cls: {Q}ic-spin{Q} \}}\) \+ {Q} {Q} \+ '
+SETTINGS = poller(rf'\w+\.innerHTML =\s*{SPIN}window\.t\({Q}cs\.upd_running_now{Q}\);')
+OVERVIEW = poller(rf'\w+\.innerHTML =\s*{SPIN}esc\(window\.t\({Q}cs\.upd_running_now{Q}\)\);')
 
 check('không còn mốc bỏ cuộc theo số lần dò', not re.search(r'tries\s*>=?\s*\d', CONSOLE))
 check(
@@ -73,12 +71,17 @@ check(
 for ten, body in (('trang Cài đặt', SETTINGS), ('trang Tổng quan', OVERVIEW)):
     check(
         f'{ten}: tính giờ bằng đồng hồ',
-        'Date.now() - t0' in body and 'waited >= UPD_WAIT_MS' in body,
+        bool(
+            re.search(
+                r'const (\w+) = Date\.now\(\);[\s\S]*?const (\w+) = Date\.now\(\) - \1;[\s\S]*?\2 >= UPD_WAIT_MS',
+                body,
+            )
+        ),
     )
     check(
         f"{ten}: câu 'vẫn đang kéo' đi kèm spinner, không phải cảnh báo",
         re.search(
-            r'ic\("loader", \{ cls: "ic-spin" \}\) \+ " " \+ (esc\()?window\.t\("cs\.upd_pulling_long"\)',
+            rf'{SPIN}(esc\()?window\.t\({Q}cs\.upd_pulling_long{Q}\)',
             body,
         ),
     )
@@ -87,7 +90,7 @@ for ten, body in (('trang Cài đặt', SETTINGS), ('trang Tổng quan', OVERVIE
     check(f'{ten}: bản mới lên thì tự tải lại', 'setTimeout(_taiLaiKhiSan, 1500)' in body)
     check(
         f'{ten}: lỗi thật vẫn dừng ngay',
-        'rolled_back' in body and 'pull_failed' in body and '"error"' in body,
+        'rolled_back' in body and 'pull_failed' in body and re.search(rf'{Q}error{Q}', body),
     )
     check(
         f'{ten}: mọi lối ra thất bại đều nhả cờ đang chờ',

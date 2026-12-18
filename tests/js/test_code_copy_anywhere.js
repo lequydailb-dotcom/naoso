@@ -154,9 +154,9 @@ function click(env, target) {
   );
   check(
     'the document-level handler lives in chat-render.js',
-    /document\.addEventListener\("click", function \(e\) \{\s*var t = e\.target;\s*if \(!t \|\| !t\.classList \|\| !t\.classList\.contains\("code-copy"\)\) return;/.test(
+    /const codeCopyClicked = \(event\) => \{\s*var button = event\.target;\s*if \(!button \|\| !button\.classList \|\| !button\.classList\.contains\('code-copy'\)\) return;/.test(
       src,
-    ),
+    ) && /document\.addEventListener\('click', codeCopyClicked\);/.test(src),
   );
   check(
     'chat-render.js cache bumped',

@@ -244,18 +244,18 @@ check('tìm bots=1: gộp phiên bot', {x['session_id'] for x in r} == {own2, bo
 js = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
 check(
     'giao diện: phiên bot trong lịch sử Agent mang nhãn sess.bot_badge',
-    'window.t("sess.bot_badge")' in js and 'indexOf("bot:") === 0' in js,
+    "if (channelFilter && channelId.startsWith('bot:')) return window.t('sess.bot_badge');" in js,
 )
-# One helper (chanQuery) builds the channel part for the list, the search and the project counts of the
+# One helper (channelParams) builds the channel part for the list, the search and the project counts of the
 # history column, so the three never disagree on which chats an Agent's history holds.
-_chan = js[js.index('function chanQuery()') :]
-_chan = _chan[: _chan.index('\n  }\n')]
+_chan = js[js.index('function channelParams()') :]
+_chan = _chan[: _chan.index('\n\t}\n')]
 check(
     'giao diện: chỉ cột lịch sử và ô tìm của Agent xin gộp phiên bot (bots=1)',
-    js.count('"&bots=1"') == 1
-    and '"&bots=1"' in _chan
-    and 'indexOf("agent:") === 0' in _chan
-    and js.count('chanQuery()') == 5,
+    js.count("'&bots=1'") == 1
+    and "'&bots=1'" in _chan
+    and "channelFilter.startsWith('agent:')" in _chan
+    and js.count('channelParams()') == 5,
 )  # the definition, the list, the search, /projects, the chip's fallback load
 ws = (ROOT / 'dashboard' / 'workspace.js').read_text(encoding='utf-8')
 check(

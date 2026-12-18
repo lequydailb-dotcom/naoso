@@ -18,7 +18,7 @@ function check(name, cond) {
   if (!cond) fails.push(name);
 }
 
-const pdf = (con.match(/if \(VT_FRAME_EXTS\.includes\(ext\)\) \{[\s\S]*?return;\n    \}/) || [
+const pdf = (con.match(/if \(VT_FRAME_EXTS\.includes\(\w+\)\) \{[\s\S]*?return;\n\t\t\}/) || [
   '',
 ])[0];
 check(

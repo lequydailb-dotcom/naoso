@@ -120,34 +120,34 @@ const { create } = require('../../dashboard/screen-awake.js');
   );
   assert.match(app, /window\.NaotaScreenAwake\.hold\(\)/, 'opening a call keeps the screen on');
   assert.match(app, /window\.NaotaScreenAwake\.release\(\)/, 'hanging up lets the screen sleep');
-  assert.match(app, /attention\.wakes\(text\)/, 'the waiting listener wakes on real speech');
+  assert.match(app, /listenGate\.wakes\(txt\)/, 'the waiting listener wakes on real speech');
   assert.ok(
-    !/!attention\.accept\(text\)\) return;\s*\n\s*resumeVoiceFocus/.test(app),
+    !/!listenGate\.accept\(txt\)\) return;\s*\n\s*continueVoiceFocus/.test(app),
     'the old name-only rule is gone',
   );
   assert.match(
     app,
-    /function datCheDoGiong\(mode\) \{\s*\n\s*voiceMode = mode;\s*\n\s*attention\.enabled = mode === "live";/,
+    /function setVoiceMode\(modeName\) \{\s*\n\s*callMode = modeName;\s*\n\s*listenGate\.enabled = modeName === 'live';/,
     'the idle gate is on for Live only',
   );
   assert.ok(
-    !/voiceMode = _callInfo/.test(app) && !/voiceMode = mode;\s*\n\s*voice\.sttUpload/.test(app),
-    'every voiceMode change goes through datCheDoGiong',
+    !/callMode = callState/.test(app) && !/callMode = modeName;\s*\n\s*voice\.sttUpload/.test(app),
+    'every callMode change goes through setVoiceMode',
   );
   assert.ok(!/focus_mode/.test(app), 'app.js no longer reads the removed Focus setting');
   assert.match(
     app,
-    /else if \(!nghe\) batNgheAmLuong\(\);/,
+    /else if \(!canListen\) startLevelWatch\(\);/,
     'no browser recogniser: fall back to the level detector',
   );
   assert.match(
     app,
-    /_liveWaitingWake = false;\s*\n\s*tatNgheAmLuong\(\);/,
+    /liveAwaitingWake = false;\s*\n\s*stopLevelWatch\(\);/,
     'the level detector releases the mic before Live reopens',
   );
   assert.match(
     app,
-    /tatNgheAmLuong\(\);\s*\n\s*if \(window\.NaotaScreenAwake\) window\.NaotaScreenAwake\.release\(\);/,
+    /stopLevelWatch\(\);\s*\n\s*if \(window\.NaotaScreenAwake\) window\.NaotaScreenAwake\.release\(\);/,
     'hang up stops the level detector and the screen lock',
   );
   assert.ok(
@@ -161,10 +161,10 @@ const { create } = require('../../dashboard/screen-awake.js');
   );
   assert.ok(!/say "?Naota/i.test(en['call.waiting_wake']));
   // lúc chờ, câu trọn ý chốt sau 0,7 giây; câu dở dang giữ độ chờ dài của đạo diễn.
-  assert.match(app, /endpointDelay: text => doTreChotCauCho\(text\)/);
-  const fnSrc = app.slice(app.indexOf('const CHOT_CAU_CHO_MS'), app.indexOf('function noiSom()'));
+  assert.match(app, /endpointDelay: \(txt\) => settleFillerLater\(txt\)/);
+  const fnSrc = app.slice(app.indexOf('const FILLER_SETTLE_MS'), app.indexOf('function connectEarly()'));
   const doTre = (minDelay) =>
-    new Function('turn', fnSrc + '; return doTreChotCauCho;')({
+    new Function('turnTaker', fnSrc + '; return settleFillerLater;')({
       opts: { minDelay },
       delayFor: (t) => (/(và|nhưng|,)$/.test(t.trim()) ? 2200 : minDelay),
     });
@@ -177,12 +177,12 @@ const { create } = require('../../dashboard/screen-awake.js');
   assert.equal(doTre(500)('mở lịch'), 500, 'a user who chose 0.5 s is not slowed down');
   assert.match(
     app,
-    /if \(voiceMode === "live" && attention\.wakes\(text\)\) noiSom\(\);/,
+    /if \(callMode === 'live' && listenGate\.wakes\(txt\)\) connectEarly\(\);/,
     'interim real words start the early connection',
   );
   assert.match(
     app,
-    /else huyNoiSom\(\);/,
+    /else cancelEarlyConnect\(\);/,
     'a final that is not real speech closes the early connection',
   );
   console.log('OK - im lâu thì ngắt, nói là nối lại, giữ màn hình sáng');

@@ -64,15 +64,15 @@ check(
 const app = read('app.js');
 check(
   'every Naota message goes through it (live push and reopened chat)',
-  app.includes('window.NaotaNho.tach(tv.clean)') &&
-    app.includes('if (tn.nho) window.NaotaNho.ve(div, tn.nho);'),
+  app.includes('window.NaotaNho.tach(taskInfo.clean)') &&
+    app.includes('if (noteInfo.nho) window.NaotaNho.ve(elem, noteInfo.nho);'),
 );
 check(
   'the line is not a message: no reactions (live or reopened), never read aloud',
-  /if \(el && el\.classList\.contains\("msg-nho"\)\) \{ scrollBottom\(\); notifySessions\(\); return; \}/.test(
+  /if \(elm && elm\.classList\.contains\('msg-nho'\)\) \{\s*stickToBottom\(\);\s*announceSessions\(\);\s*return;\s*\}/.test(
     app,
   ) &&
-    (app.match(/window\.NaotaChatReactions && !el\.classList\.contains\("msg-nho"\)\)/g) || [])
+    (app.match(/window\.NaotaChatReactions && !elm\.classList\.contains\('msg-nho'\)\)/g) || [])
       .length === 2,
 );
 const html = read('index.html');

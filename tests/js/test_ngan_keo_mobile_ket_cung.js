@@ -29,7 +29,7 @@ const check = (name, cond, them) => {
 };
 
 // Khối CSS màn hẹp: mọi luật dưới đây chỉ được áp cho điện thoại, không đụng desktop.
-const mobile = (JS.match(/@media \(max-width:860px\)\{[\s\S]*?\n    \}`/) || [''])[0];
+const mobile = (JS.match(/@media \(max-width:860px\)\{[\s\S]*?\}\s*\}`/) || [''])[0];
 check('tìm được khối CSS màn hẹp của trang Trò chuyện', mobile.length > 200);
 
 // ---------------------------------------------------------------- 1. Nền mờ
@@ -54,18 +54,20 @@ check(`nền mờ (z=${zNen}) nằm DƯỚI ngăn kéo (z=${zKeo})`, zNen > 0 &&
 // chung `_neoCotTrai`, vì trang Code cũng dùng bộ lớp `.chatpage*` và đã tự viết một bản
 // thứ hai SAI (nó toggle `side-thu` nên trên điện thoại bấm không có gì xảy ra). Soi ở đúng
 // chỗ mới, và soi thêm một bất biến MẠNH HƠN bản cũ: cả hai trang phải đi qua nó.
-const neo = (JS.match(/function _neoCotTrai\(page, sideEl, slot\)[\s\S]*?\n  \}/) || [''])[0];
+const neo = (JS.match(/function _neoCotTrai\(page, sideNode, spot\)[\s\S]*?\n\t\}/) || [''])[0];
 check('tìm được hàm dùng chung _neoCotTrai', neo.length > 200);
 // Pseudo-element không phải một node riêng: cú chạm rơi vào chính .chatpage, nên điều kiện
 // phải là e.target === page. So bằng closest(".chatpage") là bắt luôn cả cú chạm trong ngăn kéo.
 check(
   'có handler đóng khi chạm nền mờ',
-  /page\.addEventListener\("click", \(e\) => \{ if \(e\.target === page\) dong\(\); \}\)/.test(neo),
+  /page\.addEventListener\('click', \(ev\) => \{\s*if \(ev\.target === page\) dong\(\);\s*\}\)/.test(
+    neo,
+  ),
   neo,
 );
 check(
   'và chỉ áp trên màn hẹp',
-  /const dong = \(\) => \{ if \(hep\(\)\) page\.classList\.remove\("side-open"\); \}/.test(neo),
+  /const dong = \(\) => \{\s*if \(hep\(\)\) page\.classList\.remove\('side-open'\);\s*\}/.test(neo),
   neo,
 );
 check(
@@ -76,23 +78,23 @@ check(
 // ---------------------------------------------------------------- 3. Mở file = đóng ngăn kéo
 // Chốt ở _borrowNoteEditor vì đó là chỗ MỌI đường mở file đi qua (bấm file trong cây, bấm
 // [[wikilink]], bấm chip file đang ghim). Gắn ở từng handler là sót đường.
-const borrow = (JS.match(/function _borrowNoteEditor\(into\)[\s\S]*?\n  \}/) || [''])[0];
+const borrow = (JS.match(/function _borrowNoteEditor\(dest\)[\s\S]*?\n\t\}/) || [''])[0];
 check('tìm được _borrowNoteEditor', borrow.length > 100);
-check('mở file trên màn hẹp thì đóng luôn ngăn kéo', /remove\("side-open"\)/.test(borrow), borrow);
+check('mở file trên màn hẹp thì đóng luôn ngăn kéo', /remove\('side-open'\)/.test(borrow), borrow);
 check(
   'và chỉ đóng khi thật sự là màn hẹp',
-  /matchMedia\("\(max-width: 860px\)"\)\.matches/.test(borrow),
+  /matchMedia\('\(max-width: 860px\)'\)\.matches/.test(borrow),
   borrow,
 );
 check(
   'đọc #chatPage từ DOM chứ không dựa vào biến cục bộ của renderChat',
-  /getElementById\("chatPage"\)/.test(borrow),
+  /getElementById\('chatPage'\)/.test(borrow),
   borrow,
 );
 // Trang Tệp tin cũng mượn chính trình sửa này và KHÔNG có #chatPage - không được nổ ở đó.
 check(
   'không có #chatPage (trang Tệp tin) thì bỏ qua, không nổ',
-  /const _cp = document\.getElementById\("chatPage"\);\s*\n\s*if \(_cp &&/.test(borrow),
+  /const _cp = document\.getElementById\('chatPage'\);\s*\n\s*if \(_cp &&/.test(borrow),
   borrow,
 );
 
@@ -100,19 +102,19 @@ check(
 // Ba đường đóng cũ không bị gỡ - chúng vẫn đúng ở các ca khác, chỉ là không đủ.
 check(
   'vẫn đóng khi chạm khung chat',
-  /if \(slot\) slot\.addEventListener\("click", dong\)/.test(neo),
+  /if \(spot\) spot\.addEventListener\('click', dong\)/.test(neo),
   neo,
 );
 check(
   'vẫn đóng khi chọn một hội thoại trong ngăn kéo',
-  /closest\("\.cside-item"\)\) dong\(\)/.test(neo),
+  /closest\('\.cside-item'\)\) dong\(\)/.test(neo),
   neo,
 );
 // the Chat page title-bar button is wired straight to the shared toggle.
 check(
   'nút bật/tắt vẫn toggle như cũ trên màn hẹp',
-  /if \(hep\(\)\) \{ page\.classList\.toggle\("side-open"\); return; \}/.test(neo) &&
-    /querySelector\("\.cp-side-toggle"\)\.onclick = _neoCotTrai\(page, sideEl, slot\)/.test(JS),
+  /if \(hep\(\)\) \{\s*page\.classList\.toggle\('side-open'\);\s*return;\s*\}/.test(neo) &&
+    /querySelector\('\.cp-side-toggle'\)\.onclick = _neoCotTrai\(page, sideNode, spot\)/.test(JS),
 );
 
 check(

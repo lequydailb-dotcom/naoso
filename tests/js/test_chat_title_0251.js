@@ -21,8 +21,8 @@ function check(name, cond) {
   if (!cond) fails.push(name);
 }
 
-const m = SRC.match(/function renderTitle\(\) \{\n([\s\S]*?)\n  \}\n/);
-check('renderTitle exists in sessions-ui.js', !!m);
+const m = SRC.match(/function drawChatTitle\(\) \{\n([\s\S]*?)\n\t\}\n/);
+check('drawChatTitle exists in sessions-ui.js', !!m);
 if (!m) {
   console.log('\nFAIL - test_chat_title_0251');
   process.exit(1);
@@ -46,12 +46,12 @@ function run(state) {
   const renamed = [];
   const fn = new Function(
     'document',
-    'currentId',
-    'phienProj',
-    'pdT',
-    'esc',
+    'openChatId',
+    'chatMeta',
+    'phrase',
+    'escapeHtml',
     'ic',
-    'renSession',
+    'promptRename',
     m[1],
   );
   fn(
@@ -110,12 +110,13 @@ check(
 );
 check('Code page has the title slot', CODING.includes('class="cp-conv-host"'));
 check(
-  'renderProjChip draws the title',
-  /async function renderProjChip\(\) \{[\s\S]{0,300}renderTitle\(\)/.test(SRC),
+  'drawChatChips draws the title',
+  /async function drawChatChips\(\) \{[\s\S]{0,300}drawChatTitle\(\)/.test(SRC),
 );
 check(
   'renaming clears the cached title',
-  /async function renSession[\s\S]{0,500}quenPhienProj\(\);/.test(SRC),
+  /async function saveChatTitle[\s\S]{0,300}forgetChatMeta\(\);/.test(SRC) &&
+    /async function promptRename[\s\S]{0,300}await saveChatTitle\(chat, title\);/.test(SRC),
 );
 check('title text is at least 16px', /\.cp-conv\{[^}]*font:500 16px/.test(CONSOLE));
 check('long titles end in an ellipsis', /\.cp-conv-t\{[^}]*text-overflow:ellipsis/.test(CONSOLE));

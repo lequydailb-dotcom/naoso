@@ -1,16 +1,18 @@
-"""Kho mục tiêu của Naota Resonance: SQLite riêng `NAOTA_STATE_DIR/resonance.sqlite3`.
+"""Goal store for Naota Resonance, kept in its own SQLite file (`NAOTA_STATE_DIR/resonance.sqlite3`).
 
-Nguồn chuẩn cho bản ghi ý định, mục tiêu, revision, sự kiện và outbox (spec mục 12). Mọi thao tác
-đi qua một `Principal` và kiểm đúng brain: đường dẫn hay id do model đưa ra không đủ làm quyền đọc.
+This is the source of truth for intents, goals, goal revisions, events and the outbox. Every call carries a
+`Principal` and is checked against its brain: a path or id coming from a model never grants read access.
 
-Quy tắc chính:
-- Bản ghi ý định giữ NGUYÊN lời người dùng. Sửa ý tạo bản ghi mới, không viết lại bản cũ.
-- Một tin nhắn chỉ tạo một mục tiêu: khoá chống trùng (`idempotency_key`) là duy nhất theo brain.
-- Sửa cách hiểu tạo revision mới khi và chỉ khi `expected_revision` khớp; revision cũ giữ nguyên.
-  Pause, ngân sách và số lượt đã dùng nằm ở mục tiêu, không ở revision, nên đổi cách hiểu không
-  reset chúng (spec 4.2 bước 8). Agent không được bỏ ràng buộc người dùng đã nêu.
-- Tạo và sửa ghi sự kiện cùng outbox trong CÙNG một giao dịch; M3 đọc outbox để chạy việc.
+Ground rules:
+- An intent stores the user's words verbatim. A correction is a new intent; old ones are never rewritten.
+- One message yields at most one goal, enforced by an `idempotency_key` that is unique per brain.
+- A new revision is written only when `expected_revision` still matches; earlier revisions stay untouched.
+  Pause state, budget and used calls belong to the goal rather than to a revision, so re-framing a goal never
+  resets them. An agent may never drop a constraint the user stated.
+- Events and outbox rows are written in the same transaction as the change they describe; the runner reads
+  the outbox to schedule work.
 """
+
 from __future__ import annotations
 
 import json
@@ -31,5217 +33,9290 @@ import resonance_grants as G
 import resonance_heartbeat as HB
 import resonance_learning as L
 
+_CEILING_ENV = 'NAOTA_RESONANCE_CALL_CEILING'
+
+
 def call_ceiling() -> Optional[int]:
-    """Trần TỔNG lượt engine cấp host của Resonance trên cả kho, đặt bằng biến môi trường
-    NAOTA_RESONANCE_CALL_CEILING. Không đặt (mặc định) thì không có trần chung, chỉ có hạn mức từng mục tiêu.
+    """Store-wide cap on host-level engine turns spent by Resonance, read from NAOTA_RESONANCE_CALL_CEILING.
 
-    Tính MỌI đường Resonance gọi engine: lượt việc nền và phép thử (goals.calls_used) cùng bộ lập mục tiêu chưa có
-    mục tiêu nào (call_ledger, review e2e P1-1). Đơn vị là lượt engine ở cấp host: một lượt có thể gồm nhiều request
-    nội bộ của SDK; đây không phải trần số request gửi nhà cung cấp hay token.
+    Unset means no shared cap (only per-goal budgets apply). The cap covers every Resonance path that reaches an
+    engine: background work and trials (goals.calls_used) as well as goal planning that has no goal yet
+    (call_ledger). One unit is one host turn, which may hide several SDK requests; it is not a request or token cap.
 
-    Dùng cho pilot có hạn mức do người dùng duyệt: kiểm TRƯỚC lượt gọi, trong cùng giao dịch giữ chỗ, nên lượt
-    vượt trần không bao giờ được gọi; số đã dùng nằm trong SQLite nên trần giữ qua mọi lần khởi động lại, MIỄN là
-    mỗi tiến trình được truyền biến này (tiến trình không có biến thì không có trần chung). Giá trị hỏng thì coi là 0
-    (chặn hết), không phải bỏ trần."""
-    raw = os.environ.get("NAOTA_RESONANCE_CALL_CEILING", "").strip()
-    if not raw:
+    The check runs inside the same reserving transaction, so a turn over the cap is never started, and usage lives
+    in SQLite so the cap survives restarts for every process that receives the variable. A value that does not
+    parse counts as 0 (block everything) rather than as "no cap"."""
+    setting = os.environ.get(_CEILING_ENV, '').strip()
+    if setting == '':
         return None
     try:
-        return max(0, int(raw))
+        parsed = int(setting)
     except ValueError:
         return 0
+    return parsed if parsed > 0 else 0
 
 
-# Dự trữ nghĩa vụ trong trần chung (thiết kế mục 9, 9.1): lượt tự phát (obligation = 0: phán xử theo lô, chủ
-# động, quét, xem xét, xem xét reaction, gỡ chờ) chỉ giữ chỗ tới floor(trần * 0.8); lượt nghĩa vụ dùng được cả trần.
+# Share of the shared cap kept back for obligations. Spontaneous turns (obligation = 0: batched judging, proactive,
+# scans, reviews, reaction review, unblocking) may only reserve up to floor(cap * 0.8); obligations use the full cap.
 OBLIGATION_RESERVE = 0.2
+
+_CEILING_COUNTERS = (
+    'SELECT COALESCE(SUM(calls_used), 0) FROM goals',
+    "SELECT COUNT(*) FROM call_ledger WHERE status = 'used'",
+    "SELECT COUNT(*) FROM agent_calls WHERE counted = 1 AND status != 'refunded'",
+)
 
 
 def _ceiling_used(c) -> int:
-    """Số lượt đã tính vào trần chung, MỘT phép đếm dùng chung cho mọi đường (thiết kế 9.1):
-    SUM(goals.calls_used) + COUNT(call_ledger used) + COUNT(agent_calls counted = 1 và chưa hoàn). Dòng `reserved`,
-    `running`, `ok`, `error`, `interrupted` đều tính (lượt đã hoặc có thể đã tới model); chỉ `refunded` được trả lại.
-    Bản phản chiếu lượt goal có `counted = 0` nên không đếm hai lần."""
-    used = int(c.execute("SELECT COALESCE(SUM(calls_used),0) FROM goals").fetchone()[0])
-    used += int(c.execute("SELECT COUNT(*) FROM call_ledger WHERE status='used'").fetchone()[0])
-    used += int(c.execute("SELECT COUNT(*) FROM agent_calls WHERE counted=1 AND status<>'refunded'").fetchone()[0])
-    return used
+    """Turns charged against the shared cap, one count shared by every path: summed goal usage, used ledger rows
+    and counted agent calls that were not refunded. Reserved, running, ok, error and interrupted calls all count
+    because they did or may have reached a model. Goal-turn mirrors carry counted = 0, so nothing is counted twice."""
+    return sum(int(c.execute(query).fetchone()[0]) for query in _CEILING_COUNTERS)
 
 
 def ceiling_limit(cap: int, obligation: bool) -> int:
-    """Phần trần một lượt được dùng: nghĩa vụ dùng cả trần, lượt tự phát chỉ tới floor(trần * 0.8)."""
-    return int(cap) if obligation else int(math.floor(int(cap) * (1.0 - OBLIGATION_RESERVE) + 1e-9))
+    """How much of the cap one turn may reach: all of it for an obligation, floor(cap * 0.8) otherwise."""
+    whole = int(cap)
+    if obligation:
+        return whole
+    return int(math.floor(whole * (1.0 - OBLIGATION_RESERVE) + 1e-9))
 
 
 def _under_ceiling(c, n: int, obligation: bool = True) -> bool:
-    """Còn chỗ cho `n` lượt nữa không. Gọi TRONG giao dịch BEGIN IMMEDIATE của lần giữ chỗ (kiểm và ghi nguyên tử).
-    Mọi đường cũ (goal A2, phép thử, bộ lập mục tiêu) là nghĩa vụ: không đổi hành vi khi chưa có dòng `agent_calls`."""
-    cap = call_ceiling()
-    if cap is None:
+    """Whether `n` more turns still fit. Must run inside the reserving BEGIN IMMEDIATE transaction so the check and
+    the write are atomic. Legacy paths (goal turns, trials, planning) are obligations, which keeps their behaviour
+    unchanged while `agent_calls` is empty."""
+    limit = call_ceiling()
+    if limit is None:
         return True
-    return _ceiling_used(c) + int(n) <= ceiling_limit(cap, obligation)
+    return int(n) + _ceiling_used(c) <= ceiling_limit(limit, obligation)
 
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS intents(
-  id TEXT PRIMARY KEY, brain_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
-  message_id INTEGER, text TEXT NOT NULL, constraints_json TEXT NOT NULL DEFAULT '[]',
-  prev_intent_id TEXT, relation TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS goals(
-  id TEXT PRIMARY KEY, brain_id TEXT NOT NULL, owner TEXT NOT NULL, revision INTEGER NOT NULL,
-  status TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', request_ref TEXT NOT NULL DEFAULT '',
-  idempotency_key TEXT NOT NULL, output_root TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS intents (
+  id TEXT PRIMARY KEY,
+  brain_id TEXT NOT NULL,
+  session_id TEXT NOT NULL DEFAULT '',
+  message_id INTEGER,
+  text TEXT NOT NULL,
+  constraints_json TEXT NOT NULL DEFAULT '[]',
+  prev_intent_id TEXT,
+  relation TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goals (
+  id TEXT PRIMARY KEY,
+  brain_id TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  session_id TEXT NOT NULL DEFAULT '',
+  request_ref TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT NOT NULL,
+  output_root TEXT NOT NULL,
   user_constraints_json TEXT NOT NULL DEFAULT '[]',
-  budget_calls INTEGER NOT NULL DEFAULT 0, calls_used INTEGER NOT NULL DEFAULT 0,
-  paused INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,
-  UNIQUE(brain_id, idempotency_key));
-CREATE INDEX IF NOT EXISTS goals_open ON goals(brain_id, status, session_id);
-CREATE TABLE IF NOT EXISTS goal_revisions(
-  goal_id TEXT NOT NULL, revision INTEGER NOT NULL, intent_id TEXT NOT NULL,
-  frame_json TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL, PRIMARY KEY(goal_id, revision));
-CREATE TABLE IF NOT EXISTS goal_events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, revision INTEGER,
-  kind TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', message_ref TEXT NOT NULL DEFAULT '',
-  payload_json TEXT NOT NULL DEFAULT '{}', by TEXT NOT NULL DEFAULT '',
-  idempotency_key TEXT, created_at REAL NOT NULL,
-  UNIQUE(goal_id, idempotency_key));
-CREATE INDEX IF NOT EXISTS goal_events_msg ON goal_events(message_ref);
-CREATE TABLE IF NOT EXISTS outbox(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, kind TEXT NOT NULL,
-  payload_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL, delivered_at REAL);
-CREATE TABLE IF NOT EXISTS actions(
-  id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
-  seq INTEGER NOT NULL, status TEXT NOT NULL, lease_until REAL,
-  intent_json TEXT NOT NULL DEFAULT '{}', receipt_json TEXT NOT NULL DEFAULT '{}',
-  created_at REAL NOT NULL, updated_at REAL NOT NULL,
-  UNIQUE(goal_id, revision, kind, seq));
-CREATE INDEX IF NOT EXISTS actions_goal ON actions(goal_id, created_at);
-CREATE TABLE IF NOT EXISTS assessments(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, revision INTEGER NOT NULL,
-  verdict TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS evidence_links(
-  goal_id TEXT NOT NULL, revision INTEGER NOT NULL, action_id TEXT NOT NULL DEFAULT '',
-  evidence_id TEXT NOT NULL, kind TEXT NOT NULL, content_hash TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL, PRIMARY KEY(goal_id, evidence_id));
-CREATE TABLE IF NOT EXISTS wakeups(
-  goal_id TEXT NOT NULL, brain_id TEXT NOT NULL, kind TEXT NOT NULL, due_at REAL NOT NULL,
-  reason TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL, PRIMARY KEY(goal_id, kind));
-CREATE INDEX IF NOT EXISTS wakeups_due ON wakeups(due_at);
-CREATE TABLE IF NOT EXISTS handoffs(
-  goal_id TEXT NOT NULL, revision INTEGER NOT NULL, message_ref TEXT NOT NULL, owner TEXT NOT NULL,
-  status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(goal_id, revision));
-CREATE TABLE IF NOT EXISTS published(
-  goal_id TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, action_id TEXT NOT NULL,
-  created_at REAL NOT NULL, PRIMARY KEY(goal_id, path));
-CREATE TABLE IF NOT EXISTS experiments(
-  id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, revision INTEGER NOT NULL,
-  baseline_ref TEXT NOT NULL, candidate_ref TEXT NOT NULL, status TEXT NOT NULL,
-  verdict TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', calls_reserved INTEGER NOT NULL DEFAULT 0,
-  payload_json TEXT NOT NULL DEFAULT '{}', applied INTEGER NOT NULL DEFAULT 0,
-  created_at REAL NOT NULL, updated_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS experiments_goal ON experiments(goal_id, created_at);
-CREATE TABLE IF NOT EXISTS call_ledger(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, brain_id TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS resonance_agents(
-  agent_key TEXT PRIMARY KEY, brain_id TEXT NOT NULL, slug TEXT NOT NULL, status TEXT NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 0, config_version INTEGER NOT NULL DEFAULT 1,
-  created_at REAL NOT NULL, updated_at REAL NOT NULL);
-CREATE UNIQUE INDEX IF NOT EXISTS resonance_agents_live ON resonance_agents(brain_id, slug)
+  budget_calls INTEGER NOT NULL DEFAULT 0,
+  calls_used INTEGER NOT NULL DEFAULT 0,
+  paused INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE (brain_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS goals_open ON goals (brain_id, status, session_id);
+CREATE TABLE IF NOT EXISTS goal_revisions (
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  intent_id TEXT NOT NULL,
+  frame_json TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  by TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  PRIMARY KEY (goal_id, revision)
+);
+CREATE TABLE IF NOT EXISTS goal_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  goal_id TEXT NOT NULL,
+  revision INTEGER,
+  kind TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  message_ref TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  by TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT,
+  created_at REAL NOT NULL,
+  UNIQUE (goal_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS goal_events_msg ON goal_events (message_ref);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  goal_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL,
+  delivered_at REAL
+);
+CREATE TABLE IF NOT EXISTS actions (
+  id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  lease_until REAL,
+  intent_json TEXT NOT NULL DEFAULT '{}',
+  receipt_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE (goal_id, revision, kind, seq)
+);
+CREATE INDEX IF NOT EXISTS actions_goal ON actions (goal_id, created_at);
+CREATE TABLE IF NOT EXISTS assessments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  verdict TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evidence_links (
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  action_id TEXT NOT NULL DEFAULT '',
+  evidence_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  PRIMARY KEY (goal_id, evidence_id)
+);
+CREATE TABLE IF NOT EXISTS wakeups (
+  goal_id TEXT NOT NULL,
+  brain_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  due_at REAL NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (goal_id, kind)
+);
+CREATE INDEX IF NOT EXISTS wakeups_due ON wakeups (due_at);
+CREATE TABLE IF NOT EXISTS handoffs (
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  message_ref TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (goal_id, revision)
+);
+CREATE TABLE IF NOT EXISTS published (
+  goal_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  PRIMARY KEY (goal_id, path)
+);
+CREATE TABLE IF NOT EXISTS experiments (
+  id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  baseline_ref TEXT NOT NULL,
+  candidate_ref TEXT NOT NULL,
+  status TEXT NOT NULL,
+  verdict TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  calls_reserved INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  applied INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS experiments_goal ON experiments (goal_id, created_at);
+CREATE TABLE IF NOT EXISTS call_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  brain_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  ref TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resonance_agents (
+  agent_key TEXT PRIMARY KEY,
+  brain_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  status TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  config_version INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS resonance_agents_live ON resonance_agents (brain_id, slug)
   WHERE status IN ('active', 'missing');
-CREATE TABLE IF NOT EXISTS resonance_agent_events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, agent_key TEXT NOT NULL, brain_id TEXT NOT NULL, kind TEXT NOT NULL,
-  by TEXT NOT NULL DEFAULT '', version_before INTEGER, version_after INTEGER,
-  payload_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS resonance_agent_events_key ON resonance_agent_events(agent_key, id);
-CREATE TABLE IF NOT EXISTS session_agents(
-  session_id TEXT PRIMARY KEY, brain_id TEXT NOT NULL, agent_key TEXT NOT NULL, by TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS goal_agents(
-  goal_id TEXT PRIMARY KEY, brain_id TEXT NOT NULL, agent_key TEXT NOT NULL, by TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS goal_agents_key ON goal_agents(agent_key);
-CREATE TABLE IF NOT EXISTS experiment_agents(
-  experiment_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, agent_key TEXT NOT NULL,
-  agent_config_version INTEGER NOT NULL, created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS handoff_agents(
-  goal_id TEXT NOT NULL, revision INTEGER NOT NULL, agent_key TEXT NOT NULL, agent_config_version INTEGER NOT NULL,
-  created_at REAL NOT NULL, PRIMARY KEY(goal_id, revision));
-CREATE TABLE IF NOT EXISTS wake_reasons(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, brain_id TEXT NOT NULL, wake_kind TEXT NOT NULL,
-  code TEXT NOT NULL, origin TEXT NOT NULL, slot TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL,
-  source_ref TEXT NOT NULL, due_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL,
-  settled_at REAL, settled_by TEXT NOT NULL DEFAULT '');
-CREATE UNIQUE INDEX IF NOT EXISTS wake_reasons_event ON wake_reasons(goal_id, code, source_ref) WHERE origin='event';
-CREATE INDEX IF NOT EXISTS wake_reasons_pending ON wake_reasons(goal_id, state, due_at);
-CREATE TABLE IF NOT EXISTS wake_log(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, brain_id TEXT NOT NULL, revision INTEGER NOT NULL,
-  wake_kind TEXT NOT NULL, seen_json TEXT NOT NULL DEFAULT '[]', served_json TEXT NOT NULL DEFAULT '[]',
-  codes_json TEXT NOT NULL DEFAULT '[]', policy_version TEXT NOT NULL, decision TEXT NOT NULL,
-  why TEXT NOT NULL DEFAULT '', action_id TEXT NOT NULL DEFAULT '', model_calls INTEGER NOT NULL DEFAULT 0,
-  met_count INTEGER, error_code TEXT NOT NULL DEFAULT '', chain_start INTEGER NOT NULL DEFAULT 0,
-  signature TEXT NOT NULL DEFAULT '', next_due_at REAL, next_code TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS wake_log_goal ON wake_log(goal_id, id);
-CREATE TABLE IF NOT EXISTS source_observations(
-  goal_id TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, first_seen_at REAL NOT NULL,
-  verdict TEXT NOT NULL DEFAULT '', PRIMARY KEY(goal_id, path, sha256));
-CREATE TABLE IF NOT EXISTS heartbeat_state(
-  goal_id TEXT NOT NULL, revision INTEGER NOT NULL, best INTEGER NOT NULL DEFAULT -1,
-  stall INTEGER NOT NULL DEFAULT 0, fails INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
-  open_action TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL, PRIMARY KEY(goal_id, revision));
-CREATE TABLE IF NOT EXISTS reactions(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, brain_id TEXT NOT NULL, agent_key TEXT NOT NULL,
-  agent_config_version INTEGER NOT NULL DEFAULT 0, goal_id TEXT NOT NULL, revision INTEGER NOT NULL,
-  session_id TEXT NOT NULL, message_id INTEGER NOT NULL, report_key TEXT NOT NULL, notice_kind TEXT NOT NULL,
-  presentation TEXT NOT NULL DEFAULT 'full', content_sha TEXT NOT NULL, responder TEXT NOT NULL, value TEXT NOT NULL,
-  reason TEXT NOT NULL DEFAULT '', seq INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,
-  UNIQUE(brain_id, session_id, message_id, responder));
-CREATE INDEX IF NOT EXISTS reactions_agent ON reactions(brain_id, agent_key, updated_at);
-CREATE TABLE IF NOT EXISTS reaction_log(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, reaction_id INTEGER NOT NULL, value TEXT NOT NULL,
-  reason TEXT NOT NULL DEFAULT '', nonce TEXT NOT NULL, created_at REAL NOT NULL, UNIQUE(reaction_id, nonce));
-CREATE TABLE IF NOT EXISTS lessons(
-  id TEXT PRIMARY KEY, brain_id TEXT NOT NULL, agent_key TEXT NOT NULL, lane TEXT NOT NULL, key TEXT NOT NULL,
-  from_value TEXT NOT NULL DEFAULT '', to_value TEXT NOT NULL, base_lesson_id TEXT NOT NULL DEFAULT '',
-  scope TEXT NOT NULL, goal_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
-  status_reason TEXT NOT NULL DEFAULT '', policy_version TEXT NOT NULL, evidence_json TEXT NOT NULL DEFAULT '{}',
-  experiment_id TEXT NOT NULL DEFAULT '', expires_at REAL, decided_by TEXT NOT NULL DEFAULT '', decided_at REAL,
-  created_at REAL NOT NULL, updated_at REAL NOT NULL);
-CREATE UNIQUE INDEX IF NOT EXISTS lessons_active_one ON lessons(brain_id, agent_key, lane, key, goal_id, revision)
-  WHERE status='active';
-CREATE UNIQUE INDEX IF NOT EXISTS lessons_pending_one ON lessons(brain_id, agent_key, lane, key, goal_id, revision)
-  WHERE status IN ('proposed','trial_pending','trialing');
-CREATE INDEX IF NOT EXISTS lessons_experiment ON lessons(experiment_id);
-CREATE INDEX IF NOT EXISTS lessons_goal ON lessons(goal_id, lane);
-CREATE TABLE IF NOT EXISTS lesson_events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, lesson_id TEXT NOT NULL, brain_id TEXT NOT NULL, kind TEXT NOT NULL,
-  by TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS call_holds(
-  id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, revision INTEGER NOT NULL, experiment_id TEXT NOT NULL,
-  lesson_id TEXT NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL, action_id TEXT NOT NULL DEFAULT '',
-  gen INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(experiment_id, purpose));
-CREATE INDEX IF NOT EXISTS call_holds_goal ON call_holds(goal_id, status);
-CREATE INDEX IF NOT EXISTS assessments_goal_rev ON assessments(goal_id, revision, id);
-CREATE INDEX IF NOT EXISTS actions_goal_kind ON actions(goal_id, kind, revision, created_at);
+CREATE TABLE IF NOT EXISTS resonance_agent_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_key TEXT NOT NULL,
+  brain_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  version_before INTEGER,
+  version_after INTEGER,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resonance_agent_events_key ON resonance_agent_events (agent_key, id);
+CREATE TABLE IF NOT EXISTS session_agents (
+  session_id TEXT PRIMARY KEY,
+  brain_id TEXT NOT NULL,
+  agent_key TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_agents (
+  goal_id TEXT PRIMARY KEY,
+  brain_id TEXT NOT NULL,
+  agent_key TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS goal_agents_key ON goal_agents (agent_key);
+CREATE TABLE IF NOT EXISTS experiment_agents (
+  experiment_id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL,
+  agent_key TEXT NOT NULL,
+  agent_config_version INTEGER NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS handoff_agents (
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  agent_key TEXT NOT NULL,
+  agent_config_version INTEGER NOT NULL,
+  created_at REAL NOT NULL,
+  PRIMARY KEY (goal_id, revision)
+);
+CREATE TABLE IF NOT EXISTS wake_reasons (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  goal_id TEXT NOT NULL,
+  brain_id TEXT NOT NULL,
+  wake_kind TEXT NOT NULL,
+  code TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  slot TEXT NOT NULL DEFAULT '',
+  revision INTEGER NOT NULL,
+  source_ref TEXT NOT NULL,
+  due_at REAL NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  created_at REAL NOT NULL,
+  settled_at REAL,
+  settled_by TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS wake_reasons_event ON wake_reasons (goal_id, code, source_ref)
+  WHERE origin = 'event';
+CREATE INDEX IF NOT EXISTS wake_reasons_pending ON wake_reasons (goal_id, state, due_at);
+CREATE TABLE IF NOT EXISTS wake_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  goal_id TEXT NOT NULL,
+  brain_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  wake_kind TEXT NOT NULL,
+  seen_json TEXT NOT NULL DEFAULT '[]',
+  served_json TEXT NOT NULL DEFAULT '[]',
+  codes_json TEXT NOT NULL DEFAULT '[]',
+  policy_version TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  why TEXT NOT NULL DEFAULT '',
+  action_id TEXT NOT NULL DEFAULT '',
+  model_calls INTEGER NOT NULL DEFAULT 0,
+  met_count INTEGER,
+  error_code TEXT NOT NULL DEFAULT '',
+  chain_start INTEGER NOT NULL DEFAULT 0,
+  signature TEXT NOT NULL DEFAULT '',
+  next_due_at REAL,
+  next_code TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS wake_log_goal ON wake_log (goal_id, id);
+CREATE TABLE IF NOT EXISTS source_observations (
+  goal_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  first_seen_at REAL NOT NULL,
+  verdict TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (goal_id, path, sha256)
+);
+CREATE TABLE IF NOT EXISTS heartbeat_state (
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  best INTEGER NOT NULL DEFAULT -1,
+  stall INTEGER NOT NULL DEFAULT 0,
+  fails INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  open_action TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (goal_id, revision)
+);
+CREATE TABLE IF NOT EXISTS reactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  brain_id TEXT NOT NULL,
+  agent_key TEXT NOT NULL,
+  agent_config_version INTEGER NOT NULL DEFAULT 0,
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  message_id INTEGER NOT NULL,
+  report_key TEXT NOT NULL,
+  notice_kind TEXT NOT NULL,
+  presentation TEXT NOT NULL DEFAULT 'full',
+  content_sha TEXT NOT NULL,
+  responder TEXT NOT NULL,
+  value TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  seq INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE (brain_id, session_id, message_id, responder)
+);
+CREATE INDEX IF NOT EXISTS reactions_agent ON reactions (brain_id, agent_key, updated_at);
+CREATE TABLE IF NOT EXISTS reaction_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reaction_id INTEGER NOT NULL,
+  value TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  nonce TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  UNIQUE (reaction_id, nonce)
+);
+CREATE TABLE IF NOT EXISTS lessons (
+  id TEXT PRIMARY KEY,
+  brain_id TEXT NOT NULL,
+  agent_key TEXT NOT NULL,
+  lane TEXT NOT NULL,
+  key TEXT NOT NULL,
+  from_value TEXT NOT NULL DEFAULT '',
+  to_value TEXT NOT NULL,
+  base_lesson_id TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL,
+  goal_id TEXT NOT NULL DEFAULT '',
+  revision INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  status_reason TEXT NOT NULL DEFAULT '',
+  policy_version TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  experiment_id TEXT NOT NULL DEFAULT '',
+  expires_at REAL,
+  decided_by TEXT NOT NULL DEFAULT '',
+  decided_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS lessons_active_one
+  ON lessons (brain_id, agent_key, lane, key, goal_id, revision) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS lessons_pending_one
+  ON lessons (brain_id, agent_key, lane, key, goal_id, revision)
+  WHERE status IN ('proposed', 'trial_pending', 'trialing');
+CREATE INDEX IF NOT EXISTS lessons_experiment ON lessons (experiment_id);
+CREATE INDEX IF NOT EXISTS lessons_goal ON lessons (goal_id, lane);
+CREATE TABLE IF NOT EXISTS lesson_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  lesson_id TEXT NOT NULL,
+  brain_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS call_holds (
+  id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  experiment_id TEXT NOT NULL,
+  lesson_id TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  status TEXT NOT NULL,
+  action_id TEXT NOT NULL DEFAULT '',
+  gen INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE (experiment_id, purpose)
+);
+CREATE INDEX IF NOT EXISTS call_holds_goal ON call_holds (goal_id, status);
+CREATE INDEX IF NOT EXISTS assessments_goal_rev ON assessments (goal_id, revision, id);
+CREATE INDEX IF NOT EXISTS actions_goal_kind ON actions (goal_id, kind, revision, created_at);
 """
 
-# T2 (thiết kế mục 3.1-3.2, 5.4, 9.1): sổ lượt chung theo agent, lý do thức theo agent và trạng thái
-# nhịp theo agent x ngữ cảnh. Chỉ thêm bảng (bản 0.153.x bỏ qua chúng). Mọi cột có mặc định.
-T2_BACKUP_SUFFIX = ".pre-t2"
-T2_TABLES = ("agent_calls", "agent_wake_reasons", "agent_wake_sources", "agent_pulse", "ceiling_state")
-_T2_SCHEMA = """
-CREATE TABLE IF NOT EXISTS agent_calls(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, agent_key TEXT NOT NULL DEFAULT '', brain_id TEXT NOT NULL DEFAULT '',
-  context_ref TEXT NOT NULL DEFAULT '', purpose TEXT NOT NULL, reason_ref TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1,
-  engine TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'reserved',
-  counted INTEGER NOT NULL DEFAULT 1, obligation INTEGER NOT NULL DEFAULT 0, tokens_in INTEGER, tokens_out INTEGER,
-  cost_usd REAL, mirror_ref TEXT NOT NULL DEFAULT '', engine_at REAL, created_at REAL NOT NULL, settled_at REAL,
-  CHECK (status IN ('reserved','running','ok','error','refunded','interrupted')),
-  CHECK (counted IN (0,1)), CHECK (obligation IN (0,1)));
-CREATE UNIQUE INDEX IF NOT EXISTS agent_calls_reason_live ON agent_calls(reason_ref)
-  WHERE status IN ('reserved','running','ok');
-CREATE INDEX IF NOT EXISTS agent_calls_mirror ON agent_calls(mirror_ref);
-CREATE INDEX IF NOT EXISTS agent_calls_open ON agent_calls(status, created_at);
-CREATE INDEX IF NOT EXISTS agent_calls_agent ON agent_calls(agent_key, created_at);
-CREATE TABLE IF NOT EXISTS agent_wake_reasons(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, agent_key TEXT NOT NULL, context_ref TEXT NOT NULL, code TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0, ledger_ref TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL, updated_at REAL NOT NULL,
-  CHECK (status IN ('pending','claimed','served','superseded','failed')));
-CREATE UNIQUE INDEX IF NOT EXISTS agent_wake_reasons_pending ON agent_wake_reasons(agent_key, context_ref, code)
-  WHERE status = 'pending';
-CREATE INDEX IF NOT EXISTS agent_wake_reasons_agent ON agent_wake_reasons(agent_key, context_ref, status);
-CREATE TABLE IF NOT EXISTS agent_wake_sources(
-  reason_id INTEGER NOT NULL, source_ref TEXT NOT NULL UNIQUE, group_ref TEXT NOT NULL DEFAULT '',
-  added_at REAL NOT NULL, removed_at REAL, consumed_at REAL);
-CREATE INDEX IF NOT EXISTS agent_wake_sources_reason ON agent_wake_sources(reason_id);
-CREATE INDEX IF NOT EXISTS agent_wake_sources_group ON agent_wake_sources(group_ref);
-CREATE TABLE IF NOT EXISTS agent_pulse(
-  agent_key TEXT NOT NULL, context_ref TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'awake',
-  tier INTEGER NOT NULL DEFAULT 3, next_due_at REAL, estimate REAL NOT NULL DEFAULT 0,
-  confidence REAL NOT NULL DEFAULT 0, n_eff REAL NOT NULL DEFAULT 0, last_eval_at REAL,
-  last_change_dir INTEGER NOT NULL DEFAULT 0, last_change_at REAL, resumed_at REAL, max_tier INTEGER NOT NULL DEFAULT 1,
-  scan_counter INTEGER NOT NULL DEFAULT 0, policy_version TEXT NOT NULL DEFAULT 'pulse.v1', updated_at REAL NOT NULL,
-  PRIMARY KEY(agent_key, context_ref));
-CREATE TABLE IF NOT EXISTS ceiling_state(name TEXT PRIMARY KEY, value REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS ceiling_cursor(name TEXT PRIMARY KEY, at REAL NOT NULL, turn_id TEXT NOT NULL DEFAULT '');
-"""
-
-# Bảng và cột có từ trước A1, đúng thứ tự. A1 không được đổi (review P1-2); test so với đây.
-PRE_A1_TABLES = ("intents", "goals", "goal_revisions", "goal_events", "outbox", "actions", "assessments",
-                 "evidence_links", "wakeups", "handoffs", "published", "experiments", "call_ledger")
-
-# Cột thêm từ M3 vào bảng đã có ở M2. Kho tạo bởi bản M2 không tự có cột mới qua CREATE IF NOT EXISTS,
-# nên nâng cấp bằng ALTER TABLE: chỉ thêm, không xoá dữ liệu.
-_ADDED_COLUMNS = (
-    ("goals", "run_state", "TEXT NOT NULL DEFAULT 'ready'"),
-    ("goals", "block_reason", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "lease_owner", "TEXT"),
-    ("goals", "lease_until", "REAL"),
-    ("outbox", "idem", "TEXT"),
-    # M5: cách làm (method ref) của mục tiêu. method_revision là revision cách làm đã được kiểm chứng; revision
-    # khác thì quay về method_prev_ref (R.effective_method). explore_used: lượt đã dùng cho phép thử.
-    ("goals", "method_ref", "TEXT NOT NULL DEFAULT 'work.v1'"),
-    ("goals", "method_prev_ref", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "method_revision", "INTEGER NOT NULL DEFAULT 0"),
-    # Revision mà ref quay-lại thật sự được kiểm (0 với cách làm mặc định). Quay lại KHÔNG gán revision hiện tại cho
-    # ref cũ (review M5, P1-3): phạm vi của mỗi ref là phạm vi nó đã được kiểm, không hơn.
-    ("goals", "method_prev_revision", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "explore_used", "INTEGER NOT NULL DEFAULT 0"),
-    # A1 KHÔNG thêm cột vào bảng nào có từ trước (review P1-2): bản đầu ghi một số bảng theo vị trí cột
-    # (`INSERT ... VALUES(?,?,...)`), nên thêm cột là bản cũ hết ghi được khi quay về. Mọi dữ liệu A1 nằm ở bảng
-    # riêng (`resonance_agents`, `session_agents`, `goal_agents`, `handoff_agents`...). Test khoá danh sách cột cũ.
+# T2: one shared call ledger per agent, agent wake reasons, and pulse state per agent x context. These are new
+# tables only (0.153.x ignores them) and every column has a default.
+T2_BACKUP_SUFFIX = '.pre-t2'
+T2_TABLES = (
+    'agent_calls',
+    'agent_wake_reasons',
+    'agent_wake_sources',
+    'agent_pulse',
+    'ceiling_state',
 )
-_POST_MIGRATION = "CREATE UNIQUE INDEX IF NOT EXISTS outbox_idem ON outbox(goal_id, idem) WHERE idem IS NOT NULL;"
+_T2_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_key TEXT NOT NULL DEFAULT '',
+  brain_id TEXT NOT NULL DEFAULT '',
+  context_ref TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL,
+  reason_ref TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 1,
+  engine TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'reserved',
+  counted INTEGER NOT NULL DEFAULT 1,
+  obligation INTEGER NOT NULL DEFAULT 0,
+  tokens_in INTEGER,
+  tokens_out INTEGER,
+  cost_usd REAL,
+  mirror_ref TEXT NOT NULL DEFAULT '',
+  engine_at REAL,
+  created_at REAL NOT NULL,
+  settled_at REAL,
+  CHECK (status IN ('reserved', 'running', 'ok', 'error', 'refunded', 'interrupted')),
+  CHECK (counted IN (0, 1)),
+  CHECK (obligation IN (0, 1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_calls_reason_live ON agent_calls (reason_ref)
+  WHERE status IN ('reserved', 'running', 'ok');
+CREATE INDEX IF NOT EXISTS agent_calls_mirror ON agent_calls (mirror_ref);
+CREATE INDEX IF NOT EXISTS agent_calls_open ON agent_calls (status, created_at);
+CREATE INDEX IF NOT EXISTS agent_calls_agent ON agent_calls (agent_key, created_at);
+CREATE TABLE IF NOT EXISTS agent_wake_reasons (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_key TEXT NOT NULL,
+  context_ref TEXT NOT NULL,
+  code TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempt INTEGER NOT NULL DEFAULT 0,
+  ledger_ref TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  CHECK (status IN ('pending', 'claimed', 'served', 'superseded', 'failed'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_wake_reasons_pending
+  ON agent_wake_reasons (agent_key, context_ref, code) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS agent_wake_reasons_agent ON agent_wake_reasons (agent_key, context_ref, status);
+CREATE TABLE IF NOT EXISTS agent_wake_sources (
+  reason_id INTEGER NOT NULL,
+  source_ref TEXT NOT NULL UNIQUE,
+  group_ref TEXT NOT NULL DEFAULT '',
+  added_at REAL NOT NULL,
+  removed_at REAL,
+  consumed_at REAL
+);
+CREATE INDEX IF NOT EXISTS agent_wake_sources_reason ON agent_wake_sources (reason_id);
+CREATE INDEX IF NOT EXISTS agent_wake_sources_group ON agent_wake_sources (group_ref);
+CREATE TABLE IF NOT EXISTS agent_pulse (
+  agent_key TEXT NOT NULL,
+  context_ref TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'awake',
+  tier INTEGER NOT NULL DEFAULT 3,
+  next_due_at REAL,
+  estimate REAL NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 0,
+  n_eff REAL NOT NULL DEFAULT 0,
+  last_eval_at REAL,
+  last_change_dir INTEGER NOT NULL DEFAULT 0,
+  last_change_at REAL,
+  resumed_at REAL,
+  max_tier INTEGER NOT NULL DEFAULT 1,
+  scan_counter INTEGER NOT NULL DEFAULT 0,
+  policy_version TEXT NOT NULL DEFAULT 'pulse.v1',
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (agent_key, context_ref)
+);
+CREATE TABLE IF NOT EXISTS ceiling_state (
+  name TEXT PRIMARY KEY,
+  value REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ceiling_cursor (
+  name TEXT PRIMARY KEY,
+  at REAL NOT NULL,
+  turn_id TEXT NOT NULL DEFAULT ''
+);
+"""
+
+# Tables (and their order) that existed before A1. A1 must not change them; tests compare against this tuple.
+PRE_A1_TABLES = (
+    'intents',
+    'goals',
+    'goal_revisions',
+    'goal_events',
+    'outbox',
+    'actions',
+    'assessments',
+    'evidence_links',
+    'wakeups',
+    'handoffs',
+    'published',
+    'experiments',
+    'call_ledger',
+)
+
+# Columns that arrived after M2 on tables M2 already had. CREATE IF NOT EXISTS does not add them to an existing
+# file, so they are added with ALTER TABLE (additive only).
+#  - method_*: the goal's method ref. method_revision is the revision the method was proven on; any other revision
+#    falls back to method_prev_ref (see R.effective_method). method_prev_revision is the revision the fallback ref
+#    was really proven on (0 for the default method): reverting never stamps the current revision on an old ref.
+#  - explore_used: turns spent on trials.
+# A1 and later never add columns to pre-existing tables: the first releases wrote some of them positionally
+# (`INSERT ... VALUES(?,?,...)`), so a new column would break a rollback. Their data lives in new tables.
+_ADDED_COLUMNS = (
+    ('goals', 'run_state', "TEXT NOT NULL DEFAULT 'ready'"),
+    ('goals', 'block_reason', "TEXT NOT NULL DEFAULT ''"),
+    ('goals', 'lease_owner', 'TEXT'),
+    ('goals', 'lease_until', 'REAL'),
+    ('outbox', 'idem', 'TEXT'),
+    ('goals', 'method_ref', "TEXT NOT NULL DEFAULT 'work.v1'"),
+    ('goals', 'method_prev_ref', "TEXT NOT NULL DEFAULT ''"),
+    ('goals', 'method_revision', 'INTEGER NOT NULL DEFAULT 0'),
+    ('goals', 'method_prev_revision', 'INTEGER NOT NULL DEFAULT 0'),
+    ('goals', 'explore_used', 'INTEGER NOT NULL DEFAULT 0'),
+)
+_OUTBOX_IDEM_INDEX = 'CREATE UNIQUE INDEX IF NOT EXISTS outbox_idem ON outbox (goal_id, idem) WHERE idem IS NOT NULL;'
 
 
 class ScopeError(Exception):
-    """Thao tác ngoài phạm vi của principal (brain khác, bản ghi không tồn tại)."""
+    """The principal may not touch this record (other brain, or the record does not exist)."""
 
 
 class ConflictError(Exception):
-    """`expected_revision` không còn khớp: có người đã sửa mục tiêu trước."""
+    """`expected_revision` is stale: someone revised the goal first."""
 
 
 class AgentStateError(Exception):
-    """Thao tác trên sổ đăng ký agent không hợp với trạng thái hiện tại (ví dụ bật agent đang `missing`)."""
+    """The agent registry is in a state that forbids this operation (e.g. enabling a `missing` agent)."""
 
 
 class GrantError(AgentStateError):
-    """A4: mục tiêu cần phạm vi mà không có quyền hiệu lực (chờ chủ dự án cho phép, đã thu hồi, thiếu quyền revision).
-    Là một loại chặn quyền như AgentStateError, nên mọi chỗ đang bắt lỗi cổng trợ lý cũng không giữ lượt khi gặp nó."""
+    """A4: the goal needs a scope but holds no effective grant (awaiting the owner, revoked, or no revision grant).
+    It is an authority refusal like AgentStateError, so every handler of agent-gate errors also frees the turn."""
 
 
-AGENT_STATUSES = ("active", "missing", "retired")
-_A1_BACKUP_SUFFIX = ".pre-a1.bak"
-_A2_BACKUP_SUFFIX = ".pre-a2.bak"
-_A3_BACKUP_SUFFIX = ".pre-a3.bak"
-# Bảng có từ A3. Bản cũ bỏ qua chúng; test rollback chạy mã bản cũ thật trên kho đã nâng.
-A3_TABLES = ("reactions", "reaction_log", "lessons", "lesson_events", "call_holds")
-# Bảng có từ A2. Bản cũ bỏ qua chúng; test rollback chạy mã bản cũ thật trên kho đã nâng.
-A2_TABLES = ("wake_reasons", "wake_log", "source_observations", "heartbeat_state")
-# A4: phạm vi gốc, quyền revision, yêu cầu phạm vi, liên kết lượt, bản nộp, thứ tự quyền. Tạo cùng giao dịch
-# với bước đóng băng legacy (thiết kế mục 7.4), sau snapshot (A4_BACKUP_SUFFIX). Hạ về bản cũ chỉ hỗ trợ bằng khôi phục
-# snapshot (D11); bản cũ không đọc các bảng này.
-A4_BACKUP_SUFFIX = ".pre-a4"
-A4_TABLES = ("grants", "grant_events", "scope_requests", "bindings", "submissions", "authority_clock")
+AGENT_STATUSES = ('active', 'missing', 'retired')
+_BACKUP_A1 = '.pre-a1.bak'
+_BACKUP_A2 = '.pre-a2.bak'
+_BACKUP_A3 = '.pre-a3.bak'
+# Tables that arrived with A3 and A2. Older builds ignore them; the rollback tests run real old code on an
+# upgraded file.
+A3_TABLES = ('reactions', 'reaction_log', 'lessons', 'lesson_events', 'call_holds')
+A2_TABLES = ('wake_reasons', 'wake_log', 'source_observations', 'heartbeat_state')
+# A4: root scopes, revision grants, scope requests, turn bindings, submissions and the authority clock. They are
+# created in the same transaction that freezes legacy goals, right after the A4 snapshot. Going back to an older
+# build is only supported by restoring that snapshot; older builds never read these tables.
+A4_BACKUP_SUFFIX = '.pre-a4'
+A4_TABLES = (
+    'grants',
+    'grant_events',
+    'scope_requests',
+    'bindings',
+    'submissions',
+    'authority_clock',
+)
 _A4_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, kind TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '', "
-    "parent_generation INTEGER NOT NULL DEFAULT 0, brain_id TEXT NOT NULL, goal_id TEXT NOT NULL, "
-    "revision INTEGER NOT NULL DEFAULT 0, agent_key TEXT NOT NULL, agent_config_version INTEGER NOT NULL, "
-    "granted_by TEXT NOT NULL, source TEXT NOT NULL, source_ref_json TEXT NOT NULL DEFAULT '{}', "
-    "actions_json TEXT NOT NULL, write_paths_json TEXT NOT NULL, read_paths_json TEXT NOT NULL, "
-    "recipients_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL, generation INTEGER NOT NULL, "
-    "seq INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS authority_clock(id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL)",
-    "INSERT OR IGNORE INTO authority_clock(id, seq) VALUES(1, 0)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS grants_root_active ON grants(goal_id) WHERE kind='root' AND status='active'",
-    "CREATE UNIQUE INDEX IF NOT EXISTS grants_rev_active ON grants(goal_id, revision, parent_id) "
-    "WHERE kind='revision' AND status='active'",
-    "CREATE INDEX IF NOT EXISTS grants_goal ON grants(goal_id, kind, status)",
-    "CREATE TABLE IF NOT EXISTS grant_events(id INTEGER PRIMARY KEY AUTOINCREMENT, grant_id TEXT NOT NULL, "
-    "kind TEXT NOT NULL, by TEXT NOT NULL, generation INTEGER NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', "
-    "created_at REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS scope_requests(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, revision INTEGER NOT NULL, "
-    "kind TEXT NOT NULL, path TEXT NOT NULL, agent_key TEXT NOT NULL, agent_config_version INTEGER NOT NULL, "
-    "origin_ref TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', "
-    "decided_submission_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, decided_at REAL)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS scope_requests_pending ON scope_requests(goal_id) WHERE status='pending'",
-    "CREATE INDEX IF NOT EXISTS scope_requests_goal ON scope_requests(goal_id, revision)",
-    "CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, revision INTEGER NOT NULL, "
-    "authority TEXT NOT NULL, grant_id TEXT NOT NULL DEFAULT '', grant_generation INTEGER NOT NULL DEFAULT 0, "
-    "root_id TEXT NOT NULL DEFAULT '', root_generation INTEGER NOT NULL DEFAULT 0, "
-    "scope_request_id TEXT NOT NULL DEFAULT '', agent_key TEXT NOT NULL, agent_config_version INTEGER NOT NULL, "
-    "origin_kind TEXT NOT NULL, origin_ref TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, "
-    "closed_at REAL, UNIQUE(goal_id, revision, origin_kind, origin_ref))",
-    "CREATE INDEX IF NOT EXISTS bindings_origin ON bindings(origin_kind, origin_ref, status)",
-    "CREATE INDEX IF NOT EXISTS bindings_goal ON bindings(goal_id, status)",
-    "CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, brain_id TEXT NOT NULL, goal_id TEXT NOT NULL, "
-    "revision INTEGER NOT NULL, binding_id TEXT NOT NULL, source TEXT NOT NULL, engine_json TEXT NOT NULL, "
-    "path TEXT NOT NULL, draft_ref TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, "
-    "normalized_em_dash INTEGER NOT NULL DEFAULT 0, evidence_id TEXT NOT NULL DEFAULT '', idem_key TEXT NOT NULL, "
-    "fingerprint TEXT NOT NULL, derived_from TEXT NOT NULL DEFAULT '', publish_action_id TEXT NOT NULL DEFAULT '', "
-    "adopted_at REAL, status TEXT NOT NULL, status_reason TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, "
-    "updated_at REAL NOT NULL, hold_attempts INTEGER NOT NULL DEFAULT 0, hold_until REAL, "
-    "UNIQUE(goal_id, idem_key))",
-    "CREATE INDEX IF NOT EXISTS submissions_goal ON submissions(goal_id, revision, status)",
-    "CREATE INDEX IF NOT EXISTS submissions_binding ON submissions(binding_id, status)",
+    """CREATE TABLE IF NOT EXISTS grants (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      parent_id TEXT NOT NULL DEFAULT '',
+      parent_generation INTEGER NOT NULL DEFAULT 0,
+      brain_id TEXT NOT NULL,
+      goal_id TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 0,
+      agent_key TEXT NOT NULL,
+      agent_config_version INTEGER NOT NULL,
+      granted_by TEXT NOT NULL,
+      source TEXT NOT NULL,
+      source_ref_json TEXT NOT NULL DEFAULT '{}',
+      actions_json TEXT NOT NULL,
+      write_paths_json TEXT NOT NULL,
+      read_paths_json TEXT NOT NULL,
+      recipients_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0,
+      created_at REAL NOT NULL,
+      updated_at REAL NOT NULL)""",
+    'CREATE TABLE IF NOT EXISTS authority_clock (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)',
+    'INSERT OR IGNORE INTO authority_clock (id, seq) VALUES (1, 0)',
+    """CREATE UNIQUE INDEX IF NOT EXISTS grants_root_active ON grants (goal_id)
+      WHERE kind = 'root' AND status = 'active'""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS grants_rev_active ON grants (goal_id, revision, parent_id)
+      WHERE kind = 'revision' AND status = 'active'""",
+    'CREATE INDEX IF NOT EXISTS grants_goal ON grants (goal_id, kind, status)',
+    """CREATE TABLE IF NOT EXISTS grant_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      grant_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      by TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      created_at REAL NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS scope_requests (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      path TEXT NOT NULL,
+      agent_key TEXT NOT NULL,
+      agent_config_version INTEGER NOT NULL,
+      origin_ref TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL,
+      decided_by TEXT NOT NULL DEFAULT '',
+      decided_submission_id TEXT NOT NULL DEFAULT '',
+      created_at REAL NOT NULL,
+      decided_at REAL)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS scope_requests_pending ON scope_requests (goal_id)
+      WHERE status = 'pending'""",
+    'CREATE INDEX IF NOT EXISTS scope_requests_goal ON scope_requests (goal_id, revision)',
+    """CREATE TABLE IF NOT EXISTS bindings (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      authority TEXT NOT NULL,
+      grant_id TEXT NOT NULL DEFAULT '',
+      grant_generation INTEGER NOT NULL DEFAULT 0,
+      root_id TEXT NOT NULL DEFAULT '',
+      root_generation INTEGER NOT NULL DEFAULT 0,
+      scope_request_id TEXT NOT NULL DEFAULT '',
+      agent_key TEXT NOT NULL,
+      agent_config_version INTEGER NOT NULL,
+      origin_kind TEXT NOT NULL,
+      origin_ref TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at REAL NOT NULL,
+      closed_at REAL,
+      UNIQUE (goal_id, revision, origin_kind, origin_ref))""",
+    'CREATE INDEX IF NOT EXISTS bindings_origin ON bindings (origin_kind, origin_ref, status)',
+    'CREATE INDEX IF NOT EXISTS bindings_goal ON bindings (goal_id, status)',
+    """CREATE TABLE IF NOT EXISTS submissions (
+      id TEXT PRIMARY KEY,
+      brain_id TEXT NOT NULL,
+      goal_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      binding_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      engine_json TEXT NOT NULL,
+      path TEXT NOT NULL,
+      draft_ref TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      normalized_em_dash INTEGER NOT NULL DEFAULT 0,
+      evidence_id TEXT NOT NULL DEFAULT '',
+      idem_key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      derived_from TEXT NOT NULL DEFAULT '',
+      publish_action_id TEXT NOT NULL DEFAULT '',
+      adopted_at REAL,
+      status TEXT NOT NULL,
+      status_reason TEXT NOT NULL DEFAULT '',
+      created_at REAL NOT NULL,
+      updated_at REAL NOT NULL,
+      hold_attempts INTEGER NOT NULL DEFAULT 0,
+      hold_until REAL,
+      UNIQUE (goal_id, idem_key))""",
+    'CREATE INDEX IF NOT EXISTS submissions_goal ON submissions (goal_id, revision, status)',
+    'CREATE INDEX IF NOT EXISTS submissions_binding ON submissions (binding_id, status)',
 )
-# A5: đội một agent làm, một agent review cho mỗi mục tiêu (thiết kế resonance-a5-maker-reviewer).
-# Chỉ thêm bảng; bản cũ bỏ qua chúng (hạ phiên bản chỉ hỗ trợ bằng khôi phục snapshot A5_BACKUP_SUFFIX).
-A5_BACKUP_SUFFIX = ".pre-a5"
-# bỏ người review cố định. Kho có từ trước được chép một bản trước khi gỡ đội của các mục tiêu đang mở.
-REVIEW_REMOVED_BACKUP_SUFFIX = ".pre-review"
-REVIEW_REMOVED = "review_removed"
-A5_TABLES = ("team_pairs", "goal_team", "team_calls", "reviews")
-TEAM_DEFAULT_CALLS = 8                 # tổng lượt của mục tiêu có đội (mục 6.1)
-TEAM_ROLE_CAPS = (("maker", 4), ("reviewer", 4))
-TEAM_MAX_ROUNDS = 2                    # needs_changes hợp lệ thứ 1 và 2 cho sửa, thứ 3 chặn (mục 5.4)
-REVIEW_MAX_CHARGED = HB.REVIEW_MAX_CHARGED   # trần số lần TÍNH (charged=1) của một bộ ghim (mục 5.6)
-# Lỗi cố định của lượt review: phát hiện trước khi giữ chỗ, không tự thử lại, chờ người xử lý (mục 5.2).
-REVIEW_FIXED = ("too_large", "snapshot_mismatch", "no_accepted")
-# Lý do chặn thuộc đội: tách đội thì gỡ (mục 4.2).
-TEAM_BLOCKS = ("review_rounds", "review_unknown", "review_input", "review_engine", "budget_maker", "budget_reviewer",
-               "reviewer_off", "reviewer_missing", "reviewer_retired", "review_pending", "review_changes",
-               "review_retry")
+# A5: one maker agent and one reviewer agent per goal. New tables only; older builds ignore them and going back
+# is only supported by restoring the A5_BACKUP_SUFFIX snapshot.
+A5_BACKUP_SUFFIX = '.pre-a5'
+# Fixed reviewers were later removed: an existing file is copied once before open goals lose their team.
+REVIEW_REMOVED_BACKUP_SUFFIX = '.pre-review'
+REVIEW_REMOVED = 'review_removed'
+A5_TABLES = ('team_pairs', 'goal_team', 'team_calls', 'reviews')
+TEAM_DEFAULT_CALLS = 8  # total turns of a goal that has a team
+TEAM_ROLE_CAPS = (('maker', 4), ('reviewer', 4))
+TEAM_MAX_ROUNDS = 2  # the 1st and 2nd valid needs_changes allow a fix, the 3rd blocks
+REVIEW_MAX_CHARGED = (
+    HB.REVIEW_MAX_CHARGED
+)  # cap on charged (charged = 1) reviews of one pinned bundle
+# Review failures found before reserving: never retried automatically, they wait for a person.
+REVIEW_FIXED = ('too_large', 'snapshot_mismatch', 'no_accepted')
+# Block reasons owned by the team; detaching the team clears them.
+TEAM_BLOCKS = (
+    'review_rounds',
+    'review_unknown',
+    'review_input',
+    'review_engine',
+    'budget_maker',
+    'budget_reviewer',
+    'reviewer_off',
+    'reviewer_missing',
+    'reviewer_retired',
+    'review_pending',
+    'review_changes',
+    'review_retry',
+)
 _A5_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS team_pairs(maker_agent_key TEXT PRIMARY KEY, brain_id TEXT NOT NULL, "
-    "reviewer_agent_key TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, config_version INTEGER NOT NULL DEFAULT 1, "
-    "updated_at REAL NOT NULL, by TEXT NOT NULL, CHECK (maker_agent_key <> reviewer_agent_key))",
-    "CREATE TABLE IF NOT EXISTS goal_team(goal_id TEXT PRIMARY KEY, maker_agent_key TEXT NOT NULL, "
-    "reviewer_agent_key TEXT NOT NULL, reviewer_version_at_attach INTEGER NOT NULL, pair_config_version INTEGER NOT NULL, "
-    "max_rounds INTEGER NOT NULL, status TEXT NOT NULL CHECK (status IN ('active','detached')), created_at REAL NOT NULL, "
-    "detached_at REAL, detached_by TEXT)",
-    "CREATE TABLE IF NOT EXISTS team_calls(goal_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('maker','reviewer')), "
-    "cap INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (goal_id, role), "
-    "CHECK (used >= 0 AND used <= cap))",
-    "CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, revision INTEGER NOT NULL, "
-    "bundle_ref TEXT NOT NULL, accepted_ref TEXT NOT NULL, artifact_sha TEXT NOT NULL, "
-    "snapshot_evidence_id TEXT NOT NULL, criteria_hash TEXT NOT NULL, reviewer_agent_key TEXT NOT NULL, "
-    "reviewer_config_version INTEGER NOT NULL, action_id TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL, "
-    "charged INTEGER NOT NULL DEFAULT 1 CHECK (charged IN (0,1)), "
-    "status TEXT NOT NULL CHECK (status IN ('running','done','failed','cancelled')), "
-    "verdict TEXT CHECK (verdict IN ('pass','needs_changes','unknown')), reason_code TEXT NOT NULL DEFAULT '', "
-    "criteria_json TEXT, fixes TEXT, evidence_id TEXT, created_at REAL NOT NULL, finished_at REAL, "
-    "UNIQUE (bundle_ref, seq))",
-    "CREATE INDEX IF NOT EXISTS reviews_goal_rev ON reviews(goal_id, revision, status)",
-    "CREATE INDEX IF NOT EXISTS reviews_bundle_charged ON reviews(bundle_ref, charged)",
+    """CREATE TABLE IF NOT EXISTS team_pairs (
+      maker_agent_key TEXT PRIMARY KEY,
+      brain_id TEXT NOT NULL,
+      reviewer_agent_key TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      config_version INTEGER NOT NULL DEFAULT 1,
+      updated_at REAL NOT NULL,
+      by TEXT NOT NULL,
+      CHECK (maker_agent_key != reviewer_agent_key))""",
+    """CREATE TABLE IF NOT EXISTS goal_team (
+      goal_id TEXT PRIMARY KEY,
+      maker_agent_key TEXT NOT NULL,
+      reviewer_agent_key TEXT NOT NULL,
+      reviewer_version_at_attach INTEGER NOT NULL,
+      pair_config_version INTEGER NOT NULL,
+      max_rounds INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('active', 'detached')),
+      created_at REAL NOT NULL,
+      detached_at REAL,
+      detached_by TEXT)""",
+    """CREATE TABLE IF NOT EXISTS team_calls (
+      goal_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('maker', 'reviewer')),
+      cap INTEGER NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (goal_id, role),
+      CHECK (used >= 0 AND used <= cap))""",
+    """CREATE TABLE IF NOT EXISTS reviews (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      bundle_ref TEXT NOT NULL,
+      accepted_ref TEXT NOT NULL,
+      artifact_sha TEXT NOT NULL,
+      snapshot_evidence_id TEXT NOT NULL,
+      criteria_hash TEXT NOT NULL,
+      reviewer_agent_key TEXT NOT NULL,
+      reviewer_config_version INTEGER NOT NULL,
+      action_id TEXT NOT NULL UNIQUE,
+      seq INTEGER NOT NULL,
+      charged INTEGER NOT NULL DEFAULT 1 CHECK (charged IN (0, 1)),
+      status TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed', 'cancelled')),
+      verdict TEXT CHECK (verdict IN ('pass', 'needs_changes', 'unknown')),
+      reason_code TEXT NOT NULL DEFAULT '',
+      criteria_json TEXT,
+      fixes TEXT,
+      evidence_id TEXT,
+      created_at REAL NOT NULL,
+      finished_at REAL,
+      UNIQUE (bundle_ref, seq))""",
+    'CREATE INDEX IF NOT EXISTS reviews_goal_rev ON reviews (goal_id, revision, status)',
+    'CREATE INDEX IF NOT EXISTS reviews_bundle_charged ON reviews (bundle_ref, charged)',
 )
-# Nguồn do host tự tạo (không có bước tiếp nhận riêng): đăng xong là xong, `adopted_at` ghi ngay lúc đăng.
-HOST_SOURCES = ("background_text", "republish")
-# Trạng thái chưa cuối của bản nộp: liên kết `sealed` chỉ đóng hẳn khi không còn bản nào ở đây (mục 4.7).
-SUB_OPEN = ("awaiting_scope", "candidate", "publishing")
+# Sources the host creates itself (no separate intake): publishing finishes them and stamps `adopted_at` at once.
+HOST_SOURCES = ('background_text', 'republish')
+# Non-final submission states. A `sealed` binding only closes once none of its submissions is left in one of them.
+SUB_OPEN = ('awaiting_scope', 'candidate', 'publishing')
 WAKE_LOG_KEEP = 200
-SERVED_TIMER_KEEP_S = 30 * 86400
-# Câu ghi vào `wakeups.reason` để bản cũ (đọc câu chữ) vẫn hiểu lịch.
-_WAKE_TEXT = {
-    "created": "tạo mục tiêu", "revised": "sửa cách hiểu", "assigned": "chủ dự án gán trợ lý",
-    "feedback": "người dùng phản hồi", "user_schedule": "người dùng hẹn lần xem lại", "user_retry": "người dùng bấm Thử lại",
-    "retry_not_met": "làm lại phần chưa đạt", "error_retry": "thử lại sau lỗi", "recovery": "phục hồi nếu lượt bị ngắt",
-    "handoff_wait": "chờ bàn giao lượt chat", "handoff_done": "bàn giao lượt chat", "resumed": "người dùng cho tiếp tục",
-    "agent_enabled": "trợ lý được bật", "agent_recheck": "kiểm lại công tắc trợ lý",
-    "agent_changed": "xét lại đầu ra theo quyền hiện tại", "guard_recheck": "kiểm lại guard chưa xác định",
-    "review": "xem lại định kỳ", "deadline": "kiểm hạn chót", "drift_recheck": "kiểm lại file bị sửa ngoài Naota",
-    "guard_observe": "quan sát guard", "action_recovery": "đối soát hành động dở",
-    "method_trial": "thử một cách làm khác khi bế tắc", "method_followup": "làm sản phẩm bằng cách làm vừa học",
-    "trial_recovery": "đối soát phép thử dở",
-    "scope_granted": "chủ dự án cho phép phạm vi",
-    "review_due": "người review xem bản đã tiếp nhận", "review_retry": "thử lại lượt review",
-    "review_changes": "sửa theo góp ý của người review", "review_done": "chốt theo kết luận review",
-    "review_recheck": "kiểm lại lượt review chưa chạy được", "team_detached": "chủ dự án bỏ yêu cầu review",
-    "prepare_recheck": "kiểm lại lượt việc chưa chạy được",
-}
+SERVED_TIMER_KEEP_S = 86400 * 30
+# Human-readable text written to `wakeups.reason`, so older builds that read the text still understand a schedule.
+_WAKE_REASON_TEXT = dict(
+    created='tạo mục tiêu',
+    revised='sửa cách hiểu',
+    assigned='chủ dự án gán trợ lý',
+    feedback='người dùng phản hồi',
+    user_schedule='người dùng hẹn lần xem lại',
+    user_retry='người dùng bấm Thử lại',
+    retry_not_met='làm lại phần chưa đạt',
+    error_retry='thử lại sau lỗi',
+    recovery='phục hồi nếu lượt bị ngắt',
+    handoff_wait='chờ bàn giao lượt chat',
+    handoff_done='bàn giao lượt chat',
+    resumed='người dùng cho tiếp tục',
+    agent_enabled='trợ lý được bật',
+    agent_recheck='kiểm lại công tắc trợ lý',
+    agent_changed='xét lại đầu ra theo quyền hiện tại',
+    guard_recheck='kiểm lại guard chưa xác định',
+    review='xem lại định kỳ',
+    deadline='kiểm hạn chót',
+    drift_recheck='kiểm lại file bị sửa ngoài Naota',
+    guard_observe='quan sát guard',
+    action_recovery='đối soát hành động dở',
+    method_trial='thử một cách làm khác khi bế tắc',
+    method_followup='làm sản phẩm bằng cách làm vừa học',
+    trial_recovery='đối soát phép thử dở',
+    scope_granted='chủ dự án cho phép phạm vi',
+    review_due='người review xem bản đã tiếp nhận',
+    review_retry='thử lại lượt review',
+    review_changes='sửa theo góp ý của người review',
+    review_done='chốt theo kết luận review',
+    review_recheck='kiểm lại lượt review chưa chạy được',
+    team_detached='chủ dự án bỏ yêu cầu review',
+    prepare_recheck='kiểm lại lượt việc chưa chạy được',
+)
 
 
 @dataclass(frozen=True)
 class Principal:
-    """Ai đang thao tác. `kind`: owner (người dùng qua auth của host) hoặc agent. Host tạo, model không tự khai."""
+    """Who is acting: `kind` is owner (the user, authenticated by the host) or agent. Built by the host only."""
+
     kind: str
     id: str
     brain_id: str
 
     @property
     def by(self) -> str:
-        return f"{self.kind}:{self.id}"
+        return self.kind + ':' + self.id
 
 
-# Called as fn(brain_id, slug, agent_key) after a NEW agent key for (brain, slug) is committed by `agent_register` or a
-# first `agent_set_enabled`. learned_mirror uses it to import the agent's mirrored knowledge from the brain folder before
-# the agent learns anything on this machine. A hook that raises is logged and ignored.
+# Callbacks fn(brain_id, slug, agent_key), run after `agent_register` or a first `agent_set_enabled` commits a NEW
+# agent key. learned_mirror uses this to pull the agent's mirrored knowledge from the brain folder before the agent
+# learns anything locally. A failing callback is logged and skipped.
 AGENT_KEY_HOOKS: list = []
 
 
-def _agent_key_minted(brain_id: str, slug: str, agent_key: str) -> None:
-    for fn in list(AGENT_KEY_HOOKS):
+def _run_agent_key_hooks(brain_id: str, slug: str, agent_key: str) -> None:
+    import sys
+
+    for hook in tuple(AGENT_KEY_HOOKS):
         try:
-            fn(brain_id, slug, agent_key)
-        except Exception as e:  # noqa: BLE001 - a hook must never break agent registration
-            import sys
-            print(f"[resonance agent hook] {type(e).__name__}: {e}", file=sys.stderr)
+            hook(brain_id, slug, agent_key)
+        except Exception as exc:  # noqa: BLE001 - registration must survive a broken hook
+            print('[resonance agent hook] %s: %s' % (type(exc).__name__, exc), file=sys.stderr)
 
 
-def _nid(prefix: str) -> str:
-    return f"{prefix}_{secrets.token_hex(6)}"
+def _new_id(prefix: str) -> str:
+    return '%s_%s' % (prefix, secrets.token_hex(6))
 
 
-def _j(v) -> str:
-    return json.dumps(v, ensure_ascii=False)
+def _dump(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _insert(c, table: str, values: dict, conflict: str = ''):
+    """INSERT one row given as {column: value}; `conflict` may be 'IGNORE'. Returns the cursor (`lastrowid`,
+    `rowcount`)."""
+    columns = ', '.join(values)
+    marks = ', '.join('?' for _ in values)
+    verb = 'INSERT OR ' + conflict if conflict else 'INSERT'
+    return c.execute(f'{verb} INTO {table} ({columns}) VALUES ({marks})', tuple(values.values()))
+
+
+def _one(c, sql: str, *params):
+    return c.execute(sql, params).fetchone()
+
+
+def _all(c, sql: str, *params) -> list:
+    return c.execute(sql, params).fetchall()
+
+
+def _default_db_path() -> Path:
+    return Path(STATE_DIR) / 'resonance.sqlite3'
 
 
 _SHARED: dict = {}
-_SHARED_LOCK = threading.Lock()
+_SHARED_GUARD = threading.Lock()
 
 
-def shared(path: Optional[Path] = None) -> "GoalStore":
-    """One opened store per file, for code that would otherwise build a new `GoalStore()` on every call.
+def shared(path: Optional[Path] = None) -> 'GoalStore':
+    """Return the single open store for a file, for callers that would otherwise build `GoalStore()` per call.
 
-    Opening a store is heavy on purpose (backups, schema, migrations and reconcile passes, several write transactions)
-    and is meant to happen once. The naota-goal plugin opened one on every visibility check, i.e. every time a system
-    prompt was built (auto learning, reminders, webhooks), and those write transactions held up the Partners page.
-    A store whose file was removed (a reset, a test) is opened again."""
-    p = Path(path) if path else Path(STATE_DIR) / "resonance.sqlite3"
-    key = str(p)
-    st = _SHARED.get(key)
-    if st is not None and p.is_file():
-        return st
-    with _SHARED_LOCK:
-        st = _SHARED.get(key)
-        if st is None or not p.is_file():
-            st = _SHARED[key] = GoalStore(p)
-        return st
+    Opening is deliberately expensive (backup, schema, migrations, reconcile passes and several write
+    transactions) and should happen once per process. A store whose file vanished (reset, test) is reopened."""
+    target = Path(path) if path else _default_db_path()
+    cache_key = str(target)
+    cached = _SHARED.get(cache_key)
+    if cached is not None and target.is_file():
+        return cached
+    with _SHARED_GUARD:
+        cached = _SHARED.get(cache_key)
+        if cached is None or not target.is_file():
+            cached = GoalStore(target)
+            _SHARED[cache_key] = cached
+        return cached
 
 
 class GoalStore:
-    def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else Path(STATE_DIR) / "resonance.sqlite3"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._backup_before("resonance_agents", _A1_BACKUP_SUFFIX)
-        self._backup_before("wake_reasons", _A2_BACKUP_SUFFIX)
-        self._backup_before("lessons", _A3_BACKUP_SUFFIX)
-        self._backup_before("grants", A4_BACKUP_SUFFIX)
-        self._backup_before("team_pairs", A5_BACKUP_SUFFIX)
-        self._backup_before("review_migrations", REVIEW_REMOVED_BACKUP_SUFFIX)
-        self._backup_before("agent_calls", T2_BACKUP_SUFFIX)
-        with closing(self._conn()) as c:
-            had_goals = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goals'").fetchone()
-            had_a2 = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_reasons'").fetchone()
-            had_a4 = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grants'").fetchone()
-            c.executescript(_SCHEMA)
-            for table, col, decl in _ADDED_COLUMNS:
-                have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
-                if col not in have:
-                    c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-            c.executescript(_POST_MIGRATION)
-            c.executescript(_T2_SCHEMA)
-            # Mốc nâng lên T2 (review T2 P1, quyết định của chủ): đối soát sổ chung KHÔNG dựng lại lượt nhóm đã chốt trước
-            # mốc này, nên lịch sử nhóm không bao giờ bị tính vào trần chung. Ghi một lần, không ghi đè.
-            c.execute("INSERT OR IGNORE INTO ceiling_state(name, value) VALUES('t2_migrated_at', ?)", (time.time(),))
-        self._t2_init_pulse()
-        # T3 (thiết kế mục 12): bảng của nhịp thích nghi và bước nâng cấp một lần (mọi dòng nhịp về B3,
-        # `resumed_at = lúc nâng cấp`) chạy NGAY lúc mở kho, trước mọi reaction mới, không lười ở lần ghi tín hiệu đầu.
-        import agent_pulse
-        agent_pulse.ensure(self, force=True)
-        if had_goals and not had_a2:
-            self._a2_migrate()
-        self._a4_migrate(freeze=bool(had_goals) and not had_a4)
-        with self._Tx(self) as c:
-            # A5: chỉ thêm bảng. Mục tiêu có sẵn không có `goal_team`, chạy như A4 (thiết kế mục 13).
-            for stmt in _A5_SCHEMA:
-                c.execute(stmt)
-        self._remove_fixed_reviewers()
-        self._a2_reconcile()
-        # A3: đối soát lượt giữ khi mở kho, gồm lúc nâng lại sau khi bản cũ đã chạy (mục 6.8).
-        self.reconcile_holds()
-
-    # mặc định KHÔNG gắn đội làm/review cho mục tiêu mới. Chỉ test của đường A5 cũ bật lên.
+    # New goals get no maker/reviewer team by default; only the legacy A5 tests switch this on.
     attach_reviewer_teams = False
 
-    def _remove_fixed_reviewers(self) -> None:
-        """Bỏ người review cố định, chạy ĐÚNG MỘT LẦN mỗi kho (dòng `review_migrations`).
+    _UPGRADE_SNAPSHOTS = (
+        ('resonance_agents', _BACKUP_A1),
+        ('wake_reasons', _BACKUP_A2),
+        ('lessons', _BACKUP_A3),
+        ('grants', A4_BACKUP_SUFFIX),
+        ('team_pairs', A5_BACKUP_SUFFIX),
+        ('review_migrations', REVIEW_REMOVED_BACKUP_SUFFIX),
+        ('agent_calls', T2_BACKUP_SUFFIX),
+    )
 
-        - Mọi cặp làm/review (`team_pairs`) tắt (`enabled=0`, tăng `config_version`), dòng vẫn giữ làm hồ sơ.
-        - Mỗi mục tiêu còn đội `active`: đội thành `detached` (`detached_by='host:review_removed'`), lý do thức của vai
-          review được chốt `superseded`. Mục tiêu đang mở thì TẠM DỪNG (paused) và gỡ chặn thuộc đội về `ready`: không tự
-          chạy tiếp, không tự kết thúc. Lý do: `team_detach` của chủ hẹn thức ngay, và lần thức đó chốt theo luật A4, có
-          thể kết thúc `succeeded` mà không ai review. Migration không được tự đánh dấu đạt.
-        - KHÔNG xoá gì: `reviews`, `team_calls`, `goal_events`, bản nộp và đích giữ nguyên. Một sự kiện `team_detached`
-          (payload `reason=review_removed`, trạng thái chạy và lý do chặn trước đó) và một sự kiện `paused` ghi lại.
-        Chủ thấy mục tiêu ở ngăn Cần bạn (tab Công việc) và trên thẻ: Tiếp tục, sửa, huỷ, hay giao một việc kiểm chứng."""
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path else _default_db_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for marker, suffix in self._UPGRADE_SNAPSHOTS:
+            self._backup_before(marker, suffix)
+        with self._reader() as c:
+            existing = {
+                row[0]
+                for row in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    " AND name IN ('goals', 'wake_reasons', 'grants')"
+                )
+            }
+            c.executescript(_SCHEMA)
+            self._add_missing_columns(c)
+            c.executescript(_OUTBOX_IDEM_INDEX)
+            c.executescript(_T2_SCHEMA)
+            # The moment this file reached T2, written once. Ledger reconciliation never rebuilds group turns
+            # settled before it, so old group history never counts toward the shared cap.
+            c.execute(
+                "INSERT OR IGNORE INTO ceiling_state (name, value) VALUES ('t2_migrated_at', ?)",
+                (time.time(),),
+            )
+        self._t2_init_pulse()
+        # T3 adaptive pulse: its tables and the one-off upgrade (every pulse row back to tier 3 with
+        # resumed_at = upgrade time) run right here, before any new reaction can be recorded.
+        import agent_pulse
+
+        agent_pulse.ensure(self, force=True)
+        had_goals = 'goals' in existing
+        if had_goals and 'wake_reasons' not in existing:
+            self._a2_migrate()
+        self._a4_migrate(freeze=had_goals and 'grants' not in existing)
+        with self._Tx(self) as c:
+            # A5 only adds tables; goals without a `goal_team` row keep running as in A4.
+            for statement in _A5_SCHEMA:
+                c.execute(statement)
+        self._remove_fixed_reviewers()
+        self._a2_reconcile()
+        # A3: reconcile call holds on every open, including a re-upgrade after an older build ran.
+        self.reconcile_holds()
+
+    @staticmethod
+    def _add_missing_columns(c) -> None:
+        for table, column, declaration in _ADDED_COLUMNS:
+            present = [info['name'] for info in c.execute(f'PRAGMA table_info({table})')]
+            if column not in present:
+                c.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
+
+    def _remove_fixed_reviewers(self) -> None:
+        """Retire fixed reviewers, exactly once per file (tracked in `review_migrations`).
+
+        Every maker/reviewer pair is switched off (config_version bumped) but kept as history. Each goal whose team
+        is still active gets its team detached by 'host:review_removed' and its pending review wake reasons
+        superseded. Open goals are PAUSED and lose team-owned blocks (back to `ready`): they neither resume nor finish
+        by themselves, because the owner's `team_detach` wakes the goal and that wake may settle it as succeeded with
+        nobody reviewing. A migration must never mark work as passed. Nothing is deleted; a `team_detached` event
+        (with the previous run state and block) and a `paused` event record what happened, and the owner sees the goal
+        under Needs you with Continue, edit, cancel or assign a check."""
+        actor = 'host:review_removed'
         now = time.time()
         with self._Tx(self) as c:
-            c.execute("CREATE TABLE IF NOT EXISTS review_migrations(name TEXT PRIMARY KEY, done_at REAL NOT NULL, "
-                      "detail_json TEXT NOT NULL DEFAULT '{}')")
-            if c.execute("SELECT 1 FROM review_migrations WHERE name=?", (REVIEW_REMOVED,)).fetchone():
+            c.execute(
+                'CREATE TABLE IF NOT EXISTS review_migrations (name TEXT PRIMARY KEY, done_at REAL NOT NULL, '
+                "detail_json TEXT NOT NULL DEFAULT '{}')"
+            )
+            if _one(c, 'SELECT 1 FROM review_migrations WHERE name = ?', REVIEW_REMOVED):
                 return
-            pairs = c.execute("UPDATE team_pairs SET enabled=0, config_version=config_version+1, updated_at=?, "
-                              "by='host:review_removed' WHERE enabled=1", (now,)).rowcount
-            goals = []
-            for t in c.execute("SELECT * FROM goal_team WHERE status='active'").fetchall():
-                g = c.execute("SELECT * FROM goals WHERE id=?", (t["goal_id"],)).fetchone()
-                c.execute("UPDATE goal_team SET status='detached', detached_at=?, detached_by='host:review_removed' "
-                          "WHERE goal_id=? AND status='active'", (now, t["goal_id"]))
-                if g is None:
-                    continue
-                payload = {"reason": REVIEW_REMOVED, "prev_status": g["status"], "prev_run_state": g["run_state"],
-                           "prev_block": g["block_reason"], "prev_paused": bool(g["paused"]),
-                           "reviewer_agent_key": t["reviewer_agent_key"]}
-                c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                          "VALUES(?,?,?,?,?,?,?)", (g["id"], int(g["revision"]), "team_detached", "host", _j(payload),
-                                                     "host:review_removed", now))
-                if g["status"] == "active":
-                    c.execute("UPDATE wake_reasons SET state='superseded', settled_at=?, settled_by='review_removed' "
-                              "WHERE goal_id=? AND state='pending' AND code IN ('review_due','review_retry',"
-                              "'review_recheck')", (now, g["id"]))
-                    block = "" if g["block_reason"] in TEAM_BLOCKS else g["block_reason"]
-                    state = "ready" if g["block_reason"] in TEAM_BLOCKS else g["run_state"]
-                    c.execute("UPDATE goals SET paused=1, run_state=?, block_reason=?, updated_at=? WHERE id=?",
-                              (state, block, now, g["id"]))
-                    if not g["paused"]:
-                        c.execute("INSERT INTO goal_events(goal_id,kind,source,payload_json,by,created_at) "
-                                  "VALUES(?,?,?,?,?,?)", (g["id"], "paused", "host", _j({"reason": REVIEW_REMOVED}),
-                                                          "host:review_removed", now))
-                    self._recompute_wake(c, g["id"])
-                goals.append(g["id"])
-            c.execute("INSERT INTO review_migrations(name,done_at,detail_json) VALUES(?,?,?)",
-                      (REVIEW_REMOVED, now, _j({"pairs_disabled": pairs, "goals": goals})))
+            disabled = c.execute(
+                'UPDATE team_pairs SET enabled = 0, config_version = config_version + 1, updated_at = ?, by = ? '
+                'WHERE enabled = 1',
+                (now, actor),
+            ).rowcount
+            touched = []
+            for team in _all(c, "SELECT * FROM goal_team WHERE status = 'active'"):
+                goal_id = team['goal_id']
+                goal = _one(c, 'SELECT * FROM goals WHERE id = ?', goal_id)
+                c.execute(
+                    "UPDATE goal_team SET status = 'detached', detached_at = ?, detached_by = ? "
+                    "WHERE goal_id = ? AND status = 'active'",
+                    (now, actor, goal_id),
+                )
+                if goal is not None:
+                    self._unteam_goal(c, goal, team['reviewer_agent_key'], actor, now)
+                    touched.append(goal['id'])
+            _insert(
+                c,
+                'review_migrations',
+                {
+                    'name': REVIEW_REMOVED,
+                    'done_at': now,
+                    'detail_json': _dump({'pairs_disabled': disabled, 'goals': touched}),
+                },
+            )
+
+    def _unteam_goal(self, c, goal, reviewer_key: str, actor: str, now: float) -> None:
+        """Part of `_remove_fixed_reviewers` for one goal whose team was just detached."""
+        before = {
+            'reason': REVIEW_REMOVED,
+            'prev_status': goal['status'],
+            'prev_run_state': goal['run_state'],
+            'prev_block': goal['block_reason'],
+            'prev_paused': bool(goal['paused']),
+            'reviewer_agent_key': reviewer_key,
+        }
+        _insert(
+            c,
+            'goal_events',
+            {
+                'goal_id': goal['id'],
+                'revision': int(goal['revision']),
+                'kind': 'team_detached',
+                'source': 'host',
+                'payload_json': _dump(before),
+                'by': actor,
+                'created_at': now,
+            },
+        )
+        if goal['status'] != 'active':
+            return
+        c.execute(
+            "UPDATE wake_reasons SET state = 'superseded', settled_at = ?, settled_by = 'review_removed' "
+            "WHERE goal_id = ? AND state = 'pending' "
+            "AND code IN ('review_due', 'review_retry', 'review_recheck')",
+            (now, goal['id']),
+        )
+        team_owned = goal['block_reason'] in TEAM_BLOCKS
+        c.execute(
+            'UPDATE goals SET paused = 1, run_state = ?, block_reason = ?, updated_at = ? WHERE id = ?',
+            (
+                'ready' if team_owned else goal['run_state'],
+                '' if team_owned else goal['block_reason'],
+                now,
+                goal['id'],
+            ),
+        )
+        if not goal['paused']:
+            _insert(
+                c,
+                'goal_events',
+                {
+                    'goal_id': goal['id'],
+                    'kind': 'paused',
+                    'source': 'host',
+                    'payload_json': _dump({'reason': REVIEW_REMOVED}),
+                    'by': actor,
+                    'created_at': now,
+                },
+            )
+        self._recompute_wake(c, goal['id'])
 
     def review_removed_goals(self) -> list:
-        """Mục tiêu được gỡ người review lúc nâng cấp (để giao diện nói rõ vì sao chúng đang dừng)."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT detail_json FROM review_migrations WHERE name=?", (REVIEW_REMOVED,)).fetchone()
-        return list(json.loads(r["detail_json"]).get("goals") or []) if r else []
+        """Goals whose reviewer was removed by the upgrade, so the UI can explain why they are paused."""
+        with self._reader() as c:
+            done = _one(
+                c, 'SELECT detail_json FROM review_migrations WHERE name = ?', REVIEW_REMOVED
+            )
+        if not done:
+            return []
+        return list(json.loads(done['detail_json']).get('goals') or [])
 
     def _backup_before(self, marker_table: str, suffix: str) -> None:
-        """Lần đầu mã mới mở một kho có từ trước (chưa có bảng `marker_table`), chép nguyên kho thành
-        `resonance.sqlite3<suffix>` cạnh file gốc để khôi phục tay (A1: `.pre-a1.bak`, A2: `.pre-a2.bak`). Dùng API
-        backup của SQLite nên lấy được cả phần còn nằm trong WAL. Chỉ chép một lần: bản sao đã có thì không ghi đè.
-        Kho mới tinh thì không chép."""
-        bak = self.path.with_name(self.path.name + suffix)
-        if bak.exists() or not self.path.is_file() or self.path.stat().st_size == 0:
+        """Snapshot an existing file the first time new code opens it, i.e. while it has `goals` but not yet
+        `marker_table`, into `resonance.sqlite3<suffix>` next to it for manual recovery. SQLite's backup API also
+        captures pages still in the WAL. A snapshot is never overwritten, and a brand-new file is not copied."""
+        snapshot = self.path.with_name(self.path.name + suffix)
+        if snapshot.exists() or not self.path.is_file():
             return
-        with closing(sqlite3.connect(str(self.path), timeout=10)) as src:
-            names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "goals" not in names or marker_table in names:
+        if self.path.stat().st_size == 0:
+            return
+        with closing(sqlite3.connect(str(self.path), timeout=10)) as source:
+            tables = [
+                row[0]
+                for row in source.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            ]
+            if marker_table in tables or 'goals' not in tables:
                 return
-            tmp = bak.with_name(bak.name + ".tmp")
-            with closing(sqlite3.connect(str(tmp))) as dst:
-                src.backup(dst)
-            os.replace(tmp, bak)
+            partial = snapshot.with_name(snapshot.name + '.tmp')
+            with closing(sqlite3.connect(str(partial))) as target:
+                source.backup(target)
+            os.replace(partial, snapshot)
 
     def _t2_init_pulse(self) -> None:
-        """T2 (thiết kế mục 2, 12): mỗi agent đã đăng ký có một dòng `agent_pulse` tổng hợp (`context_ref = '*'`). Agent
-        đang bật Cộng hưởng lúc nâng cấp nhận `resumed_at = lúc nâng cấp` (reaction cũ không được tính lại), agent tắt ở
-        trạng thái `off`. Chỉ chèn dòng còn thiếu, không đụng dòng đã có, nên chạy lại mỗi lần mở kho vô hại."""
+        """Give every registered agent its aggregate `agent_pulse` row (context_ref '*'). Agents that have Resonance on
+        at upgrade time start awake with resumed_at = now (old reactions are not counted again), the rest start `off`.
+        Only missing rows are inserted, so running this on every open is harmless."""
         now = time.time()
         with self._Tx(self) as c:
-            for r in c.execute("SELECT agent_key, enabled, status FROM resonance_agents").fetchall():
-                on = bool(r["enabled"]) and r["status"] == "active"
-                c.execute("INSERT OR IGNORE INTO agent_pulse(agent_key, context_ref, state, resumed_at, updated_at) "
-                          "VALUES(?,?,?,?,?)", (r["agent_key"], "*", "awake" if on else "off", now if on else None, now))
+            for agent in _all(c, 'SELECT agent_key, enabled, status FROM resonance_agents'):
+                live = agent['status'] == 'active' and bool(agent['enabled'])
+                c.execute(
+                    'INSERT OR IGNORE INTO agent_pulse (agent_key, context_ref, state, resumed_at, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (
+                        agent['agent_key'],
+                        '*',
+                        'awake' if live else 'off',
+                        now if live else None,
+                        now,
+                    ),
+                )
 
     @staticmethod
     def _mark_resumed(c, agent_key: str, now: float) -> None:
-        """Cộng hưởng (bật lại): ghi `resumed_at = now` vào MỌI dòng `agent_pulse` của agent (thiết kế mục 2). Bộ đếm kích
-        hoạt chỉ tính sự kiện sau mốc này: bật lại không phát lại phản hồi cũ."""
-        c.execute("INSERT INTO agent_pulse(agent_key, context_ref, state, resumed_at, updated_at) VALUES(?,?,?,?,?) "
-                  "ON CONFLICT(agent_key, context_ref) DO UPDATE SET resumed_at=excluded.resumed_at, "
-                  "state=CASE WHEN agent_pulse.state='off' THEN 'awake' ELSE agent_pulse.state END, "
-                  "updated_at=excluded.updated_at", (agent_key, "*", "awake", now, now))
-        # T3 (thiết kế 5.2): từ `off` bật lại thì về B3 (giữ ước lượng cũ) và có lịch chủ động lại sau một ngày.
-        c.execute("UPDATE agent_pulse SET resumed_at=?, "
-                  "tier=CASE WHEN state='off' THEN 3 ELSE tier END, "
-                  "last_change_at=CASE WHEN state='off' THEN ? ELSE last_change_at END, "
-                  "last_change_dir=CASE WHEN state='off' THEN 0 ELSE last_change_dir END, "
-                  "next_due_at=CASE WHEN state='off' AND context_ref<>'*' THEN ? ELSE next_due_at END, "
-                  "state=CASE WHEN state='off' THEN 'awake' ELSE state END, "
-                  "updated_at=? WHERE agent_key=?", (now, now, now + 86400.0, now, agent_key))
+        """Resonance switched back on: stamp resumed_at = now on every pulse row of the agent, so the trigger counters
+        only see events after this moment and old feedback is not replayed. A row coming out of `off` drops back to
+        tier 3 (keeping its estimate) and gets a proactive slot one day later."""
+        c.execute(
+            'INSERT INTO agent_pulse (agent_key, context_ref, state, resumed_at, updated_at) '
+            "VALUES (?, '*', 'awake', ?, ?) "
+            'ON CONFLICT (agent_key, context_ref) DO UPDATE SET '
+            'resumed_at = excluded.resumed_at, updated_at = excluded.updated_at, '
+            "state = CASE agent_pulse.state WHEN 'off' THEN 'awake' ELSE agent_pulse.state END",
+            (agent_key, now, now),
+        )
+        was_off = "state = 'off'"
+        c.execute(
+            'UPDATE agent_pulse SET resumed_at = ?, '
+            f'tier = CASE WHEN {was_off} THEN 3 ELSE tier END, '
+            f'last_change_at = CASE WHEN {was_off} THEN ? ELSE last_change_at END, '
+            f'last_change_dir = CASE WHEN {was_off} THEN 0 ELSE last_change_dir END, '
+            f"next_due_at = CASE WHEN {was_off} AND context_ref != '*' THEN ? ELSE next_due_at END, "
+            f"state = CASE WHEN {was_off} THEN 'awake' ELSE state END, "
+            'updated_at = ? WHERE agent_key = ?',
+            (now, now, now + 86400.0, now, agent_key),
+        )
 
     @staticmethod
     def _mark_off(c, agent_key: str, now: float) -> None:
-        c.execute("INSERT INTO agent_pulse(agent_key, context_ref, state, updated_at) VALUES(?,?,?,?) "
-                  "ON CONFLICT(agent_key, context_ref) DO UPDATE SET state='off', updated_at=excluded.updated_at",
-                  (agent_key, "*", "off", now))
-        c.execute("UPDATE agent_pulse SET state='off', updated_at=? WHERE agent_key=?", (now, agent_key))
+        c.execute(
+            "INSERT INTO agent_pulse (agent_key, context_ref, state, updated_at) VALUES (?, '*', 'off', ?) "
+            "ON CONFLICT (agent_key, context_ref) DO UPDATE SET state = 'off', updated_at = excluded.updated_at",
+            (agent_key, now),
+        )
+        c.execute(
+            "UPDATE agent_pulse SET state = 'off', updated_at = ? WHERE agent_key = ?",
+            (now, agent_key),
+        )
 
-    def resumed_at(self, agent_key: str, context_ref: str = "*") -> Optional[float]:
-        """Mốc bật lại Cộng hưởng gần nhất của agent cho ngữ cảnh (mốc muộn nhất của dòng ngữ cảnh và dòng '*').
-        None: chưa có mốc nào."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT MAX(resumed_at) FROM agent_pulse WHERE agent_key=? AND context_ref IN (?, '*')",
-                          (str(agent_key or ""), str(context_ref or "*"))).fetchone()
-            return float(r[0]) if r and r[0] is not None else None
+    def resumed_at(self, agent_key: str, context_ref: str = '*') -> Optional[float]:
+        """Latest moment Resonance was switched back on for this agent and context (the later of the context row and
+        the '*' row), or None when there is none."""
+        with self._reader() as c:
+            latest = _one(
+                c,
+                "SELECT MAX(resumed_at) FROM agent_pulse WHERE agent_key = ? AND context_ref IN (?, '*')",
+                str(agent_key or ''),
+                str(context_ref or '*'),
+            )
+        if not latest or latest[0] is None:
+            return None
+        return float(latest[0])
 
     def pulse_rows(self, agent_key: str) -> list:
-        with closing(self._conn()) as c:
-            return [dict(r) for r in c.execute("SELECT * FROM agent_pulse WHERE agent_key=? ORDER BY context_ref",
-                                               (str(agent_key or ""),)).fetchall()]
+        with self._reader() as c:
+            rows = _all(
+                c,
+                'SELECT * FROM agent_pulse WHERE agent_key = ? ORDER BY context_ref',
+                str(agent_key or ''),
+            )
+        return [dict(row) for row in rows]
 
     def _conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
-        c.row_factory = sqlite3.Row
-        # WAL is stored in the file, so it is set only when the file is not in WAL yet. Setting it on every
-        # connection waited for the lock whenever another connection was writing: on the owner's VPS that wait, on the
-        # event loop under /resonance/agents, froze the whole server for 2 to 8 s at a time.
-        if str(c.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
-            c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA foreign_keys=ON")
-        return c
+        db = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        # The journal mode is persisted in the file, so switch only when it is not WAL yet. Asking for WAL on every
+        # connection waited on the write lock whenever someone else was writing, which froze the event loop.
+        mode = db.execute('PRAGMA journal_mode').fetchone()[0]
+        if str(mode).lower() != 'wal':
+            db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA foreign_keys=ON')
+        return db
+
+    def _reader(self):
+        """Read-only connection that closes itself when the `with` block ends."""
+        return closing(self._conn())
 
     class _Tx:
-        """BEGIN IMMEDIATE ... COMMIT; lỗi thì ROLLBACK. Giữ khoá ghi từ đầu để hai lượt không chen nhau."""
+        """Write transaction: BEGIN IMMEDIATE on enter, COMMIT on success or ROLLBACK on error, then close.
+        Taking the write lock up front keeps two turns from interleaving."""
 
         def __init__(self, store):
             self.c = store._conn()
 
         def __enter__(self):
-            self.c.execute("BEGIN IMMEDIATE")
+            self.c.execute('BEGIN IMMEDIATE')
             return self.c
 
-        def __exit__(self, et, ev, tb):
+        def __exit__(self, exc_type, exc, trace):
             try:
-                self.c.execute("ROLLBACK" if et else "COMMIT")
+                self.c.execute('COMMIT' if exc_type is None else 'ROLLBACK')
             finally:
                 self.c.close()
             return False
 
-    # ───────────── sổ đăng ký agent (A1) ─────────────
-    # Mã agent do host cấp, độc lập với slug: trùng tên file không đủ để kế thừa quyền hay mục tiêu. Mọi thao tác ĐỔI
-    # chỉ dành cho owner (qua API của host); không có tool nào gọi tới đây. Mỗi lần đổi công tắc hay trạng thái tăng
-    # `config_version` và ghi một dòng `resonance_agent_events`.
+    # ---------------------------------------------------------------- agent registry (A1)
+    # Agent keys are minted by the host and independent of the slug: a file with the same name inherits neither
+    # authority nor goals. Every mutation is owner-only (through host APIs, no tool reaches here); each switch or
+    # status change bumps `config_version` and appends a `resonance_agent_events` row.
 
     @staticmethod
     def _agent(r) -> dict:
-        return {"agent_key": r["agent_key"], "brain_id": r["brain_id"], "slug": r["slug"], "status": r["status"],
-                "enabled": bool(r["enabled"]), "config_version": int(r["config_version"]),
-                "created_at": r["created_at"], "updated_at": r["updated_at"]}
+        view = {key: r[key] for key in ('agent_key', 'brain_id', 'slug', 'status')}
+        view['enabled'] = bool(r['enabled'])
+        view['config_version'] = int(r['config_version'])
+        view['created_at'] = r['created_at']
+        view['updated_at'] = r['updated_at']
+        return view
 
     @staticmethod
     def _owner_only(p: Principal) -> None:
-        if p.kind != "owner":
-            raise PermissionError("chỉ chủ dự án mới đổi được sổ đăng ký agent")
+        if p.kind == 'owner':
+            return
+        raise PermissionError('chỉ chủ dự án mới đổi được sổ đăng ký agent')
 
     @staticmethod
-    def _agent_event(c, r, kind: str, by: str, after: Optional[int], payload: Optional[dict] = None,
-                     now: Optional[float] = None) -> None:
-        c.execute("INSERT INTO resonance_agent_events(agent_key,brain_id,kind,by,version_before,version_after,"
-                  "payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                  (r["agent_key"], r["brain_id"], kind, by, int(r["config_version"]), after,
-                   _j(payload or {}), now or time.time()))
+    def _agent_event(
+        c,
+        r,
+        kind: str,
+        by: str,
+        after: Optional[int],
+        payload: Optional[dict] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        _insert(
+            c,
+            'resonance_agent_events',
+            {
+                'agent_key': r['agent_key'],
+                'brain_id': r['brain_id'],
+                'kind': kind,
+                'by': by,
+                'version_before': int(r['config_version']),
+                'version_after': after,
+                'payload_json': _dump(payload or {}),
+                'created_at': now or time.time(),
+            },
+        )
 
     @staticmethod
     def _live_agent_row(c, brain_id: str, slug: str):
-        return c.execute("SELECT * FROM resonance_agents WHERE brain_id=? AND slug=? AND status IN ('active','missing')",
-                         (brain_id, str(slug or ""))).fetchone()
+        return _one(
+            c,
+            "SELECT * FROM resonance_agents WHERE brain_id = ? AND slug = ? AND status IN ('active', 'missing')",
+            brain_id,
+            str(slug or ''),
+        )
 
-    def _insert_agent(self, c, brain_id: str, slug: str, enabled: bool, by: str, now: float, payload=None):
-        key = "ag_" + secrets.token_hex(8)
-        c.execute("INSERT INTO resonance_agents(agent_key,brain_id,slug,status,enabled,config_version,created_at,"
-                  "updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                  (key, brain_id, str(slug), "active", 1 if enabled else 0, 1, now, now))
-        r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=?", (key,)).fetchone()
-        c.execute("INSERT INTO resonance_agent_events(agent_key,brain_id,kind,by,version_before,version_after,"
-                  "payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                  (key, brain_id, "registered", by, None, 1, _j({"slug": slug, "enabled": bool(enabled),
-                                                                  **(payload or {})}), now))
-        return r
+    @staticmethod
+    def _keyed_agent_row(c, brain_id: str, agent_key: str):
+        return _one(
+            c,
+            'SELECT * FROM resonance_agents WHERE agent_key = ? AND brain_id = ?',
+            str(agent_key or ''),
+            brain_id,
+        )
+
+    def _insert_agent(
+        self, c, brain_id: str, slug: str, enabled: bool, by: str, now: float, payload=None
+    ):
+        new_key = 'ag_' + secrets.token_hex(8)
+        _insert(
+            c,
+            'resonance_agents',
+            {
+                'agent_key': new_key,
+                'brain_id': brain_id,
+                'slug': str(slug),
+                'status': 'active',
+                'enabled': int(bool(enabled)),
+                'config_version': 1,
+                'created_at': now,
+                'updated_at': now,
+            },
+        )
+        created = _one(c, 'SELECT * FROM resonance_agents WHERE agent_key = ?', new_key)
+        details = {'slug': slug, 'enabled': bool(enabled)}
+        details.update(payload or {})
+        _insert(
+            c,
+            'resonance_agent_events',
+            {
+                'agent_key': new_key,
+                'brain_id': brain_id,
+                'kind': 'registered',
+                'by': by,
+                'version_before': None,
+                'version_after': 1,
+                'payload_json': _dump(details),
+                'created_at': now,
+            },
+        )
+        return created
 
     def _bump_agent(self, c, r, kind: str, by: str, now: float, payload=None, **cols) -> dict:
-        after = int(r["config_version"]) + 1
-        sets = "".join(f", {k}=?" for k in cols)
-        c.execute(f"UPDATE resonance_agents SET config_version=?, updated_at=?{sets} WHERE agent_key=?",
-                  (after, now, *cols.values(), r["agent_key"]))
-        self._agent_event(c, r, kind, by, after, payload, now)
-        return self._agent(c.execute("SELECT * FROM resonance_agents WHERE agent_key=?", (r["agent_key"],)).fetchone())
+        version = int(r['config_version']) + 1
+        assignments = ['config_version = ?', 'updated_at = ?'] + [f'{name} = ?' for name in cols]
+        c.execute(
+            'UPDATE resonance_agents SET ' + ', '.join(assignments) + ' WHERE agent_key = ?',
+            (version, now, *cols.values(), r['agent_key']),
+        )
+        self._agent_event(c, r, kind, by, version, payload, now)
+        return self._agent(
+            _one(c, 'SELECT * FROM resonance_agents WHERE agent_key = ?', r['agent_key'])
+        )
 
     def agent(self, brain_id: str, slug: str) -> Optional[dict]:
-        """Dòng còn sống (`active` hay `missing`) của `(brain, slug)`, hoặc None khi chưa đăng ký hay đã nghỉ."""
-        with closing(self._conn()) as c:
-            r = self._live_agent_row(c, brain_id, slug)
-            return self._agent(r) if r else None
+        """The live (`active` or `missing`) row for (brain, slug); None when unregistered or retired."""
+        with self._reader() as c:
+            found = self._live_agent_row(c, brain_id, slug)
+        return None if found is None else self._agent(found)
 
     def agent_by_key(self, brain_id: str, agent_key: str) -> Optional[dict]:
-        """Đọc theo mã, chỉ trong đúng brain. Mã của brain khác coi như không có."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                          (str(agent_key or ""), brain_id)).fetchone()
-            return self._agent(r) if r else None
+        """Look up by key inside the given brain only; a key from another brain reads as absent."""
+        with self._reader() as c:
+            found = self._keyed_agent_row(c, brain_id, agent_key)
+        return None if found is None else self._agent(found)
 
     def agents_by_keys(self, brain_id: str, agent_keys) -> dict:
-        """`agent_by_key` for many keys in ONE connection: {agent_key: row}, keys of another brain left out.
-        The Teams list asked for every member of every team one by one, a new connection each: 225 for 15 teams, 80%
-        of the list's time."""
-        keys = sorted({str(k or "") for k in (agent_keys or ()) if k})
-        if not keys:
-            return {}
-        out = {}
-        with closing(self._conn()) as c:
-            for i in range(0, len(keys), 500):
-                part = keys[i:i + 500]
-                for r in c.execute("SELECT * FROM resonance_agents WHERE brain_id=? AND agent_key IN (%s)"
-                                   % ",".join("?" * len(part)), (brain_id, *part)).fetchall():
-                    out[r["agent_key"]] = self._agent(r)
-        return out
+        """Batch `agent_by_key` over one connection: {agent_key: row}, keys from other brains omitted. The Teams list
+        used to open one connection per member, which dominated its load time."""
+        wanted = sorted({str(key or '') for key in agent_keys or () if key})
+        found = {}
+        if not wanted:
+            return found
+        batch = 500
+        with self._reader() as c:
+            for start in range(0, len(wanted), batch):
+                chunk = wanted[start : start + batch]
+                placeholders = ','.join('?' for _ in chunk)
+                query = f'SELECT * FROM resonance_agents WHERE brain_id = ? AND agent_key IN ({placeholders})'
+                for row in _all(c, query, brain_id, *chunk):
+                    found[row['agent_key']] = self._agent(row)
+        return found
 
     def agent_any(self, agent_key: str) -> Optional[dict]:
-        """Dòng sổ đăng ký theo mã, không lọc brain (host dùng khi chỉ có mã do chính host ghi, vd. reaction chat riêng)."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=?", (str(agent_key or ""),)).fetchone()
-            return self._agent(r) if r else None
+        """Registry row by key across all brains, for host code holding a key it wrote itself (e.g. a DM reaction)."""
+        with self._reader() as c:
+            found = _one(
+                c, 'SELECT * FROM resonance_agents WHERE agent_key = ?', str(agent_key or '')
+            )
+        return None if found is None else self._agent(found)
 
     def agents(self, brain_id: str, include_retired: bool = False) -> list:
-        with closing(self._conn()) as c:
-            q = "SELECT * FROM resonance_agents WHERE brain_id=?"
-            if not include_retired:
-                q += " AND status != 'retired'"
-            return [self._agent(r) for r in c.execute(q + " ORDER BY slug, created_at", (brain_id,)).fetchall()]
+        status_filter = '' if include_retired else " AND status != 'retired'"
+        query = f'SELECT * FROM resonance_agents WHERE brain_id = ?{status_filter} ORDER BY slug, created_at'
+        with self._reader() as c:
+            return [self._agent(row) for row in _all(c, query, brain_id)]
 
     def agent_events(self, brain_id: str, agent_key: str, limit: int = 200) -> list:
-        with closing(self._conn()) as c:
-            rows = c.execute("SELECT * FROM resonance_agent_events WHERE agent_key=? AND brain_id=? ORDER BY id LIMIT ?",
-                             (str(agent_key or ""), brain_id, int(limit))).fetchall()
-            return [{"kind": r["kind"], "by": r["by"], "version_before": r["version_before"],
-                     "version_after": r["version_after"], "payload": json.loads(r["payload_json"] or "{}"),
-                     "created_at": r["created_at"]} for r in rows]
+        with self._reader() as c:
+            rows = _all(
+                c,
+                'SELECT * FROM resonance_agent_events WHERE agent_key = ? AND brain_id = ? ORDER BY id LIMIT ?',
+                str(agent_key or ''),
+                brain_id,
+                int(limit),
+            )
+        history = []
+        for row in rows:
+            history.append(
+                {
+                    'kind': row['kind'],
+                    'by': row['by'],
+                    'version_before': row['version_before'],
+                    'version_after': row['version_after'],
+                    'payload': json.loads(row['payload_json'] or '{}'),
+                    'created_at': row['created_at'],
+                }
+            )
+        return history
+
+    @staticmethod
+    def _clean_slug(slug) -> str:
+        cleaned = str(slug or '').strip()
+        if not cleaned:
+            raise AgentStateError('thiếu slug agent')
+        return cleaned
 
     def agent_set_enabled(self, p: Principal, slug: str, enabled: bool) -> Optional[dict]:
-        """Chủ dự án bật hay tắt Cộng hưởng cho agent `slug` của brain. Lần bật đầu cấp mã mới.
-        Tắt một agent chưa đăng ký thì không có gì để làm (trả None). Agent `missing` không bật được tới khi
-        chủ dự án xác nhận (`agent_confirm`), nhưng tắt thì luôn được. Đặt lại đúng giá trị đang có không tăng version.
-        Kiểm file agent còn tồn tại là việc của người gọi (host biết cấu trúc brain), không phải của kho."""
+        """Owner switches Resonance on or off for agent `slug`. The first switch-on mints a key; switching off an
+        unregistered agent is a no-op (None). A `missing` agent cannot be switched on until the owner confirms it
+        (`agent_confirm`), but can always be switched off. Re-setting the current value does not bump the version.
+        Whether the agent file still exists is for the caller to check, not the store."""
         self._owner_only(p)
-        slug = str(slug or "").strip()
-        if not slug:
-            raise AgentStateError("thiếu slug agent")
+        slug = self._clean_slug(slug)
         now = time.time()
         with self._Tx(self) as c:
-            r = self._live_agent_row(c, p.brain_id, slug)
-            if r is None:
-                if not enabled:
-                    return None
-                row = self._insert_agent(c, p.brain_id, slug, True, p.by, now)
-                self._mark_resumed(c, row["agent_key"], now)
-                minted = self._agent(row)
-            else:
-                # Kiểm trạng thái TRƯỚC nhánh "không đổi" (review P2-1): agent missing vẫn giữ cờ bật cũ, nên
-                # đặt cờ bật lần nữa không được báo thành công.
-                if enabled and r["status"] != "active":
-                    raise AgentStateError(f"agent đang {r['status']}, cần chủ dự án xác nhận trước khi bật")
-                if bool(r["enabled"]) == bool(enabled):
-                    return self._agent(r)
-                # T2: mốc bật lại (`resumed_at`) ghi CÙNG giao dịch với công tắc, nên mọi đường bật (route của chủ, lệnh
-                # `set_resonance` của trưởng nhóm Toàn quyền) đều có mốc; tắt thì nhịp về `off`.
-                if enabled:
-                    self._mark_resumed(c, r["agent_key"], now)
-                else:
-                    self._mark_off(c, r["agent_key"], now)
-                return self._bump_agent(c, r, "enabled" if enabled else "disabled", p.by, now,
-                                        enabled=1 if enabled else 0)
-        _agent_key_minted(p.brain_id, slug, minted["agent_key"])   # first enable minted a new key
-        return minted
+            current = self._live_agent_row(c, p.brain_id, slug)
+            if current is not None:
+                # Status is checked before the no-change shortcut: a missing agent keeps its old flag, and
+                # "enabling" it again must not look like success.
+                if enabled and current['status'] != 'active':
+                    raise AgentStateError(
+                        'agent đang %s, cần chủ dự án xác nhận trước khi bật' % current['status']
+                    )
+                if bool(current['enabled']) is bool(enabled):
+                    return self._agent(current)
+                # The resume stamp is written with the switch, so every way of switching on gets one.
+                (self._mark_resumed if enabled else self._mark_off)(c, current['agent_key'], now)
+                return self._bump_agent(
+                    c,
+                    current,
+                    'enabled' if enabled else 'disabled',
+                    p.by,
+                    now,
+                    enabled=int(bool(enabled)),
+                )
+            if not enabled:
+                return None
+            created = self._insert_agent(c, p.brain_id, slug, True, p.by, now)
+            self._mark_resumed(c, created['agent_key'], now)
+            fresh = self._agent(created)
+        _run_agent_key_hooks(p.brain_id, slug, fresh['agent_key'])
+        return fresh
 
     def agent_register(self, p: Principal, slug: str) -> dict:
-        """Nhóm chat team (spec mục 5.1): cấp mã bền cho agent `slug` mà KHÔNG bật Cộng hưởng, để mọi thành
-        viên nhóm có danh tính do host quản lý. Đã có dòng sống (`active` hay `missing`) thì trả nguyên dòng đó, không
-        đổi `enabled` hay version. Agent đã nghỉ thì cấp mã mới (agent mới cùng tên không thừa hưởng gì). Chỉ chủ dự án
-        (hay host thay chủ) gọi; kiểm file agent có thật là việc của người gọi."""
+        """Give agent `slug` a durable host-managed key WITHOUT switching Resonance on, so every member of a team
+        chat has an identity. A live row (`active` or `missing`) is returned unchanged; a retired agent gets a new
+        key (a new agent with the same name inherits nothing). Owner (or host on the owner's behalf) only."""
         self._owner_only(p)
-        slug = str(slug or "").strip()
-        if not slug:
-            raise AgentStateError("thiếu slug agent")
+        slug = self._clean_slug(slug)
         now = time.time()
         with self._Tx(self) as c:
-            r = self._live_agent_row(c, p.brain_id, slug)
-            if r is not None:
-                return self._agent(r)
-            minted = self._agent(self._insert_agent(c, p.brain_id, slug, False, p.by, now, {"reason": "team_member"}))
-        _agent_key_minted(p.brain_id, slug, minted["agent_key"])
-        return minted
+            current = self._live_agent_row(c, p.brain_id, slug)
+            if current is not None:
+                return self._agent(current)
+            fresh = self._agent(
+                self._insert_agent(c, p.brain_id, slug, False, p.by, now, {'reason': 'team_member'})
+            )
+        _run_agent_key_hooks(p.brain_id, slug, fresh['agent_key'])
+        return fresh
 
-    def agent_mark_missing(self, brain_id: str, agent_key: str, by: str = "host") -> Optional[dict]:
-        """Host thấy file agent biến mất: dòng `active` chuyển `missing`, version tăng, mọi cổng của mã này đóng.
-        Không đụng tới `enabled`: xác nhận lại thì công tắc như cũ. Gọi lặp lại không tăng version."""
+    def agent_mark_missing(self, brain_id: str, agent_key: str, by: str = 'host') -> Optional[dict]:
+        """The host saw the agent file disappear: `active` becomes `missing` (version bump closes every gate of the
+        key). `enabled` is kept so a confirmation restores the switch. Repeated calls do not bump again."""
         now = time.time()
         with self._Tx(self) as c:
-            r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                          (str(agent_key or ""), brain_id)).fetchone()
-            if r is None:
+            current = self._keyed_agent_row(c, brain_id, agent_key)
+            if current is None:
                 return None
-            if r["status"] != "active":
-                return self._agent(r)
-            return self._bump_agent(c, r, "missing", by, now, status="missing")
+            if current['status'] == 'active':
+                return self._bump_agent(c, current, 'missing', by, now, status='missing')
+            return self._agent(current)
 
-    def agent_retire(self, p: Principal, slug: str, reason: str = "deleted") -> Optional[dict]:
-        """Xoá agent qua host (hay chủ dự án cho nghỉ): dòng còn sống chuyển `retired` và tắt. Tạo lại cùng slug sau
-        đó là agent MỚI, phải bật lại và nhận mã mới; mục tiêu cũ vẫn giữ mã cũ."""
+    def agent_retire(self, p: Principal, slug: str, reason: str = 'deleted') -> Optional[dict]:
+        """Agent deleted through the host (or retired by the owner): the live row becomes `retired` and off. A file
+        created later with the same slug is a NEW agent with a new key; old goals keep the old key."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            r = self._live_agent_row(c, p.brain_id, slug)
-            if r is None:
+            current = self._live_agent_row(c, p.brain_id, slug)
+            if current is None:
                 return None
-            return self._bump_agent(c, r, "retired", p.by, now, {"reason": str(reason or "")},
-                                    status="retired", enabled=0)
+            note = {'reason': str(reason or '')}
+            return self._bump_agent(
+                c, current, 'retired', p.by, now, note, status='retired', enabled=0
+            )
 
     def agent_confirm(self, p: Principal, agent_key: str, same: bool) -> dict:
-        """Chủ dự án xử lý agent `missing` khi file cùng slug xuất hiện lại. `same=True`: đúng trợ lý cũ, giữ mã và
-        công tắc. `same=False`: trợ lý mới, mã cũ nghỉ (mục tiêu cũ ở lại với mã cũ), mã mới đăng ký ở trạng thái
-        tắt. Người gọi phải kiểm file đang có thật trước khi gọi."""
+        """Owner resolves a `missing` agent whose slug reappeared. same=True: the same assistant, key and switch kept.
+        same=False: a new assistant; the old key retires (old goals stay with it) and a new key is registered off.
+        The caller must check the file really exists first."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                          (str(agent_key or ""), p.brain_id)).fetchone()
-            if r is None:
-                raise ScopeError("agent không tồn tại trong brain này")
-            if r["status"] != "missing":
-                raise AgentStateError(f"agent đang {r['status']}, không cần xác nhận")
-            if same:
-                if r["enabled"]:
-                    self._mark_resumed(c, r["agent_key"], now)
-                return self._bump_agent(c, r, "confirmed_same", p.by, now, status="active")
-            self._bump_agent(c, r, "retired", p.by, now, {"reason": "replaced"}, status="retired", enabled=0)
-            new = self._insert_agent(c, p.brain_id, r["slug"], False, p.by, now, {"replaces": r["agent_key"]})
-            return self._agent(new)
+            current = self._keyed_agent_row(c, p.brain_id, agent_key)
+            if current is None:
+                raise ScopeError('agent không tồn tại trong brain này')
+            if current['status'] != 'missing':
+                raise AgentStateError('agent đang %s, không cần xác nhận' % current['status'])
+            if not same:
+                self._bump_agent(
+                    c,
+                    current,
+                    'retired',
+                    p.by,
+                    now,
+                    {'reason': 'replaced'},
+                    status='retired',
+                    enabled=0,
+                )
+                successor = self._insert_agent(
+                    c,
+                    p.brain_id,
+                    current['slug'],
+                    False,
+                    p.by,
+                    now,
+                    {'replaces': current['agent_key']},
+                )
+                return self._agent(successor)
+            if current['enabled']:
+                self._mark_resumed(c, current['agent_key'], now)
+            return self._bump_agent(c, current, 'confirmed_same', p.by, now, status='active')
 
-    # ───────────── origin of an agent file, and restoring without asking (2026-11-11) ─────────────
-    # Owner report: 17 agents of one Store pack all asked "same assistant?" after the pack was uninstalled and installed
-    # again, one card at a time, every time. The host asks because a file that comes back under an old name may be a
-    # different agent that would inherit a running Auto. Two cases have nothing to decide, so the host settles them:
-    # the same Store pack put its own file back (`origin`), or Auto is off and no goal is open (nothing can start).
+    # ---------------------------------------------------------------- agent file origin, silent restore
+    # A Store pack reinstalled after removal used to make every one of its agents ask "same assistant?". The host asks
+    # because a file reappearing under an old name might be a different agent inheriting a running Auto. Two cases
+    # leave nothing to decide, so the host settles them itself: the same pack put its own file back (`origin`), or
+    # Auto is off and no goal is open (nothing can start).
+
+    @staticmethod
+    def _origin_payload(raw) -> str:
+        try:
+            return str(json.loads(raw or '{}').get('origin') or '')
+        except (TypeError, ValueError):
+            return ''
 
     @staticmethod
     def _origin_of(c, agent_key: str) -> str:
-        r = c.execute("SELECT payload_json FROM resonance_agent_events WHERE agent_key=? AND kind='origin' "
-                      "ORDER BY id DESC LIMIT 1", (str(agent_key or ""),)).fetchone()
-        try:
-            return str((json.loads(r["payload_json"] or "{}") if r else {}).get("origin") or "")
-        except (TypeError, ValueError):
-            return ""
+        last = _one(
+            c,
+            "SELECT payload_json FROM resonance_agent_events WHERE agent_key = ? AND kind = 'origin' "
+            'ORDER BY id DESC LIMIT 1',
+            str(agent_key or ''),
+        )
+        return GoalStore._origin_payload(last['payload_json']) if last else ''
 
     def agent_origins(self, brain_id: str) -> dict:
-        """{agent_key: origin} for the brain's agents that have one, in one connection. An origin is what the host saw
-        the agent's file to be while the key was `active`, for example `pack:naota.ecc-engineering-team`."""
-        out = {}
-        with closing(self._conn()) as c:
-            for r in c.execute("SELECT agent_key, payload_json FROM resonance_agent_events WHERE brain_id=? AND "
-                               "kind='origin' ORDER BY id", (brain_id,)).fetchall():
-                try:
-                    v = str((json.loads(r["payload_json"] or "{}")).get("origin") or "")
-                except (TypeError, ValueError):
-                    v = ""
-                if v:
-                    out[r["agent_key"]] = v
-                else:
-                    out.pop(r["agent_key"], None)
-        return out
+        """{agent_key: origin} for this brain's agents that have one, read in one connection. The origin is what the
+        host saw the file to be while the key was active, e.g. `pack:naota.ecc-engineering-team`."""
+        latest = {}
+        with self._reader() as c:
+            events = _all(
+                c,
+                "SELECT agent_key, payload_json FROM resonance_agent_events WHERE brain_id = ? AND kind = 'origin' "
+                'ORDER BY id',
+                brain_id,
+            )
+        for event in events:
+            latest[event['agent_key']] = self._origin_payload(event['payload_json'])
+        return {key: origin for key, origin in latest.items() if origin}
 
-    def agent_set_origin(self, brain_id: str, agent_key: str, origin: str, by: str = "host") -> bool:
-        """Host records where the file of an `active` agent comes from ("" = the user's own file). Kept as an event,
-        written only when it changes; `config_version` is untouched, so no gate of this key moves. A key that is not
-        `active` is left alone: its origin is what it was when the host last saw its file."""
-        origin = str(origin or "")
+    def agent_set_origin(
+        self, brain_id: str, agent_key: str, origin: str, by: str = 'host'
+    ) -> bool:
+        """Record where an `active` agent's file comes from ('' = the user's own file), as an event written only on
+        change. config_version stays put, so no gate moves. Non-active keys keep the origin last seen."""
+        origin = str(origin or '')
         with self._Tx(self) as c:
-            r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                          (str(agent_key or ""), brain_id)).fetchone()
-            if r is None or r["status"] != "active" or self._origin_of(c, r["agent_key"]) == origin:
+            current = self._keyed_agent_row(c, brain_id, agent_key)
+            if current is None or current['status'] != 'active':
                 return False
-            self._agent_event(c, r, "origin", by, int(r["config_version"]), {"origin": origin})
-            return True
+            if self._origin_of(c, current['agent_key']) == origin:
+                return False
+            self._agent_event(
+                c, current, 'origin', by, int(current['config_version']), {'origin': origin}
+            )
+        return True
 
-    def agent_restore(self, brain_id: str, agent_key: str, origin: str = "", by: str = "host") -> Optional[dict]:
-        """Host puts a `missing` agent back to `active` under the SAME key without asking the owner, in the only two
-        cases with nothing to decide. Returns the row when restored, None when the owner still has to answer.
+    def agent_restore(
+        self, brain_id: str, agent_key: str, origin: str = '', by: str = 'host'
+    ) -> Optional[dict]:
+        """Put a `missing` agent back to `active` under the SAME key without asking, in the only two cases with
+        nothing to decide; None means the owner still has to answer.
 
-        - `origin` is given and equals the origin recorded while the key was active: the same Store pack put its own
-          file back under the same name. Switch, goals and conversations carry on as after "same assistant".
-        - Auto is off and the agent has no open goal: nothing starts on its own whichever answer is given, and turning
-          Auto on later is the owner's own decision about the file that is there.
-        The caller checks the file is really back, as for `agent_confirm`."""
+        - `origin` matches the origin recorded while the key was active: the same Store pack restored its own file,
+          so the switch, goals and chats continue as after "same assistant".
+        - Auto is off and the agent has no open goal: nothing starts whatever the answer, and switching Auto on later
+          is the owner's own decision.
+        The caller checks that the file is really back, as for `agent_confirm`."""
         now = time.time()
         with self._Tx(self) as c:
-            r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                          (str(agent_key or ""), brain_id)).fetchone()
-            if r is None or r["status"] != "missing":
+            current = self._keyed_agent_row(c, brain_id, agent_key)
+            if current is None or current['status'] != 'missing':
                 return None
-            if origin and self._origin_of(c, r["agent_key"]) == str(origin):
-                why = {"reason": "same_origin", "origin": str(origin)}
-            elif not r["enabled"] and not c.execute(
-                    "SELECT 1 FROM goals g JOIN goal_agents a ON a.goal_id=g.id WHERE a.agent_key=? AND g.brain_id=? "
-                    "AND g.status='active' LIMIT 1", (r["agent_key"], brain_id)).fetchone():
-                why = {"reason": "nothing_open"}
+            key = current['agent_key']
+            if origin and self._origin_of(c, key) == str(origin):
+                why = {'reason': 'same_origin', 'origin': str(origin)}
+            elif current['enabled'] or self._has_open_goal(c, brain_id, key):
+                return None
             else:
-                return None
-            if r["enabled"]:
-                self._mark_resumed(c, r["agent_key"], now)
-            return self._bump_agent(c, r, "restored", by, now, why, status="active")
+                why = {'reason': 'nothing_open'}
+            if current['enabled']:
+                self._mark_resumed(c, key, now)
+            return self._bump_agent(c, current, 'restored', by, now, why, status='active')
 
-    def session_agent(self, brain_id: str, session_id: str, slug: str, session_created_at: float,
-                      pin: bool = True) -> Optional[dict]:
-        """Agent của một phiên trò chuyện `agent:<slug>`, GHIM theo phiên (review P1-1).
+    @staticmethod
+    def _has_open_goal(c, brain_id: str, agent_key: str) -> bool:
+        hit = _one(
+            c,
+            'SELECT 1 FROM goals AS g JOIN goal_agents AS ga ON ga.goal_id = g.id '
+            "WHERE ga.agent_key = ? AND g.brain_id = ? AND g.status = 'active' LIMIT 1",
+            agent_key,
+            brain_id,
+        )
+        return hit is not None
 
-        Slug chỉ là tên file: xoá rồi tạo lại cùng slug là agent khác với mã khác. Nên phiên đã ghim vào mã A thì
-        mãi là của A: A còn `active` thì trả A, A đã `missing` hay `retired` thì trả None, KHÔNG tự chuyển sang mã
-        mới của cùng slug. A1 chưa có thao tác chủ dự án nối lại phiên cũ; muốn dùng agent mới thì mở phiên mới.
+    def session_agent(
+        self,
+        brain_id: str,
+        session_id: str,
+        slug: str,
+        session_created_at: float,
+        pin: bool = True,
+    ) -> Optional[dict]:
+        """The agent behind an `agent:<slug>` chat session, PINNED per session.
 
-        Phiên chưa ghim được ghim vào dòng `active` hiện tại của slug khi và chỉ khi chắc nó thuộc dòng đó:
-        - đây là mã DUY NHẤT từng có của `(brain, slug)` (gồm phiên mở trước lần bật đầu tiên), hoặc
-        - phiên được tạo từ lúc mã đó được cấp trở đi (`session_created_at` >= `created_at` của mã).
-        Phiên tạo dưới thời một mã cũ mà chưa ghim (chưa có lượt nào) thì không được nhận mã mới: trả None.
-        Ghim một lần, ghi sự kiện `session_pinned`; ghim trùng thì bản đã có thắng."""
-        sid = str(session_id or "").strip()
-        if not sid:
+        A slug is only a file name: deleting and recreating it yields another agent with another key. A session
+        pinned to key A therefore stays with A forever: A while it is `active`, None once it is `missing` or
+        `retired`, never the new key of the same slug. Using the new agent means opening a new session.
+
+        An unpinned session is pinned to the slug's current `active` row only when it surely belongs to it: that key
+        is the only one (brain, slug) ever had, or the session was created at or after the key was minted. A session
+        from an older key's era that never ran a turn does not adopt the new key (None). Pinning happens once and
+        logs a `session_pinned` event; on a race the existing pin wins. With pin=False the same rule is applied
+        without writing anything (used by the UI to show the session state)."""
+        session_id = str(session_id or '').strip()
+        if not session_id:
             return None
         now = time.time()
         with self._Tx(self) as c:
-            link = c.execute("SELECT * FROM session_agents WHERE session_id=?", (sid,)).fetchone()
-            if link is not None:
-                if link["brain_id"] != brain_id:
+            pinned = _one(c, 'SELECT * FROM session_agents WHERE session_id = ?', session_id)
+            if pinned is not None:
+                if pinned['brain_id'] != brain_id:
                     return None
-                r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                              (link["agent_key"], brain_id)).fetchone()
-                return self._agent(r) if r is not None and r["status"] == "active" and r["slug"] == slug else None
-            r = self._live_agent_row(c, brain_id, slug)
-            if r is None or r["status"] != "active":
+                owner = self._keyed_agent_row(c, brain_id, pinned['agent_key'])
+                if owner is None or owner['status'] != 'active' or owner['slug'] != slug:
+                    return None
+                return self._agent(owner)
+            live = self._live_agent_row(c, brain_id, slug)
+            if live is None or live['status'] != 'active':
                 return None
-            n = int(c.execute("SELECT COUNT(*) FROM resonance_agents WHERE brain_id=? AND slug=?",
-                              (brain_id, str(slug))).fetchone()[0])
-            if n > 1 and float(session_created_at or 0) < float(r["created_at"]):
+            generations = _one(
+                c,
+                'SELECT COUNT(*) FROM resonance_agents WHERE brain_id = ? AND slug = ?',
+                brain_id,
+                str(slug),
+            )[0]
+            if int(generations) > 1 and float(live['created_at']) > float(session_created_at or 0):
                 return None
-            if not pin:
-                # Chỉ hỏi (giao diện xem trạng thái phiên): cùng luật, không ghi liên kết.
-                return self._agent(r)
-            c.execute("INSERT INTO session_agents(session_id,brain_id,agent_key,by,created_at) VALUES(?,?,?,?,?)",
-                      (sid, brain_id, r["agent_key"], "host", now))
-            c.execute("INSERT INTO resonance_agent_events(agent_key,brain_id,kind,by,version_before,version_after,"
-                      "payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                      (r["agent_key"], brain_id, "session_pinned", "host", int(r["config_version"]),
-                       int(r["config_version"]), _j({"session_id": sid}), now))
-            return self._agent(r)
+            if pin:
+                version = int(live['config_version'])
+                _insert(
+                    c,
+                    'session_agents',
+                    {
+                        'session_id': session_id,
+                        'brain_id': brain_id,
+                        'agent_key': live['agent_key'],
+                        'by': 'host',
+                        'created_at': now,
+                    },
+                )
+                _insert(
+                    c,
+                    'resonance_agent_events',
+                    {
+                        'agent_key': live['agent_key'],
+                        'brain_id': brain_id,
+                        'kind': 'session_pinned',
+                        'by': 'host',
+                        'version_before': version,
+                        'version_after': version,
+                        'payload_json': _dump({'session_id': session_id}),
+                        'created_at': now,
+                    },
+                )
+            return self._agent(live)
 
     def session_pin(self, session_id: str) -> Optional[dict]:
-        """Đọc liên kết phiên → mã agent đã ghim (để xem và kiểm), None khi chưa ghim."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM session_agents WHERE session_id=?", (str(session_id or ""),)).fetchone()
-            return {"session_id": r["session_id"], "brain_id": r["brain_id"], "agent_key": r["agent_key"],
-                    "created_at": r["created_at"]} if r else None
+        """The session -> agent key pin, or None when the session is not pinned."""
+        with self._reader() as c:
+            pinned = _one(
+                c, 'SELECT * FROM session_agents WHERE session_id = ?', str(session_id or '')
+            )
+        if not pinned:
+            return None
+        return {
+            name: pinned[name] for name in ('session_id', 'brain_id', 'agent_key', 'created_at')
+        }
 
     def session_pins(self, session_ids) -> dict:
-        """{session_id: agent_key} cho nhiều phiên trong MỘT lần đọc. Tab Công việc và huy hiệu việc đọc ghim
-        của hàng trăm phiên; mở một kết nối cho mỗi phiên tốn ~4 ms trên Windows, 20 trợ lý x 150 phiên là 15 giây."""
-        ids = [str(x) for x in (session_ids or []) if x]
-        out: dict = {}
-        if not ids:
-            return out
-        with closing(self._conn()) as c:
-            for i in range(0, len(ids), 500):
-                part = ids[i:i + 500]
-                q = ",".join("?" * len(part))
-                for r in c.execute(f"SELECT session_id, agent_key FROM session_agents WHERE session_id IN ({q})", part):
-                    out[r["session_id"]] = r["agent_key"]
-        return out
+        """{session_id: agent_key} for many sessions in one read. The work tab reads pins for hundreds of sessions,
+        and one connection per session cost seconds on Windows."""
+        wanted = [str(sid) for sid in session_ids or [] if sid]
+        pins: dict = {}
+        if not wanted:
+            return pins
+        batch = 500
+        with self._reader() as c:
+            for start in range(0, len(wanted), batch):
+                chunk = wanted[start : start + batch]
+                marks = ','.join('?' for _ in chunk)
+                query = f'SELECT session_id, agent_key FROM session_agents WHERE session_id IN ({marks})'
+                pins.update(
+                    (row['session_id'], row['agent_key']) for row in c.execute(query, chunk)
+                )
+        return pins
 
-    # ───────────── bản ghi ý định ─────────────
+    # ---------------------------------------------------------------- intents
 
-    def add_intent(self, p: Principal, session_id: str, message_id, text: str, constraints=(),
-                   prev_intent_id: Optional[str] = None, relation: str = "") -> dict:
-        """Ghi nguyên văn lời người dùng. `prev_intent_id`: ý định của revision trước khi tin này cập nhật
-        một mục tiêu; `relation`: "amend" (bổ sung) hay "replace" (thay chỉ dẫn đã nêu)."""
-        rec = self.new_intent(p, session_id, message_id, text, constraints, prev_intent_id, relation)
+    def add_intent(
+        self,
+        p: Principal,
+        session_id: str,
+        message_id,
+        text: str,
+        constraints=(),
+        prev_intent_id: Optional[str] = None,
+        relation: str = '',
+    ) -> dict:
+        """Store the user's words verbatim. `prev_intent_id` is the intent of the revision this message updates;
+        `relation` is "amend" (adds to it) or "replace" (overrides earlier instructions)."""
+        record = self.new_intent(
+            p, session_id, message_id, text, constraints, prev_intent_id, relation
+        )
         with self._Tx(self) as c:
-            self._insert_intent(c, p, rec)
-        return rec
+            self._insert_intent(c, p, record)
+        return record
 
-    def new_intent(self, p: Principal, session_id: str, message_id, text: str, constraints=(),
-                   prev_intent_id: Optional[str] = None, relation: str = "") -> dict:
-        """Dựng bản ghi ý định CHƯA ghi; `revise(intent=...)` ghi nó cùng transaction với revision."""
-        return {"id": _nid("in"), "brain_id": p.brain_id, "session_id": str(session_id or ""),
-                "message_id": message_id, "text": str(text or ""),
-                "constraints": [str(x).strip() for x in (constraints or ()) if str(x).strip()],
-                "prev_intent_id": prev_intent_id, "relation": str(relation or ""), "created_at": time.time()}
+    def new_intent(
+        self,
+        p: Principal,
+        session_id: str,
+        message_id,
+        text: str,
+        constraints=(),
+        prev_intent_id: Optional[str] = None,
+        relation: str = '',
+    ) -> dict:
+        """Build an intent record WITHOUT storing it; `revise(intent=...)` stores it with the revision."""
+        kept = []
+        for item in constraints or ():
+            cleaned = str(item).strip()
+            if cleaned:
+                kept.append(cleaned)
+        return {
+            'id': _new_id('in'),
+            'brain_id': p.brain_id,
+            'session_id': str(session_id or ''),
+            'message_id': message_id,
+            'text': str(text or ''),
+            'constraints': kept,
+            'prev_intent_id': prev_intent_id,
+            'relation': str(relation or ''),
+            'created_at': time.time(),
+        }
 
     def _insert_intent(self, c, p: Principal, rec: dict) -> None:
-        if rec.get("brain_id") != p.brain_id:
-            raise ScopeError("bản ghi ý định không thuộc brain này")
-        if rec.get("prev_intent_id"):
-            self._intent(c, p, rec["prev_intent_id"])
-        c.execute("INSERT INTO intents VALUES(?,?,?,?,?,?,?,?,?)",
-                  (rec["id"], rec["brain_id"], rec["session_id"], rec["message_id"], rec["text"],
-                   _j(rec["constraints"]), rec.get("prev_intent_id"), rec.get("relation") or "", rec["created_at"]))
+        if p.brain_id != rec.get('brain_id'):
+            raise ScopeError('bản ghi ý định không thuộc brain này')
+        previous = rec.get('prev_intent_id')
+        if previous:
+            self._intent(c, p, previous)
+        _insert(
+            c,
+            'intents',
+            {
+                'id': rec['id'],
+                'brain_id': rec['brain_id'],
+                'session_id': rec['session_id'],
+                'message_id': rec['message_id'],
+                'text': rec['text'],
+                'constraints_json': _dump(rec['constraints']),
+                'prev_intent_id': previous,
+                'relation': rec.get('relation') or '',
+                'created_at': rec['created_at'],
+            },
+        )
 
     def _intent(self, c, p: Principal, intent_id: str) -> dict:
-        r = c.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
-        if r is None or r["brain_id"] != p.brain_id:
-            raise ScopeError("bản ghi ý định không tồn tại trong brain này")
-        return {"id": r["id"], "text": r["text"], "constraints": json.loads(r["constraints_json"] or "[]"),
-                "prev_intent_id": r["prev_intent_id"], "relation": r["relation"]}
+        found = _one(c, 'SELECT * FROM intents WHERE id = ?', intent_id)
+        if found is None or p.brain_id != found['brain_id']:
+            raise ScopeError('bản ghi ý định không tồn tại trong brain này')
+        return {
+            'id': found['id'],
+            'text': found['text'],
+            'constraints': json.loads(found['constraints_json'] or '[]'),
+            'prev_intent_id': found['prev_intent_id'],
+            'relation': found['relation'],
+        }
 
     def get_intent(self, p: Principal, intent_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             try:
                 return self._intent(c, p, intent_id)
             except ScopeError:
                 return None
 
-    # ───────────── mục tiêu ─────────────
+    # ---------------------------------------------------------------- goals
 
     def _record(self, c, row) -> R.GoalRecord:
-        rv = c.execute("SELECT * FROM goal_revisions WHERE goal_id=? AND revision=?",
-                       (row["id"], row["revision"])).fetchone()
-        fr = json.loads(rv["frame_json"]) if rv else {}
+        stored = _one(
+            c,
+            'SELECT * FROM goal_revisions WHERE goal_id = ? AND revision = ?',
+            row['id'],
+            row['revision'],
+        )
+        frame = json.loads(stored['frame_json']) if stored else {}
+
+        def listed(name):
+            return tuple(frame.get(name) or ())
+
         return R.GoalRecord(
-            id=row["id"], brain_id=row["brain_id"], owner=row["owner"], revision=row["revision"],
-            output_root=row["output_root"], request_ref=row["request_ref"],
-            intent_id=rv["intent_id"] if rv else "", session_id=row["session_id"],
-            understanding=fr.get("understanding", ""), criteria=tuple(fr.get("criteria") or ()),
-            assumptions=tuple(fr.get("assumptions") or ()), constraints=tuple(fr.get("constraints") or ()),
-            targets=tuple(fr.get("targets") or ()), open_questions=tuple(fr.get("open_questions") or ()),
-            horizon=dict(fr.get("horizon") or {}), relevant_quote=fr.get("relevant_quote", ""),
-            guards=tuple(fr.get("guards") or ()), guard_seq=int(fr.get("guard_seq") or 0),
-            stage=fr.get("stage", "discovery"), mode=fr.get("mode", "achieve"), status=row["status"],
-            budget_calls=row["budget_calls"], calls_used=row["calls_used"], paused=bool(row["paused"]),
-            method_ref=row["method_ref"] or R.DEFAULT_METHOD, method_prev_ref=row["method_prev_ref"] or "",
-            method_revision=int(row["method_revision"] or 0), explore_used=int(row["explore_used"] or 0),
-            method_prev_revision=int(row["method_prev_revision"] or 0),
-            agent_key=self._goal_agent(c, row["id"]))
+            id=row['id'],
+            brain_id=row['brain_id'],
+            owner=row['owner'],
+            revision=row['revision'],
+            output_root=row['output_root'],
+            request_ref=row['request_ref'],
+            intent_id=stored['intent_id'] if stored else '',
+            session_id=row['session_id'],
+            understanding=frame.get('understanding', ''),
+            criteria=listed('criteria'),
+            assumptions=listed('assumptions'),
+            constraints=listed('constraints'),
+            targets=listed('targets'),
+            open_questions=listed('open_questions'),
+            horizon=dict(frame.get('horizon') or {}),
+            relevant_quote=frame.get('relevant_quote', ''),
+            guards=listed('guards'),
+            guard_seq=int(frame.get('guard_seq') or 0),
+            stage=frame.get('stage', 'discovery'),
+            mode=frame.get('mode', 'achieve'),
+            status=row['status'],
+            budget_calls=row['budget_calls'],
+            calls_used=row['calls_used'],
+            paused=bool(row['paused']),
+            method_ref=row['method_ref'] or R.DEFAULT_METHOD,
+            method_prev_ref=row['method_prev_ref'] or '',
+            method_revision=int(row['method_revision'] or 0),
+            explore_used=int(row['explore_used'] or 0),
+            method_prev_revision=int(row['method_prev_revision'] or 0),
+            agent_key=self._goal_agent(c, row['id']),
+        )
 
     @staticmethod
     def _goal_agent(c, goal_id: str) -> str:
-        r = c.execute("SELECT agent_key FROM goal_agents WHERE goal_id=?", (goal_id,)).fetchone()
-        return r["agent_key"] if r else ""
+        link = _one(c, 'SELECT agent_key FROM goal_agents WHERE goal_id = ?', goal_id)
+        return link['agent_key'] if link else ''
 
     @staticmethod
     def _agent_block(c, brain_id: str, agent_key: str, version=None) -> str:
-        """Lý do mã agent KHÔNG được tác động lúc này, đọc trong giao dịch của người gọi; rỗng là được. Cùng nghĩa với
-        `resonance.agent_gate`, để kiểm lại ngay trong giao dịch ghi (không chỉ ở bước kiểm trước đó)."""
+        """Why this agent key may NOT act right now, read inside the caller's transaction ('' = it may). Same meaning
+        as `resonance.agent_gate`, re-checked within the write itself rather than only beforehand."""
         if not agent_key:
-            return "unassigned"
-        r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?", (agent_key, brain_id)).fetchone()
-        if r is None:
-            return "agent_unknown"
-        if r["status"] != "active":
-            return "agent_" + str(r["status"])
-        if not r["enabled"]:
-            return "agent_off"
-        if version is not None and int(version) != int(r["config_version"]):
-            return "agent_changed"
-        return ""
+            return 'unassigned'
+        agent = _one(
+            c,
+            'SELECT * FROM resonance_agents WHERE agent_key = ? AND brain_id = ?',
+            agent_key,
+            brain_id,
+        )
+        if agent is None:
+            return 'agent_unknown'
+        if agent['status'] != 'active':
+            return 'agent_%s' % agent['status']
+        if not agent['enabled']:
+            return 'agent_off'
+        stale = version is not None and int(agent['config_version']) != int(version)
+        return 'agent_changed' if stale else ''
 
     def _goal_row(self, c, p: Principal, goal_id: str):
-        r = c.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone()
-        if r is None or r["brain_id"] != p.brain_id:
-            return None
-        return r
+        goal = _one(c, 'SELECT * FROM goals WHERE id = ?', goal_id)
+        if goal is not None and goal['brain_id'] == p.brain_id:
+            return goal
+        return None
+
+    def _require_goal(self, c, p: Principal, goal_id: str):
+        goal = self._goal_row(c, p, goal_id)
+        if goal is None:
+            raise ScopeError('mục tiêu không tồn tại trong brain này')
+        return goal
+
+    @staticmethod
+    def _goal_by_id(c, goal_id: str):
+        return _one(c, 'SELECT * FROM goals WHERE id = ?', goal_id)
+
+    @staticmethod
+    def _by_idempotency(c, brain_id: str, idempotency_key: str):
+        return _one(
+            c,
+            'SELECT * FROM goals WHERE brain_id = ? AND idempotency_key = ?',
+            brain_id,
+            idempotency_key,
+        )
 
     def find_by_key(self, p: Principal, idempotency_key: str) -> Optional[R.GoalRecord]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM goals WHERE brain_id=? AND idempotency_key=?",
-                          (p.brain_id, idempotency_key)).fetchone()
-            return self._record(c, r) if r else None
+        with self._reader() as c:
+            existing = self._by_idempotency(c, p.brain_id, idempotency_key)
+            return None if existing is None else self._record(c, existing)
 
-    def create(self, p: Principal, intent_id: str, frame: dict, idempotency_key: str, session_id: str = "",
-               output_root: Optional[str] = None, output_base: Optional[str] = None, budget_calls: int = 0,
-               message_ref: Optional[str] = None, work_due_at: Optional[float] = None,
-               handoff_owner: Optional[str] = None, agent_key: Optional[str] = None,
-               agent_version: Optional[int] = None, turn_seq: Optional[int] = None) -> tuple:
-        """Trả (GoalRecord, đã_tạo_mới). Cùng khoá chống trùng thì trả mục tiêu cũ, không ghi gì thêm.
+    @staticmethod
+    def _log_event(c, goal_id: str, kind: str, payload_json: str, by: str, now: float, **extra):
+        """Append a goal event; `extra` may carry revision, source, message_ref and idempotency_key."""
+        values = {'goal_id': goal_id}
+        values.update(extra)
+        values.update(kind=kind, payload_json=payload_json, by=by, created_at=now)
+        return _insert(c, 'goal_events', values)
 
-        A1: `agent_key` gắn mục tiêu vào một agent (bảng goal_agents) trong CÙNG giao dịch, sau khi kiểm lại ngay tại
-        đây agent còn `active`, bật và đúng `agent_version`; không đạt thì AgentStateError, không ghi gì.
+    @staticmethod
+    def _post_outbox(c, goal_id: str, kind: str, payload: dict, now: float) -> None:
+        _insert(
+            c,
+            'outbox',
+            {'goal_id': goal_id, 'kind': kind, 'payload_json': _dump(payload), 'created_at': now},
+        )
 
-        A4: mục tiêu mới có đường sản phẩm LUÔN chờ chủ dự án cho phép phạm vi (D1, không cấp từ lời chat): ghi yêu cầu
-        phạm vi trong cùng giao dịch; lập trong lượt chat thì lượt đó nhận liên kết `draft` (`turn_seq`: ảnh chụp thứ
-        tự quyền đầu lượt)."""
+    def create(
+        self,
+        p: Principal,
+        intent_id: str,
+        frame: dict,
+        idempotency_key: str,
+        session_id: str = '',
+        output_root: Optional[str] = None,
+        output_base: Optional[str] = None,
+        budget_calls: int = 0,
+        message_ref: Optional[str] = None,
+        work_due_at: Optional[float] = None,
+        handoff_owner: Optional[str] = None,
+        agent_key: Optional[str] = None,
+        agent_version: Optional[int] = None,
+        turn_seq: Optional[int] = None,
+    ) -> tuple:
+        """Return (GoalRecord, created). The same idempotency key returns the existing goal and writes nothing.
+
+        A1: `agent_key` links the goal to an agent (goal_agents) in the SAME transaction, after re-checking right here
+        that the agent is active, enabled and at `agent_version`; otherwise AgentStateError and nothing is written.
+
+        A4: a new goal with a product path ALWAYS waits for the owner to grant its scope (chat words never grant it):
+        the scope request is written in the same transaction, and a goal planned inside a chat turn gives that turn a
+        `draft` binding (`turn_seq` is the authority snapshot taken at the start of the turn)."""
         now = time.time()
-        msg = message_ref or idempotency_key
+        origin = message_ref or idempotency_key
         with self._Tx(self) as c:
-            old = c.execute("SELECT * FROM goals WHERE brain_id=? AND idempotency_key=?",
-                            (p.brain_id, idempotency_key)).fetchone()
-            if old is not None:
-                return self._record(c, old), False
+            existing = self._by_idempotency(c, p.brain_id, idempotency_key)
+            if existing is not None:
+                return self._record(c, existing), False
             if agent_key is not None:
-                why = self._agent_block(c, p.brain_id, agent_key, agent_version)
-                if why:
-                    raise AgentStateError(why)
-            intent = self._intent(c, p, intent_id)
-            missing = [x for x in intent["constraints"] if x not in (frame.get("constraints") or [])]
-            if missing:
-                raise R.GoalRejected(f"khung mục tiêu bỏ ràng buộc người dùng đã nêu: {missing}")
-            gid = _nid("g")
-            root = output_root or str(Path(output_base or (Path(STATE_DIR) / "resonance" / "outputs")) / gid)
-            c.execute("INSERT INTO goals(id,brain_id,owner,revision,status,session_id,request_ref,idempotency_key,"
-                      "output_root,user_constraints_json,budget_calls,calls_used,paused,created_at,updated_at) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (gid, p.brain_id, p.id, 1, "active", str(session_id or ""), msg, idempotency_key, root,
-                       _j(intent["constraints"]), max(0, int(budget_calls)), 0, 0, now, now))
-            c.execute("INSERT INTO goal_revisions VALUES(?,?,?,?,?,?,?)",
-                      (gid, 1, intent_id, _j(frame), "tạo", p.by, now))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,message_ref,payload_json,by,"
-                      "idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                      (gid, 1, "created", "host", msg, _j({"intent_id": intent_id}), p.by, "created", now))
-            c.execute("INSERT INTO outbox(goal_id,kind,payload_json,created_at) VALUES(?,?,?,?)",
-                      (gid, "goal.created", _j({"revision": 1}), now))
-            # M3: mục tiêu mới được làm ngay ở lượt tick kế tiếp; có guard thì có lịch quan sát riêng. Lập trong một
-            # lượt chat thì lịch được GIỮ tới khi bàn giao cuối lượt (work_due_at), để việc nền không chen vào giữa lượt.
-            # A2: lý do `created` đủ điều kiện ngay; lập trong lượt chat thì chỉ GIỜ THỨC lùi tới mốc đối soát bàn giao.
-            self._reason_event(c, gid, p.brain_id, "created", "rev:1", 1, due_at=now,
-                               wake_at=float(work_due_at) if work_due_at else now)
+                refusal = self._agent_block(c, p.brain_id, agent_key, agent_version)
+                if refusal:
+                    raise AgentStateError(refusal)
+            asked = self._intent(c, p, intent_id)['constraints']
+            framed = frame.get('constraints') or []
+            dropped = [item for item in asked if item not in framed]
+            if dropped:
+                raise R.GoalRejected(
+                    'khung mục tiêu bỏ ràng buộc người dùng đã nêu: %s' % (dropped,)
+                )
+            goal_id = _new_id('g')
+            if output_root:
+                root = output_root
+            else:
+                base = output_base or (Path(STATE_DIR) / 'resonance' / 'outputs')
+                root = str(Path(base) / goal_id)
+            _insert(
+                c,
+                'goals',
+                {
+                    'id': goal_id,
+                    'brain_id': p.brain_id,
+                    'owner': p.id,
+                    'revision': 1,
+                    'status': 'active',
+                    'session_id': str(session_id or ''),
+                    'request_ref': origin,
+                    'idempotency_key': idempotency_key,
+                    'output_root': root,
+                    'user_constraints_json': _dump(asked),
+                    'budget_calls': max(0, int(budget_calls)),
+                    'calls_used': 0,
+                    'paused': 0,
+                    'created_at': now,
+                    'updated_at': now,
+                },
+            )
+            _insert(
+                c,
+                'goal_revisions',
+                {
+                    'goal_id': goal_id,
+                    'revision': 1,
+                    'intent_id': intent_id,
+                    'frame_json': _dump(frame),
+                    'reason': 'tạo',
+                    'by': p.by,
+                    'created_at': now,
+                },
+            )
+            self._log_event(
+                c,
+                goal_id,
+                'created',
+                _dump({'intent_id': intent_id}),
+                p.by,
+                now,
+                revision=1,
+                source='host',
+                message_ref=origin,
+                idempotency_key='created',
+            )
+            self._post_outbox(c, goal_id, 'goal.created', {'revision': 1}, now)
+            # The goal is worked on at the next tick. A goal planned inside a chat turn only has its WAKE time held
+            # back until the end-of-turn handoff, so background work never interrupts the turn.
+            self._reason_event(
+                c,
+                goal_id,
+                p.brain_id,
+                'created',
+                'rev:1',
+                1,
+                due_at=now,
+                wake_at=float(work_due_at) if work_due_at else now,
+            )
             if agent_key:
-                c.execute("INSERT INTO goal_agents(goal_id,brain_id,agent_key,by,created_at) VALUES(?,?,?,?,?)",
-                          (gid, p.brain_id, agent_key, p.by, now))
-                # mục tiêu MỚI không còn gắn người review cố định. Cần kiểm chứng thì đó là một việc riêng giao
-                # cho trợ lý phù hợp (tab Công việc). `attach_reviewer_teams` chỉ để test dựng lại mục tiêu kiểu cũ (A5),
-                # để đường review của các mục tiêu cũ còn được kiểm.
+                _insert(
+                    c,
+                    'goal_agents',
+                    {
+                        'goal_id': goal_id,
+                        'brain_id': p.brain_id,
+                        'agent_key': agent_key,
+                        'by': p.by,
+                        'created_at': now,
+                    },
+                )
+                # New goals no longer get a fixed reviewer; verification is a separate task for a suitable
+                # assistant. The flag only lets tests rebuild old-style (A5) goals.
                 if self.attach_reviewer_teams:
-                    self._attach_team(c, gid, p.brain_id, agent_key, now)
-            row = c.execute("SELECT * FROM goals WHERE id=?", (gid,)).fetchone()
-            self._scope_sync(c, row, 1, frame, now, p.by, origin_ref=msg)
+                    self._attach_team(c, goal_id, p.brain_id, agent_key, now)
+            goal = self._goal_by_id(c, goal_id)
+            self._scope_sync(c, goal, 1, frame, now, p.by, origin_ref=origin)
             if handoff_owner:
-                self._open_handoff(c, gid, 1, msg, handoff_owner, now, agent_key, agent_version)
+                self._open_handoff(
+                    c, goal_id, 1, origin, handoff_owner, now, agent_key, agent_version
+                )
                 if agent_key:
-                    self._open_binding(c, row, 1, "handoff", msg, agent_key, int(agent_version or 0), now,
-                                       turn_seq=turn_seq)
-            if frame.get("guards"):
-                self._reason_timer(c, gid, p.brain_id, "guard_observe", now + R.GUARD_OBSERVE_S, 1, now)
-            return self._record(c, row), True
+                    self._open_binding(
+                        c,
+                        goal,
+                        1,
+                        'handoff',
+                        origin,
+                        agent_key,
+                        int(agent_version or 0),
+                        now,
+                        turn_seq=turn_seq,
+                    )
+            if frame.get('guards'):
+                self._reason_timer(
+                    c, goal_id, p.brain_id, 'guard_observe', now + R.GUARD_OBSERVE_S, 1, now
+                )
+            return self._record(c, goal), True
 
     def get(self, p: Principal, goal_id: str) -> Optional[R.GoalRecord]:
-        with closing(self._conn()) as c:
-            r = self._goal_row(c, p, goal_id)
-            return self._record(c, r) if r else None
+        with self._reader() as c:
+            goal = self._goal_row(c, p, goal_id)
+            return None if goal is None else self._record(c, goal)
 
     def get_revision(self, p: Principal, goal_id: str, revision: int) -> Optional[dict]:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT frame_json FROM goal_revisions WHERE goal_id=? AND revision=?",
-                          (goal_id, int(revision))).fetchone()
-            return json.loads(r["frame_json"]) if r else None
+            stored = _one(
+                c,
+                'SELECT frame_json FROM goal_revisions WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                int(revision),
+            )
+        return json.loads(stored['frame_json']) if stored else None
 
-    def list_open(self, p: Principal, session_id: Optional[str] = None, agent_key: Optional[str] = None,
-                  unassigned: bool = False) -> list:
-        """Mục tiêu đang mở của brain. `agent_key`: chỉ của đúng agent đó. `unassigned`: chỉ mục tiêu chưa gán."""
-        with closing(self._conn()) as c:
-            q = "SELECT * FROM goals WHERE brain_id=? AND status='active'"
-            args = [p.brain_id]
-            if session_id is not None:
-                q += " AND session_id=?"
-                args.append(str(session_id))
-            if agent_key is not None:
-                q += " AND id IN (SELECT goal_id FROM goal_agents WHERE agent_key=?)"
-                args.append(str(agent_key))
-            if unassigned:
-                q += " AND id NOT IN (SELECT goal_id FROM goal_agents)"
-            q += " ORDER BY updated_at DESC"
-            return [self._record(c, r) for r in c.execute(q, args).fetchall()]
+    def list_open(
+        self,
+        p: Principal,
+        session_id: Optional[str] = None,
+        agent_key: Optional[str] = None,
+        unassigned: bool = False,
+    ) -> list:
+        """Open goals of the brain, optionally only one agent's (`agent_key`) or only unassigned ones."""
+        clauses = ['brain_id = ?', "status = 'active'"]
+        params: list = [p.brain_id]
+        if session_id is not None:
+            clauses.append('session_id = ?')
+            params.append(str(session_id))
+        if agent_key is not None:
+            clauses.append('id IN (SELECT goal_id FROM goal_agents WHERE agent_key = ?)')
+            params.append(str(agent_key))
+        if unassigned:
+            clauses.append('id NOT IN (SELECT goal_id FROM goal_agents)')
+        query = 'SELECT * FROM goals WHERE ' + ' AND '.join(clauses) + ' ORDER BY updated_at DESC'
+        with self._reader() as c:
+            return [self._record(c, goal) for goal in _all(c, query, *params)]
+
+    def _review_removed_ids(self, c) -> set:
+        has_table = _one(
+            c, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_migrations'"
+        )
+        if not has_table:
+            return set()
+        done = _one(c, 'SELECT detail_json FROM review_migrations WHERE name = ?', REVIEW_REMOVED)
+        if not done:
+            return set()
+        return set(json.loads(done['detail_json']).get('goals') or [])
 
     def agent_goal_rows(self, p: Principal, agent_key: str, limit: int = 40) -> list:
-        """Mục tiêu của một trợ lý cho tab Công việc: mục tiêu nó làm (`goal_agents`) và mục tiêu cũ nó đang là
-        người review (đội A5 còn `active`). Đang mở trước, rồi mới nhất. Bản đọc nhẹ, không dựng cả thẻ mục tiêu.
+        """Light rows for an assistant's work tab: goals it works on (goal_agents) plus old open goals where it is
+        still the active A5 reviewer. Open goals first, then newest; no full goal card is built.
 
-        `limit` chỉ áp cho mục tiêu ĐÃ KẾT THÚC: mục tiêu đang mở luôn trả đủ (không giấu việc đang chạy hay cần chủ sau
-        một trần cố định). `revision` đi kèm để Tiếp tục, Huỷ gửi đúng revision đang hiện."""
-        key = str(agent_key or "")
-        lim = max(0, int(limit))
-        union = ("SELECT g.*, 'owner' AS role FROM goals g JOIN goal_agents a ON a.goal_id=g.id "
-                 "WHERE g.brain_id=? AND a.agent_key=? "
-                 "UNION ALL SELECT g.*, 'reviewer' AS role FROM goals g JOIN goal_team t ON t.goal_id=g.id "
-                 "WHERE g.brain_id=? AND t.reviewer_agent_key=? AND t.status='active' AND g.status='active'")
-        args = (p.brain_id, key, p.brain_id, key)
-        with closing(self._conn()) as c:
-            rows = c.execute(f"SELECT * FROM ({union}) WHERE status='active' ORDER BY updated_at DESC", args).fetchall()
-            if lim:
-                rows += c.execute(f"SELECT * FROM ({union}) WHERE status!='active' ORDER BY updated_at DESC LIMIT ?",
-                                  args + (lim,)).fetchall()
-            removed = set()
-            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_migrations'").fetchone():
-                m = c.execute("SELECT detail_json FROM review_migrations WHERE name=?", (REVIEW_REMOVED,)).fetchone()
-                removed = set(json.loads(m["detail_json"]).get("goals") or []) if m else set()
-            out = []
-            for r in rows:
-                rec = self._record(c, r)
-                code = ""
-                if r["status"] == "active" and r["paused"]:
-                    code = REVIEW_REMOVED if r["id"] in removed else "paused"
-                elif r["status"] == "cancelled" and c.execute(
-                        "SELECT 1 FROM goal_events WHERE goal_id=? AND kind='expired' LIMIT 1", (r["id"],)).fetchone():
-                    code = "stuck_closed"
-                out.append({"id": r["id"], "status": r["status"], "run_state": r["run_state"], "reason_code": code,
-                            "block_reason": r["block_reason"], "paused": bool(r["paused"]), "role": r["role"],
-                            "session_id": r["session_id"], "request_ref": r["request_ref"],
-                            "revision": int(r["revision"]), "understanding": rec.understanding,
-                            "updated_at": r["updated_at"]})
-            return out
+        `limit` only applies to FINISHED goals; open goals are always all returned so running work or work that needs
+        the owner is never hidden behind a fixed cap. `revision` lets Continue and Cancel target the shown revision."""
+        key = str(agent_key or '')
+        finished_cap = max(0, int(limit))
+        combined = (
+            "SELECT g.*, 'owner' AS role FROM goals AS g JOIN goal_agents AS ga ON ga.goal_id = g.id "
+            'WHERE g.brain_id = ? AND ga.agent_key = ? '
+            'UNION ALL '
+            "SELECT g.*, 'reviewer' AS role FROM goals AS g JOIN goal_team AS gt ON gt.goal_id = g.id "
+            "WHERE g.brain_id = ? AND gt.reviewer_agent_key = ? AND gt.status = 'active' AND g.status = 'active'"
+        )
+        params = (p.brain_id, key, p.brain_id, key)
+        with self._reader() as c:
+            rows = _all(
+                c,
+                f"SELECT * FROM ({combined}) WHERE status = 'active' ORDER BY updated_at DESC",
+                *params,
+            )
+            if finished_cap:
+                rows = rows + _all(
+                    c,
+                    f"SELECT * FROM ({combined}) WHERE status != 'active' ORDER BY updated_at DESC LIMIT ?",
+                    *params,
+                    finished_cap,
+                )
+            removed = self._review_removed_ids(c)
+            listing = []
+            for goal in rows:
+                listing.append(
+                    {
+                        'id': goal['id'],
+                        'status': goal['status'],
+                        'run_state': goal['run_state'],
+                        'reason_code': self._row_reason_code(c, goal, removed),
+                        'block_reason': goal['block_reason'],
+                        'paused': bool(goal['paused']),
+                        'role': goal['role'],
+                        'session_id': goal['session_id'],
+                        'request_ref': goal['request_ref'],
+                        'revision': int(goal['revision']),
+                        'understanding': self._record(c, goal).understanding,
+                        'updated_at': goal['updated_at'],
+                    }
+                )
+        return listing
+
+    @staticmethod
+    def _row_reason_code(c, goal, removed: set) -> str:
+        if goal['status'] == 'active':
+            if not goal['paused']:
+                return ''
+            return REVIEW_REMOVED if goal['id'] in removed else 'paused'
+        if goal['status'] == 'cancelled':
+            expired = _one(
+                c,
+                "SELECT 1 FROM goal_events WHERE goal_id = ? AND kind = 'expired' LIMIT 1",
+                goal['id'],
+            )
+            if expired:
+                return 'stuck_closed'
+        return ''
 
     def goal_agent_key(self, p: Principal, goal_id: str) -> str:
-        """Mã trợ lý làm mục tiêu (chỉ trong đúng brain), rỗng khi không có. Tab Công việc dùng để không giao kiểm
-        chứng một mục tiêu cho chính trợ lý làm nó."""
-        with closing(self._conn()) as c:
+        """Key of the assistant working on the goal (same brain only), '' when none. The work tab uses it so a goal
+        is never handed for verification to the assistant that made it."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
-                return ""
+                return ''
             return self._goal_agent(c, goal_id)
 
-    def revise(self, p: Principal, goal_id: str, expected_revision: int, frame: dict, reason: str,
-               intent_id: Optional[str] = None, message_ref: str = "", relation: str = "",
-               intent: Optional[dict] = None, work_due_at: Optional[float] = None,
-               handoff_owner: Optional[str] = None, agent_key: Optional[str] = None,
-               agent_version: Optional[int] = None, turn_seq: Optional[int] = None) -> R.GoalRecord:
-        """A1: có `agent_key` thì mục tiêu phải thuộc đúng agent đó (ScopeError nếu không) và agent còn `active`, bật,
-        đúng `agent_version`, kiểm trong cùng giao dịch (AgentStateError).
+    def revise(
+        self,
+        p: Principal,
+        goal_id: str,
+        expected_revision: int,
+        frame: dict,
+        reason: str,
+        intent_id: Optional[str] = None,
+        message_ref: str = '',
+        relation: str = '',
+        intent: Optional[dict] = None,
+        work_due_at: Optional[float] = None,
+        handoff_owner: Optional[str] = None,
+        agent_key: Optional[str] = None,
+        agent_version: Optional[int] = None,
+        turn_seq: Optional[int] = None,
+    ) -> R.GoalRecord:
+        """Write a new revision of the goal's frame.
 
-        A4: revision mới cùng đích tự có quyền revision từ gốc đang active; khác đích thì chờ chủ dự án (mục 5.3). Bản
-        nộp và liên kết của revision cũ được thay chỗ; lượt chat nhận liên kết cho revision mới theo luật ghim gốc."""
+        A1: with `agent_key` the goal must belong to that agent (ScopeError) and the agent must be active, enabled
+        and at `agent_version`, checked in the same transaction (AgentStateError).
+
+        A4: a revision with the same targets inherits a revision grant from the active root scope; new targets wait
+        for the owner. Submissions and bindings of the previous revision are superseded, and the chat turn gets a
+        binding for the new revision under the root-pinning rules."""
         now = time.time()
+        origin = str(message_ref or '')
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
+            goal = self._require_goal(c, p, goal_id)
             if agent_key is not None:
-                if self._goal_agent(c, goal_id) != agent_key:
-                    raise ScopeError("mục tiêu không thuộc trợ lý này")
-                why = self._agent_block(c, p.brain_id, agent_key, agent_version)
-                if why:
-                    raise AgentStateError(why)
-            if int(row["revision"]) != int(expected_revision):
-                raise ConflictError(f"mục tiêu đang ở revision {row['revision']}, không phải {expected_revision}")
-            user_cons = json.loads(row["user_constraints_json"] or "[]")
+                if agent_key != self._goal_agent(c, goal_id):
+                    raise ScopeError('mục tiêu không thuộc trợ lý này')
+                refusal = self._agent_block(c, p.brain_id, agent_key, agent_version)
+                if refusal:
+                    raise AgentStateError(refusal)
+            current = int(goal['revision'])
+            if current != int(expected_revision):
+                raise ConflictError(
+                    'mục tiêu đang ở revision %s, không phải %s'
+                    % (goal['revision'], expected_revision)
+                )
+            required = json.loads(goal['user_constraints_json'] or '[]')
             if intent is not None:
-                # Ghi ý định trong CÙNG transaction: revision bị từ chối thì ý định cũng không còn.
+                # Stored in this transaction, so a rejected revision leaves no orphan intent behind.
                 self._insert_intent(c, p, intent)
-                intent_id = intent["id"]
+                intent_id = intent['id']
             if intent_id:
-                for x in self._intent(c, p, intent_id)["constraints"]:
-                    if x not in user_cons:
-                        user_cons.append(x)
-            missing = [x for x in user_cons if x not in (frame.get("constraints") or [])]
-            if missing:
-                raise R.GoalRejected(f"không được bỏ ràng buộc người dùng đã nêu: {missing}")
-            prev = c.execute("SELECT * FROM goal_revisions WHERE goal_id=? AND revision=?",
-                             (goal_id, row["revision"])).fetchone()
-            old_fr = json.loads(prev["frame_json"]) if prev else {}
-            diff = {k: {"from": old_fr.get(k), "to": frame.get(k)} for k in frame if old_fr.get(k) != frame.get(k)}
-            rev = int(row["revision"]) + 1
-            c.execute("INSERT INTO goal_revisions VALUES(?,?,?,?,?,?,?)",
-                      (goal_id, rev, intent_id or (prev["intent_id"] if prev else ""), _j(frame), reason[:500], p.by, now))
-            c.execute("UPDATE goals SET revision=?, user_constraints_json=?, updated_at=? WHERE id=?",
-                      (rev, _j(user_cons), now, goal_id))
-            # A3: cách làm vừa học chỉ thuộc revision cũ; lượt giữ còn `held` được trả, bài học hết phạm vi.
-            self._close_goal_holds(c, goal_id, "reframed", now, revision=int(row["revision"]))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,message_ref,payload_json,by,"
-                      "idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                      (goal_id, rev, "reframe", "host", str(message_ref or ""),
-                       _j({"reason": reason[:500], "relation": relation, "diff": diff}), p.by,
-                       f"reframe:{rev}", now))
-            c.execute("INSERT INTO outbox(goal_id,kind,payload_json,created_at) VALUES(?,?,?,?)",
-                      (goal_id, "goal.revised", _j({"revision": rev}), now))
-            self._retire_old_revision(c, goal_id, rev, now)
-            self._scope_sync(c, row, rev, frame, now, p.by, origin_ref=str(message_ref or ""))
-            # Cách hiểu mới cần được làm lại; trạng thái chờ người dùng xác nhận revision cũ không còn đúng.
-            if row["status"] == "active":
-                self._reason_event(c, goal_id, row["brain_id"], "revised", f"rev:{rev}", rev, due_at=now,
-                                   wake_at=float(work_due_at) if work_due_at else now)
-                if handoff_owner:
-                    self._open_handoff(c, goal_id, rev, str(message_ref or ""), handoff_owner, now, agent_key,
-                                       agent_version)
-                    if agent_key:
-                        self._open_binding(c, row, rev, "handoff", str(message_ref or ""), agent_key,
-                                           int(agent_version or 0), now, turn_seq=turn_seq)
-                if frame.get("guards") and not c.execute(
-                        "SELECT 1 FROM wake_reasons WHERE goal_id=? AND slot='observe' AND state='pending'",
-                        (goal_id,)).fetchone():
-                    self._reason_timer(c, goal_id, row["brain_id"], "guard_observe", now + R.GUARD_OBSERVE_S, rev, now)
-            return self._record(c, c.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone())
+                for item in self._intent(c, p, intent_id)['constraints']:
+                    if item not in required:
+                        required.append(item)
+            framed = frame.get('constraints') or []
+            dropped = [item for item in required if item not in framed]
+            if dropped:
+                raise R.GoalRejected('không được bỏ ràng buộc người dùng đã nêu: %s' % (dropped,))
+            before = _one(
+                c,
+                'SELECT * FROM goal_revisions WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                current,
+            )
+            old_frame = json.loads(before['frame_json']) if before else {}
+            changes = {}
+            for field in frame:
+                if frame.get(field) != old_frame.get(field):
+                    changes[field] = {'from': old_frame.get(field), 'to': frame.get(field)}
+            revision = current + 1
+            short_reason = reason[:500]
+            _insert(
+                c,
+                'goal_revisions',
+                {
+                    'goal_id': goal_id,
+                    'revision': revision,
+                    'intent_id': intent_id or (before['intent_id'] if before else ''),
+                    'frame_json': _dump(frame),
+                    'reason': short_reason,
+                    'by': p.by,
+                    'created_at': now,
+                },
+            )
+            c.execute(
+                'UPDATE goals SET revision = ?, user_constraints_json = ?, updated_at = ? WHERE id = ?',
+                (revision, _dump(required), now, goal_id),
+            )
+            # A3: a freshly learned method belongs to the old revision only; held turns are released.
+            self._close_goal_holds(c, goal_id, 'reframed', now, revision=current)
+            self._log_event(
+                c,
+                goal_id,
+                'reframe',
+                _dump({'reason': short_reason, 'relation': relation, 'diff': changes}),
+                p.by,
+                now,
+                revision=revision,
+                source='host',
+                message_ref=origin,
+                idempotency_key='reframe:%d' % revision,
+            )
+            self._post_outbox(c, goal_id, 'goal.revised', {'revision': revision}, now)
+            self._retire_old_revision(c, goal_id, revision, now)
+            self._scope_sync(c, goal, revision, frame, now, p.by, origin_ref=origin)
+            # The new understanding has to be worked again; waiting on the user for the old revision no longer applies.
+            if goal['status'] == 'active':
+                self._after_revise(
+                    c,
+                    goal,
+                    revision,
+                    frame,
+                    origin,
+                    now,
+                    work_due_at,
+                    handoff_owner,
+                    agent_key,
+                    agent_version,
+                    turn_seq,
+                )
+            return self._record(c, self._goal_by_id(c, goal_id))
+
+    def _after_revise(
+        self,
+        c,
+        goal,
+        revision,
+        frame,
+        origin,
+        now,
+        work_due_at,
+        handoff_owner,
+        agent_key,
+        agent_version,
+        turn_seq,
+    ) -> None:
+        goal_id = goal['id']
+        self._reason_event(
+            c,
+            goal_id,
+            goal['brain_id'],
+            'revised',
+            'rev:%d' % revision,
+            revision,
+            due_at=now,
+            wake_at=float(work_due_at) if work_due_at else now,
+        )
+        if handoff_owner:
+            self._open_handoff(
+                c, goal_id, revision, origin, handoff_owner, now, agent_key, agent_version
+            )
+            if agent_key:
+                self._open_binding(
+                    c,
+                    goal,
+                    revision,
+                    'handoff',
+                    origin,
+                    agent_key,
+                    int(agent_version or 0),
+                    now,
+                    turn_seq=turn_seq,
+                )
+        if not frame.get('guards'):
+            return
+        observing = _one(
+            c,
+            "SELECT 1 FROM wake_reasons WHERE goal_id = ? AND slot = 'observe' AND state = 'pending'",
+            goal_id,
+        )
+        if not observing:
+            self._reason_timer(
+                c,
+                goal_id,
+                goal['brain_id'],
+                'guard_observe',
+                now + R.GUARD_OBSERVE_S,
+                revision,
+                now,
+            )
 
     def set_paused(self, p: Principal, goal_id: str, paused: bool) -> None:
-        """Chỉ người dùng (owner) đổi pause. Agent không tự bỏ pause của người dùng."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới tạm dừng hoặc tiếp tục mục tiêu")
+        """Pause or resume; owner only, so an agent can never lift a pause the user set."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới tạm dừng hoặc tiếp tục mục tiêu')
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            c.execute("UPDATE goals SET paused=?, updated_at=? WHERE id=?", (1 if paused else 0, time.time(), goal_id))
-            cur = c.execute("INSERT INTO goal_events(goal_id,kind,source,payload_json,by,created_at) VALUES(?,?,?,?,?,?)",
-                            (goal_id, "paused" if paused else "resumed", "owner", "{}", p.by, time.time()))
-            if not paused:
-                # Tiếp tục: thức ngay một lần để xét lại (chỉ kiểm); đầu ra đã lưu trước khi dừng được dùng lại, không
-                # gọi model lần nữa. Lý do đang chờ (góp ý, thử lại) vẫn còn và được xét theo trần hiện tại (A2).
-                self._reason_event(c, goal_id, p.brain_id, "resumed", f"ev:{cur.lastrowid}", int(row["revision"]))
-            else:
+            goal = self._require_goal(c, p, goal_id)
+            c.execute(
+                'UPDATE goals SET paused = ?, updated_at = ? WHERE id = ?',
+                (int(bool(paused)), time.time(), goal_id),
+            )
+            event = self._log_event(
+                c,
+                goal_id,
+                'paused' if paused else 'resumed',
+                '{}',
+                p.by,
+                time.time(),
+                source='owner',
+            )
+            if paused:
                 self._recompute_wake(c, goal_id)
+                return
+            # Resuming wakes the goal once to re-check only: output saved before the pause is reused without another
+            # model call, and pending reasons (feedback, retries) are weighed against the current budget.
+            self._reason_event(
+                c, goal_id, p.brain_id, 'resumed', 'ev:%d' % event.lastrowid, int(goal['revision'])
+            )
 
     def add_calls_used(self, p: Principal, goal_id: str, n: int) -> None:
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            c.execute("UPDATE goals SET calls_used=calls_used+?, updated_at=? WHERE id=?",
-                      (max(0, int(n)), time.time(), goal_id))
+            self._require_goal(c, p, goal_id)
+            c.execute(
+                'UPDATE goals SET calls_used = calls_used + ?, updated_at = ? WHERE id = ?',
+                (max(0, int(n)), time.time(), goal_id),
+            )
 
-    # ───────────── sự kiện và outbox ─────────────
+    # ---------------------------------------------------------------- events and outbox
 
-    def append_event(self, p: Principal, goal_id: str, kind: str, payload: dict, idempotency_key: Optional[str] = None,
-                     revision: Optional[int] = None, source: str = "host", message_ref: str = "") -> int:
+    def append_event(
+        self,
+        p: Principal,
+        goal_id: str,
+        kind: str,
+        payload: dict,
+        idempotency_key: Optional[str] = None,
+        revision: Optional[int] = None,
+        source: str = 'host',
+        message_ref: str = '',
+    ) -> int:
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
+            self._require_goal(c, p, goal_id)
             if idempotency_key:
-                old = c.execute("SELECT id FROM goal_events WHERE goal_id=? AND idempotency_key=?",
-                                (goal_id, idempotency_key)).fetchone()
-                if old is not None:
-                    return int(old["id"])
-            cur = c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,message_ref,payload_json,by,"
-                            "idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                            (goal_id, revision, kind, source, str(message_ref or ""), _j(payload or {}), p.by,
-                             idempotency_key, time.time()))
-            return int(cur.lastrowid)
+                seen = _one(
+                    c,
+                    'SELECT id FROM goal_events WHERE goal_id = ? AND idempotency_key = ?',
+                    goal_id,
+                    idempotency_key,
+                )
+                if seen is not None:
+                    return int(seen['id'])
+            added = self._log_event(
+                c,
+                goal_id,
+                kind,
+                _dump(payload or {}),
+                p.by,
+                time.time(),
+                revision=revision,
+                source=source,
+                message_ref=str(message_ref or ''),
+                idempotency_key=idempotency_key,
+            )
+            return int(added.lastrowid)
 
     def events(self, p: Principal, goal_id: str, limit: int = 500) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            rows = c.execute("SELECT * FROM goal_events WHERE goal_id=? ORDER BY id LIMIT ?",
-                             (goal_id, int(limit))).fetchall()
-            return [{"id": r["id"], "kind": r["kind"], "revision": r["revision"], "source": r["source"],
-                     "message_ref": r["message_ref"], "payload": json.loads(r["payload_json"] or "{}"),
-                     "by": r["by"], "created_at": r["created_at"]} for r in rows]
+            rows = _all(
+                c,
+                'SELECT * FROM goal_events WHERE goal_id = ? ORDER BY id LIMIT ?',
+                goal_id,
+                int(limit),
+            )
+        history = []
+        for row in rows:
+            entry = {
+                name: row[name] for name in ('id', 'kind', 'revision', 'source', 'message_ref')
+            }
+            entry['payload'] = json.loads(row['payload_json'] or '{}')
+            entry['by'] = row['by']
+            entry['created_at'] = row['created_at']
+            history.append(entry)
+        return history
 
     def events_for_message(self, p: Principal, message_ref: str) -> list:
-        """Sự kiện tạo/sửa mục tiêu do đúng một tin nhắn gây ra. Đầu vào của route_request."""
-        with closing(self._conn()) as c:
-            rows = c.execute("SELECT e.goal_id, e.kind, e.message_ref FROM goal_events e JOIN goals g "
-                             "ON g.id=e.goal_id WHERE e.message_ref=? AND g.brain_id=? ORDER BY e.id",
-                             (str(message_ref), p.brain_id)).fetchall()
-            return [{"goal_id": r["goal_id"], "kind": r["kind"], "message_ref": r["message_ref"]} for r in rows]
+        """Goal create/revise events caused by exactly one message; input of route_request."""
+        with self._reader() as c:
+            rows = _all(
+                c,
+                'SELECT ev.goal_id, ev.kind, ev.message_ref FROM goal_events AS ev '
+                'JOIN goals AS g ON g.id = ev.goal_id WHERE ev.message_ref = ? AND g.brain_id = ? ORDER BY ev.id',
+                str(message_ref),
+                p.brain_id,
+            )
+        return [{name: row[name] for name in ('goal_id', 'kind', 'message_ref')} for row in rows]
 
     def outbox_pending(self, limit: int = 100) -> list:
-        with closing(self._conn()) as c:
-            rows = c.execute("SELECT * FROM outbox WHERE delivered_at IS NULL ORDER BY id LIMIT ?",
-                             (int(limit),)).fetchall()
-            return [{"id": r["id"], "goal_id": r["goal_id"], "kind": r["kind"],
-                     "payload": json.loads(r["payload_json"] or "{}"), "created_at": r["created_at"]} for r in rows]
+        with self._reader() as c:
+            rows = _all(
+                c, 'SELECT * FROM outbox WHERE delivered_at IS NULL ORDER BY id LIMIT ?', int(limit)
+            )
+        pending = []
+        for row in rows:
+            pending.append(
+                {
+                    'id': row['id'],
+                    'goal_id': row['goal_id'],
+                    'kind': row['kind'],
+                    'payload': json.loads(row['payload_json'] or '{}'),
+                    'created_at': row['created_at'],
+                }
+            )
+        return pending
 
     def outbox_mark_delivered(self, outbox_id: int) -> None:
         with self._Tx(self) as c:
-            c.execute("UPDATE outbox SET delivered_at=? WHERE id=? AND delivered_at IS NULL", (time.time(), int(outbox_id)))
+            c.execute(
+                'UPDATE outbox SET delivered_at = ? WHERE delivered_at IS NULL AND id = ?',
+                (time.time(), int(outbox_id)),
+            )
 
-    # ═══════════════════ M3: lịch, trạng thái chạy, sổ hành động, đánh giá, bằng chứng ═══════════════════
+    # ================================================================ M3: schedule, run state, actions, evidence
 
     def get_for_host(self, goal_id: str) -> Optional[R.GoalRecord]:
-        """Đọc mục tiêu theo id mà KHÔNG qua principal. Chỉ host dùng (outbox, tick), không đưa cho model."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone()
-            return self._record(c, r) if r else None
+        """Read a goal by id WITHOUT a principal. Host-only (outbox, tick); never handed to a model."""
+        with self._reader() as c:
+            goal = self._goal_by_id(c, goal_id)
+            return None if goal is None else self._record(c, goal)
 
-    # ───────────── lịch đánh thức ─────────────
-    # A2 (thiết kế mục 3, 5, 6): `wakeups` là LỊCH VẬT LÝ, một dòng `work` và một dòng `observe` mỗi mục tiêu, để bản cũ vẫn đọc được. Nguồn thật là `wake_reasons`: mỗi lý do thức có danh tính, lớp, nghĩa vụ, revision nguồn và
-    # giờ đủ điều kiện. Sự kiện (origin=event) chống giao lại bằng `source_ref` của nguồn; hẹn giờ (origin=timer) mỗi
-    # lần một id, hẹn mới chỉ thay hẹn cũ cùng nghĩa vụ. Lịch vật lý tính lại từ các lý do còn chờ (_recompute_wake).
+    # ---------------------------------------------------------------- wake schedule
+    # `wakeups` is the PHYSICAL schedule: one `work` row and one `observe` row per goal, kept so older builds can
+    # still read it. The real source is `wake_reasons`: each reason has an identity, a class, an obligation slot, a
+    # source revision and a due time. Events (origin=event) are deduplicated by their `source_ref`; timers
+    # (origin=timer) get a fresh id each time and a new timer only replaces a pending one in the same slot. The
+    # physical schedule is recomputed from the pending reasons (_recompute_wake).
 
     @staticmethod
-    def _wake(c, goal_id: str, brain_id: str, kind: str, due_at: float, reason: str, keep_earlier: bool = False):
+    def _wake(
+        c,
+        goal_id: str,
+        brain_id: str,
+        kind: str,
+        due_at: float,
+        reason: str,
+        keep_earlier: bool = False,
+    ):
+        due = float(due_at)
         if keep_earlier:
-            old = c.execute("SELECT due_at FROM wakeups WHERE goal_id=? AND kind=?", (goal_id, kind)).fetchone()
-            if old is not None and float(old["due_at"]) <= float(due_at):
+            current = _one(
+                c, 'SELECT due_at FROM wakeups WHERE goal_id = ? AND kind = ?', goal_id, kind
+            )
+            if current is not None and due >= float(current['due_at']):
                 return
-        c.execute("INSERT INTO wakeups(goal_id,brain_id,kind,due_at,reason,updated_at) VALUES(?,?,?,?,?,?) "
-                  "ON CONFLICT(goal_id,kind) DO UPDATE SET due_at=excluded.due_at, reason=excluded.reason, "
-                  "updated_at=excluded.updated_at",
-                  (goal_id, brain_id, kind, float(due_at), str(reason or "")[:200], time.time()))
+        c.execute(
+            'INSERT INTO wakeups (goal_id, brain_id, kind, due_at, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT (goal_id, kind) DO UPDATE SET due_at = excluded.due_at, reason = excluded.reason, '
+            'updated_at = excluded.updated_at',
+            (goal_id, brain_id, kind, due, str(reason or '')[:200], time.time()),
+        )
+
+    @staticmethod
+    def _wake_text(code: str) -> str:
+        return _WAKE_REASON_TEXT.get(code, code)
 
     @classmethod
-    def _reason_event(cls, c, goal_id: str, brain_id: str, code: str, ref: str, revision: int,
-                      due_at: Optional[float] = None, wake_at: Optional[float] = None) -> bool:
-        """Ghi một lý do sự kiện. Giao lại cùng `(code, ref)` thì bỏ qua, dù dòng đầu còn chờ hay đã phục vụ.
-        Sự kiện mới đặt lịch vật lý về giờ của nó (sớm nhất), nên mục tiêu thức đúng một lần để xét, kể cả khi đang
-        bị gác; lần thức đó tự tính lại lịch. `wake_at`: giờ thức khác giờ đủ điều kiện (giữ lịch tới bàn giao)."""
+    def _reason_event(
+        cls,
+        c,
+        goal_id: str,
+        brain_id: str,
+        code: str,
+        ref: str,
+        revision: int,
+        due_at: Optional[float] = None,
+        wake_at: Optional[float] = None,
+    ) -> bool:
+        """Record an event reason. A repeat of the same (code, ref) is ignored whether the first one is still pending
+        or already served. A new event pulls the physical schedule to its own time (earliest wins), so the goal wakes
+        once to look even while parked; that wake recomputes the schedule. `wake_at` lets the wake time differ from
+        the due time (holding the schedule until the end-of-turn handoff)."""
         now = time.time()
         due = now if due_at is None else float(due_at)
-        cur = c.execute("INSERT OR IGNORE INTO wake_reasons(goal_id,brain_id,wake_kind,code,origin,slot,revision,"
-                        "source_ref,due_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (goal_id, brain_id, "work", str(code), "event", "", int(revision), str(ref), due, now))
-        if cur.rowcount == 1:
-            cls._wake(c, goal_id, brain_id, "work", due if wake_at is None else float(wake_at),
-                      _WAKE_TEXT.get(code, code), keep_earlier=True)
-        return cur.rowcount == 1
+        added = (
+            _insert(
+                c,
+                'wake_reasons',
+                {
+                    'goal_id': goal_id,
+                    'brain_id': brain_id,
+                    'wake_kind': 'work',
+                    'code': str(code),
+                    'origin': 'event',
+                    'slot': '',
+                    'revision': int(revision),
+                    'source_ref': str(ref),
+                    'due_at': due,
+                    'created_at': now,
+                },
+                conflict='IGNORE',
+            ).rowcount
+            == 1
+        )
+        if added:
+            wake = due if wake_at is None else float(wake_at)
+            cls._wake(c, goal_id, brain_id, 'work', wake, cls._wake_text(code), keep_earlier=True)
+        return added
 
     @classmethod
-    def _reason_timer(cls, c, goal_id: str, brain_id: str, code: str, due_at: float, revision: int,
-                      now: Optional[float] = None) -> int:
-        """Ghi một hẹn giờ mới. Hẹn cũ CÙNG nghĩa vụ đang chờ thành `superseded`, trong cùng giao dịch. Lịch vật lý
-        chỉ kéo sớm lại (người gọi tính lại lịch đầy đủ ở cuối lần thức)."""
+    def _reason_timer(
+        cls,
+        c,
+        goal_id: str,
+        brain_id: str,
+        code: str,
+        due_at: float,
+        revision: int,
+        now: Optional[float] = None,
+    ) -> int:
+        """Record a new timer. A pending timer in the SAME slot becomes `superseded` in the same transaction. The
+        physical schedule is only pulled earlier; the caller recomputes it fully at the end of its wake."""
         now = time.time() if now is None else float(now)
         slot = HB.slot_of(code)
-        kind = "observe" if slot == "observe" else "work"
-        c.execute("UPDATE wake_reasons SET state='superseded', settled_at=? WHERE goal_id=? AND origin='timer' "
-                  "AND slot=? AND state='pending'", (now, goal_id, slot))
-        cur = c.execute("INSERT INTO wake_reasons(goal_id,brain_id,wake_kind,code,origin,slot,revision,source_ref,"
-                        "due_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (goal_id, brain_id, kind, str(code), "timer", slot, int(revision),
-                         "tm_" + secrets.token_hex(6), float(due_at), now))
-        cls._wake(c, goal_id, brain_id, kind, float(due_at), _WAKE_TEXT.get(code, code), keep_earlier=True)
-        c.execute("DELETE FROM wake_reasons WHERE goal_id=? AND origin='timer' AND state!='pending' AND settled_at<?",
-                  (goal_id, now - SERVED_TIMER_KEEP_S))
-        return int(cur.lastrowid)
+        lane = 'observe' if slot == 'observe' else 'work'
+        c.execute(
+            "UPDATE wake_reasons SET state = 'superseded', settled_at = ? "
+            "WHERE goal_id = ? AND origin = 'timer' AND slot = ? AND state = 'pending'",
+            (now, goal_id, slot),
+        )
+        timer_id = _insert(
+            c,
+            'wake_reasons',
+            {
+                'goal_id': goal_id,
+                'brain_id': brain_id,
+                'wake_kind': lane,
+                'code': str(code),
+                'origin': 'timer',
+                'slot': slot,
+                'revision': int(revision),
+                'source_ref': 'tm_' + secrets.token_hex(6),
+                'due_at': float(due_at),
+                'created_at': now,
+            },
+        ).lastrowid
+        cls._wake(
+            c, goal_id, brain_id, lane, float(due_at), cls._wake_text(code), keep_earlier=True
+        )
+        c.execute(
+            "DELETE FROM wake_reasons WHERE goal_id = ? AND origin = 'timer' AND state != 'pending' AND settled_at < ?",
+            (goal_id, now - SERVED_TIMER_KEEP_S),
+        )
+        return int(timer_id)
+
+    _PARKING_WAITS = ('source_drift', 'handoff', 'fit_rejected', 'publish_settling')
 
     @staticmethod
     def _parked(row) -> bool:
-        """Mục tiêu đang bị GÁC: còn nghĩa vụ nhưng không phục vụ được ngay (thiết kế mục 3, "Lịch vật lý"). Đọc từ
-        trạng thái đã lưu, nên khởi động lại vẫn đúng."""
+        """Whether the goal is PARKED: it still owes work but cannot be served now. Derived from stored state only,
+        so it survives restarts."""
         if row is None:
             return True
-        if int(row["paused"] or 0) or row["run_state"] == "blocked":
+        if row['run_state'] == 'blocked' or int(row['paused'] or 0):
             return True
-        return row["run_state"] == "waiting" and row["block_reason"] in ("source_drift", "handoff", "fit_rejected",
-                                                                         "publish_settling")
+        if row['run_state'] != 'waiting':
+            return False
+        return row['block_reason'] in GoalStore._PARKING_WAITS
 
     @classmethod
     def _recompute_wake(cls, c, goal_id: str) -> None:
-        """Tính lại lịch vật lý từ các lý do còn chờ. Không bị gác: mốc sớm nhất của mọi hẹn giờ và sự kiện. Bị gác:
-        CHỈ hẹn gỡ gác (agent_recheck, guard_recheck, drift_recheck, handoff_wait); hẹn thử lại và sự kiện vẫn lưu
-        nhưng không kéo lịch, kể cả đã quá giờ. Không còn mốc thì xoá dòng."""
-        row = c.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone()
-        if row is None or row["status"] != "active":
-            # A4: lịch `settle` (hoàn tất lần đăng đã chốt) sống độc lập với trạng thái mục tiêu.
-            c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind!='settle'", (goal_id,))
+        """Rebuild the physical schedule from pending reasons. Unparked: the earliest of every timer and event.
+        Parked: ONLY unpark timers (agent_recheck, guard_recheck, drift_recheck, handoff_wait); retries and events stay
+        stored but do not pull the schedule, even when overdue. No candidate left means the row is deleted."""
+        goal = cls._goal_by_id(c, goal_id)
+        if goal is None or goal['status'] != 'active':
+            # A4: the `settle` row (finishing a committed publish) lives independently of the goal state.
+            c.execute("DELETE FROM wakeups WHERE goal_id = ? AND kind != 'settle'", (goal_id,))
             return
-        pend = c.execute("SELECT code, origin, slot, due_at FROM wake_reasons WHERE goal_id=? AND state='pending' "
-                         "ORDER BY due_at", (goal_id,)).fetchall()
-        parked = cls._parked(row)
-        work = [r for r in pend if r["slot"] != "observe" and (
-            not parked or (r["origin"] == "timer" and r["code"] in HB.UNPARK_CODES))]
-        obs = [r for r in pend if r["slot"] == "observe"]
-        for kind, rows in (("work", work), ("observe", obs)):
-            if rows:
-                first = min(rows, key=lambda r: float(r["due_at"]))
-                cls._wake(c, goal_id, row["brain_id"], kind, float(first["due_at"]),
-                          _WAKE_TEXT.get(first["code"], first["code"]))
-            else:
-                c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind=?", (goal_id, kind))
+        pending = _all(
+            c,
+            "SELECT code, origin, slot, due_at FROM wake_reasons WHERE goal_id = ? AND state = 'pending' "
+            'ORDER BY due_at',
+            goal_id,
+        )
+        parked = cls._parked(goal)
+        lanes = {'work': [], 'observe': []}
+        for reason in pending:
+            if reason['slot'] == 'observe':
+                lanes['observe'].append(reason)
+            elif not parked or (reason['origin'] == 'timer' and reason['code'] in HB.UNPARK_CODES):
+                lanes['work'].append(reason)
+        for lane, candidates in lanes.items():
+            if not candidates:
+                c.execute('DELETE FROM wakeups WHERE goal_id = ? AND kind = ?', (goal_id, lane))
+                continue
+            soonest = min(candidates, key=lambda reason: float(reason['due_at']))
+            cls._wake(
+                c,
+                goal_id,
+                goal['brain_id'],
+                lane,
+                float(soonest['due_at']),
+                cls._wake_text(soonest['code']),
+            )
 
-    def add_reason_event(self, p: Principal, goal_id: str, code: str, ref: str, due_at: Optional[float] = None,
-                         revision: Optional[int] = None) -> bool:
+    def add_reason_event(
+        self,
+        p: Principal,
+        goal_id: str,
+        code: str,
+        ref: str,
+        due_at: Optional[float] = None,
+        revision: Optional[int] = None,
+    ) -> bool:
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if row["status"] != "active":
+            goal = self._require_goal(c, p, goal_id)
+            if goal['status'] != 'active':
                 return False
-            return self._reason_event(c, goal_id, p.brain_id, code, ref,
-                                      int(row["revision"] if revision is None else revision), due_at)
+            at_revision = int(goal['revision'] if revision is None else revision)
+            return self._reason_event(c, goal_id, p.brain_id, code, ref, at_revision, due_at)
 
     def supersede_reason_events(self, goal_id: str, code: str, refs) -> int:
-        """T2 (thiết kế 4.3): reaction trên tin gắn goal bị đổi hay bỏ thì nguồn cũ trong lý do `feedback` còn CHỜ của
-        goal đó chốt `superseded` (lý do đã phục vụ giữ nguyên làm bằng chứng). Trả số dòng đã chốt."""
-        refs = [str(x) for x in (refs or []) if x]
-        if not refs:
+        """A reaction on a goal-linked message was changed or removed: its old source in a still PENDING `feedback`
+        reason of that goal becomes `superseded` (served reasons stay as evidence). Returns how many were settled."""
+        sources = [str(ref) for ref in refs or [] if ref]
+        if not sources:
             return 0
+        marks = ', '.join('?' for _ in sources)
         now = time.time()
         with self._Tx(self) as c:
-            n = c.execute(f"UPDATE wake_reasons SET state='superseded', settled_at=?, settled_by='reaction_changed' "
-                          f"WHERE goal_id=? AND code=? AND state='pending' AND origin='event' AND source_ref IN "
-                          f"({','.join('?' * len(refs))})", [now, str(goal_id), str(code)] + refs).rowcount
-            # Nguồn cũ đang thuộc một lượt goal CHƯA chốt (`served` bởi lượt đang chạy): đánh dấu để lượt đó bị huỷ thì
-            # nguồn cũ KHÔNG trở về `pending` cạnh nguồn mới (review T2 vòng 2, cùng lỗi với P2-1 ở lớp 3). Giữ `served`
-            # làm bằng chứng lượt đã đọc nó.
-            c.execute(f"UPDATE wake_reasons SET settled_by='reaction_changed:' || settled_by WHERE goal_id=? AND code=? "
-                      f"AND state='served' AND origin='event' AND settled_by NOT LIKE 'reaction_changed%' AND source_ref IN "
-                      f"({','.join('?' * len(refs))})", [str(goal_id), str(code)] + refs)
-            if n:
+            settled = c.execute(
+                "UPDATE wake_reasons SET state = 'superseded', settled_at = ?, settled_by = 'reaction_changed' "
+                "WHERE goal_id = ? AND code = ? AND state = 'pending' AND origin = 'event' "
+                f'AND source_ref IN ({marks})',
+                [now, str(goal_id), str(code), *sources],
+            ).rowcount
+            # A source already served to a goal turn that has not settled yet is tagged, so cancelling that turn does
+            # not put the old source back to `pending` next to the new one. It stays `served` as proof it was read.
+            c.execute(
+                "UPDATE wake_reasons SET settled_by = 'reaction_changed:' || settled_by "
+                "WHERE goal_id = ? AND code = ? AND state = 'served' AND origin = 'event' "
+                f"AND settled_by NOT LIKE 'reaction_changed%' AND source_ref IN ({marks})",
+                [str(goal_id), str(code), *sources],
+            )
+            if settled:
                 self._recompute_wake(c, str(goal_id))
-            return n
+            return settled
 
     def reason_event_state(self, goal_id: str, code: str, ref: str) -> Optional[str]:
-        """Trạng thái lý do sự kiện `(goal, code, ref)` của A2 (pending, served, superseded...), None khi không có."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT state FROM wake_reasons WHERE goal_id=? AND code=? AND source_ref=? AND origin='event'",
-                          (str(goal_id), str(code), str(ref))).fetchone()
-            return r["state"] if r else None
+        """State of the event reason (goal, code, ref): pending, served, superseded...; None when absent."""
+        with self._reader() as c:
+            found = _one(
+                c,
+                "SELECT state FROM wake_reasons WHERE origin = 'event' AND goal_id = ? AND code = ? AND source_ref = ?",
+                str(goal_id),
+                str(code),
+                str(ref),
+            )
+        return found['state'] if found else None
 
     def goal_brain(self, goal_id: str) -> Optional[dict]:
-        """{brain_id, status, revision} của một goal (host dùng để định tuyến reaction trên tin gắn goal)."""
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT brain_id, status, revision FROM goals WHERE id=?", (str(goal_id),)).fetchone()
-            return dict(r) if r else None
+        """{brain_id, status, revision} of a goal; the host uses it to route reactions on goal-linked messages."""
+        with self._reader() as c:
+            found = _one(
+                c, 'SELECT brain_id, status, revision FROM goals WHERE id = ?', str(goal_id)
+            )
+        return dict(found) if found else None
 
-    def add_timer(self, p: Principal, goal_id: str, code: str, due_at: float, now: Optional[float] = None,
-                  expect_revision: Optional[int] = None) -> int:
-        """Hẹn giờ mới. `expect_revision`: chỉ hẹn khi mục tiêu còn active ở đúng revision đó (CAS, trả 0 nếu không)."""
+    def add_timer(
+        self,
+        p: Principal,
+        goal_id: str,
+        code: str,
+        due_at: float,
+        now: Optional[float] = None,
+        expect_revision: Optional[int] = None,
+    ) -> int:
+        """Schedule a new timer. With `expect_revision` it is only set while the goal is still active at exactly that
+        revision (compare-and-set; returns 0 otherwise)."""
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if expect_revision is not None and (int(row["revision"]) != int(expect_revision)
-                                                or row["status"] != "active"):
-                return 0
-            return self._reason_timer(c, goal_id, p.brain_id, code, due_at, int(row["revision"]), now)
+            goal = self._require_goal(c, p, goal_id)
+            if expect_revision is not None:
+                if goal['status'] != 'active' or int(goal['revision']) != int(expect_revision):
+                    return 0
+            return self._reason_timer(
+                c, goal_id, p.brain_id, code, due_at, int(goal['revision']), now
+            )
 
-    def supersede_timers(self, p: Principal, goal_id: str, slots: tuple = ("retry", "check", "observe"),
-                         now: Optional[float] = None, revision: Optional[int] = None) -> None:
-        """Bỏ hẹn đang chờ của các nghĩa vụ `slots`. `revision`: chỉ bỏ hẹn của đúng revision đó, không đụng nghĩa vụ
-        của revision mới hơn."""
+    def supersede_timers(
+        self,
+        p: Principal,
+        goal_id: str,
+        slots: tuple = ('retry', 'check', 'observe'),
+        now: Optional[float] = None,
+        revision: Optional[int] = None,
+    ) -> None:
+        """Drop pending timers in the given `slots`; with `revision`, only that revision's timers (never a newer
+        revision's obligations)."""
         now = time.time() if now is None else float(now)
-        marks = ",".join("?" for _ in slots)
-        extra, args = ("", ()) if revision is None else (" AND revision=?", (int(revision),))
+        query = (
+            "UPDATE wake_reasons SET state = 'superseded', settled_at = ? WHERE goal_id = ? AND origin = 'timer' "
+            "AND state = 'pending' AND slot IN (%s)" % ', '.join('?' for _ in slots)
+        )
+        params = [now, goal_id, *slots]
+        if revision is not None:
+            query += ' AND revision = ?'
+            params.append(int(revision))
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                return
-            c.execute(f"UPDATE wake_reasons SET state='superseded', settled_at=? WHERE goal_id=? AND origin='timer' "
-                      f"AND state='pending' AND slot IN ({marks}){extra}", (now, goal_id, *slots, *args))
+            if self._goal_row(c, p, goal_id) is not None:
+                c.execute(query, params)
 
-    # ───────────── trạng thái chính sách bền (A2, review mã P1-1) ─────────────
-    # Chuỗi lỗi và tiến bộ quyết định có gọi model tiếp hay không, nên KHÔNG dựng từ sổ thức (sổ ghi theo kiểu cố gắng
-    # và bị cắt còn 200 dòng). Mỗi (mục tiêu, revision) có một dòng `heartbeat_state`. `begin_action` của lượt việc mở
-    # dòng (`open_action`) trong cùng giao dịch giữ lượt; `settle_attempt` kết sổ lượt đó. Tiến trình chết giữa receipt
-    # và kết sổ thì lượt mở được GẤP theo hướng bảo thủ: action lỗi là một lượt lỗi, action xong mà chưa kết sổ là một
-    # lượt không tiến bộ. Không đủ căn cứ thì không cấp thêm lượt.
+    # ---------------------------------------------------------------- durable policy chain (A2)
+    # Failure and progress streaks decide whether another model call is allowed, so they are NOT rebuilt from the
+    # wake log (best effort, trimmed to 200 rows). Each (goal, revision) has one `heartbeat_state` row. A work
+    # action's `begin_action` opens it (`open_action`) in the reserving transaction and `settle_attempt` closes it.
+    # If the process dies between receipt and settlement the open attempt is FOLDED conservatively: a failed action
+    # is one failure, a finished but unsettled one is one attempt without progress. No evidence, no extra turn.
+
+    @staticmethod
+    def _blank_chain(goal_id: str, revision: int, best: int = -1) -> dict:
+        return {
+            'goal_id': goal_id,
+            'revision': int(revision),
+            'best': best,
+            'stall': 0,
+            'fails': 0,
+            'last_error': '',
+            'open_action': '',
+        }
 
     @staticmethod
     def _hb_row(c, goal_id: str, revision: int) -> dict:
-        r = c.execute("SELECT * FROM heartbeat_state WHERE goal_id=? AND revision=?", (goal_id, int(revision))).fetchone()
-        return dict(r) if r else {"goal_id": goal_id, "revision": int(revision), "best": -1, "stall": 0, "fails": 0,
-                                  "last_error": "", "open_action": ""}
+        stored = _one(
+            c,
+            'SELECT * FROM heartbeat_state WHERE goal_id = ? AND revision = ?',
+            goal_id,
+            int(revision),
+        )
+        return dict(stored) if stored else GoalStore._blank_chain(goal_id, revision)
 
     @staticmethod
     def _hb_fold(c, st: dict) -> dict:
-        """Gấp lượt đang mở mà đã kết thúc (không còn `running`) vào chuỗi, theo hướng bảo thủ."""
-        aid = st.get("open_action") or ""
-        if not aid:
+        """Fold an open attempt whose action already ended (no longer `running`) into the chain, conservatively."""
+        open_id = st.get('open_action') or ''
+        if not open_id:
             return st
-        a = c.execute("SELECT status, receipt_json FROM actions WHERE id=?", (aid,)).fetchone()
-        if a is None or a["status"] == "running":
+        action = _one(c, 'SELECT status, receipt_json FROM actions WHERE id = ?', open_id)
+        if action is None or action['status'] == 'running':
             return st
-        st = dict(st)
-        code = str(json.loads(a["receipt_json"] or "{}").get("error_code") or "")
-        if code == "not_run":
-            # Huỷ trước lời gọi engine (abort_action): không tính lỗi, không tính tiến bộ.
-            st["open_action"] = ""
-            return st
-        if a["status"] in ("failed", "cancelled", "uncertain"):
-            st["fails"] = int(st["fails"]) + 1
-            st["last_error"] = str(json.loads(a["receipt_json"] or "{}").get("error_code") or a["status"])
+        folded = dict(st, open_action='')
+        error_code = str(json.loads(action['receipt_json'] or '{}').get('error_code') or '')
+        if error_code == 'not_run':
+            # Aborted before the engine call (abort_action): neither a failure nor progress.
+            return folded
+        if action['status'] in ('failed', 'cancelled', 'uncertain'):
+            folded['fails'] = int(folded['fails']) + 1
+            folded['last_error'] = error_code or str(action['status'])
         else:
-            st["stall"] = int(st["stall"]) + 1
-            st["last_error"] = ""
-        st["open_action"] = ""
-        return st
+            folded['stall'] = int(folded['stall']) + 1
+            folded['last_error'] = ''
+        return folded
 
     @staticmethod
     def _hb_save(c, st: dict, now: float) -> None:
-        c.execute("INSERT INTO heartbeat_state(goal_id,revision,best,stall,fails,last_error,open_action,updated_at) "
-                  "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(goal_id,revision) DO UPDATE SET best=excluded.best, "
-                  "stall=excluded.stall, fails=excluded.fails, last_error=excluded.last_error, "
-                  "open_action=excluded.open_action, updated_at=excluded.updated_at",
-                  (st["goal_id"], int(st["revision"]), int(st["best"]), int(st["stall"]), int(st["fails"]),
-                   str(st["last_error"] or "")[:80], str(st["open_action"] or ""), float(now)))
+        c.execute(
+            'INSERT INTO heartbeat_state (goal_id, revision, best, stall, fails, last_error, open_action, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (goal_id, revision) DO UPDATE SET '
+            'best = excluded.best, stall = excluded.stall, fails = excluded.fails, last_error = excluded.last_error, '
+            'open_action = excluded.open_action, updated_at = excluded.updated_at',
+            (
+                st['goal_id'],
+                int(st['revision']),
+                int(st['best']),
+                int(st['stall']),
+                int(st['fails']),
+                str(st['last_error'] or '')[:80],
+                str(st['open_action'] or ''),
+                float(now),
+            ),
+        )
 
     def chain_state(self, p: Principal, goal_id: str, revision: int) -> dict:
-        """Chuỗi của (mục tiêu, revision) để quyết định, đã gấp lượt mở đã kết thúc (chỉ đọc, không ghi)."""
-        with closing(self._conn()) as c:
+        """The (goal, revision) chain used for decisions, with an ended open attempt folded in (read only)."""
+        with self._reader() as c:
+            chain = self._hb_row(c, goal_id, revision)
             if self._goal_row(c, p, goal_id) is None:
-                return self._hb_row(c, goal_id, revision)
-            return self._hb_fold(c, self._hb_row(c, goal_id, revision))
+                return chain
+            return self._hb_fold(c, chain)
 
-    def settle_attempt(self, p: Principal, goal_id: str, revision: int, action_id: str, met_count: Optional[int],
-                       error_code: str = "", now: Optional[float] = None) -> dict:
-        """Kết sổ MỘT lượt việc vào chuỗi. `met_count` None là lượt lỗi (`error_code`), trừ `held`: đầu ra giữ lại vì bị
-        chặn trước khi đăng, chưa biết kết quả, không tính lỗi, không tính tiến bộ. Lượt đã được gấp trước đó thì bỏ
-        qua (không tính hai lần). Trả chuỗi sau khi kết sổ."""
+    def settle_attempt(
+        self,
+        p: Principal,
+        goal_id: str,
+        revision: int,
+        action_id: str,
+        met_count: Optional[int],
+        error_code: str = '',
+        now: Optional[float] = None,
+    ) -> dict:
+        """Close ONE work attempt into the chain. met_count None is a failure (`error_code`), except `held`: output
+        held back before publishing has no known result, so it is neither failure nor progress. An attempt that was
+        already folded is skipped (never counted twice). Returns the chain after settling."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
-            st = self._hb_row(c, goal_id, revision)
-            if st.get("open_action") != str(action_id):
-                return self._hb_fold(c, st)
-            st = dict(st, open_action="")
-            if met_count is None and error_code != "held":
-                st["fails"], st["last_error"] = int(st["fails"]) + 1, str(error_code or "failed")
-            elif met_count is not None:
-                st["last_error"] = ""
-                if int(met_count) > int(st["best"]):
-                    st["best"], st["stall"] = int(met_count), 0
+            chain = self._hb_row(c, goal_id, revision)
+            if str(action_id) != chain.get('open_action'):
+                return self._hb_fold(c, chain)
+            chain = dict(chain, open_action='')
+            if met_count is not None:
+                chain['last_error'] = ''
+                if int(met_count) <= int(chain['best']):
+                    chain['stall'] = int(chain['stall']) + 1
                 else:
-                    st["stall"] = int(st["stall"]) + 1
-            self._hb_save(c, st, now)
-            return st
+                    chain['best'] = int(met_count)
+                    chain['stall'] = 0
+            elif error_code != 'held':
+                chain['fails'] = int(chain['fails']) + 1
+                chain['last_error'] = str(error_code or 'failed')
+            self._hb_save(c, chain, now)
+            return chain
 
-    def abort_action(self, p: Principal, action_id: str, now: Optional[float] = None, code: str = "not_run",
-                     detail: str = "", recheck_at: Optional[float] = None) -> bool:
-        """Huỷ một lượt việc đã ghi ý định mà CHƯA gọi model (lần thức bị huỷ ngay sau pha chuẩn bị, hay pha chuẩn bị lỗi).
-        Một giao dịch: action thành `cancelled`/`not_run`, trả lượt đã giữ, lý do lượt đó đã phục vụ trở lại `pending`,
-        bỏ hẹn phục hồi của nó, đóng lượt trong chuỗi bền mà không tính lỗi hay tiến bộ, đưa trạng thái `running` về
-        `ready`. Chỉ áp dụng cho action còn `running`; trả False nếu không phải.
+    @staticmethod
+    def _brain_action(c, brain_id: str, action_id: str):
+        return _one(
+            c,
+            'SELECT act.* FROM actions AS act JOIN goals AS g ON g.id = act.goal_id WHERE act.id = ? AND g.brain_id = ?',
+            action_id,
+            brain_id,
+        )
 
-        `recheck_at` (A5, review mã vòng 1, R1): pha chuẩn bị LỖI thì cùng giao dịch hoàn còn gác mục tiêu và hẹn kiểm lại
-        bằng code, để lỗi lặp lại không thành vòng thức liên tục. Lượt review: `blocked/review_engine` và hẹn
-        `review_recheck` (như engine review không dựng được). Lượt việc: `blocked/prepare_error` và hẹn `prepare_recheck`.
-        Chỉ gác khi mục tiêu còn active ở đúng revision của lượt."""
+    @staticmethod
+    def _same_live_revision(goal, action) -> bool:
+        return (
+            goal is not None
+            and goal['status'] == 'active'
+            and int(goal['revision']) == int(action['revision'])
+        )
+
+    def abort_action(
+        self,
+        p: Principal,
+        action_id: str,
+        now: Optional[float] = None,
+        code: str = 'not_run',
+        detail: str = '',
+        recheck_at: Optional[float] = None,
+    ) -> bool:
+        """Cancel a work or review action whose intent was written but whose model call never happened (the wake was
+        cancelled right after preparing, or preparing failed). One transaction: the action becomes cancelled/not_run,
+        the reserved turn is refunded, the reasons it served go back to pending, its recovery timer is dropped, the
+        chain attempt closes without counting, and `running` goes back to `ready`. False unless still `running`.
+
+        `recheck_at`: when PREPARING failed, the same transaction parks the goal and schedules a recheck by code so
+        a repeating failure cannot spin: reviews get blocked/review_engine with `review_recheck`, work gets
+        blocked/prepare_error with `prepare_recheck`. Only while the goal is active at the action's revision."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
-            a = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.id=? AND g.brain_id=?",
-                          (action_id, p.brain_id)).fetchone()
-            if a is None or a["status"] != "running" or a["kind"] not in ("work", "review"):
+            action = self._brain_action(c, p.brain_id, action_id)
+            if (
+                action is None
+                or action['status'] != 'running'
+                or action['kind'] not in ('work', 'review')
+            ):
                 return False
-            ok = self._refund_not_run(c, a, now, code,
-                                      detail or "lần thức bị huỷ trước khi gọi model; lượt được trả lại")
-            if ok and recheck_at is not None:
-                g = c.execute("SELECT * FROM goals WHERE id=?", (a["goal_id"],)).fetchone()
-                if g is not None and g["status"] == "active" and int(g["revision"]) == int(a["revision"]):
-                    review = a["kind"] == "review"
-                    reason = "review_engine" if review else "prepare_error"
-                    c.execute("UPDATE goals SET run_state='blocked', block_reason=?, updated_at=? WHERE id=?",
-                              (reason, now, g["id"]))
-                    c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                              "VALUES(?,?,?,?,?,?,?)", (g["id"], int(g["revision"]), "run.blocked", "host",
-                                                        _j({"reason": reason, "code": code, "action_id": a["id"],
-                                                            "detail": str(detail or "")[:200]}), p.by, now))
-                    self._reason_timer(c, g["id"], g["brain_id"], "review_recheck" if review else "prepare_recheck",
-                                       float(recheck_at), int(g["revision"]), now)
-                    # Đã gác: lịch vật lý chỉ còn hẹn kiểm lại, không còn lý do vừa trả về (chúng đã quá giờ).
-                    self._recompute_wake(c, g["id"])
-            return ok
+            refunded = self._refund_not_run(
+                c,
+                action,
+                now,
+                code,
+                detail or 'lần thức bị huỷ trước khi gọi model; lượt được trả lại',
+            )
+            if not refunded or recheck_at is None:
+                return refunded
+            goal = self._goal_by_id(c, action['goal_id'])
+            if self._same_live_revision(goal, action):
+                is_review = action['kind'] == 'review'
+                block = 'review_engine' if is_review else 'prepare_error'
+                c.execute(
+                    "UPDATE goals SET run_state = 'blocked', block_reason = ?, updated_at = ? WHERE id = ?",
+                    (block, now, goal['id']),
+                )
+                note = {
+                    'reason': block,
+                    'code': code,
+                    'action_id': action['id'],
+                    'detail': str(detail or '')[:200],
+                }
+                self._log_event(
+                    c,
+                    goal['id'],
+                    'run.blocked',
+                    _dump(note),
+                    p.by,
+                    now,
+                    revision=int(goal['revision']),
+                    source='host',
+                )
+                self._reason_timer(
+                    c,
+                    goal['id'],
+                    goal['brain_id'],
+                    'review_recheck' if is_review else 'prepare_recheck',
+                    float(recheck_at),
+                    int(goal['revision']),
+                    now,
+                )
+                # Parked now: only the recheck timer may pull the schedule, not the overdue reasons just returned.
+                self._recompute_wake(c, goal['id'])
+            return refunded
 
     def mark_engine(self, p: Principal, action_id: str, now: Optional[float] = None) -> bool:
-        """Mốc "pha chuẩn bị xong, sắp gọi engine" của một lượt việc hay review (A5, review mã vòng 1, R1). Một giao dịch:
-        ghi `engine_at` vào ý định của hành động còn `running` và đưa mục tiêu sang `running` (khi còn active ở đúng
-        revision của lượt). Trả False khi hành động không còn `running` (đã hoàn hay đã đóng): người gọi KHÔNG gọi engine.
+        """Mark "preparing done, the engine is about to be called" for a work or review action. One transaction:
+        stamp `engine_at` on the intent of a still running action and move the goal to `running` (when active at the
+        action's revision). False when the action is no longer running: the caller must NOT call the engine.
 
-        Đối soát dựa vào mốc này: hành động mang giao thức mốc (`engine_mark`) mà chưa có `engine_at` thì host CHẮC CHẮN
-        engine chưa chạy (lỗi hay tiến trình chết trong pha chuẩn bị, kể cả khi lần hoàn ngay lúc đó cũng lỗi), nên được
-        hoàn; đã có `engine_at` thì engine có thể đã chạy và lượt vẫn tính."""
+        Reconciliation relies on this: an action using the mark protocol (`engine_mark`) without `engine_at` surely
+        never reached the engine and may be refunded; with `engine_at` the engine may have run and the turn counts."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
-            a = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.id=? AND g.brain_id=?",
-                          (action_id, p.brain_id)).fetchone()
-            if a is None or a["status"] != "running":
+            action = self._brain_action(c, p.brain_id, action_id)
+            if action is None or action['status'] != 'running':
                 return False
-            it = json.loads(a["intent_json"] or "{}")
-            c.execute("UPDATE actions SET intent_json=?, updated_at=? WHERE id=? AND status='running'",
-                      (_j({**it, "engine_at": now}), now, a["id"]))
-            g = c.execute("SELECT * FROM goals WHERE id=?", (a["goal_id"],)).fetchone()
-            if g is not None and g["status"] == "active" and int(g["revision"]) == int(a["revision"]):
-                if (g["run_state"], g["block_reason"]) != ("running", ""):
-                    c.execute("UPDATE goals SET run_state='running', block_reason='', updated_at=? WHERE id=?",
-                              (now, g["id"]))
-                    c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                              "VALUES(?,?,?,?,?,?,?)", (g["id"], int(g["revision"]), "run.running", "host",
-                                                        _j({"reason": ""}), p.by, now))
+            stamped = dict(json.loads(action['intent_json'] or '{}'))
+            stamped['engine_at'] = now
+            c.execute(
+                "UPDATE actions SET intent_json = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+                (_dump(stamped), now, action['id']),
+            )
+            goal = self._goal_by_id(c, action['goal_id'])
+            if not self._same_live_revision(goal, action):
+                return True
+            if goal['run_state'] == 'running' and goal['block_reason'] == '':
+                return True
+            c.execute(
+                "UPDATE goals SET run_state = 'running', block_reason = '', updated_at = ? WHERE id = ?",
+                (now, goal['id']),
+            )
+            self._log_event(
+                c,
+                goal['id'],
+                'run.running',
+                _dump({'reason': ''}),
+                p.by,
+                now,
+                revision=int(goal['revision']),
+                source='host',
+            )
             return True
 
     def _refund_not_run(self, c, a, now: float, code: str, detail: str) -> bool:
-        """MỘT đường hoàn cho lượt mà host CHẮC CHẮN engine chưa chạy (A5 mục 6.2): huỷ trước lời gọi, hay engine không
-        dựng được (lượt review). Một giao dịch, khoá bằng CAS trên hành động (`running` sang `cancelled`): hoàn lặp, hoàn
-        sau khi mở lại kho, hay huỷ sau khi đã hoàn đều không trừ hai lần. Trả lượt (tổng và vai), hạ `charged` của hàng
-        review, trả lý do đã phục vụ về `pending`, bỏ hẹn phục hồi của nó; không để hành động hay hàng review `running`."""
-        aid, gid, rev = a["id"], a["goal_id"], int(a["revision"])
-        cur = c.execute("UPDATE actions SET status='cancelled', receipt_json=?, lease_until=NULL, updated_at=? WHERE id=? "
-                        "AND status='running'",
-                        (_j({"action_id": aid, "status": "cancelled", "error_code": "not_run",
-                             "not_run_reason": code, "error_detail": detail}), now, aid))
-        if cur.rowcount != 1:
+        """The single refund path for a turn whose engine surely never ran (cancelled before the call, or a review
+        engine that could not be built). Guarded by a compare-and-set on the action (running -> cancelled), so a
+        repeated refund, a refund after reopening, or a cancel after a refund never charges twice. Returns the turn
+        (total and role), uncharges the review row, puts served reasons back to pending and drops the recovery timer;
+        neither the action nor the review row is left `running`."""
+        action_id = a['id']
+        goal_id = a['goal_id']
+        revision = int(a['revision'])
+        receipt = {
+            'action_id': action_id,
+            'status': 'cancelled',
+            'error_code': 'not_run',
+            'not_run_reason': code,
+            'error_detail': detail,
+        }
+        flipped = c.execute(
+            "UPDATE actions SET status = 'cancelled', receipt_json = ?, lease_until = NULL, updated_at = ? "
+            "WHERE id = ? AND status = 'running'",
+            (_dump(receipt), now, action_id),
+        ).rowcount
+        if flipped != 1:
             return False
-        it = json.loads(a["intent_json"] or "{}")
-        if not it.get("refunded"):
-            # Lượt việc của mục tiêu có đội đã được trả khi engine không dựng được (`release_call`): không trả lần hai.
-            hid = str(it.get("hold_id") or "")
-            back = c.execute("UPDATE call_holds SET status='held', action_id='', gen=gen+1, updated_at=? WHERE id=? AND "
-                             "status='attached' AND action_id=?", (now, hid, aid)).rowcount if hid else 0
-            if not back:
-                # Lượt dùng lượt giữ (A3) thì lượt đó trở lại `held`, bộ đếm không đổi; lượt thường thì trả như A2.
-                c.execute("UPDATE goals SET calls_used=MAX(0,calls_used-1), updated_at=? WHERE id=?", (now, gid))
-                if it.get("role"):
-                    c.execute("UPDATE team_calls SET used=MAX(0,used-1) WHERE goal_id=? AND role=?",
-                              (gid, it["role"]))
-        if a["kind"] == "review":
-            c.execute("UPDATE reviews SET status='cancelled', charged=0, reason_code=?, finished_at=? WHERE action_id=? "
-                      "AND status='running'", (str(code)[:40], now, aid))
-            self._drop_idle_action_recovery(c, gid, now)
-        c.execute("UPDATE wake_reasons SET state='pending', settled_at=NULL, settled_by='' WHERE goal_id=? AND "
-                  "state='served' AND settled_by=?", (gid, aid))
-        if a["kind"] == "work":
-            # Hẹn `recovery` chỉ lượt việc dùng. Hẹn `action_recovery` của lượt review KHÔNG bỏ: nó không mang mã hành
-            # động, có thể trùng nghĩa vụ của một lần đăng dở; nó chỉ đối soát bằng code nên thức thừa một lần là vô hại.
-            c.execute("UPDATE wake_reasons SET state='superseded', settled_at=? WHERE goal_id=? AND origin='timer' AND "
-                      "state='pending' AND code='recovery' AND revision=?", (now, gid, rev))
-        st = self._hb_row(c, gid, rev)
-        if st.get("open_action") == aid:
-            self._hb_save(c, dict(st, open_action=""), now)
-        c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=? AND "
-                  "run_state='running'", (now, gid))
-        self._recompute_wake(c, gid)
+        intent = json.loads(a['intent_json'] or '{}')
+        # A team goal's work turn already returned at engine-build failure (`release_call`) is not returned again.
+        if not intent.get('refunded'):
+            self._return_turn(c, goal_id, action_id, intent, now)
+        if a['kind'] == 'review':
+            c.execute(
+                "UPDATE reviews SET status = 'cancelled', charged = 0, reason_code = ?, finished_at = ? "
+                "WHERE action_id = ? AND status = 'running'",
+                (str(code)[:40], now, action_id),
+            )
+            self._drop_idle_action_recovery(c, goal_id, now)
+        c.execute(
+            "UPDATE wake_reasons SET state = 'pending', settled_at = NULL, settled_by = '' "
+            "WHERE goal_id = ? AND state = 'served' AND settled_by = ?",
+            (goal_id, action_id),
+        )
+        if a['kind'] == 'work':
+            # Only work turns use `recovery`. A review's `action_recovery` timer stays: it carries no action id, may
+            # belong to an unfinished publish, and an extra wake that only reconciles is harmless.
+            c.execute(
+                "UPDATE wake_reasons SET state = 'superseded', settled_at = ? WHERE goal_id = ? AND origin = 'timer' "
+                "AND state = 'pending' AND code = 'recovery' AND revision = ?",
+                (now, goal_id, revision),
+            )
+        chain = self._hb_row(c, goal_id, revision)
+        if chain.get('open_action') == action_id:
+            self._hb_save(c, dict(chain, open_action=''), now)
+        c.execute(
+            "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? WHERE id = ? AND run_state = 'running'",
+            (now, goal_id),
+        )
+        self._recompute_wake(c, goal_id)
         return True
 
-    def chain_adopt(self, p: Principal, goal_id: str, revision: int, met_count: int,
-                    now: Optional[float] = None) -> dict:
-        """Bản chat tiếp nhận là LƯỢT ĐẦU của chuỗi revision (A2 mục 3)."""
+    @staticmethod
+    def _return_turn(c, goal_id: str, action_id: str, intent: dict, now: float) -> None:
+        """Give back the turn a cancelled action had reserved: a call hold (A3) goes back to `held` with the counters
+        untouched; otherwise the goal (and the team role, if any) gets one turn back."""
+        hold_id = str(intent.get('hold_id') or '')
+        if hold_id:
+            reheld = c.execute(
+                "UPDATE call_holds SET status = 'held', action_id = '', gen = gen + 1, updated_at = ? "
+                "WHERE id = ? AND status = 'attached' AND action_id = ?",
+                (now, hold_id, action_id),
+            ).rowcount
+            if reheld:
+                return
+        c.execute(
+            'UPDATE goals SET calls_used = MAX(0, calls_used - 1), updated_at = ? WHERE id = ?',
+            (now, goal_id),
+        )
+        if intent.get('role'):
+            c.execute(
+                'UPDATE team_calls SET used = MAX(0, used - 1) WHERE goal_id = ? AND role = ?',
+                (goal_id, intent['role']),
+            )
+
+    def chain_adopt(
+        self, p: Principal, goal_id: str, revision: int, met_count: int, now: Optional[float] = None
+    ) -> dict:
+        """An adopted chat draft counts as the FIRST attempt of the revision's chain."""
         now = time.time() if now is None else float(now)
+        chain = self._blank_chain(goal_id, revision, best=int(met_count))
         with self._Tx(self) as c:
-            st = {"goal_id": goal_id, "revision": int(revision), "best": int(met_count), "stall": 0, "fails": 0,
-                  "last_error": "", "open_action": ""}
-            self._hb_save(c, st, now)
-            return st
+            self._hb_save(c, chain, now)
+        return chain
 
-    def reasons(self, p: Principal, goal_id: str, state: Optional[str] = "pending") -> list:
-        with closing(self._conn()) as c:
+    def reasons(self, p: Principal, goal_id: str, state: Optional[str] = 'pending') -> list:
+        query = 'SELECT * FROM wake_reasons WHERE goal_id = ?'
+        params = [goal_id]
+        if state:
+            query += ' AND state = ?'
+            params.append(state)
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            q, args = "SELECT * FROM wake_reasons WHERE goal_id=?", [goal_id]
-            if state:
-                q += " AND state=?"
-                args.append(state)
-            return [dict(r) for r in c.execute(q + " ORDER BY id", args).fetchall()]
+            return [dict(row) for row in _all(c, query + ' ORDER BY id', *params)]
 
-    def reason_snapshot(self, p: Principal, goal_id: str, now: float, wake_kind: str = "work") -> list:
-        """Ảnh chụp: lý do `pending` đã đủ điều kiện (`due_at <= now`) của một loại lịch, với cả sự kiện lẫn hẹn giờ.
-        Chỉ các id trong ảnh chụp được xét và được phục vụ; lý do đến sau vẫn chờ lần sau."""
-        with closing(self._conn()) as c:
+    def reason_snapshot(
+        self, p: Principal, goal_id: str, now: float, wake_kind: str = 'work'
+    ) -> list:
+        """Snapshot of the `pending` reasons of one schedule kind that are due (`due_at <= now`), events and timers
+        alike. Only the ids in the snapshot are considered and served; anything arriving later waits for next time."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [dict(r) for r in c.execute(
-                "SELECT * FROM wake_reasons WHERE goal_id=? AND wake_kind=? AND state='pending' AND due_at<=? "
-                "ORDER BY id", (goal_id, wake_kind, float(now))).fetchall()]
+            rows = _all(
+                c,
+                "SELECT * FROM wake_reasons WHERE goal_id = ? AND wake_kind = ? AND state = 'pending' AND due_at <= ? "
+                'ORDER BY id',
+                goal_id,
+                wake_kind,
+                float(now),
+            )
+        return [dict(row) for row in rows]
 
-    def serve_reasons(self, p: Principal, goal_id: str, ids, by: str, now: Optional[float] = None) -> list:
-        ids = [int(i) for i in (ids or ())]
-        if not ids:
+    def serve_reasons(
+        self, p: Principal, goal_id: str, ids, by: str, now: Optional[float] = None
+    ) -> list:
+        wanted = [int(reason_id) for reason_id in ids or ()]
+        if not wanted:
             return []
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            done = self._serve(c, goal_id, ids, by, now)
-            self._settle_learning_reasons(c, goal_id, done, by, now)
-            return done
+            served = self._serve(c, goal_id, wanted, by, now)
+            self._settle_learning_reasons(c, goal_id, served, by, now)
+            return served
 
     @staticmethod
     def _serve(c, goal_id: str, ids, by: str, now: float) -> list:
-        done = []
-        for i in ids:
-            cur = c.execute("UPDATE wake_reasons SET state='served', settled_at=?, settled_by=? WHERE id=? AND "
-                            "goal_id=? AND state='pending'", (float(now), str(by)[:80], int(i), goal_id))
-            if cur.rowcount == 1:
-                done.append(int(i))
-        return done
+        served = []
+        marker = str(by)[:80]
+        for reason_id in ids:
+            reason_id = int(reason_id)
+            hit = c.execute(
+                "UPDATE wake_reasons SET state = 'served', settled_at = ?, settled_by = ? "
+                "WHERE id = ? AND goal_id = ? AND state = 'pending'",
+                (float(now), marker, reason_id, goal_id),
+            ).rowcount
+            if hit == 1:
+                served.append(reason_id)
+        return served
 
     def recompute_wake(self, p: Principal, goal_id: str) -> None:
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                return
-            self._recompute_wake(c, goal_id)
+            if self._goal_row(c, p, goal_id) is not None:
+                self._recompute_wake(c, goal_id)
 
     def log_wake(self, p: Principal, goal_id: str, entry: dict) -> int:
-        """Ghi một dòng sổ thức (thiết kế mục 6) và cắt sổ còn WAKE_LOG_KEEP dòng gần nhất mỗi mục tiêu. Sổ để xem
-        lại và tính chuỗi thử lại; không dùng để chống trùng."""
-        e = dict(entry or {})
-        with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                return 0
-            cur = c.execute(
-                "INSERT INTO wake_log(goal_id,brain_id,revision,wake_kind,seen_json,served_json,codes_json,"
-                "policy_version,decision,why,action_id,model_calls,met_count,error_code,chain_start,signature,"
-                "next_due_at,next_code,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (goal_id, p.brain_id, int(e.get("revision") or row["revision"]), str(e.get("wake_kind") or "work"),
-                 _j(list(e.get("seen") or [])), _j(list(e.get("served") or [])), _j(list(e.get("codes") or [])),
-                 str(e.get("policy_version") or HB.POLICY_VERSION), str(e.get("decision") or "sleep"),
-                 str(e.get("why") or "")[:300], str(e.get("action_id") or ""), int(e.get("model_calls") or 0),
-                 e.get("met_count"), str(e.get("error_code") or ""), 1 if e.get("chain_start") else 0,
-                 str(e.get("signature") or ""), e.get("next_due_at"), str(e.get("next_code") or ""),
-                 float(e.get("at") or time.time())))
-            c.execute("DELETE FROM wake_log WHERE goal_id=? AND id NOT IN (SELECT id FROM wake_log WHERE goal_id=? "
-                      "ORDER BY id DESC LIMIT ?)", (goal_id, goal_id, WAKE_LOG_KEEP))
-            return int(cur.lastrowid)
+        """Append one wake-log row and trim the goal's log to the newest WAKE_LOG_KEEP rows. The log is for review and
+        retry streaks, never for deduplication."""
+        data = dict(entry or {})
 
-    def wake_log(self, p: Principal, goal_id: str, limit: int = WAKE_LOG_KEEP, revision: Optional[int] = None) -> list:
-        """Sổ thức, cũ trước mới sau."""
-        with closing(self._conn()) as c:
+        def text(key, default=''):
+            return str(data.get(key) or default)
+
+        def listed(key):
+            return _dump(list(data.get(key) or []))
+
+        with self._Tx(self) as c:
+            goal = self._goal_row(c, p, goal_id)
+            if goal is None:
+                return 0
+            row = {
+                'goal_id': goal_id,
+                'brain_id': p.brain_id,
+                'revision': int(data.get('revision') or goal['revision']),
+                'wake_kind': text('wake_kind', 'work'),
+                'seen_json': listed('seen'),
+                'served_json': listed('served'),
+                'codes_json': listed('codes'),
+                'policy_version': text('policy_version', HB.POLICY_VERSION),
+                'decision': text('decision', 'sleep'),
+                'why': text('why')[:300],
+                'action_id': text('action_id'),
+                'model_calls': int(data.get('model_calls') or 0),
+                'met_count': data.get('met_count'),
+                'error_code': text('error_code'),
+                'chain_start': 1 if data.get('chain_start') else 0,
+                'signature': text('signature'),
+                'next_due_at': data.get('next_due_at'),
+                'next_code': text('next_code'),
+                'created_at': float(data.get('at') or time.time()),
+            }
+            new_id = _insert(c, 'wake_log', row).lastrowid
+            c.execute(
+                'DELETE FROM wake_log WHERE goal_id = ? AND id NOT IN '
+                '(SELECT id FROM wake_log WHERE goal_id = ? ORDER BY id DESC LIMIT ?)',
+                (goal_id, goal_id, WAKE_LOG_KEEP),
+            )
+            return int(new_id)
+
+    def wake_log(
+        self, p: Principal, goal_id: str, limit: int = WAKE_LOG_KEEP, revision: Optional[int] = None
+    ) -> list:
+        """The wake log, oldest first."""
+        query = 'SELECT * FROM wake_log WHERE goal_id = ?'
+        params: list = [goal_id]
+        if revision is not None:
+            query += ' AND revision = ?'
+            params.append(int(revision))
+        params.append(int(limit))
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            q, args = "SELECT * FROM wake_log WHERE goal_id=?", [goal_id]
-            if revision is not None:
-                q += " AND revision=?"
-                args.append(int(revision))
-            rows = c.execute(q + " ORDER BY id DESC LIMIT ?", (*args, int(limit))).fetchall()
-            out = []
-            for r in reversed(rows):
-                d = dict(r)
-                for k in ("seen_json", "served_json", "codes_json"):
-                    d[k[:-5]] = json.loads(d.pop(k) or "[]")
-                out.append(d)
-            return out
+            newest_first = _all(c, query + ' ORDER BY id DESC LIMIT ?', *params)
+        entries = []
+        for row in newest_first[::-1]:
+            entry = dict(row)
+            for column in ('seen_json', 'served_json', 'codes_json'):
+                raw = entry.pop(column)
+                entry[column[: -len('_json')]] = json.loads(raw or '[]')
+            entries.append(entry)
+        return entries
 
-    def observe_source(self, p: Principal, goal_id: str, path: str, sha256: str, verdict: str,
-                       now: Optional[float] = None) -> bool:
-        """Mốc QUAN SÁT file sản phẩm bị sửa ngoài Naota (thiết kế mục 5), tách khỏi mốc được phép thay file
-        (`published`, không đụng tới ở đây). Trả True khi đây là hash chưa từng thấy."""
+    def observe_source(
+        self,
+        p: Principal,
+        goal_id: str,
+        path: str,
+        sha256: str,
+        verdict: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Record that a product file was SEEN changed outside Naota, separately from the permission to replace it
+        (`published`, untouched here). True when this hash was never seen before."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
             if self._goal_row(c, p, goal_id) is None:
                 return False
-            cur = c.execute("INSERT OR IGNORE INTO source_observations(goal_id,path,sha256,first_seen_at,verdict) "
-                            "VALUES(?,?,?,?,?)", (goal_id, str(path), str(sha256), now, str(verdict or "")))
-            return cur.rowcount == 1
+            fresh = _insert(
+                c,
+                'source_observations',
+                {
+                    'goal_id': goal_id,
+                    'path': str(path),
+                    'sha256': str(sha256),
+                    'first_seen_at': now,
+                    'verdict': str(verdict or ''),
+                },
+                conflict='IGNORE',
+            )
+            return fresh.rowcount == 1
 
     def source_observations(self, p: Principal, goal_id: str) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [dict(r) for r in c.execute("SELECT * FROM source_observations WHERE goal_id=? ORDER BY "
-                                               "first_seen_at", (goal_id,)).fetchall()]
+            rows = _all(
+                c,
+                'SELECT * FROM source_observations WHERE goal_id = ? ORDER BY first_seen_at',
+                goal_id,
+            )
+        return [dict(row) for row in rows]
 
-    # Đường cũ: ghi thẳng lịch vật lý. Mã A2 hẹn lịch qua lý do; test và công cụ vận hành còn dùng hàm này.
-    def set_wake(self, p: Principal, goal_id: str, kind: str, due_at: float, reason: str = "") -> None:
+    def set_wake(
+        self, p: Principal, goal_id: str, kind: str, due_at: float, reason: str = ''
+    ) -> None:
+        """Legacy path that writes the physical schedule directly; A2 schedules through reasons, but tests and ops
+        tools still use this."""
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
+            self._require_goal(c, p, goal_id)
             self._wake(c, goal_id, p.brain_id, kind, due_at, reason)
 
     def clear_wake(self, p: Principal, goal_id: str, kind: Optional[str] = None) -> None:
-        """Xoá lịch vật lý, và cho mọi hẹn giờ đang chờ của loại đó thành `superseded` để lần tính lại không dựng
-        lại lịch. Sự kiện đang chờ GIỮ NGUYÊN: đó là nghĩa vụ, không phải lịch."""
+        """Delete the physical schedule and supersede pending timers of that kind so a recompute does not bring it
+        back. Pending events are KEPT: they are obligations, not schedule."""
         with self._Tx(self) as c:
             if self._goal_row(c, p, goal_id) is None:
                 return
             now = time.time()
-            if kind:
-                c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind=?", (goal_id, kind))
-                c.execute("UPDATE wake_reasons SET state='superseded', settled_at=? WHERE goal_id=? AND "
-                          "origin='timer' AND state='pending' AND wake_kind=?", (now, goal_id, kind))
-            else:
-                c.execute("DELETE FROM wakeups WHERE goal_id=?", (goal_id,))
-                c.execute("UPDATE wake_reasons SET state='superseded', settled_at=? WHERE goal_id=? AND "
-                          "origin='timer' AND state='pending'", (now, goal_id))
+            only_kind = ' AND kind = ?' if kind else ''
+            only_lane = ' AND wake_kind = ?' if kind else ''
+            extra = (kind,) if kind else ()
+            c.execute('DELETE FROM wakeups WHERE goal_id = ?' + only_kind, (goal_id, *extra))
+            c.execute(
+                "UPDATE wake_reasons SET state = 'superseded', settled_at = ? "
+                "WHERE goal_id = ? AND origin = 'timer' AND state = 'pending'" + only_lane,
+                (now, goal_id, *extra),
+            )
 
     def wakes(self, p: Principal, goal_id: str) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [{"kind": r["kind"], "due_at": r["due_at"], "reason": r["reason"]}
-                    for r in c.execute("SELECT * FROM wakeups WHERE goal_id=? ORDER BY due_at", (goal_id,)).fetchall()]
+            rows = _all(
+                c,
+                'SELECT kind, due_at, reason FROM wakeups WHERE goal_id = ? ORDER BY due_at',
+                goal_id,
+            )
+        return [
+            {'kind': row['kind'], 'due_at': row['due_at'], 'reason': row['reason']} for row in rows
+        ]
 
     def due_wakeups(self, now: float, limit: int = 20) -> list:
-        """Lịch tới hạn của mục tiêu còn active, xếp theo `due_at` (cũ nhất trước, không bỏ đói). Chỉ host (tick) gọi.
-        Lịch `work` của mục tiêu tạm dừng bỏ qua; lịch `observe` thì không: tạm dừng vẫn quan sát guard (A2 mục 7)."""
-        with closing(self._conn()) as c:
-            # A4: lịch `settle` (chỉ hoàn tất lần đăng ĐÃ qua mốc commit) tới hạn cả khi mục tiêu tạm dừng, đã thu hồi,
-            # đã huỷ hay kết thúc: tác động đã được phép phải có đường hoàn tất hay xác minh xung đột (mục 4.5, 4.7).
-            rows = c.execute("SELECT w.goal_id, w.brain_id, w.kind, w.due_at FROM wakeups w JOIN goals g "
-                             "ON g.id=w.goal_id WHERE w.due_at<=? AND (w.kind='settle' OR (g.status='active' AND "
-                             "(g.paused=0 OR w.kind='observe'))) ORDER BY w.due_at LIMIT ?",
-                             (float(now), int(limit))).fetchall()
-            return [dict(r) for r in rows]
+        """Due schedule rows of active goals, oldest `due_at` first so nothing starves; host tick only. A paused
+        goal's `work` row is skipped but its `observe` row is not (guards are watched while paused). A4: `settle`
+        rows (finishing a publish already past its commit point) are due even for paused, revoked, cancelled or
+        finished goals, because an authorised effect must always be completed or its conflict confirmed."""
+        with self._reader() as c:
+            rows = _all(
+                c,
+                'SELECT wu.goal_id, wu.brain_id, wu.kind, wu.due_at FROM wakeups AS wu JOIN goals AS g '
+                'ON g.id = wu.goal_id WHERE wu.due_at <= ? AND ('
+                "wu.kind = 'settle' OR (g.status = 'active' AND (g.paused = 0 OR wu.kind = 'observe'))"
+                ') ORDER BY wu.due_at LIMIT ?',
+                float(now),
+                int(limit),
+            )
+        return [dict(row) for row in rows]
 
-    def claim_wake(self, p: Principal, goal_id: str, kind: str, due_at: float, until: float) -> bool:
-        """NHẬN một lịch tới hạn bằng CAS trên due_at và DỜI nó tới `until` thay vì xoá: tiến trình chết sau khi nhận
-        thì lịch tự tới hạn lại. Hai nhịp cùng thấy một lịch thì chỉ một bên nhận được."""
+    def claim_wake(
+        self, p: Principal, goal_id: str, kind: str, due_at: float, until: float
+    ) -> bool:
+        """Claim a due row by compare-and-set on due_at and MOVE it to `until` instead of deleting it, so a process
+        dying after the claim lets it come due again. When two ticks see the same row only one wins."""
         with self._Tx(self) as c:
-            cur = c.execute("UPDATE wakeups SET due_at=?, reason=?, updated_at=? WHERE goal_id=? AND kind=? AND "
-                            "brain_id=? AND due_at=?", (float(until), "đang xử lý (tự tới hạn lại nếu bị ngắt)",
-                                                        time.time(), goal_id, kind, p.brain_id, float(due_at)))
-            return cur.rowcount == 1
+            moved = c.execute(
+                'UPDATE wakeups SET due_at = ?, reason = ?, updated_at = ? '
+                'WHERE goal_id = ? AND kind = ? AND brain_id = ? AND due_at = ?',
+                (
+                    float(until),
+                    'đang xử lý (tự tới hạn lại nếu bị ngắt)',
+                    time.time(),
+                    goal_id,
+                    kind,
+                    p.brain_id,
+                    float(due_at),
+                ),
+            )
+            return moved.rowcount == 1
 
-    # ───────────── nâng lên A2 và đối soát ─────────────
+    # ---------------------------------------------------------------- A2 upgrade and reconciliation
 
     def _a2_migrate(self) -> None:
-        """Lần đầu A2 mở một kho có từ trước: dựng lại lý do từ chính `goal_events` cho mục tiêu active (mục 3).
-        Revision chưa có lượt việc: một `created`. Phản hồi ghi sau lượt việc gần nhất của revision: một `feedback`
-        mỗi phản hồi, cùng khoá với lúc ghi thường. Lịch cũ không có lý do thì lần thức đó coi như `review`."""
+        """First A2 open of an older file: rebuild reasons for active goals from their own `goal_events`. A revision
+        without any work action gets one `created`; each feedback written after the revision's latest work action
+        gets one `feedback`, keyed exactly as a normal write would be. An old schedule without a reason simply acts
+        as a `review` wake."""
         with self._Tx(self) as c:
-            for g in c.execute("SELECT * FROM goals WHERE status='active'").fetchall():
-                rev = int(g["revision"])
-                last = c.execute("SELECT MAX(created_at) AS t FROM actions WHERE goal_id=? AND revision=? AND "
-                                 "kind='work'", (g["id"], rev)).fetchone()["t"]
-                if last is None:
-                    self._reason_event(c, g["id"], g["brain_id"], "created", f"migrate:rev:{rev}", rev,
-                                       due_at=float(g["created_at"]))
-                for e in c.execute("SELECT id, created_at FROM goal_events WHERE goal_id=? AND revision=? AND "
-                                   "kind LIKE 'feedback.%' AND kind!='feedback.goal_fit_rejected' ORDER BY id",
-                                   (g["id"], rev)).fetchall():
-                    if last is None or float(e["created_at"]) > float(last):
-                        self._reason_event(c, g["id"], g["brain_id"], "feedback", f"fb:{e['id']}", rev,
-                                           due_at=float(e["created_at"]))
+            for goal in _all(c, "SELECT * FROM goals WHERE status = 'active'"):
+                goal_id, brain_id, revision = goal['id'], goal['brain_id'], int(goal['revision'])
+                last_work = _one(
+                    c,
+                    "SELECT MAX(created_at) AS t FROM actions WHERE goal_id = ? AND revision = ? AND kind = 'work'",
+                    goal_id,
+                    revision,
+                )['t']
+                if last_work is None:
+                    self._reason_event(
+                        c,
+                        goal_id,
+                        brain_id,
+                        'created',
+                        'migrate:rev:%d' % revision,
+                        revision,
+                        due_at=float(goal['created_at']),
+                    )
+                feedback = _all(
+                    c,
+                    'SELECT id, created_at FROM goal_events WHERE goal_id = ? AND revision = ? '
+                    "AND kind LIKE 'feedback.%' AND kind != 'feedback.goal_fit_rejected' ORDER BY id",
+                    goal_id,
+                    revision,
+                )
+                for event in feedback:
+                    if last_work is not None and float(event['created_at']) <= float(last_work):
+                        continue
+                    self._reason_event(
+                        c,
+                        goal_id,
+                        brain_id,
+                        'feedback',
+                        'fb:%s' % event['id'],
+                        revision,
+                        due_at=float(event['created_at']),
+                    )
 
     def _a2_reconcile(self) -> None:
-        """Đối soát sau khi quay về bản cũ rồi nâng lại (mục 3): bản cũ có thể đã làm việc mà không ghi id lý do.
-        Sự kiện `pending` cùng revision có `created_at` TRƯỚC lúc một lượt việc như vậy BẮT ĐẦU thì chốt `served` theo
-        lượt đó: chỉ những sự kiện đó lượt cũ mới có thể đã thấy trong đầu vào."""
+        """After a rollback to an older build and a re-upgrade: the old build may have worked without recording
+        reason ids. A pending event of the same revision created BEFORE such a work action STARTED is marked served
+        by that action; only those events can have been part of its input."""
         with self._Tx(self) as c:
-            rows = c.execute(
-                "SELECT r.id AS rid, a.id AS aid FROM wake_reasons r JOIN actions a ON a.goal_id=r.goal_id "
-                "AND a.revision=r.revision AND a.kind='work' AND a.created_at>r.created_at "
-                "WHERE r.origin='event' AND r.state='pending' AND a.intent_json NOT LIKE '%\"wake_reasons\"%' "
-                "ORDER BY a.created_at").fetchall()
-            for r in rows:
-                c.execute("UPDATE wake_reasons SET state='served', settled_at=?, settled_by=? WHERE id=? AND "
-                          "state='pending'", (time.time(), f"reconciled:{r['aid']}", r["rid"]))
+            matches = _all(
+                c,
+                'SELECT wr.id AS rid, act.id AS aid FROM wake_reasons AS wr JOIN actions AS act '
+                "ON act.goal_id = wr.goal_id AND act.revision = wr.revision AND act.kind = 'work' "
+                'AND act.created_at > wr.created_at '
+                "WHERE wr.origin = 'event' AND wr.state = 'pending' "
+                'AND act.intent_json NOT LIKE \'%"wake_reasons"%\' ORDER BY act.created_at',
+            )
+            for match in matches:
+                c.execute(
+                    "UPDATE wake_reasons SET state = 'served', settled_at = ?, settled_by = ? "
+                    "WHERE id = ? AND state = 'pending'",
+                    (time.time(), 'reconciled:' + str(match['aid']), match['rid']),
+                )
 
-    # ───────────── trạng thái chạy và khoá lượt ─────────────
+    # ---------------------------------------------------------------- run state and turn lease
 
     def run_state(self, p: Principal, goal_id: str) -> dict:
-        with closing(self._conn()) as c:
-            r = self._goal_row(c, p, goal_id)
-            if r is None:
-                return {}
-            return {"run_state": r["run_state"], "block_reason": r["block_reason"]}
+        with self._reader() as c:
+            goal = self._goal_row(c, p, goal_id)
+        if goal is None:
+            return {}
+        return {'run_state': goal['run_state'], 'block_reason': goal['block_reason']}
 
-    def set_run_state(self, p: Principal, goal_id: str, run_state: str, reason: str = "",
-                      notify: Optional[str] = None, payload: Optional[dict] = None, idem: Optional[str] = None,
-                      expect_revision: Optional[int] = None, lesson: Optional[dict] = None) -> bool:
-        """Đổi trạng thái chạy; `notify` là loại tin outbox ghi CÙNG giao dịch (idem chống báo lặp).
-        `expect_revision` (A2): chỉ đổi khi mục tiêu còn active ở đúng revision đó (CAS); không thì không ghi gì và trả
-        False, để kết quả của một lượt thuộc revision cũ không ghi đè trạng thái của revision mới."""
+    def set_run_state(
+        self,
+        p: Principal,
+        goal_id: str,
+        run_state: str,
+        reason: str = '',
+        notify: Optional[str] = None,
+        payload: Optional[dict] = None,
+        idem: Optional[str] = None,
+        expect_revision: Optional[int] = None,
+        lesson: Optional[dict] = None,
+    ) -> bool:
+        """Change the run state; `notify` is an outbox kind written in the SAME transaction (`idem` prevents repeat
+        notices). With `expect_revision` the change only applies while the goal is active at exactly that revision
+        (compare-and-set), so an old revision's result never overwrites a newer revision's state (returns False)."""
         now = time.time()
+        extra = payload or {}
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if expect_revision is not None and (int(row["revision"]) != int(expect_revision)
-                                                or row["status"] != "active"):
-                return False
-            changed = (row["run_state"], row["block_reason"]) != (run_state, reason)
-            c.execute("UPDATE goals SET run_state=?, block_reason=?, updated_at=? WHERE id=?",
-                      (run_state, str(reason or "")[:80], now, goal_id))
-            if changed:
-                c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                          "VALUES(?,?,?,?,?,?,?)", (goal_id, row["revision"], f"run.{run_state}", "host",
-                                                    _j({"reason": reason, **(payload or {})}), p.by, now))
+            goal = self._require_goal(c, p, goal_id)
+            if expect_revision is not None:
+                if goal['status'] != 'active' or int(goal['revision']) != int(expect_revision):
+                    return False
+            unchanged = goal['run_state'] == run_state and goal['block_reason'] == reason
+            c.execute(
+                'UPDATE goals SET run_state = ?, block_reason = ?, updated_at = ? WHERE id = ?',
+                (run_state, str(reason or '')[:80], now, goal_id),
+            )
+            if not unchanged:
+                self._log_event(
+                    c,
+                    goal_id,
+                    'run.' + run_state,
+                    _dump({'reason': reason, **extra}),
+                    p.by,
+                    now,
+                    revision=goal['revision'],
+                    source='host',
+                )
             if notify:
-                c.execute("INSERT OR IGNORE INTO outbox(goal_id,kind,payload_json,created_at,idem) VALUES(?,?,?,?,?)",
-                          (goal_id, notify, _j({"revision": row["revision"], "reason": reason, **(payload or {})}),
-                           now, idem))
+                notice = {'revision': goal['revision'], 'reason': reason, **extra}
+                _insert(
+                    c,
+                    'outbox',
+                    {
+                        'goal_id': goal_id,
+                        'kind': notify,
+                        'payload_json': _dump(notice),
+                        'created_at': now,
+                        'idem': idem,
+                    },
+                    conflict='IGNORE',
+                )
             if lesson:
-                # A3 làn M: đề xuất ghi CÙNG giao dịch với trạng thái bế tắc (thiết kế mục 6.1).
-                self._propose_method(c, row, lesson, now)
+                # A3 lane M: the proposal is written with the stalled state in the same transaction.
+                self._propose_method(c, goal, lesson, now)
             return True
 
     def claim_lease(self, p: Principal, goal_id: str, owner: str, until: float, now: float) -> bool:
-        """Chỉ một lượt advance trên một mục tiêu cùng lúc. Khoá có hạn: tiến trình chết thì khoá tự hết."""
+        """Only one advance per goal at a time. The lease expires, so a dead process releases it by itself."""
         with self._Tx(self) as c:
-            cur = c.execute("UPDATE goals SET lease_owner=?, lease_until=? WHERE id=? AND brain_id=? AND "
-                            "(lease_until IS NULL OR lease_until<?)",
-                            (owner, float(until), goal_id, p.brain_id, float(now)))
-            return cur.rowcount == 1
+            taken = c.execute(
+                'UPDATE goals SET lease_owner = ?, lease_until = ? '
+                'WHERE id = ? AND brain_id = ? AND (lease_until IS NULL OR lease_until < ?)',
+                (owner, float(until), goal_id, p.brain_id, float(now)),
+            )
+            return taken.rowcount == 1
 
     def release_lease(self, p: Principal, goal_id: str, owner: str) -> None:
         with self._Tx(self) as c:
-            c.execute("UPDATE goals SET lease_owner=NULL, lease_until=NULL WHERE id=? AND brain_id=? AND lease_owner=?",
-                      (goal_id, p.brain_id, owner))
+            c.execute(
+                'UPDATE goals SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND brain_id = ? AND lease_owner = ?',
+                (goal_id, p.brain_id, owner),
+            )
 
-    # ───────────── sổ hành động ─────────────
+    # ---------------------------------------------------------------- action ledger
 
-    def begin_action(self, p: Principal, goal_id: str, revision: int, kind: str, lease_until: float,
-                     now: Optional[float] = None, intent: Optional[dict] = None, wake: bool = True) -> Optional[dict]:
-        """Ghi Ý ĐỊNH hành động TRƯỚC khi tác động. Hành động `work` giữ một lượt gọi model trong cùng giao dịch;
-        hết hạn mức thì trả None và không ghi gì. Kèm lịch phục hồi lúc hết khoá: tiến trình chết giữa chừng thì
-        tick sau đối soát được, không bỏ quên mục tiêu."""
+    _SCOPE_REFUSALS = {
+        'pending': 'scope_pending',
+        'revoked': 'grant_revoked',
+        'denied': 'scope_denied',
+        'invalid': 'path_rejected',
+    }
+
+    @classmethod
+    def _scope_refusal(cls, state: str) -> str:
+        return cls._SCOPE_REFUSALS.get(state, 'grant_missing')
+
+    _INTENT_CONTROL_KEYS = ('use_hold', 'require_hold', 'refunded', 'engine_at')
+
+    def begin_action(
+        self,
+        p: Principal,
+        goal_id: str,
+        revision: int,
+        kind: str,
+        lease_until: float,
+        now: Optional[float] = None,
+        intent: Optional[dict] = None,
+        wake: bool = True,
+    ) -> Optional[dict]:
+        """Write the action INTENT before acting. `work` and `review` actions reserve one model turn in the same
+        transaction; without budget the result is None and nothing is written. A recovery timer at lease expiry is
+        added too, so a process dying midway is reconciled by a later tick instead of forgotten."""
         now = time.time() if now is None else float(now)
+        revision = int(revision)
+        turn_kinds = ('work', 'review')
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            it = intent or {}
-            if "agent_key" not in it and self._goal_agent(c, goal_id):
-                # Mục tiêu đã thuộc một trợ lý thì MỌI hành động phải mang mã và version (review A1 tích hợp, P1-3):
-                # thiếu thông tin không được ngầm bỏ kiểm.
-                raise AgentStateError("agent_intent_missing")
-            if "agent_key" in it:
-                # A1: kiểm lại cổng agent NGAY trong giao dịch giữ lượt hay ghi ý định tác động: mục tiêu vẫn thuộc mã đó,
-                # mã còn active, bật, đúng version. Không đạt thì không giữ lượt, không ghi gì.
-                if self._goal_agent(c, goal_id) != it.get("agent_key"):
-                    raise AgentStateError("goal_agent_changed")
-                why = self._agent_block(c, p.brain_id, it.get("agent_key"), it.get("agent_config_version"))
-                if why:
-                    raise AgentStateError(why)
-            # A5 (mục 6.2): mục tiêu có đội tính lượt theo vai TRONG CÙNG giao dịch với `calls_used` và trần chung. Vai do
-            # kho suy từ loại hành động, không lấy từ người gọi; ghi vào ý định để mọi đường hoàn dùng đúng vai đó.
+            goal = self._require_goal(c, p, goal_id)
+            spec = intent or {}
+            self._check_action_agent(c, p, goal_id, spec)
+            # A5: a team goal counts turns per role in the same transaction as `calls_used` and the shared cap. The
+            # store derives the role from the action kind (never from the caller) and records it in the intent.
             team = self._team_row(c, goal_id)
-            role = ("maker" if kind == "work" else "reviewer") if team is not None and kind in ("work", "review") \
-                else ""
-            if role and it.get("require_hold"):
-                # Làn M tắt khi có đội (mục 6.3): không có lượt giữ nào để dùng. `use_hold` (tin mới tiếp quản NẾU có)
-                # thì bỏ qua: lượt mới giữ chỗ như thường, trong sổ vai.
-                raise ConflictError("team_goal_no_hold")
-            if kind == "review":
-                if team is None:
-                    raise ConflictError("review_without_team")
-                if row["status"] != "active" or int(revision) != int(row["revision"]):
-                    raise ConflictError("revision_changed")
-                if it.get("reviewer_agent_key") != team["reviewer_agent_key"]:
-                    raise AgentStateError("reviewer_changed")
-                why = self._agent_block(c, p.brain_id, team["reviewer_agent_key"], it.get("reviewer_config_version"))
-                if why:
-                    raise AgentStateError("reviewer_" + why)
+            role = ''
+            if team is not None and kind in turn_kinds:
+                role = 'maker' if kind == 'work' else 'reviewer'
+            if role and spec.get('require_hold'):
+                # Lane M is off for team goals, so there is no hold to use. `use_hold` is just ignored.
+                raise ConflictError('team_goal_no_hold')
+            if kind == 'review':
+                self._check_review_start(c, p, goal, team, revision, spec)
             hold = None
-            if kind == "work" and not role and (it.get("use_hold") or it.get("require_hold")):
-                # A3 (mục 6.8): lượt làm sản phẩm, hay tin mới cùng revision TIẾP QUẢN, dùng lượt đã giữ còn hợp lệ.
-                # Mức tăng ròng 0: không giữ lượt mới nên không kiểm trần lại; lượt giữ đã tính trong calls_used.
-                hold = self._valid_hold(c, goal_id, int(revision))
-                if hold is None and it.get("require_hold"):
-                    raise ConflictError("lượt đã giữ cho lượt làm sản phẩm không còn dùng được")
-            if kind in ("work", "review") and hold is None:
-                if not _under_ceiling(c, 1):
-                    return None
-                if role:
-                    # Kiểm phần vai TRƯỚC khi trừ gì: hỏng thì không giữ lượt nào (giao dịch không ghi gì).
-                    tc = c.execute("SELECT cap, used FROM team_calls WHERE goal_id=? AND role=?",
-                                   (goal_id, role)).fetchone()
-                    if tc is None or int(tc["used"]) >= int(tc["cap"]):
-                        return None
-                cur = c.execute("UPDATE goals SET calls_used=calls_used+1, updated_at=? WHERE id=? "
-                                "AND calls_used<budget_calls", (now, goal_id))
-                if cur.rowcount != 1:
-                    return None
-                if role:
-                    c.execute("UPDATE team_calls SET used=used+1 WHERE goal_id=? AND role=? AND used<cap",
-                              (goal_id, role))
-            seq = int(c.execute("SELECT COALESCE(MAX(seq),0) FROM actions WHERE goal_id=? AND revision=? AND kind=?",
-                                (goal_id, int(revision), kind)).fetchone()[0]) + 1
-            aid = f"act_{secrets.token_hex(8)}"
-            stored = dict(intent or {})
-            stored.pop("use_hold", None)
-            stored.pop("require_hold", None)
-            stored.pop("refunded", None)
-            stored.pop("engine_at", None)
-            if kind in ("work", "review"):
-                # A5 (review mã vòng 1, R1): lượt theo giao thức mốc engine. Chưa có `engine_at` (mark_engine) nghĩa là
-                # engine CHẮC CHẮN chưa chạy; hành động cũ không có cờ này giữ luật đối soát cũ (coi như có thể đã chạy).
-                stored["engine_mark"] = 1
+            if kind == 'work' and not role and (spec.get('use_hold') or spec.get('require_hold')):
+                # A3: the product turn, or a new message taking over the same revision, uses a still valid held
+                # turn. Net change is zero, so the cap is not re-checked: the hold is already in calls_used.
+                hold = self._valid_hold(c, goal_id, revision)
+                if hold is None and spec.get('require_hold'):
+                    raise ConflictError('lượt đã giữ cho lượt làm sản phẩm không còn dùng được')
+            if (
+                kind in turn_kinds
+                and hold is None
+                and not self._reserve_turn(c, goal_id, role, now)
+            ):
+                return None
+            seq = 1 + int(
+                _one(
+                    c,
+                    'SELECT COALESCE(MAX(seq), 0) FROM actions WHERE goal_id = ? AND revision = ? AND kind = ?',
+                    goal_id,
+                    revision,
+                    kind,
+                )[0]
+            )
+            action_id = 'act_' + secrets.token_hex(8)
+            stored = {
+                key: value
+                for key, value in (intent or {}).items()
+                if key not in self._INTENT_CONTROL_KEYS
+            }
+            if kind in turn_kinds:
+                # Engine-mark protocol: no `engine_at` yet means the engine surely has not run. Older actions without
+                # this flag keep the old reconciliation rule (assume it may have run).
+                stored['engine_mark'] = 1
             if role:
-                stored["role"] = role
-            rid = ""
-            if kind == "review":
-                rid = _nid("rev")
-                stored["review_id"] = rid
+                stored['role'] = role
+            review_id = ''
+            if kind == 'review':
+                review_id = _new_id('rev')
+                stored['review_id'] = review_id
             if hold is not None:
-                stored["hold_id"] = hold["id"]
-                cur = c.execute("UPDATE call_holds SET status='attached', action_id=?, updated_at=? WHERE id=? AND "
-                                "status='held'", (aid, now, hold["id"]))
-                if cur.rowcount != 1:
-                    raise ConflictError("lượt đã giữ vừa bị dùng hay trả")
-            c.execute("INSERT INTO actions(id,goal_id,revision,kind,seq,status,lease_until,intent_json,receipt_json,"
-                      "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                      (aid, goal_id, int(revision), kind, seq, "running", float(lease_until), _j(stored), "{}",
-                       now, now))
-            if kind == "review":
-                # Một hàng mỗi lần mở review: `seq` tăng dần chỉ để lưu vết; `charged=1` tới khi host xác nhận engine
-                # chưa chạy (mục 5.6). Trần thử và backoff đếm `charged`, không đếm `seq`.
-                bref = str(it.get("bundle_ref") or "")
-                if not bref:
-                    raise ConflictError("review_bundle_missing")
-                rseq = int(c.execute("SELECT COALESCE(MAX(seq),0) FROM reviews WHERE bundle_ref=?",
-                                     (bref,)).fetchone()[0]) + 1
-                c.execute("INSERT INTO reviews(id,goal_id,revision,bundle_ref,accepted_ref,artifact_sha,"
-                          "snapshot_evidence_id,criteria_hash,reviewer_agent_key,reviewer_config_version,action_id,seq,"
-                          "charged,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                          (rid, goal_id, int(revision), bref, str(it.get("accepted_ref") or ""),
-                           str(it.get("artifact_sha") or ""), str(it.get("snapshot_evidence_id") or ""),
-                           str(it.get("criteria_hash") or ""), team["reviewer_agent_key"],
-                           int(it.get("reviewer_config_version") or 0), aid, rseq, 1, "running", now))
-            if kind == "work":
-                # A4 (mục 5.5): lượt việc của mục tiêu cần phạm vi chỉ giữ lượt khi quyền revision còn hiệu lực, và ghim
-                # quyền đó vào liên kết `action` (hay `followup` khi dùng lượt giữ A3) CÙNG giao dịch. Không có quyền:
-                # GrantError, cả giao dịch huỷ, không giữ lượt nào.
-                st = self._scope_state(c, row)
-                if st["state"] != "none":
-                    if st["state"] != "granted" or int(revision) != int(row["revision"]):
-                        raise GrantError({"pending": "scope_pending", "revoked": "grant_revoked",
-                                          "denied": "scope_denied", "invalid": "path_rejected"}
-                                         .get(st["state"], "grant_missing"))
-                    _b, why = self._open_binding(c, row, int(revision), "followup" if hold is not None else "action",
-                                                 aid, it.get("agent_key") or "", int(it.get("agent_config_version") or 0),
-                                                 now)
-                    if _b is None:
-                        raise GrantError(why)
-            served = []
-            if kind in ("work", "review") and it.get("wake_reasons"):
-                # A2: lý do trong ảnh chụp được PHỤC VỤ cùng giao dịch ghi ý định hành động (thiết kế mục 3, bước 3).
-                # Phục vụ TRƯỚC khi hẹn phục hồi: hẹn mới cùng nghĩa vụ thay hẹn đang chờ, không được thay luôn hẹn
-                # thử lại vừa mở lượt này (nó phải mang dấu `settled_by` của lượt để huỷ lượt trả lại được).
-                served = self._serve(c, goal_id, it["wake_reasons"], aid, now)
-            if hold is not None:
-                # Lý do làm sản phẩm của lượt giữ này (ngoài ảnh chụp) được phục vụ BỞI lượt đã nhận nó, nên huỷ lượt
-                # trước engine trả cả lý do đó về chờ (abort_action theo `settled_by`).
-                extra = [int(r["id"]) for r in c.execute(
-                    "SELECT id FROM wake_reasons WHERE goal_id=? AND code='method_followup' AND state='pending' AND "
-                    "source_ref LIKE ?", (goal_id, f"hold:{hold['id']}:%")).fetchall()]
-                served = list(served) + self._serve(c, goal_id, extra, aid, now)
-            if served:
-                self._settle_learning_reasons(c, goal_id, served, aid, now,
-                                              attached_hold=hold["id"] if hold is not None else "")
+                stored['hold_id'] = hold['id']
+                attached = c.execute(
+                    "UPDATE call_holds SET status = 'attached', action_id = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'held'",
+                    (action_id, now, hold['id']),
+                ).rowcount
+                if attached != 1:
+                    raise ConflictError('lượt đã giữ vừa bị dùng hay trả')
+            _insert(
+                c,
+                'actions',
+                {
+                    'id': action_id,
+                    'goal_id': goal_id,
+                    'revision': revision,
+                    'kind': kind,
+                    'seq': seq,
+                    'status': 'running',
+                    'lease_until': float(lease_until),
+                    'intent_json': _dump(stored),
+                    'receipt_json': '{}',
+                    'created_at': now,
+                    'updated_at': now,
+                },
+            )
+            if kind == 'review':
+                self._open_review_row(c, goal_id, revision, review_id, action_id, team, spec, now)
+            if kind == 'work':
+                self._bind_work_action(c, goal, revision, action_id, hold, spec, now)
+            served = self._serve_for_action(c, goal_id, action_id, kind, hold, spec, now)
             if wake:
-                # Lượt việc: `recovery` (thử lại tự động, theo trần). Hành động khác (đăng sản phẩm): `action_recovery`,
-                # chỉ để đối soát bằng code, KHÔNG bao giờ mở lượt model và không chiếm nghĩa vụ thử lại.
-                self._reason_timer(c, goal_id, p.brain_id, "recovery" if kind == "work" else "action_recovery",
-                                   float(lease_until) + 1, int(revision), now)
-            if kind == "work":
-                # A2 (review mã P1-1): mở lượt trong chuỗi bền CÙNG giao dịch giữ lượt. Lượt mở trước chưa kết sổ thì
-                # gấp bảo thủ trước; lượt mở bởi bước đầu hay tin mới bắt đầu chuỗi mới.
-                st = self._hb_fold(c, self._hb_row(c, goal_id, int(revision)))
-                if it.get("chain_start"):
-                    st = dict(st, best=-1, stall=0, fails=0, last_error="")
-                self._hb_save(c, dict(st, open_action=aid), now)
-            return {"id": aid, "goal_id": goal_id, "revision": int(revision), "kind": kind, "seq": seq,
-                    "served": served, "hold_id": hold["id"] if hold is not None else "", "role": role,
-                    "review_id": rid}
+                # Work turns get `recovery` (automatic retry under the cap). Other actions (publishing) get
+                # `action_recovery`, which only reconciles by code and never opens a model turn or takes the retry slot.
+                self._reason_timer(
+                    c,
+                    goal_id,
+                    p.brain_id,
+                    'recovery' if kind == 'work' else 'action_recovery',
+                    float(lease_until) + 1,
+                    revision,
+                    now,
+                )
+            if kind == 'work':
+                # Open the attempt in the durable chain within the reserving transaction. A previous unsettled attempt
+                # is folded first; a first step or a new message starts a fresh chain.
+                chain = self._hb_fold(c, self._hb_row(c, goal_id, revision))
+                if spec.get('chain_start'):
+                    chain = dict(chain, best=-1, stall=0, fails=0, last_error='')
+                self._hb_save(c, dict(chain, open_action=action_id), now)
+            return {
+                'id': action_id,
+                'goal_id': goal_id,
+                'revision': revision,
+                'kind': kind,
+                'seq': seq,
+                'served': served,
+                'hold_id': '' if hold is None else hold['id'],
+                'role': role,
+                'review_id': review_id,
+            }
 
-    # ───────────── phép thử cải thiện (M5) ─────────────
+    def _check_action_agent(self, c, p: Principal, goal_id: str, spec: dict) -> None:
+        """A goal owned by an assistant requires every action to carry the agent key and version, and the agent gate
+        is re-checked inside the reserving transaction (still the goal's agent, active, enabled, same version)."""
+        owner_key = self._goal_agent(c, goal_id)
+        if 'agent_key' not in spec:
+            if owner_key:
+                raise AgentStateError('agent_intent_missing')
+            return
+        if owner_key != spec.get('agent_key'):
+            raise AgentStateError('goal_agent_changed')
+        refusal = self._agent_block(
+            c, p.brain_id, spec.get('agent_key'), spec.get('agent_config_version')
+        )
+        if refusal:
+            raise AgentStateError(refusal)
 
-    def begin_experiment(self, p: Principal, goal_id: str, revision: int, baseline_ref: str, candidate_ref: str,
-                         calls: int, explore_cap: int, payload: dict, now: Optional[float] = None,
-                         agent: Optional[dict] = None, lesson_id: Optional[str] = None,
-                         wake_reasons: Optional[list] = None) -> Optional[str]:
-        """Ghi phép thử và giữ chỗ TOÀN BỘ lượt gọi nó cần trong CÙNG giao dịch: trong hạn mức chung của mục tiêu và
-        trong phần dành cho khám phá. Không đủ thì trả None, không ghi gì (không tạo phép thử).
+    def _check_review_start(self, c, p: Principal, goal, team, revision: int, spec: dict) -> None:
+        if team is None:
+            raise ConflictError('review_without_team')
+        if goal['status'] != 'active' or int(goal['revision']) != revision:
+            raise ConflictError('revision_changed')
+        reviewer = team['reviewer_agent_key']
+        if spec.get('reviewer_agent_key') != reviewer:
+            raise AgentStateError('reviewer_changed')
+        refusal = self._agent_block(c, p.brain_id, reviewer, spec.get('reviewer_config_version'))
+        if refusal:
+            raise AgentStateError('reviewer_' + refusal)
 
-        A1: `agent` = {agent_key, agent_config_version} GHIM quyền của cả phép thử (bảng experiment_agents). Kiểm trong
-        giao dịch giữ hạn mức: mục tiêu thuộc đúng mã, mã còn active, bật, đúng version; không thì AgentStateError.
-        Mục tiêu đã thuộc một trợ lý mà không truyền `agent` thì cũng từ chối."""
+    @staticmethod
+    def _reserve_turn(c, goal_id: str, role: str, now: float) -> bool:
+        """Reserve one turn against the shared cap, the goal budget and (for team goals) the role cap. The role is
+        checked before anything is charged, so a refusal writes nothing."""
+        if not _under_ceiling(c, 1):
+            return False
+        if role:
+            role_budget = _one(
+                c, 'SELECT cap, used FROM team_calls WHERE goal_id = ? AND role = ?', goal_id, role
+            )
+            if role_budget is None or int(role_budget['cap']) <= int(role_budget['used']):
+                return False
+        charged = c.execute(
+            'UPDATE goals SET calls_used = calls_used + 1, updated_at = ? WHERE id = ? AND calls_used < budget_calls',
+            (now, goal_id),
+        ).rowcount
+        if charged != 1:
+            return False
+        if role:
+            c.execute(
+                'UPDATE team_calls SET used = used + 1 WHERE goal_id = ? AND role = ? AND used < cap',
+                (goal_id, role),
+            )
+        return True
+
+    @staticmethod
+    def _open_review_row(c, goal_id, revision, review_id, action_id, team, spec, now) -> None:
+        """One `reviews` row per opened review. `seq` only orders history; `charged` stays 1 until the host confirms
+        the engine never ran. Retry caps and backoff count `charged`, not `seq`."""
+        bundle = str(spec.get('bundle_ref') or '')
+        if not bundle:
+            raise ConflictError('review_bundle_missing')
+        last_seq = _one(
+            c, 'SELECT COALESCE(MAX(seq), 0) FROM reviews WHERE bundle_ref = ?', bundle
+        )[0]
+        _insert(
+            c,
+            'reviews',
+            {
+                'id': review_id,
+                'goal_id': goal_id,
+                'revision': revision,
+                'bundle_ref': bundle,
+                'accepted_ref': str(spec.get('accepted_ref') or ''),
+                'artifact_sha': str(spec.get('artifact_sha') or ''),
+                'snapshot_evidence_id': str(spec.get('snapshot_evidence_id') or ''),
+                'criteria_hash': str(spec.get('criteria_hash') or ''),
+                'reviewer_agent_key': team['reviewer_agent_key'],
+                'reviewer_config_version': int(spec.get('reviewer_config_version') or 0),
+                'action_id': action_id,
+                'seq': int(last_seq) + 1,
+                'charged': 1,
+                'status': 'running',
+                'created_at': now,
+            },
+        )
+
+    def _bind_work_action(self, c, goal, revision, action_id, hold, spec, now) -> None:
+        """A4: a work turn of a scoped goal only proceeds while its revision grant is effective, and pins that grant
+        to an `action` binding (`followup` when using an A3 hold) in the same transaction. No grant: GrantError and
+        the whole transaction is undone, so no turn is held."""
+        scope = self._scope_state(c, goal)['state']
+        if scope == 'none':
+            return
+        if scope != 'granted' or int(goal['revision']) != revision:
+            raise GrantError(self._scope_refusal(scope))
+        binding, refusal = self._open_binding(
+            c,
+            goal,
+            revision,
+            'action' if hold is None else 'followup',
+            action_id,
+            spec.get('agent_key') or '',
+            int(spec.get('agent_config_version') or 0),
+            now,
+        )
+        if binding is None:
+            raise GrantError(refusal)
+
+    def _serve_for_action(self, c, goal_id, action_id, kind, hold, spec, now) -> list:
+        served = []
+        if kind in ('work', 'review') and spec.get('wake_reasons'):
+            # A2: reasons in the snapshot are SERVED in the transaction that records the action. Serving comes before
+            # the recovery timer so the new timer does not replace the retry timer this very turn is serving.
+            served = self._serve(c, goal_id, spec['wake_reasons'], action_id, now)
+        if hold is not None:
+            # The hold's own product reason (outside the snapshot) is served by the turn that took the hold, so
+            # aborting before the engine also returns it to pending (abort_action matches on settled_by).
+            followups = _all(
+                c,
+                "SELECT id FROM wake_reasons WHERE goal_id = ? AND code = 'method_followup' AND state = 'pending' "
+                'AND source_ref LIKE ?',
+                goal_id,
+                'hold:%s:%%' % hold['id'],
+            )
+            served = list(served) + self._serve(
+                c, goal_id, [int(row['id']) for row in followups], action_id, now
+            )
+        if served:
+            self._settle_learning_reasons(
+                c, goal_id, served, action_id, now, attached_hold='' if hold is None else hold['id']
+            )
+        return served
+
+    # ---------------------------------------------------------------- method trials (M5)
+
+    def begin_experiment(
+        self,
+        p: Principal,
+        goal_id: str,
+        revision: int,
+        baseline_ref: str,
+        candidate_ref: str,
+        calls: int,
+        explore_cap: int,
+        payload: dict,
+        now: Optional[float] = None,
+        agent: Optional[dict] = None,
+        lesson_id: Optional[str] = None,
+        wake_reasons: Optional[list] = None,
+    ) -> Optional[str]:
+        """Record a trial and reserve ALL the turns it needs in the same transaction, within both the goal budget and
+        its exploration share. Not enough room: None, nothing written, no trial.
+
+        A1: `agent` = {agent_key, agent_config_version} PINS the authority of the whole trial (experiment_agents).
+        Checked in the reserving transaction: the goal belongs to that key, which is active, enabled and at that
+        version; otherwise AgentStateError. A goal owned by an assistant is refused when `agent` is missing."""
         now = time.time() if now is None else float(now)
         calls = int(calls)
+        revision = int(revision)
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            gkey = self._goal_agent(c, goal_id)
-            if gkey or agent:
-                ag = agent or {}
-                if ag.get("agent_key") != gkey:
-                    raise AgentStateError("agent_intent_missing" if not ag else "goal_agent_changed")
-                why = self._agent_block(c, p.brain_id, gkey, ag.get("agent_config_version"))
-                if why:
-                    raise AgentStateError(why)
-            if row["status"] != "active" or int(row["revision"]) != int(revision):
+            goal = self._require_goal(c, p, goal_id)
+            owner_key = self._goal_agent(c, goal_id)
+            if owner_key or agent:
+                pinned = agent or {}
+                if pinned.get('agent_key') != owner_key:
+                    raise AgentStateError(
+                        'goal_agent_changed' if pinned else 'agent_intent_missing'
+                    )
+                refusal = self._agent_block(
+                    c, p.brain_id, owner_key, pinned.get('agent_config_version')
+                )
+                if refusal:
+                    raise AgentStateError(refusal)
+            if goal['status'] != 'active' or int(goal['revision']) != revision:
                 return None
             if self._team_row(c, goal_id) is not None:
-                # A5 (mục 6.3, D12): làn M tạm tắt trên mục tiêu có đội, kiểm ở KHO chứ không chỉ ở bước quyết định: phép
-                # thử giữ lượt ngoài sổ vai. Bài học đang chờ thử ghi rõ lý do.
+                # A5: lane M is off for team goals, enforced here in the store (a trial would reserve outside the role
+                # ledger). A lesson waiting for its trial records why.
                 if lesson_id:
-                    self._lesson_move(c, lesson_id, ("trial_pending",), "skipped", "team_goal", "host", now)
+                    self._lesson_move(
+                        c, lesson_id, ('trial_pending',), 'skipped', 'team_goal', 'host', now
+                    )
                 return None
-            # A3 (mục 6.3, 6.4): phép thử của một bài học giữ thêm MỘT lượt làm sản phẩm và đòi ngân sách trọn vòng
-            # (phép thử, lượt sản phẩm, lượt dự phòng), kiểm trong cùng giao dịch giữ chỗ.
-            hold = L.FOLLOWUP_CALLS if lesson_id else 0
-            reserve = int(HB.POLICY["AUTO_RESERVE_CALLS"]) if lesson_id else 0
+            # A3: a lesson's trial also holds ONE product turn and needs budget for the whole round (trial, product
+            # turn, spare turn), all checked in the reserving transaction.
+            held = L.FOLLOWUP_CALLS if lesson_id else 0
+            spare = int(HB.POLICY['AUTO_RESERVE_CALLS']) if lesson_id else 0
             if lesson_id:
-                ls = c.execute("SELECT * FROM lessons WHERE id=? AND brain_id=?", (lesson_id, p.brain_id)).fetchone()
-                if ls is None or ls["status"] != "trial_pending" or ls["goal_id"] != goal_id or \
-                        int(ls["revision"]) != int(revision):
+                lesson = _one(
+                    c, 'SELECT * FROM lessons WHERE id = ? AND brain_id = ?', lesson_id, p.brain_id
+                )
+                if lesson is None or lesson['status'] != 'trial_pending':
                     return None
-            if not _under_ceiling(c, calls + hold):
+                if lesson['goal_id'] != goal_id or int(lesson['revision']) != revision:
+                    return None
+            if not _under_ceiling(c, calls + held):
                 return None
-            cur = c.execute("UPDATE goals SET calls_used=calls_used+?, explore_used=explore_used+?, updated_at=? "
-                            "WHERE id=? AND calls_used+?<=budget_calls AND explore_used+?<=?",
-                            (calls + hold, calls, now, goal_id, calls + hold + reserve, calls, int(explore_cap)))
-            if cur.rowcount != 1:
+            reserved = c.execute(
+                'UPDATE goals SET calls_used = calls_used + ?, explore_used = explore_used + ?, updated_at = ? '
+                'WHERE id = ? AND calls_used + ? <= budget_calls AND explore_used + ? <= ?',
+                (calls + held, calls, now, goal_id, calls + held + spare, calls, int(explore_cap)),
+            ).rowcount
+            if reserved != 1:
                 return None
-            eid = _nid("exp")
+            experiment_id = _new_id('exp')
             if lesson_id:
-                if not self._lesson_move(c, lesson_id, ("trial_pending",), "trialing", "trial_started", "host", now,
-                                         experiment_id=eid):
-                    raise ConflictError("bài học không còn chờ thử")
-                c.execute("INSERT INTO call_holds(id,goal_id,revision,experiment_id,lesson_id,purpose,status,created_at,"
-                          "updated_at) VALUES(?,?,?,?,?,?,?,?,?)", (_nid("hold"), goal_id, int(revision), eid, lesson_id,
-                                                                  "method_followup", "held", now, now))
+                started = self._lesson_move(
+                    c,
+                    lesson_id,
+                    ('trial_pending',),
+                    'trialing',
+                    'trial_started',
+                    'host',
+                    now,
+                    experiment_id=experiment_id,
+                )
+                if not started:
+                    raise ConflictError('bài học không còn chờ thử')
+                _insert(
+                    c,
+                    'call_holds',
+                    {
+                        'id': _new_id('hold'),
+                        'goal_id': goal_id,
+                        'revision': revision,
+                        'experiment_id': experiment_id,
+                        'lesson_id': lesson_id,
+                        'purpose': 'method_followup',
+                        'status': 'held',
+                        'created_at': now,
+                        'updated_at': now,
+                    },
+                )
                 if wake_reasons:
-                    self._serve(c, goal_id, wake_reasons, f"trial:{eid}", now)
-            c.execute("INSERT INTO experiments(id,goal_id,revision,baseline_ref,candidate_ref,status,calls_reserved,"
-                      "payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                      (eid, goal_id, int(revision), baseline_ref, candidate_ref, "running", calls, _j(payload or {}),
-                       now, now))
-            if gkey:
-                c.execute("INSERT INTO experiment_agents(experiment_id,goal_id,agent_key,agent_config_version,created_at) "
-                          "VALUES(?,?,?,?,?)", (eid, goal_id, gkey, int(agent["agent_config_version"]), now))
-            # A4 (mục 5.5): phép thử của mục tiêu cần phạm vi ghim quyền revision vào liên kết `experiment`; mỗi lượt thử
-            # kiểm lại liên kết đó ở cổng lượt (`_trial_gate`). Không có quyền: không giữ chỗ, không tạo phép thử.
-            st = self._scope_state(c, row)
-            if st["state"] != "none":
-                if st["state"] != "granted":
-                    raise GrantError({"pending": "scope_pending", "revoked": "grant_revoked",
-                                      "denied": "scope_denied", "invalid": "path_rejected"}
-                                     .get(st["state"], "grant_missing"))
-                _b, why = self._open_binding(c, row, int(revision), "experiment", eid, gkey,
-                                             int((agent or {}).get("agent_config_version") or 0), now)
-                if _b is None:
-                    raise GrantError(why)
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, int(revision), "experiment_started", "host",
-                                                _j({"experiment_id": eid, "baseline_ref": baseline_ref,
-                                                    "candidate_ref": candidate_ref, "calls": calls}), p.by, now))
-            return eid
+                    self._serve(c, goal_id, wake_reasons, 'trial:' + experiment_id, now)
+            _insert(
+                c,
+                'experiments',
+                {
+                    'id': experiment_id,
+                    'goal_id': goal_id,
+                    'revision': revision,
+                    'baseline_ref': baseline_ref,
+                    'candidate_ref': candidate_ref,
+                    'status': 'running',
+                    'calls_reserved': calls,
+                    'payload_json': _dump(payload or {}),
+                    'created_at': now,
+                    'updated_at': now,
+                },
+            )
+            if owner_key:
+                _insert(
+                    c,
+                    'experiment_agents',
+                    {
+                        'experiment_id': experiment_id,
+                        'goal_id': goal_id,
+                        'agent_key': owner_key,
+                        'agent_config_version': int(agent['agent_config_version']),
+                        'created_at': now,
+                    },
+                )
+            # A4: a scoped goal's trial pins its revision grant to an `experiment` binding that the trial gate
+            # re-checks on every trial turn. No grant: no reservation, no trial.
+            scope = self._scope_state(c, goal)['state']
+            if scope != 'none':
+                if scope != 'granted':
+                    raise GrantError(self._scope_refusal(scope))
+                binding, refusal = self._open_binding(
+                    c,
+                    goal,
+                    revision,
+                    'experiment',
+                    experiment_id,
+                    owner_key,
+                    int((agent or {}).get('agent_config_version') or 0),
+                    now,
+                )
+                if binding is None:
+                    raise GrantError(refusal)
+            started_note = {
+                'experiment_id': experiment_id,
+                'baseline_ref': baseline_ref,
+                'candidate_ref': candidate_ref,
+                'calls': calls,
+            }
+            self._log_event(
+                c,
+                goal_id,
+                'experiment_started',
+                _dump(started_note),
+                p.by,
+                now,
+                revision=revision,
+                source='host',
+            )
+            return experiment_id
 
     def release_trial_call(self, p: Principal, goal_id: str, n: int = 1) -> None:
-        """Trả lại lượt phép thử đã giữ mà model KHÔNG được gọi (engine bị chặn, lượt chưa bắt đầu)."""
-        n = max(0, int(n))
-        if not n:
+        """Return reserved trial turns whose model call never happened (engine blocked, turn never started)."""
+        count = max(0, int(n))
+        if count == 0:
             return
         with self._Tx(self) as c:
-            c.execute("UPDATE goals SET calls_used=MAX(0,calls_used-?), explore_used=MAX(0,explore_used-?) "
-                      "WHERE id=? AND brain_id=?", (n, n, goal_id, p.brain_id))
+            c.execute(
+                'UPDATE goals SET calls_used = MAX(0, calls_used - ?), explore_used = MAX(0, explore_used - ?) '
+                'WHERE id = ? AND brain_id = ?',
+                (count, count, goal_id, p.brain_id),
+            )
 
-    def finish_experiment(self, p: Principal, experiment_id: str, verdict: str, reason: str, payload: dict,
-                          refund: int = 0, apply: bool = False) -> dict:
-        """Chốt kết quả, kể cả khi ứng viên thua. Chỉ chốt phép thử còn đang chạy (chốt một lần). `refund`: lượt đã
-        giữ cho các lượt chưa bắt đầu, trả lại hạn mức trong cùng giao dịch.
+    def finish_experiment(
+        self,
+        p: Principal,
+        experiment_id: str,
+        verdict: str,
+        reason: str,
+        payload: dict,
+        refund: int = 0,
+        apply: bool = False,
+    ) -> dict:
+        """Settle a trial, including when the candidate loses. Only a running trial is settled (exactly once).
+        `refund` returns the turns reserved for trial steps that never started, in the same transaction.
 
-        `apply` (chỉ với verdict eligible): đổi cách làm TRONG CÙNG giao dịch, sau khi kiểm lại mọi điều kiện chạy
-        kiểm được bằng SQLite (_method_change_blocked). Bị chặn thì phép thử chốt `inconclusive` (lý do stopped hoặc
-        goal_reframed) chứ không để lại một phép thử eligible chưa áp dụng (review M5, P1-2). Trả {finished, verdict,
-        reason, applied, detail}."""
+        `apply` (eligible verdicts only) switches the method IN the same transaction after re-checking every run
+        condition SQLite can see (_method_change_blocked). If blocked, the trial settles as `inconclusive` (reason
+        stopped or goal_reframed) instead of leaving an eligible but unapplied trial behind. Returns {finished,
+        verdict, reason, applied, detail}."""
         now = time.time()
         with self._Tx(self) as c:
-            r = c.execute("SELECT e.* FROM experiments e JOIN goals g ON g.id=e.goal_id WHERE e.id=? AND g.brain_id=?",
-                          (experiment_id, p.brain_id)).fetchone()
-            if r is None:
-                raise ScopeError("phép thử không tồn tại trong brain này")
-            if r["status"] != "running":
-                return {"finished": False, "verdict": r["verdict"], "reason": r["reason"], "applied": False}
-            applied, detail = False, ""
-            # A3 (mục 6.4): bài học gắn phép thử này (nếu có). Trạng thái của nó được kiểm NGAY TRONG giao dịch chốt,
-            # trước khi đổi cách làm: owner Bỏ qua commit trước thì áp dụng thua.
-            ls = c.execute("SELECT * FROM lessons WHERE experiment_id=? AND lane='method'", (experiment_id,)).fetchone()
-            if apply and verdict == "eligible":
-                row = c.execute("SELECT * FROM goals WHERE id=?", (r["goal_id"],)).fetchone()
-                why = self._method_change_blocked(c, row, int(r["revision"]), r["baseline_ref"], experiment_id)
-                if why:
-                    detail = why[1]
-                    verdict, reason = "inconclusive", why[0]
-                elif ls is not None and not self._lesson_move(c, ls["id"], ("trialing",), "active", "trial_eligible",
-                                                              "host", now):
-                    now_status = c.execute("SELECT status FROM lessons WHERE id=?", (ls["id"],)).fetchone()[0]
-                    detail = f"bài học đã {now_status}"
-                    verdict, reason = "inconclusive", "lesson_dismissed"
+            trial = _one(
+                c,
+                'SELECT ex.* FROM experiments AS ex JOIN goals AS g ON g.id = ex.goal_id WHERE ex.id = ? AND g.brain_id = ?',
+                experiment_id,
+                p.brain_id,
+            )
+            if trial is None:
+                raise ScopeError('phép thử không tồn tại trong brain này')
+            if trial['status'] != 'running':
+                return {
+                    'finished': False,
+                    'verdict': trial['verdict'],
+                    'reason': trial['reason'],
+                    'applied': False,
+                }
+            goal_id = trial['goal_id']
+            applied = False
+            detail = ''
+            # A3: the lesson tied to this trial, if any, is checked inside the settling transaction before the method
+            # changes, so an owner's earlier Dismiss wins over applying.
+            lesson = _one(
+                c,
+                "SELECT * FROM lessons WHERE experiment_id = ? AND lane = 'method'",
+                experiment_id,
+            )
+            if apply and verdict == 'eligible':
+                goal = self._goal_by_id(c, goal_id)
+                blocked = self._method_change_blocked(
+                    c, goal, int(trial['revision']), trial['baseline_ref'], experiment_id
+                )
+                if blocked:
+                    reason, detail = blocked
+                    verdict = 'inconclusive'
+                elif lesson is not None and not self._lesson_move(
+                    c, lesson['id'], ('trialing',), 'active', 'trial_eligible', 'host', now
+                ):
+                    status_now = _one(c, 'SELECT status FROM lessons WHERE id = ?', lesson['id'])[0]
+                    detail = 'bài học đã %s' % status_now
+                    verdict = 'inconclusive'
+                    reason = 'lesson_dismissed'
                 else:
-                    self._set_method(c, p, row, r["baseline_ref"], r["candidate_ref"], int(r["revision"]),
-                                     experiment_id, now)
+                    self._set_method(
+                        c,
+                        p,
+                        goal,
+                        trial['baseline_ref'],
+                        trial['candidate_ref'],
+                        int(trial['revision']),
+                        experiment_id,
+                        now,
+                    )
                     applied = True
-            if ls is not None and not applied:
-                self._lesson_move(c, ls["id"], ("trialing",), "rejected" if verdict == "rejected" else "unknown",
-                                  reason, "host", now)
-            old = json.loads(r["payload_json"] or "{}")
-            extra = {"stop_detail": detail} if detail else {}
-            c.execute("UPDATE experiments SET status='finished', verdict=?, reason=?, payload_json=?, applied=?, "
-                      "updated_at=? WHERE id=?",
-                      (verdict, reason, _j({**old, **(payload or {}), **extra}), int(applied), now, experiment_id))
-            n = max(0, int(refund))
-            if n:
-                c.execute("UPDATE goals SET calls_used=MAX(0,calls_used-?), explore_used=MAX(0,explore_used-?) "
-                          "WHERE id=?", (n, n, r["goal_id"]))
-            for h in c.execute("SELECT * FROM call_holds WHERE experiment_id=? AND status='held'",
-                               (experiment_id,)).fetchall():
+            if lesson is not None and not applied:
+                outcome = 'rejected' if verdict == 'rejected' else 'unknown'
+                self._lesson_move(c, lesson['id'], ('trialing',), outcome, reason, 'host', now)
+            merged = dict(json.loads(trial['payload_json'] or '{}'))
+            merged.update(payload or {})
+            if detail:
+                merged['stop_detail'] = detail
+            c.execute(
+                "UPDATE experiments SET status = 'finished', verdict = ?, reason = ?, payload_json = ?, applied = ?, "
+                'updated_at = ? WHERE id = ?',
+                (verdict, reason, _dump(merged), int(applied), now, experiment_id),
+            )
+            give_back = max(0, int(refund))
+            if give_back:
+                c.execute(
+                    'UPDATE goals SET calls_used = MAX(0, calls_used - ?), explore_used = MAX(0, explore_used - ?) '
+                    'WHERE id = ?',
+                    (give_back, give_back, goal_id),
+                )
+            for hold in _all(
+                c,
+                "SELECT * FROM call_holds WHERE experiment_id = ? AND status = 'held'",
+                experiment_id,
+            ):
                 if applied:
-                    # Lượt làm sản phẩm bằng cách mới: một lý do sự kiện, chạy đúng một lần (mục 6.5).
-                    self._rearm_hold(c, h, now)
+                    # The product turn using the new method: one event reason, run exactly once.
+                    self._rearm_hold(c, hold, now)
                 else:
-                    self._release_hold(c, h, f"trial_{reason}"[:40], now)
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (r["goal_id"], r["revision"], "experiment_finished", "host",
-                                                _j({"experiment_id": experiment_id, "verdict": verdict,
-                                                    "reason": reason, "applied": applied}), p.by, now))
-            return {"finished": True, "verdict": verdict, "reason": reason, "applied": applied, "detail": detail}
+                    self._release_hold(c, hold, ('trial_' + str(reason))[:40], now)
+            outcome_note = {
+                'experiment_id': experiment_id,
+                'verdict': verdict,
+                'reason': reason,
+                'applied': applied,
+            }
+            self._log_event(
+                c,
+                goal_id,
+                'experiment_finished',
+                _dump(outcome_note),
+                p.by,
+                now,
+                revision=trial['revision'],
+                source='host',
+            )
+            return {
+                'finished': True,
+                'verdict': verdict,
+                'reason': reason,
+                'applied': applied,
+                'detail': detail,
+            }
 
-    # Chốt THẬT mà một thay đổi cách làm không được vượt: guard đã nhảy, chỉ người dùng mở lại (resume khi guard đã
-    # clear, hay bỏ guard). Các cờ còn lại do _gate ghi (feature_off, fit_rejected, guard_unknown) chỉ là KẾT QUẢ QUAN
-    # SÁT lần trước, có thể đã hết hiệu lực khi công tắc bật lại hay người dùng đổi sang "Đúng ý" (review M5 vòng 2,
-    # P2): điều kiện thật của chúng được kiểm lại tại chỗ, công tắc và guard bằng cổng ngay trước giao dịch, cách hiểu
-    # bằng phản hồi mới nhất ngay trong giao dịch.
-    _METHOD_LATCHES = ("guard",)
-    TRANSIENT_BLOCKS = ("feature_off", "fit_rejected", "guard_unknown", "agent_off", "agent_changed")
+    # The only REAL latch a method change may not cross: a tripped guard, reopened by the user alone. The other flags
+    # the gate writes (feature_off, fit_rejected, guard_unknown) are just the last OBSERVATION and may be stale once
+    # the switch is back on or the user says "that's right"; their real conditions are re-checked on the spot.
+    _HARD_STOPS = ('guard',)
+    TRANSIENT_BLOCKS = (
+        'feature_off',
+        'fit_rejected',
+        'guard_unknown',
+        'agent_off',
+        'agent_changed',
+    )
 
-    def clear_transient_block(self, p: Principal, goal_id: str, reasons: tuple = TRANSIENT_BLOCKS) -> bool:
-        """Đồng bộ trạng thái sau khi cổng vừa kiểm điều kiện hiện tại và cho qua: gỡ cờ quan sát cũ (CAS theo đúng
-        cờ đang ghi), không đụng chốt guard, pause, chờ người dùng duyệt hay hết hạn mức."""
-        reasons = tuple(r for r in reasons if r in self.TRANSIENT_BLOCKS)
-        if not reasons:
+    def clear_transient_block(
+        self, p: Principal, goal_id: str, reasons: tuple = TRANSIENT_BLOCKS
+    ) -> bool:
+        """Sync state after the gate just re-checked current conditions and let the goal pass: clear a stale
+        observation flag (compare-and-set on that exact flag) without touching guard latches, pauses, pending user
+        approval or an exhausted budget."""
+        stale = tuple(flag for flag in reasons if flag in self.TRANSIENT_BLOCKS)
+        if not stale:
             return False
-        marks = ",".join("?" for _ in reasons)
+        marks = ', '.join('?' for _ in stale)
         with self._Tx(self) as c:
-            cur = c.execute(f"UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=? AND "
-                            f"brain_id=? AND block_reason IN ({marks})", (time.time(), goal_id, p.brain_id, *reasons))
-            return cur.rowcount == 1
+            cleared = c.execute(
+                "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? "
+                f'WHERE id = ? AND brain_id = ? AND block_reason IN ({marks})',
+                (time.time(), goal_id, p.brain_id, *stale),
+            )
+            return cleared.rowcount == 1
 
     def experiment_agent(self, p: Principal, experiment_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT x.* FROM experiment_agents x JOIN goals g ON g.id=x.goal_id WHERE x.experiment_id=? "
-                          "AND g.brain_id=?", (experiment_id, p.brain_id)).fetchone()
-            return {"agent_key": r["agent_key"], "agent_config_version": int(r["agent_config_version"])} if r else None
+        with self._reader() as c:
+            pin = _one(
+                c,
+                'SELECT ea.* FROM experiment_agents AS ea JOIN goals AS g ON g.id = ea.goal_id '
+                'WHERE ea.experiment_id = ? AND g.brain_id = ?',
+                experiment_id,
+                p.brain_id,
+            )
+        if pin is None:
+            return None
+        return {
+            'agent_key': pin['agent_key'],
+            'agent_config_version': int(pin['agent_config_version']),
+        }
 
-    def _method_change_blocked(self, c, row, revision: int, baseline_ref: str,
-                               experiment_id: Optional[str] = None) -> Optional[tuple]:
-        """Lý do KHÔNG được đổi cách làm lúc này, kiểm trong giao dịch đang mở: (mã, chi tiết) hoặc None. Công tắc
-        brain và guard là file, người gọi kiểm bằng cổng ngay trước; ở đây là phần SQLite, đọc TRẠNG THÁI HIỆN TẠI chứ
-        không đọc cờ quan sát cũ: còn active, đúng revision, không tạm dừng, không có chốt guard, phản hồi cách hiểu
-        MỚI NHẤT của revision không phải "Chưa đúng ý", và cách làm hiện tại vẫn là baseline."""
-        if row is None or row["status"] != "active":
-            return "stopped", "mục tiêu không còn active"
-        if int(row["revision"]) != int(revision):
-            return "goal_reframed", "mục tiêu đã sang revision khác"
-        if row["paused"]:
-            return "stopped", "người dùng đang tạm dừng mục tiêu"
-        gkey = self._goal_agent(c, row["id"])
-        pin = c.execute("SELECT * FROM experiment_agents WHERE experiment_id=?",
-                        (str(experiment_id or ""),)).fetchone() if experiment_id else None
-        if gkey and (pin is None or pin["agent_key"] != gkey):
-            # Phép thử không ghim quyền (hay ghim mã khác) thì không được áp dụng cho mục tiêu của trợ lý.
-            return "stopped", "phép thử không mang quyền của trợ lý sở hữu"
-        ablock = self._agent_block(c, row["brain_id"], gkey, pin["agent_config_version"] if pin else None)
-        if ablock:
-            # A1: agent sở hữu phải còn active, bật và CÙNG version lúc bắt đầu phép thử, NGAY trong giao dịch đổi cách
-            # làm. Tắt rồi bật giữa phép thử là version mới: kết quả theo quyền cũ không được áp dụng.
-            return "stopped", f"trợ lý của mục tiêu chưa cho phép ({ablock})"
-        if row["block_reason"] in self._METHOD_LATCHES:
-            return "stopped", f"mục tiêu đang bị chặn: {row['block_reason']}"
-        fit = c.execute("SELECT kind FROM goal_events WHERE goal_id=? AND revision=? AND kind IN "
-                        "('feedback.goal_fit_confirmed','feedback.goal_fit_rejected') ORDER BY id DESC LIMIT 1",
-                        (row["id"], int(revision))).fetchone()
-        if fit is not None and fit["kind"] == "feedback.goal_fit_rejected":
-            return "stopped", "người dùng nói cách hiểu chưa đúng"
-        if R.effective_method(self._record(c, row)) != baseline_ref:
-            return "stopped", "cách làm hiện tại không còn là baseline của phép thử"
+    def _method_change_blocked(
+        self, c, row, revision: int, baseline_ref: str, experiment_id: Optional[str] = None
+    ) -> Optional[tuple]:
+        """Why the method may NOT change right now, inside the open transaction: (code, detail) or None. The brain
+        switch and guards are files the caller checked just before; this covers the SQLite side using CURRENT state
+        rather than old observation flags: still active, same revision, not paused, no guard latch, the revision's
+        LATEST fit feedback is not "not what I meant", and the current method is still the trial baseline."""
+        if row is None or row['status'] != 'active':
+            return 'stopped', 'mục tiêu không còn active'
+        if int(revision) != int(row['revision']):
+            return 'goal_reframed', 'mục tiêu đã sang revision khác'
+        if row['paused']:
+            return 'stopped', 'người dùng đang tạm dừng mục tiêu'
+        owner_key = self._goal_agent(c, row['id'])
+        pin = None
+        if experiment_id:
+            pin = _one(
+                c,
+                'SELECT * FROM experiment_agents WHERE experiment_id = ?',
+                str(experiment_id or ''),
+            )
+        if owner_key and (pin is None or pin['agent_key'] != owner_key):
+            # A trial without the owning assistant's pinned authority never applies to that assistant's goal.
+            return 'stopped', 'phép thử không mang quyền của trợ lý sở hữu'
+        refusal = self._agent_block(
+            c, row['brain_id'], owner_key, None if pin is None else pin['agent_config_version']
+        )
+        if refusal:
+            # A1: the owning agent must still be active, enabled and at the trial's version right here; switching it
+            # off and on during the trial is a new version, so a result under the old authority is not applied.
+            return 'stopped', 'trợ lý của mục tiêu chưa cho phép (%s)' % refusal
+        if row['block_reason'] in self._HARD_STOPS:
+            return 'stopped', 'mục tiêu đang bị chặn: %s' % row['block_reason']
+        latest_fit = _one(
+            c,
+            'SELECT kind FROM goal_events WHERE goal_id = ? AND revision = ? '
+            "AND kind IN ('feedback.goal_fit_confirmed', 'feedback.goal_fit_rejected') ORDER BY id DESC LIMIT 1",
+            row['id'],
+            int(revision),
+        )
+        if latest_fit is not None and latest_fit['kind'] == 'feedback.goal_fit_rejected':
+            return 'stopped', 'người dùng nói cách hiểu chưa đúng'
+        if baseline_ref != R.effective_method(self._record(c, row)):
+            return 'stopped', 'cách làm hiện tại không còn là baseline của phép thử'
         return None
 
-    def _set_method(self, c, p: Principal, row, from_ref: str, to_ref: str, revision: int, experiment_id: str,
-                    now: float) -> None:
-        # Ref quay-lại mang theo đúng phạm vi nó đã được kiểm: mặc định thì 0 (luôn được phép), ref đã học thì
-        # revision của nó. Không suy phạm vi của ref cũ từ revision hiện tại (review M5, P1-3).
-        prev_rev = 0 if from_ref == R.DEFAULT_METHOD else int(row["method_revision"] or 0)
-        c.execute("UPDATE goals SET method_ref=?, method_prev_ref=?, method_revision=?, method_prev_revision=?, "
-                  "updated_at=? WHERE id=?", (to_ref, from_ref, int(revision), prev_rev, now, row["id"]))
-        c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                  "VALUES(?,?,?,?,?,?,?)", (row["id"], int(revision), "method_changed", "host",
-                                            _j({"from": from_ref, "to": to_ref, "experiment_id": experiment_id}),
-                                            p.by, now))
+    def _set_method(
+        self,
+        c,
+        p: Principal,
+        row,
+        from_ref: str,
+        to_ref: str,
+        revision: int,
+        experiment_id: str,
+        now: float,
+    ) -> None:
+        # The fallback ref keeps exactly the scope it was proven on: 0 (always allowed) for the default method,
+        # otherwise its own revision. Its scope is never inferred from the current revision.
+        fallback_scope = int(row['method_revision'] or 0) if from_ref != R.DEFAULT_METHOD else 0
+        c.execute(
+            'UPDATE goals SET method_ref = ?, method_prev_ref = ?, method_revision = ?, method_prev_revision = ?, '
+            'updated_at = ? WHERE id = ?',
+            (to_ref, from_ref, int(revision), fallback_scope, now, row['id']),
+        )
+        change = {'from': from_ref, 'to': to_ref, 'experiment_id': experiment_id}
+        self._log_event(
+            c,
+            row['id'],
+            'method_changed',
+            _dump(change),
+            p.by,
+            now,
+            revision=int(revision),
+            source='host',
+        )
 
     @staticmethod
     def _experiment(r) -> dict:
-        return {"id": r["id"], "goal_id": r["goal_id"], "revision": r["revision"], "baseline_ref": r["baseline_ref"],
-                "candidate_ref": r["candidate_ref"], "status": r["status"], "verdict": r["verdict"],
-                "reason": r["reason"], "calls_reserved": r["calls_reserved"], "applied": bool(r["applied"]),
-                "payload": json.loads(r["payload_json"] or "{}"), "created_at": r["created_at"]}
+        view = {
+            key: r[key]
+            for key in (
+                'id',
+                'goal_id',
+                'revision',
+                'baseline_ref',
+                'candidate_ref',
+                'status',
+                'verdict',
+                'reason',
+                'calls_reserved',
+            )
+        }
+        view['applied'] = bool(r['applied'])
+        view['payload'] = json.loads(r['payload_json'] or '{}')
+        view['created_at'] = r['created_at']
+        return view
 
     def experiments(self, p: Principal, goal_id: str, limit: Optional[int] = None) -> list:
-        """Các phép thử của mục tiêu, mới nhất trước. `limit`: chỉ lấy chừng ấy phép thử mới nhất (thẻ chỉ hiện 3)."""
-        with closing(self._conn()) as c:
+        """The goal's trials, newest first; `limit` keeps only that many (the card shows three)."""
+        query = 'SELECT * FROM experiments WHERE goal_id = ? ORDER BY created_at DESC, rowid DESC'
+        params: list = [goal_id]
+        if limit is not None:
+            query += ' LIMIT ?'
+            params.append(int(limit))
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            q = "SELECT * FROM experiments WHERE goal_id=? ORDER BY created_at DESC, rowid DESC"
-            args = [goal_id]
-            if limit is not None:
-                q += " LIMIT ?"
-                args.append(int(limit))
-            return [self._experiment(r) for r in c.execute(q, args).fetchall()]
+            return [self._experiment(row) for row in _all(c, query, *params)]
 
-    def apply_method(self, p: Principal, goal_id: str, expected_revision: int, from_ref: str, to_ref: str,
-                     experiment_id: str) -> None:
-        """Đổi cách làm của mục tiêu. Agent CHỈ đổi được khi có phép thử eligible của đúng revision, đúng cặp cách
-        làm, chưa áp dụng; và cách làm hiện tại vẫn là baseline của phép thử đó (CAS). Giữ ref cũ để quay lại."""
+    def apply_method(
+        self,
+        p: Principal,
+        goal_id: str,
+        expected_revision: int,
+        from_ref: str,
+        to_ref: str,
+        experiment_id: str,
+    ) -> None:
+        """Switch the goal's method. An agent may only do so with a finished, eligible, unapplied trial of exactly
+        this revision and method pair, while the current method is still that trial's baseline (compare-and-set).
+        The old ref is kept for reverting."""
         now = time.time()
+        revision = int(expected_revision)
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            # A1: áp dụng cách làm là tác động lên mục tiêu: agent sở hữu phải còn active và bật, kiểm trong giao dịch này.
-            why = self._agent_block(c, p.brain_id, self._goal_agent(c, goal_id))
-            if why:
-                raise AgentStateError(why)
-            e = c.execute("SELECT * FROM experiments WHERE id=? AND goal_id=?", (experiment_id, goal_id)).fetchone()
-            if (e is None or e["verdict"] != "eligible" or e["status"] != "finished" or e["applied"]
-                    or int(e["revision"]) != int(expected_revision) or e["baseline_ref"] != from_ref
-                    or e["candidate_ref"] != to_ref):
-                raise R.GoalRejected("không có phép thử eligible khớp để đổi cách làm")
-            why = self._method_change_blocked(c, row, int(expected_revision), from_ref, experiment_id)
-            if why:
-                raise ConflictError(why[1])
-            self._set_method(c, p, row, from_ref, to_ref, int(expected_revision), experiment_id, now)
-            c.execute("UPDATE experiments SET applied=1, updated_at=? WHERE id=?", (now, experiment_id))
+            goal = self._require_goal(c, p, goal_id)
+            # A1: applying a method acts on the goal, so its owning agent must be active and enabled right here.
+            refusal = self._agent_block(c, p.brain_id, self._goal_agent(c, goal_id))
+            if refusal:
+                raise AgentStateError(refusal)
+            trial = _one(
+                c, 'SELECT * FROM experiments WHERE id = ? AND goal_id = ?', experiment_id, goal_id
+            )
+            matches = (
+                trial is not None
+                and trial['verdict'] == 'eligible'
+                and trial['status'] == 'finished'
+                and not trial['applied']
+                and int(trial['revision']) == revision
+                and trial['baseline_ref'] == from_ref
+                and trial['candidate_ref'] == to_ref
+            )
+            if not matches:
+                raise R.GoalRejected('không có phép thử eligible khớp để đổi cách làm')
+            blocked = self._method_change_blocked(c, goal, revision, from_ref, experiment_id)
+            if blocked:
+                raise ConflictError(blocked[1])
+            self._set_method(c, p, goal, from_ref, to_ref, revision, experiment_id, now)
+            c.execute(
+                'UPDATE experiments SET applied = 1, updated_at = ? WHERE id = ?',
+                (now, experiment_id),
+            )
 
     def revert_method(self, p: Principal, goal_id: str, seen_revision: Optional[int] = None) -> str:
-        """Người dùng quay về cách làm trước đó. CHỈ owner. Ref quay lại giữ ĐÚNG phạm vi nó đã được kiểm (không gán
-        revision hiện tại cho nó, review M5, P1-3): nếu phạm vi đó không phải revision hiện tại thì cách làm có hiệu
-        lực là mặc định. Trả cách làm có hiệu lực sau khi quay lại."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới quay lại cách làm cũ")
+        """Owner goes back to the previous method. The fallback ref keeps EXACTLY the scope it was proven on (the
+        current revision is never stamped on it), so when that scope is not the current revision the effective
+        method is the default. Returns the effective method afterwards."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới quay lại cách làm cũ')
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            prev = row["method_prev_ref"] or ""
-            if not prev:
-                raise R.GoalRejected("mục tiêu chưa đổi cách làm nào để quay lại")
-            c.execute("UPDATE goals SET method_ref=?, method_prev_ref='', method_revision=?, method_prev_revision=0, "
-                      "updated_at=? WHERE id=?", (prev, int(row["method_prev_revision"] or 0), now, goal_id))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, row["revision"], "method_reverted", "owner",
-                                                _j({"from": row["method_ref"], "to": prev,
-                                                    "seen_revision": seen_revision}), p.by, now))
-            # A3: bài học đang dùng cho cách làm vừa bỏ thành `revoked`; lượt giữ còn `held` được trả (mục 6.7).
-            for ls in c.execute("SELECT id FROM lessons WHERE goal_id=? AND lane='method' AND status='active' AND "
-                                "to_value=?", (goal_id, row["method_ref"])).fetchall():
-                for h in c.execute("SELECT * FROM call_holds WHERE lesson_id=? AND status='held'",
-                                   (ls["id"],)).fetchall():
-                    self._release_hold(c, h, "owner_revert", now)
-                self._lesson_move(c, ls["id"], ("active",), "revoked", "owner_revert", p.by, now)
-            row2 = c.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone()
-            return R.effective_method(self._record(c, row2))
+            goal = self._require_goal(c, p, goal_id)
+            fallback = goal['method_prev_ref'] or ''
+            if not fallback:
+                raise R.GoalRejected('mục tiêu chưa đổi cách làm nào để quay lại')
+            c.execute(
+                "UPDATE goals SET method_ref = ?, method_prev_ref = '', method_revision = ?, method_prev_revision = 0, "
+                'updated_at = ? WHERE id = ?',
+                (fallback, int(goal['method_prev_revision'] or 0), now, goal_id),
+            )
+            note = {'from': goal['method_ref'], 'to': fallback, 'seen_revision': seen_revision}
+            self._log_event(
+                c,
+                goal_id,
+                'method_reverted',
+                _dump(note),
+                p.by,
+                now,
+                revision=goal['revision'],
+                source='owner',
+            )
+            # A3: lessons behind the dropped method are revoked and their held turns returned.
+            dropped = _all(
+                c,
+                "SELECT id FROM lessons WHERE goal_id = ? AND lane = 'method' AND status = 'active' AND to_value = ?",
+                goal_id,
+                goal['method_ref'],
+            )
+            for lesson in dropped:
+                for hold in _all(
+                    c,
+                    "SELECT * FROM call_holds WHERE lesson_id = ? AND status = 'held'",
+                    lesson['id'],
+                ):
+                    self._release_hold(c, hold, 'owner_revert', now)
+                self._lesson_move(
+                    c, lesson['id'], ('active',), 'revoked', 'owner_revert', p.by, now
+                )
+            return R.effective_method(self._record(c, self._goal_by_id(c, goal_id)))
 
-    # ───────────── sổ lượt gọi chưa gắn mục tiêu (bộ lập mục tiêu) ─────────────
+    # ---------------------------------------------------------------- ledger of goal-less calls (planner)
 
-    def reserve_ledger_call(self, p: Principal, kind: str, ref: str = "") -> Optional[int]:
-        """Giữ chỗ MỘT lượt engine chưa gắn mục tiêu nào (bộ lập mục tiêu) TRƯỚC khi gọi, trong trần chung. Trả id
-        dòng sổ, hoặc None nếu chạm trần (không ghi gì). Dòng giữ chỗ được tính ngay; chỉ hoàn khi engine không được
-        gọi (release_ledger_call). Gọi rồi mà lỗi hay không ra mục tiêu vẫn tính."""
+    def reserve_ledger_call(self, p: Principal, kind: str, ref: str = '') -> Optional[int]:
+        """Reserve ONE engine turn not yet tied to a goal (the goal planner) BEFORE calling, within the shared cap.
+        Returns the ledger row id, or None at the cap (nothing written). The row counts immediately and is only
+        released when the engine was never called; a call that errors or yields no goal still counts."""
         now = time.time()
         with self._Tx(self) as c:
             if not _under_ceiling(c, 1):
                 return None
-            cur = c.execute("INSERT INTO call_ledger(brain_id,kind,ref,status,created_at,updated_at) "
-                            "VALUES(?,?,?,?,?,?)", (p.brain_id, str(kind), str(ref or "")[:200], "used", now, now))
-            return int(cur.lastrowid)
+            row = {
+                'brain_id': p.brain_id,
+                'kind': str(kind),
+                'ref': str(ref or '')[:200],
+                'status': 'used',
+                'created_at': now,
+                'updated_at': now,
+            }
+            return int(_insert(c, 'call_ledger', row).lastrowid)
 
     def release_ledger_call(self, p: Principal, ledger_id: int) -> None:
         with self._Tx(self) as c:
-            c.execute("UPDATE call_ledger SET status='released', updated_at=? WHERE id=? AND brain_id=? "
-                      "AND status='used'", (time.time(), int(ledger_id), p.brain_id))
+            c.execute(
+                "UPDATE call_ledger SET status = 'released', updated_at = ? "
+                "WHERE id = ? AND brain_id = ? AND status = 'used'",
+                (time.time(), int(ledger_id), p.brain_id),
+            )
 
     def ledger_calls(self, p: Principal) -> list:
-        with closing(self._conn()) as c:
-            return [dict(r) for r in c.execute("SELECT * FROM call_ledger WHERE brain_id=? ORDER BY id",
-                                               (p.brain_id,)).fetchall()]
+        with self._reader() as c:
+            rows = _all(c, 'SELECT * FROM call_ledger WHERE brain_id = ? ORDER BY id', p.brain_id)
+        return [dict(row) for row in rows]
 
-    def release_call(self, p: Principal, goal_id: str, action_id: str = "", code: str = "not_run") -> bool:
-        """Trả lại lượt đã giữ mà model KHÔNG được gọi (engine bị chặn, chưa sẵn sàng).
+    def release_call(
+        self, p: Principal, goal_id: str, action_id: str = '', code: str = 'not_run'
+    ) -> bool:
+        """Return a reserved turn whose model call never happened (engine blocked or not ready).
 
-        A5: có `action_id` thì trả theo đúng hành động. Lượt review đi qua `_refund_not_run` (huỷ hành động, hạ `charged`,
-        trả lý do). Lượt việc của mục tiêu có đội giữ đúng hành vi A2 (hành động được kết sổ lỗi ngay sau đó) và trả thêm
-        phần vai TRONG CÙNG giao dịch; cờ `refunded` trong ý định chặn trả lần hai. Không có `action_id`: như A2."""
+        A5: with `action_id` the refund follows that action. Review turns go through `_refund_not_run` (cancel the
+        action, uncharge, return reasons). A team goal's work turn keeps the A2 behaviour (the action is settled as
+        failed right after) and also returns the role share in the same transaction; the `refunded` flag in the
+        intent prevents a second refund. Without `action_id`: as in A2."""
         now = time.time()
         with self._Tx(self) as c:
-            a = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.id=? AND g.brain_id=?",
-                          (str(action_id or ""), p.brain_id)).fetchone() if action_id else None
-            if a is None:
-                c.execute("UPDATE goals SET calls_used=MAX(0,calls_used-1) WHERE id=? AND brain_id=?",
-                          (goal_id, p.brain_id))
+            action = self._brain_action(c, p.brain_id, str(action_id or '')) if action_id else None
+            if action is None:
+                c.execute(
+                    'UPDATE goals SET calls_used = MAX(0, calls_used - 1) WHERE id = ? AND brain_id = ?',
+                    (goal_id, p.brain_id),
+                )
                 return True
-            if a["status"] != "running":
+            if action['status'] != 'running':
                 return False
-            if a["kind"] == "review":
-                return self._refund_not_run(c, a, now, code, "engine không dựng được; lượt review được trả lại")
-            it = json.loads(a["intent_json"] or "{}")
-            if it.get("refunded"):
+            if action['kind'] == 'review':
+                return self._refund_not_run(
+                    c, action, now, code, 'engine không dựng được; lượt review được trả lại'
+                )
+            intent = json.loads(action['intent_json'] or '{}')
+            if intent.get('refunded'):
                 return False
-            c.execute("UPDATE goals SET calls_used=MAX(0,calls_used-1) WHERE id=?", (a["goal_id"],))
-            if it.get("role"):
-                c.execute("UPDATE team_calls SET used=MAX(0,used-1) WHERE goal_id=? AND role=?",
-                          (a["goal_id"], it["role"]))
-            c.execute("UPDATE actions SET intent_json=?, updated_at=? WHERE id=? AND status='running'",
-                      (_j({**it, "refunded": True}), now, a["id"]))
+            c.execute(
+                'UPDATE goals SET calls_used = MAX(0, calls_used - 1) WHERE id = ?',
+                (action['goal_id'],),
+            )
+            if intent.get('role'):
+                c.execute(
+                    'UPDATE team_calls SET used = MAX(0, used - 1) WHERE goal_id = ? AND role = ?',
+                    (action['goal_id'], intent['role']),
+                )
+            intent['refunded'] = True
+            c.execute(
+                "UPDATE actions SET intent_json = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+                (_dump(intent), now, action['id']),
+            )
             return True
+
+    @staticmethod
+    def _is_not_run(status, receipt: dict) -> bool:
+        return status == 'cancelled' and str(receipt.get('error_code') or '') == 'not_run'
 
     def finish_action(self, p: Principal, action_id: str, status: str, receipt: dict) -> None:
         with self._Tx(self) as c:
-            r = c.execute("SELECT a.id, a.status, a.receipt_json FROM actions a JOIN goals g ON g.id=a.goal_id "
-                          "WHERE a.id=? AND g.brain_id=?", (action_id, p.brain_id)).fetchone()
-            if r is None:
-                raise ScopeError("hành động không tồn tại trong brain này")
-            if r["status"] == "cancelled" and json.loads(r["receipt_json"] or "{}").get("error_code") == "not_run":
-                # A5: lượt đã hoàn vì host chắc chắn engine chưa chạy là trạng thái cuối; kết sổ muộn không ghi đè nó.
+            action = self._brain_action(c, p.brain_id, action_id)
+            if action is None:
+                raise ScopeError('hành động không tồn tại trong brain này')
+            if self._is_not_run(action['status'], json.loads(action['receipt_json'] or '{}')):
+                # A5: a turn refunded because the engine surely never ran is final; a late settlement never
+                # overwrites it.
                 return
-            c.execute("UPDATE actions SET status=?, receipt_json=?, lease_until=NULL, updated_at=? WHERE id=?",
-                      (status, _j(receipt or {}), time.time(), action_id))
-            if not (status == "cancelled" and str((receipt or {}).get("error_code") or "") == "not_run"):
-                # A3: action dùng lượt giữ đã chốt với kết quả mà model có thể đã chạy: lượt giữ thành `used`, không
-                # bao giờ được cấp lại (mục 6.8).
-                c.execute("UPDATE call_holds SET status='used', updated_at=? WHERE action_id=? AND status='attached'",
-                          (time.time(), action_id))
+            c.execute(
+                'UPDATE actions SET status = ?, receipt_json = ?, lease_until = NULL, updated_at = ? WHERE id = ?',
+                (status, _dump(receipt or {}), time.time(), action_id),
+            )
+            if self._is_not_run(status, receipt or {}):
+                return
+            # A3: a hold used by an action that settled with a possibly-run result becomes `used`, never reissued.
+            c.execute(
+                "UPDATE call_holds SET status = 'used', updated_at = ? WHERE action_id = ? AND status = 'attached'",
+                (time.time(), action_id),
+            )
 
     @staticmethod
     def _action(r) -> dict:
-        return {"id": r["id"], "goal_id": r["goal_id"], "revision": r["revision"], "kind": r["kind"], "seq": r["seq"],
-                "status": r["status"], "lease_until": r["lease_until"], "intent": json.loads(r["intent_json"] or "{}"),
-                "receipt": json.loads(r["receipt_json"] or "{}"), "created_at": r["created_at"]}
+        view = {
+            key: r[key]
+            for key in ('id', 'goal_id', 'revision', 'kind', 'seq', 'status', 'lease_until')
+        }
+        view['intent'] = json.loads(r['intent_json'] or '{}')
+        view['receipt'] = json.loads(r['receipt_json'] or '{}')
+        view['created_at'] = r['created_at']
+        return view
 
     def get_action(self, p: Principal, action_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.id=? AND g.brain_id=?",
-                          (action_id, p.brain_id)).fetchone()
-            return self._action(r) if r else None
+        with self._reader() as c:
+            action = self._brain_action(c, p.brain_id, action_id)
+        return None if action is None else self._action(action)
 
     def actions(self, p: Principal, goal_id: str) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [self._action(r) for r in
-                    c.execute("SELECT * FROM actions WHERE goal_id=? ORDER BY created_at, seq", (goal_id,)).fetchall()]
+            rows = _all(
+                c, 'SELECT * FROM actions WHERE goal_id = ? ORDER BY created_at, seq', goal_id
+            )
+        return [self._action(row) for row in rows]
 
-    # Đọc CÓ GIỚI HẠN cho thẻ mục tiêu (audit tốc độ): thẻ chỉ cần hành động mới nhất của một loại và vài dòng
-    # thời gian cuối, nên không đọc cả lịch sử rồi mới cắt. Thứ tự giống hệt actions() (created_at, seq).
+    # Bounded reads for the goal card: it only needs the newest action of one kind and the last few timeline rows,
+    # so the full history is never loaded and trimmed. Ordering matches actions() (created_at, seq).
 
-    def latest_action(self, p: Principal, goal_id: str, kind: str, status: Optional[str] = None,
-                      revision: Optional[int] = None) -> Optional[dict]:
-        with closing(self._conn()) as c:
+    def latest_action(
+        self,
+        p: Principal,
+        goal_id: str,
+        kind: str,
+        status: Optional[str] = None,
+        revision: Optional[int] = None,
+    ) -> Optional[dict]:
+        query = 'SELECT * FROM actions WHERE goal_id = ? AND kind = ?'
+        params: list = [goal_id, kind]
+        if status is not None:
+            query += ' AND status = ?'
+            params.append(status)
+        if revision is not None:
+            query += ' AND revision = ?'
+            params.append(int(revision))
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            q, args = "SELECT * FROM actions WHERE goal_id=? AND kind=?", [goal_id, kind]
-            if status is not None:
-                q += " AND status=?"
-                args.append(status)
-            if revision is not None:
-                q += " AND revision=?"
-                args.append(int(revision))
-            r = c.execute(q + " ORDER BY created_at DESC, seq DESC LIMIT 1", args).fetchone()
-            return self._action(r) if r else None
+            newest = _one(c, query + ' ORDER BY created_at DESC, seq DESC LIMIT 1', *params)
+        return None if newest is None else self._action(newest)
 
     def recent_actions(self, p: Principal, goal_id: str, limit: int) -> list:
-        """`limit` hành động cuối, theo thứ tự thời gian tăng dần (như actions()[-limit:])."""
-        with closing(self._conn()) as c:
+        """The last `limit` actions in ascending time order (same as actions()[-limit:])."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            rows = c.execute("SELECT * FROM actions WHERE goal_id=? ORDER BY created_at DESC, seq DESC LIMIT ?",
-                             (goal_id, int(limit))).fetchall()
-            return [self._action(r) for r in reversed(rows)]
+            newest_first = _all(
+                c,
+                'SELECT * FROM actions WHERE goal_id = ? ORDER BY created_at DESC, seq DESC LIMIT ?',
+                goal_id,
+                int(limit),
+            )
+        return [self._action(row) for row in newest_first[::-1]]
 
     def stale_actions(self, p: Principal, goal_id: str, now: float) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [self._action(r) for r in c.execute(
-                "SELECT * FROM actions WHERE goal_id=? AND status='running' AND (lease_until IS NULL OR lease_until<?) "
-                "ORDER BY created_at", (goal_id, float(now))).fetchall()]
+            rows = _all(
+                c,
+                "SELECT * FROM actions WHERE goal_id = ? AND status = 'running' "
+                'AND (lease_until IS NULL OR lease_until < ?) ORDER BY created_at',
+                goal_id,
+                float(now),
+            )
+        return [self._action(row) for row in rows]
 
-    # ───────────── bằng chứng, đánh giá, sản phẩm đã đăng ─────────────
+    # ---------------------------------------------------------------- evidence, assessments, published output
 
-    def link_evidence(self, p: Principal, goal_id: str, revision: int, action_id: str, evidence_id: str,
-                      kind: str, content_hash: str = "") -> None:
+    def link_evidence(
+        self,
+        p: Principal,
+        goal_id: str,
+        revision: int,
+        action_id: str,
+        evidence_id: str,
+        kind: str,
+        content_hash: str = '',
+    ) -> None:
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            c.execute("INSERT OR IGNORE INTO evidence_links VALUES(?,?,?,?,?,?,?)",
-                      (goal_id, int(revision), str(action_id or ""), evidence_id, kind, str(content_hash or ""),
-                       time.time()))
+            self._require_goal(c, p, goal_id)
+            link = {
+                'goal_id': goal_id,
+                'revision': int(revision),
+                'action_id': str(action_id or ''),
+                'evidence_id': evidence_id,
+                'kind': kind,
+                'content_hash': str(content_hash or ''),
+                'created_at': time.time(),
+            }
+            _insert(c, 'evidence_links', link, conflict='IGNORE')
 
-    def evidence_for(self, p: Principal, goal_id: str, revision: int, kind: Optional[str] = None) -> list:
-        with closing(self._conn()) as c:
+    def evidence_for(
+        self, p: Principal, goal_id: str, revision: int, kind: Optional[str] = None
+    ) -> list:
+        query = 'SELECT * FROM evidence_links WHERE goal_id = ? AND revision = ?'
+        params: list = [goal_id, int(revision)]
+        if kind:
+            query += ' AND kind = ?'
+            params.append(kind)
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            q, args = "SELECT * FROM evidence_links WHERE goal_id=? AND revision=?", [goal_id, int(revision)]
-            if kind:
-                q += " AND kind=?"
-                args.append(kind)
-            return [dict(r) for r in c.execute(q + " ORDER BY created_at", args).fetchall()]
+            return [dict(row) for row in _all(c, query + ' ORDER BY created_at', *params)]
 
     def add_assessment(self, p: Principal, a: dict) -> int:
         with self._Tx(self) as c:
-            if self._goal_row(c, p, a["goal_id"]) is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            cur = c.execute("INSERT INTO assessments(goal_id,revision,verdict,payload_json,created_at) VALUES(?,?,?,?,?)",
-                            (a["goal_id"], int(a["revision"]), a["verdict"], _j(a), time.time()))
-            return int(cur.lastrowid)
+            self._require_goal(c, p, a['goal_id'])
+            row = {
+                'goal_id': a['goal_id'],
+                'revision': int(a['revision']),
+                'verdict': a['verdict'],
+                'payload_json': _dump(a),
+                'created_at': time.time(),
+            }
+            return int(_insert(c, 'assessments', row).lastrowid)
 
     def assessments(self, p: Principal, goal_id: str) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [json.loads(r["payload_json"]) for r in
-                    c.execute("SELECT payload_json FROM assessments WHERE goal_id=? ORDER BY id", (goal_id,)).fetchall()]
+            rows = _all(
+                c, 'SELECT payload_json FROM assessments WHERE goal_id = ? ORDER BY id', goal_id
+            )
+        return [json.loads(row['payload_json']) for row in rows]
 
-    def last_assessment_with_results(self, p: Principal, goal_id: str, revision: int) -> Optional[dict]:
-        """Đánh giá MỚI NHẤT của đúng revision có kết quả từng tiêu chí, hoặc None. Cùng kết quả với duyệt ngược
-        assessments(), nhưng đọc từ cuối và dừng ở dòng đầu tiên khớp (chỉ mục assessments_goal_rev)."""
-        with closing(self._conn()) as c:
+    def last_assessment_with_results(
+        self, p: Principal, goal_id: str, revision: int
+    ) -> Optional[dict]:
+        """The NEWEST assessment of exactly this revision that has per-criterion results, or None. Same answer as
+        walking assessments() backwards, but it reads from the end and stops at the first match."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            cur = c.execute("SELECT payload_json FROM assessments WHERE goal_id=? AND revision=? ORDER BY id DESC",
-                            (goal_id, int(revision)))
-            for r in cur:
-                a = json.loads(r["payload_json"])
-                if a.get("revision") == revision and a.get("criterion_results"):
-                    return a
-            return None
+            newest_first = c.execute(
+                'SELECT payload_json FROM assessments WHERE goal_id = ? AND revision = ? ORDER BY id DESC',
+                (goal_id, int(revision)),
+            )
+            for row in newest_first:
+                assessment = json.loads(row['payload_json'])
+                if assessment.get('criterion_results') and assessment.get('revision') == revision:
+                    return assessment
+        return None
 
     def published(self, p: Principal, goal_id: str, path: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT * FROM published WHERE goal_id=? AND path=?", (goal_id, path)).fetchone()
-            return dict(r) if r else None
+            found = _one(c, 'SELECT * FROM published WHERE goal_id = ? AND path = ?', goal_id, path)
+        return dict(found) if found else None
 
-    # ═══════════════════ Bàn giao lượt chat (review mã bàn giao, P1-2) ═══════════════════
-    # Một revision lập hay sửa trong lượt chat có MỘT dòng bàn giao: pending tới khi lượt đó bàn giao (done), hay quyền
-    # thực thi chuyển cho việc nền (expired: lượt chat không còn chạy, hoặc tiến trình sở hữu đã chết). Chuyển trạng
-    # thái trong giao dịch, nên bàn giao đến muộn sau khi việc nền đã nhận quyền thì bị từ chối, và ngược lại.
+    # ================================================================ chat-turn handoff
+    # A revision planned or revised inside a chat turn has ONE handoff row: `pending` until that turn hands over
+    # (`done`), or until execution passes to background work (`expired`: the turn is gone or its owning process
+    # died). Transitions happen inside transactions, so a handoff arriving after background work took over is
+    # refused, and vice versa.
 
     @staticmethod
-    def _open_handoff(c, goal_id: str, revision: int, message_ref: str, owner: str, now: float,
-                      agent_key: Optional[str] = None, agent_version: Optional[int] = None) -> None:
+    def _open_handoff(
+        c,
+        goal_id: str,
+        revision: int,
+        message_ref: str,
+        owner: str,
+        now: float,
+        agent_key: Optional[str] = None,
+        agent_version: Optional[int] = None,
+    ) -> None:
         if agent_key:
-            # A1: agent và version lúc mở bàn giao ở bảng riêng; bảng handoffs giữ nguyên cột để bản cũ còn ghi được.
-            c.execute("INSERT OR REPLACE INTO handoff_agents(goal_id,revision,agent_key,agent_config_version,created_at) "
-                      "VALUES(?,?,?,?,?)", (goal_id, int(revision), agent_key, int(agent_version or 0), now))
-        c.execute("INSERT OR REPLACE INTO handoffs(goal_id,revision,message_ref,owner,status,created_at,updated_at) "
-                  "VALUES(?,?,?,?,?,?,?)",
-                  (goal_id, int(revision), str(message_ref or ""), str(owner), "pending", now, now))
+            # A1: the agent and its version live in a separate table; `handoffs` keeps its columns for old builds.
+            _insert(
+                c,
+                'handoff_agents',
+                {
+                    'goal_id': goal_id,
+                    'revision': int(revision),
+                    'agent_key': agent_key,
+                    'agent_config_version': int(agent_version or 0),
+                    'created_at': now,
+                },
+                conflict='REPLACE',
+            )
+        _insert(
+            c,
+            'handoffs',
+            {
+                'goal_id': goal_id,
+                'revision': int(revision),
+                'message_ref': str(message_ref or ''),
+                'owner': str(owner),
+                'status': 'pending',
+                'created_at': now,
+                'updated_at': now,
+            },
+            conflict='REPLACE',
+        )
 
     def handoff(self, p: Principal, goal_id: str, revision: int) -> Optional[dict]:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT * FROM handoffs WHERE goal_id=? AND revision=?", (goal_id, int(revision))).fetchone()
-            return dict(r) if r else None
+            found = _one(
+                c,
+                'SELECT * FROM handoffs WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                int(revision),
+            )
+        return dict(found) if found else None
 
-    def handoff_gate(self, p: Principal, goal_id: str, revision: int, owner: str, turn_active: bool) -> str:
-        """Cổng của việc nền và bước đăng. "clear": không có bàn giao đang chờ. "pending": lượt chat của CHÍNH tiến
-        trình này vẫn đang chạy, chưa được làm. "expired": lượt đó không còn chạy, hoặc tiến trình sở hữu đã chết; quyền
-        chuyển cho việc nền, NGAY trong giao dịch này, để bàn giao đến muộn không được nhận nữa."""
+    def handoff_gate(
+        self, p: Principal, goal_id: str, revision: int, owner: str, turn_active: bool
+    ) -> str:
+        """Gate used by background work and publishing. "clear": no handoff is pending. "pending": the chat turn of
+        THIS process is still running, so nothing may happen yet. "expired": that turn is gone or its owning process
+        died; authority passes to background work right in this transaction, so a late handoff is refused."""
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            r = c.execute("SELECT * FROM handoffs WHERE goal_id=? AND revision=?", (goal_id, int(revision))).fetchone()
-            if r is None or r["status"] != "pending":
-                return "clear"
-            if r["owner"] == str(owner) and turn_active:
-                return "pending"
-            c.execute("UPDATE handoffs SET status='expired', updated_at=? WHERE goal_id=? AND revision=?",
-                      (time.time(), goal_id, int(revision)))
-            # A4 (mục 4.2): lượt hết hạn chỉ thôi NHẬN lời nộp mới; bản host đã nhận vẫn được hoàn tất dưới quyền đã ghim.
-            c.execute("UPDATE bindings SET status='sealed' WHERE goal_id=? AND origin_kind='handoff' AND origin_ref=? "
-                      "AND status='live'", (goal_id, r["message_ref"]))
-            return "expired"
+            self._require_goal(c, p, goal_id)
+            handoff = _one(
+                c,
+                'SELECT * FROM handoffs WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                int(revision),
+            )
+            if handoff is None or handoff['status'] != 'pending':
+                return 'clear'
+            if turn_active and handoff['owner'] == str(owner):
+                return 'pending'
+            c.execute(
+                "UPDATE handoffs SET status = 'expired', updated_at = ? WHERE goal_id = ? AND revision = ?",
+                (time.time(), goal_id, int(revision)),
+            )
+            # A4: an expired turn only stops ACCEPTING new submissions; what the host already received is still
+            # finished under the pinned authority.
+            c.execute(
+                "UPDATE bindings SET status = 'sealed' WHERE goal_id = ? AND origin_kind = 'handoff' "
+                "AND origin_ref = ? AND status = 'live'",
+                (goal_id, handoff['message_ref']),
+            )
+            return 'expired'
 
-    def finish_handoff(self, p: Principal, goal_id: str, revision: int, message_ref: str,
-                       adopt: Optional[dict] = None, release: bool = True) -> str:
-        """Bàn giao cuối lượt, MỘT giao dịch. Chỉ khi dòng bàn giao của đúng revision và đúng tin nhắn còn pending;
-        không thì "handoff_expired" (việc nền đã nhận quyền) hay "no_handoff", và không làm gì.
+    def finish_handoff(
+        self,
+        p: Principal,
+        goal_id: str,
+        revision: int,
+        message_ref: str,
+        adopt: Optional[dict] = None,
+        release: bool = True,
+    ) -> str:
+        """End-of-turn handoff in ONE transaction, only while this revision's handoff row for this very message is
+        still pending; otherwise "handoff_expired" (background work took over), "already_done" or "no_handoff", and
+        nothing happens.
 
-        `adopt` = {path, sha256, evidence_id}: tiếp nhận bản bộ não viết trong lượt (người gọi đã đối chiếu biên nhận
-        ghi thành công với bytes trên đĩa và đã lưu bản chụp): gắn bằng chứng `chat_output`, ghi sự kiện
-        `artifact_adopted`, đặt mốc `published` nguồn chat (cho lần sửa sau thay được file). Mục tiêu không còn active,
-        đang pause hay đã sang revision khác thì không tiếp nhận. Không tạo receipt việc nền, không tính lượt model.
-        Sau đó nhả lịch việc nền về ngay để đánh giá. Trả "adopted", "released" hay lý do."""
+        `adopt` = {path, sha256, evidence_id} adopts what the brain wrote during the turn (the caller already matched
+        the write receipt against the bytes on disk and stored a snapshot): link `chat_output` evidence, log
+        `artifact_adopted` and set the chat-sourced `published` baseline so later edits can replace the file. Nothing
+        is adopted when the goal is no longer active, is paused or moved to another revision. No background receipt
+        is created and no model turn is charged. Then the background schedule is released for evaluation. Returns
+        "adopted", "released" or the refusal reason."""
         now = time.time()
+        revision = int(revision)
+        message_ref = str(message_ref)
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            h = c.execute("SELECT * FROM handoffs WHERE goal_id=? AND revision=?", (goal_id, int(revision))).fetchone()
-            if h is None or h["message_ref"] != str(message_ref):
-                return "no_handoff"
-            if h["status"] != "pending":
-                return "handoff_expired" if h["status"] == "expired" else "already_done"
-            result = "released"
-            active = row["status"] == "active" and not int(row["paused"] or 0) and int(row["revision"]) == int(revision)
-            # A1: chỉ tiếp nhận khi agent của mục tiêu là agent mở bàn giao này, còn active, bật và CÙNG version lúc mở.
-            # Kiểm ngay trong giao dịch tiếp nhận; tắt hay đổi công tắc giữa lượt thì bản chat không được tiếp nhận.
-            ha = c.execute("SELECT * FROM handoff_agents WHERE goal_id=? AND revision=?",
-                           (goal_id, int(revision))).fetchone()
-            gkey = self._goal_agent(c, goal_id)
-            agent_why = ("handoff_agent_mismatch" if ha is None or ha["agent_key"] != gkey
-                         else self._agent_block(c, p.brain_id, gkey, ha["agent_config_version"]))
-            if adopt and not active:
-                result = "not_active"
-            elif adopt and agent_why:
-                result = agent_why
-            elif adopt and (obs_why := self._observed_block(c, row, int(revision), str(message_ref), adopt)):
-                # A4 (mục 4.4): tiếp nhận Write tại chỗ đòi liên kết `handoff` thẩm quyền `grant` còn hoàn tất được và
-                # quyền `publish` đúng đích. Liên kết `draft` (chưa có phạm vi) không bao giờ tiếp nhận tại chỗ.
-                result = obs_why
-            elif adopt:
-                c.execute("INSERT OR IGNORE INTO evidence_links VALUES(?,?,?,?,?,?,?)",
-                          (goal_id, int(revision), f"chat:{message_ref}", adopt["evidence_id"], "chat_output",
-                           str(adopt["sha256"]), now))
-                c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,message_ref,payload_json,by,"
-                          "idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                          (goal_id, int(revision), "artifact_adopted", "host", str(message_ref),
-                           _j({"path": adopt["path"], "sha256": adopt["sha256"], "evidence_id": adopt["evidence_id"]}),
-                           p.by, f"adopt:{int(revision)}", now))
-                c.execute("INSERT INTO published VALUES(?,?,?,?,?) ON CONFLICT(goal_id,path) DO UPDATE SET "
-                          "sha256=excluded.sha256, action_id=excluded.action_id, created_at=excluded.created_at",
-                          (goal_id, adopt["path"], adopt["sha256"], f"chat:{message_ref}", now))
-                b = c.execute("SELECT * FROM bindings WHERE goal_id=? AND revision=? AND origin_kind='handoff' AND "
-                              "origin_ref=?", (goal_id, int(revision), str(message_ref))).fetchone()
-                if b is not None:
-                    self.record_observed_write(c, b, G.path_key(row["brain_id"], adopt["path"]) or "", adopt["sha256"],
-                                               str(adopt["path"]), adopt["evidence_id"], now)
-                result = "adopted"
+            goal = self._require_goal(c, p, goal_id)
+            handoff = _one(
+                c, 'SELECT * FROM handoffs WHERE goal_id = ? AND revision = ?', goal_id, revision
+            )
+            if handoff is None or handoff['message_ref'] != message_ref:
+                return 'no_handoff'
+            if handoff['status'] != 'pending':
+                return 'handoff_expired' if handoff['status'] == 'expired' else 'already_done'
+            live = (
+                goal['status'] == 'active'
+                and not int(goal['paused'] or 0)
+                and int(goal['revision']) == revision
+            )
+            # A1: adopt only when the goal's agent is the one that opened this handoff and is still active, enabled
+            # and at the version it had then, checked right in the adopting transaction.
+            opener = _one(
+                c,
+                'SELECT * FROM handoff_agents WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                revision,
+            )
+            owner_key = self._goal_agent(c, goal_id)
+            if opener is None or opener['agent_key'] != owner_key:
+                agent_refusal = 'handoff_agent_mismatch'
+            else:
+                agent_refusal = self._agent_block(
+                    c, p.brain_id, owner_key, opener['agent_config_version']
+                )
+            outcome = 'released'
+            if adopt:
+                if not live:
+                    outcome = 'not_active'
+                elif agent_refusal:
+                    outcome = agent_refusal
+                else:
+                    # A4: adopting an in-place Write needs a `handoff` binding with `grant` authority that can still
+                    # finish and a `publish` grant on that target. A `draft` binding (no scope yet) never adopts.
+                    outcome = self._observed_block(
+                        c, goal, revision, message_ref, adopt
+                    ) or self._adopt_chat_output(c, p, goal, revision, message_ref, adopt, now)
             if not release:
-                # A4 (D3): tiếp nhận Write A làm baseline nhưng CHƯA nhả lịch: bản nộp B còn phải đăng trước, để việc nền
-                # không chen vào giữa (review mã nội bộ, lỗi 6). Bước đăng B (hay lần gọi sau) đóng bàn giao.
-                return result
-            c.execute("UPDATE handoffs SET status='done', updated_at=? WHERE goal_id=? AND revision=?",
-                      (now, goal_id, int(revision)))
-            if active:
-                self._reason_event(c, goal_id, row["brain_id"], "handoff_done", f"handoff:{int(revision)}",
-                                   int(revision))
-            return result
+                # A4: adopt Write A as the baseline WITHOUT releasing the schedule yet; submission B still has to be
+                # published first so background work cannot slip in between. Publishing B (or a later call) closes it.
+                return outcome
+            c.execute(
+                "UPDATE handoffs SET status = 'done', updated_at = ? WHERE goal_id = ? AND revision = ?",
+                (now, goal_id, revision),
+            )
+            if live:
+                self._reason_event(
+                    c, goal_id, goal['brain_id'], 'handoff_done', 'handoff:%d' % revision, revision
+                )
+            return outcome
+
+    def _adopt_chat_output(
+        self, c, p: Principal, goal, revision: int, message_ref: str, adopt: dict, now: float
+    ):
+        goal_id = goal['id']
+        chat_ref = 'chat:' + message_ref
+        _insert(
+            c,
+            'evidence_links',
+            {
+                'goal_id': goal_id,
+                'revision': revision,
+                'action_id': chat_ref,
+                'evidence_id': adopt['evidence_id'],
+                'kind': 'chat_output',
+                'content_hash': str(adopt['sha256']),
+                'created_at': now,
+            },
+            conflict='IGNORE',
+        )
+        adopted = {
+            'path': adopt['path'],
+            'sha256': adopt['sha256'],
+            'evidence_id': adopt['evidence_id'],
+        }
+        self._log_event(
+            c,
+            goal_id,
+            'artifact_adopted',
+            _dump(adopted),
+            p.by,
+            now,
+            revision=revision,
+            source='host',
+            message_ref=message_ref,
+            idempotency_key='adopt:%d' % revision,
+        )
+        self._set_published_c(c, goal_id, adopt['path'], adopt['sha256'], chat_ref, now)
+        binding = self._handoff_binding(c, goal_id, revision, message_ref)
+        if binding is not None:
+            key = G.path_key(goal['brain_id'], adopt['path']) or ''
+            self.record_observed_write(
+                c, binding, key, adopt['sha256'], str(adopt['path']), adopt['evidence_id'], now
+            )
+        return 'adopted'
+
+    @staticmethod
+    def _handoff_binding(c, goal_id: str, revision: int, message_ref: str):
+        return _one(
+            c,
+            "SELECT * FROM bindings WHERE goal_id = ? AND revision = ? AND origin_kind = 'handoff' AND origin_ref = ?",
+            goal_id,
+            int(revision),
+            str(message_ref),
+        )
 
     def _observed_block(self, c, row, revision: int, message_ref: str, adopt: dict) -> str:
-        """Lý do KHÔNG tiếp nhận Write tại chỗ theo quyền A4; rỗng là được. Mục tiêu không cần phạm vi: rỗng."""
-        if self._scope_state(c, row)["state"] == "none":
-            return ""
-        b = c.execute("SELECT * FROM bindings WHERE goal_id=? AND revision=? AND origin_kind='handoff' AND origin_ref=?",
-                      (row["id"], int(revision), str(message_ref))).fetchone()
-        why = self._binding_block(c, b, finishing=True)
-        if why:
-            return "binding_" + why
-        if not G.allows(self._binding_grant(c, b), "publish", G.path_key(row["brain_id"], adopt.get("path")) or ""):
-            return "binding_path_not_in_scope"
-        return ""
+        """Why an in-place Write may NOT be adopted under A4 authority ('' = it may; goals without scope pass)."""
+        if self._scope_state(c, row)['state'] == 'none':
+            return ''
+        binding = self._handoff_binding(c, row['id'], revision, message_ref)
+        refusal = self._binding_block(c, binding, finishing=True)
+        if refusal:
+            return 'binding_' + refusal
+        target = G.path_key(row['brain_id'], adopt.get('path')) or ''
+        if G.allows(self._binding_grant(c, binding), 'publish', target):
+            return ''
+        return 'binding_path_not_in_scope'
 
     def handoff_agent(self, p: Principal, goal_id: str, revision: int) -> Optional[dict]:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT * FROM handoff_agents WHERE goal_id=? AND revision=?", (goal_id, int(revision))).fetchone()
-            return {"agent_key": r["agent_key"], "agent_config_version": int(r["agent_config_version"])} if r else None
+            opener = _one(
+                c,
+                'SELECT * FROM handoff_agents WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                int(revision),
+            )
+        if opener is None:
+            return None
+        return {
+            'agent_key': opener['agent_key'],
+            'agent_config_version': int(opener['agent_config_version']),
+        }
 
-    def assign_goal(self, p: Principal, goal_id: str, agent_key: str, expected_revision: int) -> "R.GoalRecord":
-        """Chủ dự án gán MỘT LẦN một mục tiêu CHƯA gán (có trước A1, hay tạo lúc chạy bản cũ) cho một agent `active`
-        cùng brain. CAS trong một giao dịch: revision đúng `expected_revision` và chưa có dòng goal_agents. Chuyển mục
-        tiêu giữa hai agent chưa hỗ trợ trong A1 (thiết kế mục 5).
+    _ASSIGN_UNBLOCKS = ('unassigned', 'feature_off', 'agent_off', 'agent_missing', 'agent_retired')
 
-        Đầu ra và khoá lượt cũ mất hiệu lực tự nhiên: ý định của các hành động trước lúc gán không mang mã này, nên cổng
-        đăng không dùng lại chúng. Gán xong hẹn thức ngay (lần đầu là kiểm bằng code) nếu mục tiêu còn chạy được."""
+    @staticmethod
+    def _frame_has_guards(c, goal_id: str, revision) -> bool:
+        stored = _one(
+            c,
+            'SELECT frame_json FROM goal_revisions WHERE goal_id = ? AND revision = ?',
+            goal_id,
+            revision,
+        )
+        if stored is None:
+            return False
+        return bool(json.loads(stored['frame_json'] or '{}').get('guards'))
+
+    def assign_goal(
+        self, p: Principal, goal_id: str, agent_key: str, expected_revision: int
+    ) -> 'R.GoalRecord':
+        """Owner assigns an UNASSIGNED goal (from before A1, or created by an older build) to an active agent of the
+        same brain, ONCE. Compare-and-set in one transaction: the revision must equal `expected_revision` and no
+        goal_agents row may exist. Moving a goal between two agents is not supported.
+
+        Earlier output and turn locks lapse naturally: intents written before the assignment do not carry this key,
+        so the publish gate never reuses them. After assigning, the goal wakes at once (first a code-only check) if
+        it can still run."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if int(row["revision"]) != int(expected_revision):
-                raise ConflictError(f"mục tiêu đang ở revision {row['revision']}, không phải {expected_revision}")
+            goal = self._require_goal(c, p, goal_id)
+            revision = int(goal['revision'])
+            if revision != int(expected_revision):
+                raise ConflictError(
+                    'mục tiêu đang ở revision %s, không phải %s'
+                    % (goal['revision'], expected_revision)
+                )
             if self._goal_agent(c, goal_id):
-                raise ConflictError("mục tiêu đã thuộc một trợ lý; A1 chưa hỗ trợ chuyển giữa hai trợ lý")
-            a = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                          (str(agent_key or ""), p.brain_id)).fetchone()
-            if a is None or a["status"] != "active":
-                raise AgentStateError("chỉ gán cho trợ lý đang hoạt động trong brain này")
-            c.execute("INSERT INTO goal_agents(goal_id,brain_id,agent_key,by,created_at) VALUES(?,?,?,?,?)",
-                      (goal_id, p.brain_id, a["agent_key"], p.by, now))
-            # A5 (D11): mục tiêu cũ gán qua đây KHÔNG có đội (có thể đã tiêu lượt; gắn đội lúc này buộc chia lại lượt đã
-            # dùng hay nâng hạn mức). Ghi rõ trong sự kiện để thẻ nói "không có người review".
-            pair = c.execute("SELECT 1 FROM team_pairs WHERE maker_agent_key=? AND brain_id=? AND enabled=1",
-                             (a["agent_key"], p.brain_id)).fetchone()
-            ev = c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,idempotency_key,"
-                           "created_at) VALUES(?,?,?,?,?,?,?,?)",
-                           (goal_id, int(row["revision"]), "agent_assigned", "owner",
-                            _j({"agent_key": a["agent_key"], "slug": a["slug"],
-                                **({"team": "not_attached_legacy"} if pair else {})}), p.by, "agent_assigned", now))
-            if row["status"] == "active" and row["block_reason"] in ("unassigned", "feature_off", "agent_off",
-                                                                      "agent_missing", "agent_retired"):
-                c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=?", (now, goal_id))
-            # A4: gán trợ lý KHÔNG cấp phạm vi ghi. Mục tiêu có đường sản phẩm chờ chủ dự án cho phép đích (D1).
-            self._scope_sync(c, row, int(row["revision"]), self._frame(c, goal_id, int(row["revision"])), now, p.by)
-            if row["status"] == "active":
-                # Mục tiêu có trước A1 không có lý do `created`: `assigned` là bước đầu của nó (A2 mục 3).
-                self._reason_event(c, goal_id, p.brain_id, "assigned", f"ev:{ev.lastrowid}", int(row["revision"]))
-                if json.loads((c.execute("SELECT frame_json FROM goal_revisions WHERE goal_id=? AND revision=?",
-                                         (goal_id, row["revision"])).fetchone() or {"frame_json": "{}"})["frame_json"]
-                              or "{}").get("guards"):
-                    self._reason_timer(c, goal_id, p.brain_id, "guard_observe", now, int(row["revision"]), now)
-            return self._record(c, c.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone())
+                raise ConflictError(
+                    'mục tiêu đã thuộc một trợ lý; A1 chưa hỗ trợ chuyển giữa hai trợ lý'
+                )
+            agent = self._keyed_agent_row(c, p.brain_id, agent_key)
+            if agent is None or agent['status'] != 'active':
+                raise AgentStateError('chỉ gán cho trợ lý đang hoạt động trong brain này')
+            _insert(
+                c,
+                'goal_agents',
+                {
+                    'goal_id': goal_id,
+                    'brain_id': p.brain_id,
+                    'agent_key': agent['agent_key'],
+                    'by': p.by,
+                    'created_at': now,
+                },
+            )
+            # A5: a legacy goal assigned here gets NO team (it may already have spent turns, and attaching one now
+            # would mean re-splitting used turns or raising the budget). The event says so for the card.
+            paired = _one(
+                c,
+                'SELECT 1 FROM team_pairs WHERE maker_agent_key = ? AND brain_id = ? AND enabled = 1',
+                agent['agent_key'],
+                p.brain_id,
+            )
+            details = {'agent_key': agent['agent_key'], 'slug': agent['slug']}
+            if paired:
+                details['team'] = 'not_attached_legacy'
+            event = self._log_event(
+                c,
+                goal_id,
+                'agent_assigned',
+                _dump(details),
+                p.by,
+                now,
+                revision=revision,
+                source='owner',
+                idempotency_key='agent_assigned',
+            )
+            if goal['status'] == 'active' and goal['block_reason'] in self._ASSIGN_UNBLOCKS:
+                c.execute(
+                    "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? WHERE id = ?",
+                    (now, goal_id),
+                )
+            # A4: assigning an assistant grants NO write scope; a goal with a product path waits for the owner.
+            self._scope_sync(c, goal, revision, self._frame(c, goal_id, revision), now, p.by)
+            if goal['status'] == 'active':
+                # Pre-A1 goals have no `created` reason, so `assigned` is their first step.
+                self._reason_event(
+                    c, goal_id, p.brain_id, 'assigned', 'ev:%d' % event.lastrowid, revision
+                )
+                if self._frame_has_guards(c, goal_id, goal['revision']):
+                    self._reason_timer(c, goal_id, p.brain_id, 'guard_observe', now, revision, now)
+            return self._record(c, self._goal_by_id(c, goal_id))
 
-    def wake_agent_goals(self, brain_id: str, agent_key: str, reason: str = "trợ lý được bật") -> int:
-        """Bật (lại) một agent: hẹn thức NGAY các mục tiêu active, không tạm dừng, của mã đó, để lần thức đầu kiểm bằng
-        code và đăng đầu ra hợp lệ đang giữ. Không mở lại pause, guard, mục tiêu đã huỷ hay kết thúc."""
+    def wake_agent_goals(
+        self, brain_id: str, agent_key: str, reason: str = 'trợ lý được bật'
+    ) -> int:
+        """An agent was switched (back) on: wake its active goals NOW so the first wake checks by code and publishes
+        valid held output. Pauses, guards, cancelled or finished goals are not reopened."""
         now = time.time()
-        n = 0
+        key = str(agent_key or '')
+        woken = 0
         with self._Tx(self) as c:
-            ag = c.execute("SELECT config_version FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                           (str(agent_key or ""), brain_id)).fetchone()
-            ver = int(ag["config_version"]) if ag else 0
-            # A2 (review mã P1-2): tạm dừng chặn làm việc chứ KHÔNG chặn quan sát, nên mục tiêu đang tạm dừng cũng được
-            # dựng lại lịch quan sát. Lý do `agent_enabled` của nó nằm chờ (lịch work của mục tiêu tạm dừng không được
-            # nhận) tới khi tiếp tục. Chốt guard đã nhảy không tự mở.
-            rows = c.execute("SELECT g.id, g.block_reason, g.revision FROM goals g JOIN goal_agents a ON a.goal_id=g.id "
-                             "WHERE a.agent_key=? AND g.brain_id=? AND g.status='active'",
-                             (str(agent_key or ""), brain_id)).fetchall()
-            # A5 (mục 7.3): bật lại mã đang làm NGƯỜI REVIEW của các mục tiêu có đội cũng hẹn thức chúng. Lần thức đó
-            # thấy version mới, nên kết luận cũ không còn hợp lệ và bản hiện tại được review lại (tính một lượt).
-            rows = list(rows) + [r for r in c.execute(
-                "SELECT g.id, g.block_reason, g.revision FROM goals g JOIN goal_team t ON t.goal_id=g.id "
-                "WHERE t.reviewer_agent_key=? AND t.status='active' AND g.brain_id=? AND g.status='active'",
-                (str(agent_key or ""), brain_id)).fetchall() if r["id"] not in {x["id"] for x in rows}]
-            for r in rows:
-                if r["block_reason"] in ("guard",):
+            version_row = _one(
+                c,
+                'SELECT config_version FROM resonance_agents WHERE agent_key = ? AND brain_id = ?',
+                key,
+                brain_id,
+            )
+            version = int(version_row['config_version']) if version_row else 0
+            # A pause stops work but NOT observation, so paused goals get their observe schedule back too; their
+            # `agent_enabled` reason waits (a paused goal's work row is never claimed) until resumed. A tripped guard
+            # latch never reopens by itself.
+            owned = _all(
+                c,
+                'SELECT g.id, g.block_reason, g.revision FROM goals AS g JOIN goal_agents AS ga ON ga.goal_id = g.id '
+                "WHERE ga.agent_key = ? AND g.brain_id = ? AND g.status = 'active'",
+                key,
+                brain_id,
+            )
+            # A5: re-enabling the REVIEWER of legacy team goals wakes them as well; that wake sees the new version,
+            # so the old verdict no longer counts and the current bundle is reviewed again (one charged turn).
+            seen = {goal['id'] for goal in owned}
+            reviewed = [
+                goal
+                for goal in _all(
+                    c,
+                    'SELECT g.id, g.block_reason, g.revision FROM goals AS g JOIN goal_team AS gt ON gt.goal_id = g.id '
+                    "WHERE gt.reviewer_agent_key = ? AND gt.status = 'active' AND g.brain_id = ? AND g.status = 'active'",
+                    key,
+                    brain_id,
+                )
+                if goal['id'] not in seen
+            ]
+            for goal in list(owned) + reviewed:
+                if goal['block_reason'] == 'guard':
                     continue
-                rev = int(r["revision"])
-                self._reason_event(c, r["id"], brain_id, "agent_enabled", f"agent:{agent_key}:{ver}", rev)
-                fr = c.execute("SELECT frame_json FROM goal_revisions WHERE goal_id=? AND revision=?",
-                               (r["id"], rev)).fetchone()
-                if fr is not None and (json.loads(fr["frame_json"] or "{}").get("guards")):
-                    # Bật lại thì quan sát guard NGAY (A2 mục 7): thẻ hết "không còn theo dõi" khi đã đọc lại guard.
-                    self._reason_timer(c, r["id"], brain_id, "guard_observe", now, rev, now)
-                n += 1
-        return n
+                revision = int(goal['revision'])
+                self._reason_event(
+                    c,
+                    goal['id'],
+                    brain_id,
+                    'agent_enabled',
+                    'agent:%s:%s' % (agent_key, version),
+                    revision,
+                )
+                if self._frame_has_guards(c, goal['id'], revision):
+                    # Watch guards right away so the card stops saying they are not followed.
+                    self._reason_timer(c, goal['id'], brain_id, 'guard_observe', now, revision, now)
+                woken += 1
+        return woken
 
-    def set_published(self, p: Principal, goal_id: str, path: str, sha256: str, action_id: str) -> None:
+    def set_published(
+        self, p: Principal, goal_id: str, path: str, sha256: str, action_id: str
+    ) -> None:
         with self._Tx(self) as c:
-            if self._goal_row(c, p, goal_id) is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            c.execute("INSERT INTO published VALUES(?,?,?,?,?) ON CONFLICT(goal_id,path) DO UPDATE SET "
-                      "sha256=excluded.sha256, action_id=excluded.action_id, created_at=excluded.created_at",
-                      (goal_id, path, sha256, action_id, time.time()))
+            self._require_goal(c, p, goal_id)
+            self._set_published_c(c, goal_id, path, sha256, action_id, time.time())
 
-    def finish(self, p: Principal, goal_id: str, expected_revision: int, status: str,
-               payload: Optional[dict] = None, review_id: str = "") -> bool:
-        """Kết thúc mục tiêu (succeeded/failed) CHỈ khi revision còn đúng revision đã được đánh giá.
-        Revision đã đổi thì trả False: kết quả của revision cũ không đóng được mục tiêu mới.
+    @staticmethod
+    def _close_goal_rows(c, goal_id: str) -> None:
+        """A closed goal takes no more events: its wake reasons go (the wake log stays for review), and only a
+        `settle` schedule row survives."""
+        c.execute("DELETE FROM wakeups WHERE goal_id = ? AND kind != 'settle'", (goal_id,))
+        c.execute('DELETE FROM wake_reasons WHERE goal_id = ?', (goal_id,))
 
-        A5: mục tiêu có đội `active` chỉ kết thúc `succeeded` kèm `review_id` của một review `pass` hợp lệ (kiểm lại ngay
-        trong giao dịch kết thúc): đúng revision, kết luận không lỗi thời, đúng mã và version HIỆN TẠI của reviewer, đúng
-        bản đang là mốc đăng. Thiếu thì ConflictError `review_required`, không ghi gì."""
-        if status not in ("succeeded", "failed"):
-            raise ValueError("status kết thúc phải là succeeded hoặc failed")
+    def finish(
+        self,
+        p: Principal,
+        goal_id: str,
+        expected_revision: int,
+        status: str,
+        payload: Optional[dict] = None,
+        review_id: str = '',
+    ) -> bool:
+        """End the goal as succeeded or failed, ONLY while it is still at the revision that was assessed; a changed
+        revision returns False so an old revision's result never closes the new one.
+
+        A5: a goal with an active team only ends `succeeded` with the `review_id` of a valid `pass` review, re-checked
+        here: same revision, verdict not stale, the reviewer's CURRENT key and version, and the bundle that is the
+        publish baseline. Otherwise ConflictError `review_required` and nothing is written."""
+        if status not in ('succeeded', 'failed'):
+            raise ValueError('status kết thúc phải là succeeded hoặc failed')
+        revision = int(expected_revision)
         now = time.time()
-        closed = False
         with self._Tx(self) as c:
             team = self._team_row(c, goal_id)
-            if status == "succeeded" and team is not None:
-                why = self._review_pass_block(c, goal_id, int(expected_revision), team, str(review_id or ""))
-                if why:
-                    raise ConflictError(f"review_required: {why}")
-                payload = {**(payload or {}), "review_id": str(review_id)}
-            cur = c.execute("UPDATE goals SET status=?, run_state='dormant', block_reason='', updated_at=? "
-                            "WHERE id=? AND brain_id=? AND revision=? AND status='active'",
-                            (status, now, goal_id, p.brain_id, int(expected_revision)))
-            if cur.rowcount != 1:
+            if team is not None and status == 'succeeded':
+                refusal = self._review_pass_block(c, goal_id, revision, team, str(review_id or ''))
+                if refusal:
+                    raise ConflictError('review_required: %s' % refusal)
+                payload = {**(payload or {}), 'review_id': str(review_id)}
+            details = payload or {}
+            ended = c.execute(
+                "UPDATE goals SET status = ?, run_state = 'dormant', block_reason = '', updated_at = ? "
+                "WHERE id = ? AND brain_id = ? AND revision = ? AND status = 'active'",
+                (status, now, goal_id, p.brain_id, revision),
+            ).rowcount
+            if ended != 1:
                 return False
-            closed = True
-            self._close_goal_holds(c, goal_id, "goal_closed", now)
-            c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind!='settle'", (goal_id,))
-            # Mục tiêu kết thúc không nhận sự kiện nữa: bỏ lý do thức (A2 mục 6). Sổ thức giữ để xem lại.
-            c.execute("DELETE FROM wake_reasons WHERE goal_id=?", (goal_id,))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, int(expected_revision), status, "host", _j(payload or {}),
-                                                p.by, now))
-            c.execute("INSERT OR IGNORE INTO outbox(goal_id,kind,payload_json,created_at,idem) VALUES(?,?,?,?,?)",
-                      (goal_id, f"goal.{status}", _j({"revision": int(expected_revision), **(payload or {})}), now,
-                       f"{status}:{int(expected_revision)}"))
-        if closed:
-            # T3 (6.1): kết luận CUỐI của kiểm khách quan cho revision này (succeeded = đạt mọi tiêu chí host kiểm, guard
-            # clear, review A5 nếu có đội; failed = đóng là không đạt). Ngoài giao dịch: kho nhịp mở giao dịch riêng.
-            self.pulse_objective(goal_id, int(expected_revision), status == "succeeded")
+            self._close_goal_holds(c, goal_id, 'goal_closed', now)
+            self._close_goal_rows(c, goal_id)
+            self._log_event(
+                c, goal_id, status, _dump(details), p.by, now, revision=revision, source='host'
+            )
+            _insert(
+                c,
+                'outbox',
+                {
+                    'goal_id': goal_id,
+                    'kind': 'goal.' + status,
+                    'payload_json': _dump({'revision': revision, **details}),
+                    'created_at': now,
+                    'idem': '%s:%d' % (status, revision),
+                },
+                conflict='IGNORE',
+            )
+        # The FINAL objective verdict for this revision (succeeded = every host-checked criterion met, guards clear,
+        # A5 review when there is a team). Outside the transaction: the pulse store opens its own.
+        self.pulse_objective(goal_id, revision, status == 'succeeded')
         return True
 
     def pulse_objective(self, goal_id: str, revision: int, passed: bool) -> Optional[str]:
-        """Tín hiệu kiểm khách quan (6.1) cho agent của mục tiêu ở ngữ cảnh chat riêng `dm:<agent_key>` (mục tiêu A2 có
-        một tác giả sản phẩm, không có bước tổng hợp nên luật 6.5 thu về tác giả). Chỉ khi agent bật Cộng hưởng. Lỗi kho
-        nhịp không bao giờ làm hỏng việc kết thúc mục tiêu (nuốt, ghi log)."""
+        """Objective-check signal for the goal's agent in its private chat context `dm:<agent_key>` (an A2 goal has
+        one product author and no aggregation step, so credit goes to that author). Only when the agent has
+        Resonance on. A pulse-store failure never breaks finishing the goal (swallowed and logged)."""
         try:
-            with closing(self._conn()) as c:
-                r = c.execute("SELECT a.agent_key, g.enabled, g.status FROM goal_agents a JOIN resonance_agents g ON "
-                              "g.agent_key=a.agent_key WHERE a.goal_id=?", (str(goal_id),)).fetchone()
-            if r is None or not r["enabled"] or r["status"] != "active":
+            with self._reader() as c:
+                author = _one(
+                    c,
+                    'SELECT ga.agent_key, ra.enabled, ra.status FROM goal_agents AS ga JOIN resonance_agents AS ra '
+                    'ON ra.agent_key = ga.agent_key WHERE ga.goal_id = ?',
+                    str(goal_id),
+                )
+            if author is None or author['status'] != 'active' or not author['enabled']:
                 return None
             import agent_pulse
-            return agent_pulse.record_objective(self, goal_id=str(goal_id), revision=int(revision), passed=bool(passed),
-                                                agents={r["agent_key"]: 1.0}, context_ref=f"dm:{r['agent_key']}")
-        except Exception as ex:  # noqa: BLE001
-            print(f"[pulse objective] {goal_id}: {type(ex).__name__}: {ex}", file=__import__("sys").stderr)
+
+            key = author['agent_key']
+            return agent_pulse.record_objective(
+                self,
+                goal_id=str(goal_id),
+                revision=int(revision),
+                passed=bool(passed),
+                agents={key: 1.0},
+                context_ref='dm:' + key,
+            )
+        except Exception as exc:  # noqa: BLE001
+            import sys
+
+            print(
+                '[pulse objective] %s: %s: %s' % (goal_id, type(exc).__name__, exc), file=sys.stderr
+            )
             return None
 
-    def notice(self, p: Principal, goal_id: str, kind: str, payload: dict, idem: Optional[str] = None) -> None:
-        """Ghi một tin báo vào outbox (idem chống báo lặp). drain_outbox gửi cho người dùng."""
+    def notice(
+        self, p: Principal, goal_id: str, kind: str, payload: dict, idem: Optional[str] = None
+    ) -> None:
+        """Queue a notice in the outbox (`idem` prevents repeats); drain_outbox delivers it to the user."""
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            c.execute("INSERT OR IGNORE INTO outbox(goal_id,kind,payload_json,created_at,idem) VALUES(?,?,?,?,?)",
-                      (goal_id, kind, _j({"revision": row["revision"], **(payload or {})}), time.time(), idem))
+            goal = self._require_goal(c, p, goal_id)
+            body = {'revision': goal['revision'], **(payload or {})}
+            row = {
+                'goal_id': goal_id,
+                'kind': kind,
+                'payload_json': _dump(body),
+                'created_at': time.time(),
+                'idem': idem,
+            }
+            _insert(c, 'outbox', row, conflict='IGNORE')
 
-    # ═══════════════════ M4: phản hồi của người dùng và lệnh ═══════════════════
+    # ================================================================ M4: user feedback and commands
 
-    FEEDBACK_KINDS = ("goal_fit_confirmed", "goal_fit_rejected", "outcome_accepted", "outcome_rejected")
+    FEEDBACK_KINDS = (
+        'goal_fit_confirmed',
+        'goal_fit_rejected',
+        'outcome_accepted',
+        'outcome_rejected',
+    )
 
-    def record_feedback(self, p: Principal, goal_id: str, expected_revision: int, kind: str, data: dict,
-                        idempotency_key: Optional[str] = None) -> dict:
-        """Ghi một phản hồi có nghĩa rõ (spec 4.7). CHỈ người dùng: agent không tự xác nhận. Gắn đúng
-        revision (CAS): thẻ cũ không xác nhận được revision mới. Cùng khoá chống trùng thì không ghi lần hai.
-        Hệ quả ghi CÙNG giao dịch: "Chưa đúng ý" dừng tác động tới khi có revision mới; phản hồi khác hẹn đánh giá lại."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới xác nhận được")
+    def record_feedback(
+        self,
+        p: Principal,
+        goal_id: str,
+        expected_revision: int,
+        kind: str,
+        data: dict,
+        idempotency_key: Optional[str] = None,
+    ) -> dict:
+        """Record feedback with a clear meaning. Owner only (an agent never confirms itself). Bound to the exact
+        revision (compare-and-set) so an old card cannot confirm a new revision; a repeated idempotency key writes
+        nothing. Consequences land in the same transaction: "not what I meant" stops acting until a new revision,
+        any other feedback schedules a re-assessment."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới xác nhận được')
         if kind not in self.FEEDBACK_KINDS:
-            raise R.GoalRejected(f"loại phản hồi không hỗ trợ: {kind}")
+            raise R.GoalRejected('loại phản hồi không hỗ trợ: %s' % kind)
+        dedupe = 'fb:%s' % idempotency_key if idempotency_key else None
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if idempotency_key:
-                old = c.execute("SELECT id FROM goal_events WHERE goal_id=? AND idempotency_key=?",
-                                (goal_id, f"fb:{idempotency_key}")).fetchone()
-                if old is not None:
-                    return {"event_id": int(old["id"]), "duplicate": True}
-            if row["status"] != "active":
-                raise R.GoalRejected(f"mục tiêu đã {row['status']}")
-            if int(row["revision"]) != int(expected_revision):
-                raise ConflictError(f"mục tiêu đang ở revision {row['revision']}, không phải {expected_revision}")
-            cur = c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,idempotency_key,"
-                            "created_at) VALUES(?,?,?,?,?,?,?,?)",
-                            (goal_id, int(expected_revision), f"feedback.{kind}", "owner", _j(data or {}), p.by,
-                             f"fb:{idempotency_key}" if idempotency_key else None, now))
-            if kind == "goal_fit_rejected":
-                # Gác: lý do đang chờ giữ nguyên nhưng không kéo lịch; quan sát guard vẫn chạy (A2 mục 7).
-                c.execute("UPDATE goals SET run_state='waiting', block_reason='fit_rejected', updated_at=? WHERE id=?",
-                          (now, goal_id))
-                self._recompute_wake(c, goal_id)
+            goal = self._require_goal(c, p, goal_id)
+            if dedupe:
+                seen = _one(
+                    c,
+                    'SELECT id FROM goal_events WHERE goal_id = ? AND idempotency_key = ?',
+                    goal_id,
+                    dedupe,
+                )
+                if seen is not None:
+                    return {'event_id': int(seen['id']), 'duplicate': True}
+            if goal['status'] != 'active':
+                raise R.GoalRejected('mục tiêu đã %s' % goal['status'])
+            if int(goal['revision']) != int(expected_revision):
+                raise ConflictError(
+                    'mục tiêu đang ở revision %s, không phải %s'
+                    % (goal['revision'], expected_revision)
+                )
+            event_id = self._log_event(
+                c,
+                goal_id,
+                'feedback.' + kind,
+                _dump(data or {}),
+                p.by,
+                now,
+                revision=int(expected_revision),
+                source='owner',
+                idempotency_key=dedupe,
+            ).lastrowid
+            if kind != 'goal_fit_rejected':
+                self._reason_event(
+                    c, goal_id, p.brain_id, 'feedback', 'fb:%d' % event_id, int(expected_revision)
+                )
             else:
-                self._reason_event(c, goal_id, p.brain_id, "feedback", f"fb:{cur.lastrowid}", int(expected_revision))
-            return {"event_id": int(cur.lastrowid), "duplicate": False}
+                # Parked: pending reasons stay but stop pulling the schedule; guard observation keeps running.
+                c.execute(
+                    "UPDATE goals SET run_state = 'waiting', block_reason = 'fit_rejected', updated_at = ? WHERE id = ?",
+                    (now, goal_id),
+                )
+                self._recompute_wake(c, goal_id)
+            return {'event_id': int(event_id), 'duplicate': False}
 
-    def _latest_feedback(self, p: Principal, goal_id: str, revision: int, kinds: tuple) -> Optional[dict]:
-        with closing(self._conn()) as c:
+    def _latest_feedback(
+        self, p: Principal, goal_id: str, revision: int, kinds: tuple
+    ) -> Optional[dict]:
+        prefix = 'feedback.'
+        marks = ', '.join('?' for _ in kinds)
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            marks = ",".join("?" for _ in kinds)
-            rows = c.execute(f"SELECT * FROM goal_events WHERE goal_id=? AND revision=? AND kind IN ({marks}) "
-                             "ORDER BY id DESC", (goal_id, int(revision), *[f"feedback.{k}" for k in kinds])).fetchall()
-            return [{"kind": r["kind"][len("feedback."):], "by": r["by"], "created_at": r["created_at"],
-                     **json.loads(r["payload_json"] or "{}")} for r in rows]
+            rows = _all(
+                c,
+                f'SELECT * FROM goal_events WHERE goal_id = ? AND revision = ? AND kind IN ({marks}) ORDER BY id DESC',
+                goal_id,
+                int(revision),
+                *[prefix + kind for kind in kinds],
+            )
+        newest_first = []
+        for row in rows:
+            item = {
+                'kind': row['kind'][len(prefix) :],
+                'by': row['by'],
+                'created_at': row['created_at'],
+            }
+            item.update(json.loads(row['payload_json'] or '{}'))
+            newest_first.append(item)
+        return newest_first
 
     def fit_status(self, p: Principal, goal_id: str, revision: int) -> str:
-        """Xác nhận cách hiểu của ĐÚNG revision này: confirmed / rejected / unknown (im lặng là unknown)."""
-        rows = self._latest_feedback(p, goal_id, revision, ("goal_fit_confirmed", "goal_fit_rejected")) or []
-        if not rows:
-            return "unknown"
-        return "confirmed" if rows[0]["kind"] == "goal_fit_confirmed" else "rejected"
+        """Fit confirmation for EXACTLY this revision: confirmed / rejected / unknown (silence means unknown)."""
+        history = (
+            self._latest_feedback(p, goal_id, revision, ('goal_fit_confirmed', 'goal_fit_rejected'))
+            or []
+        )
+        if not history:
+            return 'unknown'
+        return 'rejected' if history[0]['kind'] != 'goal_fit_confirmed' else 'confirmed'
 
-    def confirmation(self, p: Principal, goal_id: str, revision: int, criterion_id: str) -> Optional[dict]:
-        """Xác nhận đầu ra mới nhất của một tiêu chí ở đúng revision, hoặc None."""
-        for r in self._latest_feedback(p, goal_id, revision, ("outcome_accepted", "outcome_rejected")) or []:
-            if r.get("criterion_id") == criterion_id:
-                return {"verdict": r.get("verdict"), "artifact_ref": r.get("artifact_ref"), "comment": r.get("comment"),
-                        "by": r.get("by"), "created_at": r.get("created_at")}
-        return None
+    def confirmation(
+        self, p: Principal, goal_id: str, revision: int, criterion_id: str
+    ) -> Optional[dict]:
+        """The newest output confirmation of one criterion at exactly this revision, or None."""
+        history = (
+            self._latest_feedback(p, goal_id, revision, ('outcome_accepted', 'outcome_rejected'))
+            or []
+        )
+        match = next((item for item in history if item.get('criterion_id') == criterion_id), None)
+        if match is None:
+            return None
+        return {
+            key: match.get(key)
+            for key in ('verdict', 'artifact_ref', 'comment', 'by', 'created_at')
+        }
 
     def cancel(self, p: Principal, goal_id: str, seen_revision: Optional[int] = None) -> bool:
-        """Người dùng huỷ mục tiêu. Luôn có hiệu lực (can thiệp của người dùng, spec 2.3); ghi revision người dùng
-        đang nhìn. Tác động đã xảy ra không được mô tả là đã hoàn tác."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới huỷ được mục tiêu")
+        """The user cancels the goal. Always effective (user intervention), recording the revision the user was
+        looking at. Effects that already happened are never described as undone."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới huỷ được mục tiêu')
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if row["status"] != "active":
+            goal = self._require_goal(c, p, goal_id)
+            if goal['status'] != 'active':
                 return False
-            c.execute("UPDATE goals SET status='cancelled', run_state='dormant', block_reason='', updated_at=? "
-                      "WHERE id=?", (now, goal_id))
-            self._close_goal_holds(c, goal_id, "goal_closed", now)
-            c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind!='settle'", (goal_id,))
-            c.execute("DELETE FROM wake_reasons WHERE goal_id=?", (goal_id,))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, row["revision"], "cancelled", "owner",
-                                                _j({"seen_revision": seen_revision}), p.by, now))
+            c.execute(
+                "UPDATE goals SET status = 'cancelled', run_state = 'dormant', block_reason = '', updated_at = ? "
+                'WHERE id = ?',
+                (now, goal_id),
+            )
+            self._close_goal_holds(c, goal_id, 'goal_closed', now)
+            self._close_goal_rows(c, goal_id)
+            self._log_event(
+                c,
+                goal_id,
+                'cancelled',
+                _dump({'seen_revision': seen_revision}),
+                p.by,
+                now,
+                revision=goal['revision'],
+                source='owner',
+            )
             return True
 
-    def clear_block(self, p: Principal, goal_id: str, reason: str, wake: str = "resumed") -> bool:
-        """Người dùng mở lại một chặn cụ thể (ví dụ guard sau khi đã sửa). Chỉ owner; chỉ khi đúng lý do đang chặn.
+    def clear_block(self, p: Principal, goal_id: str, reason: str, wake: str = 'resumed') -> bool:
+        """The owner lifts one specific block (e.g. a guard after fixing it), only when it is the current block.
 
-        `wake` is the wake code queued: "resumed" only re-checks, "user_retry" (the owner fixed the background engine and
-        pressed Retry) opens a real work turn like new feedback does."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới mở lại được")
+        `wake` is the wake code queued: "resumed" only re-checks, "user_retry" (the owner fixed the background engine
+        and pressed Retry) opens a real work turn like new feedback does."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới mở lại được')
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None or row["block_reason"] != reason:
+            goal = self._goal_row(c, p, goal_id)
+            if goal is None or goal['block_reason'] != reason:
                 return False
-            c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=?", (now, goal_id))
-            ev = c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                           "VALUES(?,?,?,?,?,?,?)", (goal_id, row["revision"], "unblocked", "owner",
-                                                     _j({"reason": reason}), p.by, now))
-            self._reason_event(c, goal_id, p.brain_id, wake, f"ev:{ev.lastrowid}", int(row["revision"]))
-            fr = c.execute("SELECT frame_json FROM goal_revisions WHERE goal_id=? AND revision=?",
-                           (goal_id, row["revision"])).fetchone()
-            if reason == "guard" and fr is not None and json.loads(fr["frame_json"] or "{}").get("guards"):
-                # Mở lại sau guard: chốt guard đã xoá mọi hẹn, nên dựng lại lịch quan sát.
-                self._reason_timer(c, goal_id, p.brain_id, "guard_observe", now + R.GUARD_OBSERVE_S,
-                                   int(row["revision"]), now)
+            c.execute(
+                "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? WHERE id = ?",
+                (now, goal_id),
+            )
+            event = self._log_event(
+                c,
+                goal_id,
+                'unblocked',
+                _dump({'reason': reason}),
+                p.by,
+                now,
+                revision=goal['revision'],
+                source='owner',
+            )
+            revision = int(goal['revision'])
+            self._reason_event(c, goal_id, p.brain_id, wake, 'ev:%d' % event.lastrowid, revision)
+            if reason == 'guard' and self._frame_has_guards(c, goal_id, goal['revision']):
+                # The guard latch cleared every timer, so the observe schedule is rebuilt.
+                self._reason_timer(
+                    c, goal_id, p.brain_id, 'guard_observe', now + R.GUARD_OBSERVE_S, revision, now
+                )
             return True
 
-    # Blocks that are dead ends: nothing Naota does on its own clears them. Older than STUCK_CLOSE_S with no change, the
-    # goal is closed by the host so a stuck card does not stay on screen forever.
-    STUCK_REASONS = ("engine_blocked", "engine_build", "budget", "budget_maker", "budget_reviewer")
-    STUCK_CLOSE_S = 3 * 86400
+    # Dead-end blocks that nothing Naota does by itself can clear. Once one has sat unchanged for STUCK_CLOSE_S the
+    # host closes the goal, so a stuck card does not stay on screen forever.
+    STUCK_REASONS = ('engine_blocked', 'engine_build', 'budget', 'budget_maker', 'budget_reviewer')
+    STUCK_CLOSE_S = 86400 * 3
 
-    def close_stuck(self, now: Optional[float] = None, max_age_s: Optional[float] = None, limit: int = 20) -> list:
-        """Close active goals that sat in a dead-end block (STUCK_REASONS) for longer than `max_age_s`, across brains.
-        A paused goal is the owner's choice and stays. Each close writes an `expired` event and a `goal.expired` outbox
-        notice in the same transaction. Returns the closed goal ids."""
+    def close_stuck(
+        self, now: Optional[float] = None, max_age_s: Optional[float] = None, limit: int = 20
+    ) -> list:
+        """Close active goals that sat in a dead-end block (STUCK_REASONS) longer than `max_age_s`, across brains.
+        Paused goals are the owner's choice and stay. Each close writes an `expired` event and a `goal.expired`
+        outbox notice in the same transaction. Returns the closed goal ids."""
         now = time.time() if now is None else float(now)
-        age = float(self.STUCK_CLOSE_S if max_age_s is None else max_age_s)
-        marks = ",".join("?" for _ in self.STUCK_REASONS)
-        closed = []
+        age = float(max_age_s if max_age_s is not None else self.STUCK_CLOSE_S)
+        days = int(round(age / 86400))
+        marks = ', '.join('?' for _ in self.STUCK_REASONS)
+        closed_ids = []
         with self._Tx(self) as c:
-            rows = c.execute(f"SELECT * FROM goals WHERE status='active' AND run_state='blocked' AND paused=0 AND "
-                             f"block_reason IN ({marks}) AND updated_at<? ORDER BY updated_at LIMIT ?",
-                             (*self.STUCK_REASONS, now - age, int(limit))).fetchall()
-            for row in rows:
-                gid, reason = row["id"], row["block_reason"]
-                c.execute("UPDATE goals SET status='cancelled', run_state='dormant', block_reason='', updated_at=? "
-                          "WHERE id=? AND status='active'", (now, gid))
-                self._close_goal_holds(c, gid, "goal_closed", now)
-                c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind!='settle'", (gid,))
-                c.execute("DELETE FROM wake_reasons WHERE goal_id=?", (gid,))
-                payload = {"reason": reason, "days": int(round(age / 86400))}
-                c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                          "VALUES(?,?,?,?,?,?,?)", (gid, row["revision"], "expired", "host", _j(payload), "host", now))
-                c.execute("INSERT OR IGNORE INTO outbox(goal_id,kind,payload_json,created_at,idem) VALUES(?,?,?,?,?)",
-                          (gid, "goal.expired", _j({"revision": row["revision"], **payload}), now,
-                           f"expired:{gid}:{row['revision']}"))
-                closed.append(gid)
-        return closed
+            stuck = _all(
+                c,
+                "SELECT * FROM goals WHERE status = 'active' AND run_state = 'blocked' AND paused = 0 "
+                f'AND block_reason IN ({marks}) AND updated_at < ? ORDER BY updated_at LIMIT ?',
+                *self.STUCK_REASONS,
+                now - age,
+                int(limit),
+            )
+            for goal in stuck:
+                goal_id = goal['id']
+                c.execute(
+                    "UPDATE goals SET status = 'cancelled', run_state = 'dormant', block_reason = '', updated_at = ? "
+                    "WHERE id = ? AND status = 'active'",
+                    (now, goal_id),
+                )
+                self._close_goal_holds(c, goal_id, 'goal_closed', now)
+                self._close_goal_rows(c, goal_id)
+                why = {'reason': goal['block_reason'], 'days': days}
+                self._log_event(
+                    c,
+                    goal_id,
+                    'expired',
+                    _dump(why),
+                    'host',
+                    now,
+                    revision=goal['revision'],
+                    source='host',
+                )
+                _insert(
+                    c,
+                    'outbox',
+                    {
+                        'goal_id': goal_id,
+                        'kind': 'goal.expired',
+                        'payload_json': _dump({'revision': goal['revision'], **why}),
+                        'created_at': now,
+                        'idem': 'expired:%s:%s' % (goal_id, goal['revision']),
+                    },
+                    conflict='IGNORE',
+                )
+                closed_ids.append(goal_id)
+        return closed_ids
 
-    DIRECTIVE_FIELDS = ("deadline", "target", "constraint", "guard")
+    DIRECTIVE_FIELDS = ('deadline', 'target', 'constraint', 'guard')
 
-    def drop_directive(self, p: Principal, goal_id: str, expected_revision: int, field: str, key: str) -> "R.GoalRecord":
-        """ĐƯỜNG CÓ THẨM QUYỀN để bỏ một chỉ dẫn người dùng đã nêu (hạn chót, chỉ tiêu, ràng buộc) hay một guard:
-        CHỈ owner, qua thao tác trên thẻ mục tiêu (M4). Bản cập nhật của bộ não không làm được việc này (M2, M3).
-        Gắn revision (CAS), tạo revision mới ghi nguồn là người dùng, rồi hẹn làm tiếp theo cách hiểu mới. Bỏ guard
-        đang chặn thì mở chặn đó; các chặn khác giữ nguyên."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới bỏ được chỉ dẫn của mình")
+    def drop_directive(
+        self, p: Principal, goal_id: str, expected_revision: int, field: str, key: str
+    ) -> 'R.GoalRecord':
+        """The AUTHORISED way to drop a directive the user stated (deadline, target, constraint) or a guard: owner
+        only, from the goal card. A brain update can never do this. Bound to the revision (compare-and-set), it writes
+        a new revision sourced from the user and schedules work on the new understanding. Dropping the guard that is
+        blocking lifts that block; other blocks stay."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới bỏ được chỉ dẫn của mình')
         if field not in self.DIRECTIVE_FIELDS:
-            raise R.GoalRejected(f"không bỏ được loại chỉ dẫn này: {field}")
+            raise R.GoalRejected('không bỏ được loại chỉ dẫn này: %s' % field)
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if row["status"] != "active":
-                raise R.GoalRejected(f"mục tiêu đã {row['status']}")
-            if int(row["revision"]) != int(expected_revision):
-                raise ConflictError(f"mục tiêu đang ở revision {row['revision']}, không phải {expected_revision}")
-            prev = c.execute("SELECT * FROM goal_revisions WHERE goal_id=? AND revision=?",
-                             (goal_id, row["revision"])).fetchone()
-            fr = json.loads(prev["frame_json"]) if prev else {}
-            user_cons = json.loads(row["user_constraints_json"] or "[]")
-            key = str(key or "")
-            if field == "deadline":
-                h = dict(fr.get("horizon") or {})
-                if h.get("kind") != "deadline" or not h.get("from_user"):
-                    raise R.GoalRejected("mục tiêu không có hạn chót của người dùng để bỏ")
-                fr["horizon"] = {"kind": "review", "from_user": False, "quote": "", "at": h.get("at"),
-                                 "reason": "người dùng bỏ hạn chót"}
-            elif field == "target":
-                left = [t for t in (fr.get("targets") or []) if str(t.get("text")) != key]
-                if len(left) == len(fr.get("targets") or []):
-                    raise R.GoalRejected("không có chỉ tiêu này")
-                fr["targets"] = left
-            elif field == "constraint":
-                if key not in (fr.get("constraints") or []) and key not in user_cons:
-                    raise R.GoalRejected("không có ràng buộc này")
-                fr["constraints"] = [x for x in (fr.get("constraints") or []) if x != key]
-                user_cons = [x for x in user_cons if x != key]
+            goal = self._require_goal(c, p, goal_id)
+            if goal['status'] != 'active':
+                raise R.GoalRejected('mục tiêu đã %s' % goal['status'])
+            current = int(goal['revision'])
+            if current != int(expected_revision):
+                raise ConflictError(
+                    'mục tiêu đang ở revision %s, không phải %s'
+                    % (goal['revision'], expected_revision)
+                )
+            before = _one(
+                c,
+                'SELECT * FROM goal_revisions WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                goal['revision'],
+            )
+            frame = json.loads(before['frame_json']) if before else {}
+            required = json.loads(goal['user_constraints_json'] or '[]')
+            key = str(key or '')
+            required = self._drop_from_frame(frame, required, field, key)
+            revision = current + 1
+            label = 'người dùng bỏ %s' % field
+            _insert(
+                c,
+                'goal_revisions',
+                {
+                    'goal_id': goal_id,
+                    'revision': revision,
+                    'intent_id': before['intent_id'] if before else '',
+                    'frame_json': _dump(frame),
+                    'reason': label,
+                    'by': p.by,
+                    'created_at': now,
+                },
+            )
+            unblock = field == 'guard' and goal['block_reason'] in ('guard', 'guard_unknown')
+            self._close_goal_holds(c, goal_id, 'reframed', now, revision=current)
+            reset = ", run_state = 'ready', block_reason = ''" if unblock else ''
+            c.execute(
+                f'UPDATE goals SET revision = ?, user_constraints_json = ?, updated_at = ?{reset} WHERE id = ?',
+                (revision, _dump(required), now, goal_id),
+            )
+            change = {'reason': label, 'relation': 'replace', 'field': field, 'key': key}
+            self._log_event(
+                c,
+                goal_id,
+                'reframe',
+                _dump(change),
+                p.by,
+                now,
+                revision=revision,
+                source='owner',
+                idempotency_key='reframe:%d' % revision,
+            )
+            self._post_outbox(c, goal_id, 'goal.revised', {'revision': revision}, now)
+            self._retire_old_revision(c, goal_id, revision, now)
+            self._scope_sync(c, goal, revision, frame, now, p.by)
+            self._reason_event(c, goal_id, p.brain_id, 'revised', 'rev:%d' % revision, revision)
+            if frame.get('guards'):
+                if unblock:
+                    self._reason_timer(
+                        c,
+                        goal_id,
+                        p.brain_id,
+                        'guard_observe',
+                        now + R.GUARD_OBSERVE_S,
+                        revision,
+                        now,
+                    )
             else:
-                cur_guards = list(fr.get("guards") or [])
-                hits = [g for g in cur_guards if str(g.get("id")) == key]
-                if not hits:
-                    raise R.GoalRejected("không có điều kiện bảo vệ này")
-                if len(hits) > 1:
-                    # Dữ liệu cũ có id trùng: không đoán người dùng muốn bỏ mục nào, không xoá cả hai (review M4, P1-3).
-                    raise R.GoalRejected("có nhiều điều kiện bảo vệ cùng id; không bỏ để tránh xoá nhầm")
-                fr["guards"] = [g for g in cur_guards if g is not hits[0]]
-                fr["guard_seq"] = max(int(fr.get("guard_seq") or 0), max(R._guard_num(g.get("id")) for g in cur_guards))
-            rev = int(row["revision"]) + 1
-            c.execute("INSERT INTO goal_revisions VALUES(?,?,?,?,?,?,?)",
-                      (goal_id, rev, prev["intent_id"] if prev else "", _j(fr), f"người dùng bỏ {field}", p.by, now))
-            unblock = field == "guard" and row["block_reason"] in ("guard", "guard_unknown")
-            self._close_goal_holds(c, goal_id, "reframed", now, revision=int(row["revision"]))
-            c.execute("UPDATE goals SET revision=?, user_constraints_json=?, updated_at=?"
-                      + (", run_state='ready', block_reason=''" if unblock else "") + " WHERE id=?",
-                      (rev, _j(user_cons), now, goal_id))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,idempotency_key,created_at) "
-                      "VALUES(?,?,?,?,?,?,?,?)",
-                      (goal_id, rev, "reframe", "owner", _j({"reason": f"người dùng bỏ {field}", "relation": "replace",
-                                                            "field": field, "key": key}), p.by, f"reframe:{rev}", now))
-            c.execute("INSERT INTO outbox(goal_id,kind,payload_json,created_at) VALUES(?,?,?,?)",
-                      (goal_id, "goal.revised", _j({"revision": rev}), now))
-            self._retire_old_revision(c, goal_id, rev, now)
-            self._scope_sync(c, row, rev, fr, now, p.by)
-            self._reason_event(c, goal_id, p.brain_id, "revised", f"rev:{rev}", rev)
-            if not fr.get("guards"):
-                c.execute("UPDATE wake_reasons SET state='superseded', settled_at=? WHERE goal_id=? AND "
-                          "slot='observe' AND state='pending'", (now, goal_id))
-                c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind='observe'", (goal_id,))
-            elif unblock:
-                self._reason_timer(c, goal_id, p.brain_id, "guard_observe", now + R.GUARD_OBSERVE_S, rev, now)
-            return self._record(c, c.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone())
+                c.execute(
+                    "UPDATE wake_reasons SET state = 'superseded', settled_at = ? "
+                    "WHERE goal_id = ? AND slot = 'observe' AND state = 'pending'",
+                    (now, goal_id),
+                )
+                c.execute("DELETE FROM wakeups WHERE goal_id = ? AND kind = 'observe'", (goal_id,))
+            return self._record(c, self._goal_by_id(c, goal_id))
 
-    # ═══════════════════ A3: phản hồi, bài học, sổ giữ lượt ═══════════════════
-    #
-    # Thiết kế: resonance-a3-feedback-learning (mục 5 tới 7). Reaction không
-    # mở lượt model và không đổi lịch; bài học có nguồn, phạm vi, trạng thái và đường thu hồi; lượt giữ cho lượt làm
-    # sản phẩm có vòng đời held -> attached -> used, hay -> released đúng một lần (mục 6.8).
+    @staticmethod
+    def _drop_from_frame(frame: dict, required: list, field: str, key: str) -> list:
+        """Remove one directive from `frame` in place; returns the (possibly reduced) user constraint list."""
+        if field == 'deadline':
+            horizon = dict(frame.get('horizon') or {})
+            if horizon.get('kind') != 'deadline' or not horizon.get('from_user'):
+                raise R.GoalRejected('mục tiêu không có hạn chót của người dùng để bỏ')
+            frame['horizon'] = {
+                'kind': 'review',
+                'from_user': False,
+                'quote': '',
+                'at': horizon.get('at'),
+                'reason': 'người dùng bỏ hạn chót',
+            }
+            return required
+        if field == 'target':
+            targets = frame.get('targets') or []
+            kept = [target for target in targets if str(target.get('text')) != key]
+            if len(kept) == len(targets):
+                raise R.GoalRejected('không có chỉ tiêu này')
+            frame['targets'] = kept
+            return required
+        if field == 'constraint':
+            framed = frame.get('constraints') or []
+            if key not in framed and key not in required:
+                raise R.GoalRejected('không có ràng buộc này')
+            frame['constraints'] = [item for item in framed if item != key]
+            return [item for item in required if item != key]
+        guards = list(frame.get('guards') or [])
+        matching = [guard for guard in guards if str(guard.get('id')) == key]
+        if not matching:
+            raise R.GoalRejected('không có điều kiện bảo vệ này')
+        if len(matching) > 1:
+            # Old data with duplicate ids: never guess which one the user meant, and never delete both.
+            raise R.GoalRejected('có nhiều điều kiện bảo vệ cùng id; không bỏ để tránh xoá nhầm')
+        frame['guards'] = [guard for guard in guards if guard is not matching[0]]
+        highest = max(R._guard_num(guard.get('id')) for guard in guards)
+        frame['guard_seq'] = max(int(frame.get('guard_seq') or 0), highest)
+        return required
+
+    # ================================================================ A3: reactions, lessons, call holds
+    # Reactions never open a model turn or touch the schedule. A lesson has a source, a scope, a status and a way to
+    # be revoked. A turn held for the product step goes held -> attached -> used, or -> released, exactly once.
 
     @staticmethod
     def _lesson(r) -> dict:
-        d = dict(r)
-        d["evidence"] = json.loads(d.pop("evidence_json", None) or "{}")
-        return d
+        view = dict(r)
+        view['evidence'] = json.loads(view.pop('evidence_json', None) or '{}')
+        return view
 
     @staticmethod
-    def _lesson_event(c, lesson_id: str, brain_id: str, kind: str, by: str, payload: dict, now: float) -> None:
-        c.execute("INSERT INTO lesson_events(lesson_id,brain_id,kind,by,payload_json,created_at) VALUES(?,?,?,?,?,?)",
-                  (lesson_id, brain_id, kind, str(by or ""), _j(payload or {}), float(now)))
+    def _lesson_event(
+        c, lesson_id: str, brain_id: str, kind: str, by: str, payload: dict, now: float
+    ) -> None:
+        _insert(
+            c,
+            'lesson_events',
+            {
+                'lesson_id': lesson_id,
+                'brain_id': brain_id,
+                'kind': kind,
+                'by': str(by or ''),
+                'payload_json': _dump(payload or {}),
+                'created_at': float(now),
+            },
+        )
 
     @classmethod
-    def _lesson_move(cls, c, lesson_id: str, from_statuses: tuple, to: str, reason: str, by: str, now: float,
-                     **cols) -> bool:
-        """Đổi trạng thái bài học bằng CAS trên tập trạng thái nguồn. Trả True khi đổi được đúng một dòng."""
-        marks = ",".join("?" for _ in from_statuses)
-        sets = "".join(f", {k}=?" for k in cols)
-        cur = c.execute(f"UPDATE lessons SET status=?, status_reason=?, updated_at=?{sets} WHERE id=? AND "
-                        f"status IN ({marks})", (to, str(reason or "")[:80], float(now), *cols.values(), lesson_id,
-                                                 *from_statuses))
-        if cur.rowcount != 1:
+    def _lesson_move(
+        cls,
+        c,
+        lesson_id: str,
+        from_statuses: tuple,
+        to: str,
+        reason: str,
+        by: str,
+        now: float,
+        **cols,
+    ) -> bool:
+        """Move a lesson by compare-and-set on the set of source statuses; True when exactly one row moved."""
+        assignments = ''.join(f', {name} = ?' for name in cols)
+        marks = ', '.join('?' for _ in from_statuses)
+        moved = c.execute(
+            f'UPDATE lessons SET status = ?, status_reason = ?, updated_at = ?{assignments} '
+            f'WHERE id = ? AND status IN ({marks})',
+            (to, str(reason or '')[:80], float(now), *cols.values(), lesson_id, *from_statuses),
+        ).rowcount
+        if moved != 1:
             return False
-        r = c.execute("SELECT brain_id FROM lessons WHERE id=?", (lesson_id,)).fetchone()
-        cls._lesson_event(c, lesson_id, r["brain_id"], to, by, {"reason": reason, "from": list(from_statuses)}, now)
+        brain_id = _one(c, 'SELECT brain_id FROM lessons WHERE id = ?', lesson_id)['brain_id']
+        cls._lesson_event(
+            c, lesson_id, brain_id, to, by, {'reason': reason, 'from': list(from_statuses)}, now
+        )
         return True
 
-    def _insert_lesson(self, c, brain_id: str, agent_key: str, lane: str, key: str, from_value: str, to_value: str,
-                       status: str, now: float, *, reason: str = "", scope: str = "agent", goal_id: str = "",
-                       revision: int = 0, evidence: Optional[dict] = None, base_lesson_id: str = "",
-                       expires_at: Optional[float] = None) -> Optional[str]:
-        """Ghi một đề xuất hay bài học. Chỉ mục `lessons_pending_one` giữ tối đa một đề xuất chờ mỗi khoá và phạm vi:
-        đã có thì không ghi (trả None), kể cả khi chạy lại sau khởi động lại."""
-        lid = _nid("ls")
+    def _insert_lesson(
+        self,
+        c,
+        brain_id: str,
+        agent_key: str,
+        lane: str,
+        key: str,
+        from_value: str,
+        to_value: str,
+        status: str,
+        now: float,
+        *,
+        reason: str = '',
+        scope: str = 'agent',
+        goal_id: str = '',
+        revision: int = 0,
+        evidence: Optional[dict] = None,
+        base_lesson_id: str = '',
+        expires_at: Optional[float] = None,
+    ) -> Optional[str]:
+        """Write a proposal or lesson. The `lessons_pending_one` index keeps at most one pending proposal per key and
+        scope; when one already exists nothing is written (None), restarts included."""
+        lesson_id = _new_id('ls')
+        row = {
+            'id': lesson_id,
+            'brain_id': brain_id,
+            'agent_key': agent_key,
+            'lane': lane,
+            'key': key,
+            'from_value': from_value,
+            'to_value': to_value,
+            'base_lesson_id': base_lesson_id,
+            'scope': scope,
+            'goal_id': goal_id,
+            'revision': int(revision),
+            'status': status,
+            'status_reason': str(reason or '')[:80],
+            'policy_version': L.POLICY_VERSION,
+            'evidence_json': _dump(evidence or {}),
+            'expires_at': expires_at,
+            'created_at': now,
+            'updated_at': now,
+        }
         try:
-            c.execute("INSERT INTO lessons(id,brain_id,agent_key,lane,key,from_value,to_value,base_lesson_id,scope,"
-                      "goal_id,revision,status,status_reason,policy_version,evidence_json,expires_at,created_at,"
-                      "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (lid, brain_id, agent_key, lane, key, from_value, to_value, base_lesson_id, scope, goal_id,
-                       int(revision), status, str(reason or "")[:80], L.POLICY_VERSION, _j(evidence or {}),
-                       expires_at, now, now))
+            _insert(c, 'lessons', row)
         except sqlite3.IntegrityError:
             return None
-        self._lesson_event(c, lid, brain_id, status, "host", {"reason": reason, "key": key, "to": to_value}, now)
-        return lid
+        self._lesson_event(
+            c,
+            lesson_id,
+            brain_id,
+            status,
+            'host',
+            {'reason': reason, 'key': key, 'to': to_value},
+            now,
+        )
+        return lesson_id
 
-    # ───────────── sổ giữ lượt ─────────────
+    # ---------------------------------------------------------------- call holds
 
     def _hold_valid(self, c, h) -> str:
-        """Rỗng khi lượt giữ còn dùng được cho lượt làm sản phẩm; không thì lý do (mục 6.8)."""
-        g = c.execute("SELECT * FROM goals WHERE id=?", (h["goal_id"],)).fetchone()
-        if g is None or g["status"] != "active":
-            return "goal_closed"
-        if int(g["revision"]) != int(h["revision"]):
-            return "reframed"
-        e = c.execute("SELECT status, applied FROM experiments WHERE id=?", (h["experiment_id"],)).fetchone()
-        if e is None or e["status"] != "finished" or not e["applied"]:
-            return "not_applied"
-        ls = c.execute("SELECT status, to_value FROM lessons WHERE id=?", (h["lesson_id"],)).fetchone()
-        if ls is None or ls["status"] != "active":
-            return "lesson_" + (ls["status"] if ls else "missing")
-        if R.effective_method(self._record(c, g)) != ls["to_value"]:
-            return "reverted_outside"
-        return ""
+        """'' while the hold can still serve the product turn; otherwise why not."""
+        goal = self._goal_by_id(c, h['goal_id'])
+        if goal is None or goal['status'] != 'active':
+            return 'goal_closed'
+        if int(h['revision']) != int(goal['revision']):
+            return 'reframed'
+        trial = _one(c, 'SELECT status, applied FROM experiments WHERE id = ?', h['experiment_id'])
+        if trial is None or not trial['applied'] or trial['status'] != 'finished':
+            return 'not_applied'
+        lesson = _one(c, 'SELECT status, to_value FROM lessons WHERE id = ?', h['lesson_id'])
+        if lesson is None:
+            return 'lesson_missing'
+        if lesson['status'] != 'active':
+            return 'lesson_' + lesson['status']
+        if lesson['to_value'] != R.effective_method(self._record(c, goal)):
+            return 'reverted_outside'
+        return ''
 
     def _valid_hold(self, c, goal_id: str, revision: int):
-        for h in c.execute("SELECT * FROM call_holds WHERE goal_id=? AND revision=? AND status='held' ORDER BY "
-                           "created_at", (goal_id, int(revision))).fetchall():
-            if not self._hold_valid(c, h):
-                return h
-        return None
+        candidates = _all(
+            c,
+            "SELECT * FROM call_holds WHERE goal_id = ? AND revision = ? AND status = 'held' ORDER BY created_at",
+            goal_id,
+            int(revision),
+        )
+        return next((hold for hold in candidates if not self._hold_valid(c, hold)), None)
 
     def _method_notice(self, c, experiment_id: str, extra: dict, now: float) -> None:
-        """Tin `goal.method_changed` (bắt buộc), một lần mỗi phép thử: sau lượt làm sản phẩm, hay khi lượt giữ bị trả
-        trước khi chạy. Chỉ cho phép thử đã áp dụng."""
-        e = c.execute("SELECT * FROM experiments WHERE id=?", (experiment_id,)).fetchone()
-        if e is None or not e["applied"]:
+        """The mandatory `goal.method_changed` notice, once per trial: after the product turn, or when the hold is
+        returned before running. Applied trials only."""
+        trial = _one(c, 'SELECT * FROM experiments WHERE id = ?', experiment_id)
+        if trial is None or not trial['applied']:
             return
-        g = c.execute("SELECT revision FROM goals WHERE id=?", (e["goal_id"],)).fetchone()
-        pay = json.loads(e["payload_json"] or "{}")
-        cases = [{"case_id": r.get("case_id"), "split": r.get("split"),
-                  "baseline": (r.get("baseline") or {}).get("verdict"),
-                  "candidate": (r.get("candidate") or {}).get("verdict")} for r in pay.get("results") or []]
-        c.execute("INSERT OR IGNORE INTO outbox(goal_id,kind,payload_json,created_at,idem) VALUES(?,?,?,?,?)",
-                  (e["goal_id"], "goal.method_changed",
-                   _j({"revision": int(g["revision"]) if g else int(e["revision"]), "experiment_id": experiment_id,
-                       "from": e["baseline_ref"], "to": e["candidate_ref"], "cases": cases,
-                       "trial_calls": int(e["calls_reserved"]), **(extra or {})}), now,
-                   f"method_changed:{experiment_id}"))
+        goal = _one(c, 'SELECT revision FROM goals WHERE id = ?', trial['goal_id'])
+        cases = []
+        for result in json.loads(trial['payload_json'] or '{}').get('results') or []:
+            cases.append(
+                {
+                    'case_id': result.get('case_id'),
+                    'split': result.get('split'),
+                    'baseline': (result.get('baseline') or {}).get('verdict'),
+                    'candidate': (result.get('candidate') or {}).get('verdict'),
+                }
+            )
+        body = {
+            'revision': int(goal['revision'] if goal else trial['revision']),
+            'experiment_id': experiment_id,
+            'from': trial['baseline_ref'],
+            'to': trial['candidate_ref'],
+            'cases': cases,
+            'trial_calls': int(trial['calls_reserved']),
+            **(extra or {}),
+        }
+        _insert(
+            c,
+            'outbox',
+            {
+                'goal_id': trial['goal_id'],
+                'kind': 'goal.method_changed',
+                'payload_json': _dump(body),
+                'created_at': now,
+                'idem': 'method_changed:' + experiment_id,
+            },
+            conflict='IGNORE',
+        )
 
     def _release_hold(self, c, h, why: str, now: float) -> bool:
-        """Trả lượt giữ ĐÚNG một lần (CAS held -> released) và trừ bộ đếm; chốt lý do làm sản phẩm còn chờ của nó."""
-        cur = c.execute("UPDATE call_holds SET status='released', updated_at=? WHERE id=? AND status='held'",
-                        (float(now), h["id"]))
-        if cur.rowcount != 1:
+        """Return a hold EXACTLY once (compare-and-set held -> released), give the turn back and settle its pending
+        product reason."""
+        at = float(now)
+        released = c.execute(
+            "UPDATE call_holds SET status = 'released', updated_at = ? WHERE id = ? AND status = 'held'",
+            (at, h['id']),
+        ).rowcount
+        if released != 1:
             return False
-        c.execute("UPDATE goals SET calls_used=MAX(0,calls_used-1), updated_at=? WHERE id=?", (float(now), h["goal_id"]))
-        c.execute("UPDATE wake_reasons SET state='superseded', settled_at=?, settled_by=? WHERE goal_id=? AND "
-                  "code='method_followup' AND state='pending' AND source_ref LIKE ?",
-                  (float(now), f"hold_released:{why}"[:80], h["goal_id"], f"hold:{h['id']}:%"))
-        self._method_notice(c, h["experiment_id"], {"result": "not_run", "reason": why}, now)
-        self._recompute_wake(c, h["goal_id"])
+        goal_id = h['goal_id']
+        c.execute(
+            'UPDATE goals SET calls_used = MAX(0, calls_used - 1), updated_at = ? WHERE id = ?',
+            (at, goal_id),
+        )
+        c.execute(
+            "UPDATE wake_reasons SET state = 'superseded', settled_at = ?, settled_by = ? "
+            "WHERE goal_id = ? AND code = 'method_followup' AND state = 'pending' AND source_ref LIKE ?",
+            (at, ('hold_released:' + str(why))[:80], goal_id, 'hold:%s:%%' % h['id']),
+        )
+        self._method_notice(c, h['experiment_id'], {'result': 'not_run', 'reason': why}, now)
+        self._recompute_wake(c, goal_id)
         return True
 
     def _rearm_hold(self, c, h, now: float) -> None:
-        gen = int(h["gen"]) + 1
-        cur = c.execute("UPDATE call_holds SET gen=?, updated_at=? WHERE id=? AND status='held' AND gen=?",
-                        (gen, float(now), h["id"], int(h["gen"])))
-        if cur.rowcount != 1:
+        previous = int(h['gen'])
+        generation = previous + 1
+        bumped = c.execute(
+            "UPDATE call_holds SET gen = ?, updated_at = ? WHERE id = ? AND status = 'held' AND gen = ?",
+            (generation, float(now), h['id'], previous),
+        ).rowcount
+        if bumped != 1:
             return
-        g = c.execute("SELECT brain_id FROM goals WHERE id=?", (h["goal_id"],)).fetchone()
-        self._reason_event(c, h["goal_id"], g["brain_id"], "method_followup", f"hold:{h['id']}:{gen}",
-                           int(h["revision"]), due_at=float(now))
+        brain_id = _one(c, 'SELECT brain_id FROM goals WHERE id = ?', h['goal_id'])['brain_id']
+        self._reason_event(
+            c,
+            h['goal_id'],
+            brain_id,
+            'method_followup',
+            'hold:%s:%d' % (h['id'], generation),
+            int(h['revision']),
+            due_at=float(now),
+        )
 
     def _relabel_lesson(self, c, h, why: str, now: float) -> None:
-        """Bài học làn M được ghi lại theo sự thật M5 khi lượt giữ không còn hợp lệ (ví dụ bản cũ đã quay lại cách cũ
-        hay sửa cách hiểu trong lúc chạy)."""
-        if why == "reframed":
-            self._lesson_move(c, h["lesson_id"], ("active",), "out_of_scope", "reframed", "host", now)
-        elif why == "reverted_outside":
-            self._lesson_move(c, h["lesson_id"], ("active",), "revoked", "reverted_outside", "host", now)
+        """Rewrite a lane-M lesson to match reality once its hold is no longer valid (an older build reverted the
+        method or the understanding changed while it ran)."""
+        target = {'reframed': 'out_of_scope', 'reverted_outside': 'revoked'}.get(why)
+        if target:
+            self._lesson_move(c, h['lesson_id'], ('active',), target, why, 'host', now)
 
-    def _close_goal_holds(self, c, goal_id: str, why: str, now: float, revision: Optional[int] = None) -> None:
-        """Mục tiêu kết thúc, bị huỷ, hay sang revision mới: trả mọi lượt giữ còn `held` (lượt đang gắn action thì để
-        đối soát sau khi action chốt), bỏ đề xuất làn M đang chờ, ghi bài học đang dùng là hết phạm vi."""
-        extra, args = ("", ()) if revision is None else (" AND revision=?", (int(revision),))
-        for h in c.execute(f"SELECT * FROM call_holds WHERE goal_id=? AND status='held'{extra}",
-                           (goal_id, *args)).fetchall():
-            self._release_hold(c, h, why, now)
-        for ls in c.execute(f"SELECT id, status FROM lessons WHERE goal_id=? AND lane='method' AND status IN "
-                            f"('trial_pending','active'){extra}", (goal_id, *args)).fetchall():
-            if ls["status"] == "trial_pending":
-                self._lesson_move(c, ls["id"], ("trial_pending",), "skipped", why, "host", now)
-            elif why == "reframed":
-                self._lesson_move(c, ls["id"], ("active",), "out_of_scope", why, "host", now)
+    def _close_goal_holds(
+        self, c, goal_id: str, why: str, now: float, revision: Optional[int] = None
+    ) -> None:
+        """The goal ended, was cancelled or moved to a new revision: return every `held` hold (attached ones are
+        reconciled once their action settles), skip pending lane-M proposals, and mark the active lesson out of
+        scope on a reframe."""
+        scope_sql = '' if revision is None else ' AND revision = ?'
+        scope_args = () if revision is None else (int(revision),)
+        for hold in _all(
+            c,
+            f"SELECT * FROM call_holds WHERE goal_id = ? AND status = 'held'{scope_sql}",
+            goal_id,
+            *scope_args,
+        ):
+            self._release_hold(c, hold, why, now)
+        lessons = _all(
+            c,
+            "SELECT id, status FROM lessons WHERE goal_id = ? AND lane = 'method' "
+            f"AND status IN ('trial_pending', 'active'){scope_sql}",
+            goal_id,
+            *scope_args,
+        )
+        for lesson in lessons:
+            if lesson['status'] == 'trial_pending':
+                self._lesson_move(c, lesson['id'], ('trial_pending',), 'skipped', why, 'host', now)
+            elif why == 'reframed':
+                self._lesson_move(c, lesson['id'], ('active',), 'out_of_scope', why, 'host', now)
 
-    def _settle_learning_reasons(self, c, goal_id: str, ids, by: str, now: float, attached_hold: str = "") -> None:
-        """Lý do `method_followup` hay `method_trial` vừa được phục vụ bởi một đường KHÔNG dùng nó: trả lượt giữ (lượt
-        sản phẩm không còn cần) hay bỏ đề xuất phép thử, trong cùng giao dịch phục vụ. Nhờ vậy lượt giữ `held` luôn đi
-        kèm một lý do đang chờ, trừ khi bản cũ đã phục vụ lý do đó (đối soát dựng lại, mục 6.8)."""
-        ids = [int(i) for i in (ids or ())]
-        if not ids:
+    @staticmethod
+    def _skip_reason(by: str) -> str:
+        if by.startswith('act_'):
+            return 'new_feedback'
+        if by.startswith('trial_'):
+            return by[len('trial_') :][:40]
+        return by[:40]
+
+    def _settle_learning_reasons(
+        self, c, goal_id: str, ids, by: str, now: float, attached_hold: str = ''
+    ) -> None:
+        """A `method_followup` or `method_trial` reason was just served by a path that does NOT use it: return the
+        hold (the product turn is no longer needed) or skip the trial proposal, in the serving transaction. That way a
+        `held` hold always comes with a pending reason, unless an older build served it (rebuilt by reconciliation)."""
+        wanted = [int(reason_id) for reason_id in ids or ()]
+        if not wanted:
             return
-        marks = ",".join("?" for _ in ids)
-        for r in c.execute(f"SELECT code, source_ref FROM wake_reasons WHERE goal_id=? AND id IN ({marks}) AND code IN "
-                           "('method_followup','method_trial')", (goal_id, *ids)).fetchall():
-            ref = str(r["source_ref"] or "")
-            if r["code"] == "method_followup" and ref.startswith("hold:"):
-                hid = ref.split(":")[1]
-                if hid != attached_hold:
-                    h = c.execute("SELECT * FROM call_holds WHERE id=?", (hid,)).fetchone()
-                    if h is not None and h["status"] == "held":
-                        self._release_hold(c, h, f"served:{by}"[:60], now)
-            elif r["code"] == "method_trial" and ref.startswith("lesson:") and not str(by).startswith("trial:"):
-                why = ("new_feedback" if str(by).startswith("act_") else
-                       str(by)[len("trial_"):][:40] if str(by).startswith("trial_") else str(by)[:40])
-                self._lesson_move(c, ref.split(":", 1)[1], ("trial_pending",), "skipped", why, "host", now)
+        served_by = str(by)
+        marks = ', '.join('?' for _ in wanted)
+        rows = _all(
+            c,
+            f'SELECT code, source_ref FROM wake_reasons WHERE goal_id = ? AND id IN ({marks}) '
+            "AND code IN ('method_followup', 'method_trial')",
+            goal_id,
+            *wanted,
+        )
+        for row in rows:
+            ref = str(row['source_ref'] or '')
+            if row['code'] == 'method_followup':
+                if not ref.startswith('hold:'):
+                    continue
+                hold_id = ref.split(':')[1]
+                if hold_id == attached_hold:
+                    continue
+                hold = _one(c, 'SELECT * FROM call_holds WHERE id = ?', hold_id)
+                if hold is not None and hold['status'] == 'held':
+                    self._release_hold(c, hold, ('served:' + served_by)[:60], now)
+            elif row['code'] == 'method_trial':
+                if ref.startswith('lesson:') and not served_by.startswith('trial:'):
+                    lesson_id = ref.split(':', 1)[1]
+                    self._lesson_move(
+                        c,
+                        lesson_id,
+                        ('trial_pending',),
+                        'skipped',
+                        self._skip_reason(served_by),
+                        'host',
+                        now,
+                    )
 
     def _reconcile_hold(self, c, h, now: float) -> int:
-        """Một dòng của bảng đối soát mục 6.8. Tôn trọng việc đang chạy: action còn `running` và phép thử còn `running`
-        được để nguyên (đối soát A2 chốt chúng khi khoá lượt đã hết). Mỗi bước là CAS nên chạy lặp không trả hai lần."""
-        if h["status"] == "attached":
-            a = c.execute("SELECT status, receipt_json FROM actions WHERE id=?", (h["action_id"],)).fetchone()
-            if a is not None and a["status"] == "running":
+        """One row of the hold reconciliation table. Work in flight is respected: a `running` action or a `running`
+        trial is left alone (A2 reconciliation settles them once the lease expires). Every step is a compare-and-set,
+        so repeated runs never refund twice."""
+        at = float(now)
+        if h['status'] == 'attached':
+            action = _one(
+                c, 'SELECT status, receipt_json FROM actions WHERE id = ?', h['action_id']
+            )
+            if action is not None and action['status'] == 'running':
                 return 0
-            code = str(json.loads(a["receipt_json"] or "{}").get("error_code") or "") if a is not None else "not_run"
-            if a is None or (a["status"] == "cancelled" and code == "not_run"):
-                c.execute("UPDATE call_holds SET status='held', action_id='', gen=gen+1, updated_at=? WHERE id=? AND "
-                          "status='attached' AND action_id=?", (float(now), h["id"], h["action_id"]))
-                h = c.execute("SELECT * FROM call_holds WHERE id=?", (h["id"],)).fetchone()
-            else:
-                c.execute("UPDATE call_holds SET status='used', updated_at=? WHERE id=? AND status='attached' AND "
-                          "action_id=?", (float(now), h["id"], h["action_id"]))
+            never_ran = action is None or (
+                action['status'] == 'cancelled'
+                and str(json.loads(action['receipt_json'] or '{}').get('error_code') or '')
+                == 'not_run'
+            )
+            if not never_ran:
+                c.execute(
+                    "UPDATE call_holds SET status = 'used', updated_at = ? "
+                    "WHERE id = ? AND status = 'attached' AND action_id = ?",
+                    (at, h['id'], h['action_id']),
+                )
                 return 1
-        if h["status"] != "held":
+            c.execute(
+                "UPDATE call_holds SET status = 'held', action_id = '', gen = gen + 1, updated_at = ? "
+                "WHERE id = ? AND status = 'attached' AND action_id = ?",
+                (at, h['id'], h['action_id']),
+            )
+            h = _one(c, 'SELECT * FROM call_holds WHERE id = ?', h['id'])
+        if h['status'] != 'held':
             return 0
-        e = c.execute("SELECT status FROM experiments WHERE id=?", (h["experiment_id"],)).fetchone()
-        if e is not None and e["status"] == "running":
+        trial = _one(c, 'SELECT status FROM experiments WHERE id = ?', h['experiment_id'])
+        if trial is not None and trial['status'] == 'running':
             return 0
-        why = self._hold_valid(c, h)
-        if why:
-            self._relabel_lesson(c, h, why, now)
-            return int(self._release_hold(c, h, why, now))
-        if c.execute("SELECT 1 FROM wake_reasons WHERE goal_id=? AND code='method_followup' AND state='pending' AND "
-                     "source_ref LIKE ?", (h["goal_id"], f"hold:{h['id']}:%")).fetchone():
+        invalid = self._hold_valid(c, h)
+        if invalid:
+            self._relabel_lesson(c, h, invalid, now)
+            return int(self._release_hold(c, h, invalid, now))
+        waiting = _one(
+            c,
+            "SELECT 1 FROM wake_reasons WHERE goal_id = ? AND code = 'method_followup' AND state = 'pending' "
+            'AND source_ref LIKE ?',
+            h['goal_id'],
+            'hold:%s:%%' % h['id'],
+        )
+        if waiting:
             return 0
         self._rearm_hold(c, h, now)
         return 1
 
-    def reconcile_holds(self, p: Optional[Principal] = None, goal_id: Optional[str] = None,
-                        now: Optional[float] = None) -> int:
-        """Đối soát lượt giữ (mục 6.8): khi mở kho (mọi dòng `held`/`attached`, gồm lúc nâng lại từ bản cũ) và trong pha
-        chuẩn bị của mỗi lần thức (chỉ mục tiêu đó). Không có vòng quét nền. Trả số dòng đã đổi."""
+    def reconcile_holds(
+        self,
+        p: Optional[Principal] = None,
+        goal_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> int:
+        """Reconcile call holds: on store open (every held/attached row, including after a re-upgrade) and in the
+        prepare phase of each wake (that goal only). There is no background sweep. Returns how many rows changed."""
         now = time.time() if now is None else float(now)
-        n = 0
+        filters = ''
+        params: list = []
+        if goal_id is not None:
+            filters += ' AND g.id = ?'
+            params.append(goal_id)
+        if p is not None:
+            filters += ' AND g.brain_id = ?'
+            params.append(p.brain_id)
+        changed = 0
         with self._Tx(self) as c:
-            q = ("SELECT h.* FROM call_holds h JOIN goals g ON g.id=h.goal_id WHERE h.status IN ('held','attached')")
-            args: list = []
-            if goal_id is not None:
-                q += " AND h.goal_id=?"
-                args.append(goal_id)
-            if p is not None:
-                q += " AND g.brain_id=?"
-                args.append(p.brain_id)
-            for h in c.execute(q + " ORDER BY h.created_at", args).fetchall():
-                n += self._reconcile_hold(c, h, now)
-            # Lý do làm sản phẩm còn chờ mà lượt giữ của nó đã dùng hay đã trả: chốt, không chạy.
-            q2 = "SELECT r.id, r.goal_id, r.source_ref FROM wake_reasons r JOIN goals g ON g.id=r.goal_id WHERE " \
-                 "r.code='method_followup' AND r.state='pending'"
-            args2: list = []
-            if goal_id is not None:
-                q2 += " AND r.goal_id=?"
-                args2.append(goal_id)
-            if p is not None:
-                q2 += " AND g.brain_id=?"
-                args2.append(p.brain_id)
-            for r in c.execute(q2, args2).fetchall():
-                parts = str(r["source_ref"] or "").split(":")
-                h = c.execute("SELECT status FROM call_holds WHERE id=?", (parts[1] if len(parts) > 1 else "",)).fetchone()
-                if h is None or h["status"] in ("used", "released"):
-                    c.execute("UPDATE wake_reasons SET state='superseded', settled_at=?, settled_by='hold_closed' "
-                              "WHERE id=? AND state='pending'", (now, r["id"]))
-                    self._recompute_wake(c, r["goal_id"])
-                    n += 1
-        return n
+            holds = _all(
+                c,
+                'SELECT ch.* FROM call_holds AS ch JOIN goals AS g ON g.id = ch.goal_id '
+                f"WHERE ch.status IN ('held', 'attached'){filters} ORDER BY ch.created_at",
+                *params,
+            )
+            for hold in holds:
+                changed += self._reconcile_hold(c, hold, now)
+            # Pending product reasons whose hold was already used or returned are settled, never run.
+            orphans = _all(
+                c,
+                'SELECT wr.id, wr.goal_id, wr.source_ref FROM wake_reasons AS wr JOIN goals AS g ON g.id = wr.goal_id '
+                f"WHERE wr.code = 'method_followup' AND wr.state = 'pending'{filters}",
+                *params,
+            )
+            for reason in orphans:
+                parts = str(reason['source_ref'] or '').split(':')
+                hold_id = parts[1] if len(parts) > 1 else ''
+                hold = _one(c, 'SELECT status FROM call_holds WHERE id = ?', hold_id)
+                if hold is not None and hold['status'] not in ('used', 'released'):
+                    continue
+                c.execute(
+                    "UPDATE wake_reasons SET state = 'superseded', settled_at = ?, settled_by = 'hold_closed' "
+                    "WHERE id = ? AND state = 'pending'",
+                    (now, reason['id']),
+                )
+                self._recompute_wake(c, reason['goal_id'])
+                changed += 1
+        return changed
 
     def holds(self, p: Principal, goal_id: str) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [dict(r) for r in c.execute("SELECT * FROM call_holds WHERE goal_id=? ORDER BY created_at",
-                                               (goal_id,)).fetchall()]
+            rows = _all(
+                c, 'SELECT * FROM call_holds WHERE goal_id = ? ORDER BY created_at', goal_id
+            )
+        return [dict(row) for row in rows]
 
-    # ───────────── làn M: đề xuất khi bế tắc ─────────────
+    # ---------------------------------------------------------------- lane M: proposals when stalled
 
     def _propose_method(self, c, row, lesson: dict, now: float) -> Optional[str]:
-        """Ghi đề xuất làn M trong giao dịch ghi `waiting/stalled` (mục 6.1). `trial_pending` kèm lý do thức
-        `method_trial`; `skipped` chỉ để người dùng thấy vì sao không thử."""
-        gkey = self._goal_agent(c, row["id"])
-        if not gkey:
+        """Write a lane-M proposal in the transaction that records `waiting/stalled`. `trial_pending` comes with a
+        `method_trial` wake reason; `skipped` only tells the user why nothing is tried."""
+        owner_key = self._goal_agent(c, row['id'])
+        if not owner_key:
             return None
-        lid = self._insert_lesson(c, row["brain_id"], gkey, "method", "method", str(lesson.get("from_value") or ""),
-                                  str(lesson.get("to_value") or ""), str(lesson.get("status") or "skipped"), now,
-                                  reason=str(lesson.get("status_reason") or ""), scope="goal_revision",
-                                  goal_id=row["id"], revision=int(row["revision"]),
-                                  evidence=dict(lesson.get("evidence") or {}))
-        if lid and lesson.get("status") == "trial_pending":
-            self._reason_event(c, row["id"], row["brain_id"], "method_trial", f"lesson:{lid}", int(row["revision"]),
-                               due_at=now)
-        return lid
+        status = str(lesson.get('status') or 'skipped')
+        lesson_id = self._insert_lesson(
+            c,
+            row['brain_id'],
+            owner_key,
+            'method',
+            'method',
+            str(lesson.get('from_value') or ''),
+            str(lesson.get('to_value') or ''),
+            status,
+            now,
+            reason=str(lesson.get('status_reason') or ''),
+            scope='goal_revision',
+            goal_id=row['id'],
+            revision=int(row['revision']),
+            evidence=dict(lesson.get('evidence') or {}),
+        )
+        if lesson_id and lesson.get('status') == 'trial_pending':
+            self._reason_event(
+                c,
+                row['id'],
+                row['brain_id'],
+                'method_trial',
+                'lesson:' + lesson_id,
+                int(row['revision']),
+                due_at=now,
+            )
+        return lesson_id
 
     def method_lessons(self, p: Principal, goal_id: str, revision: Optional[int] = None) -> list:
-        with closing(self._conn()) as c:
+        query = "SELECT * FROM lessons WHERE goal_id = ? AND lane = 'method'"
+        params: list = [goal_id]
+        if revision is not None:
+            query += ' AND revision = ?'
+            params.append(int(revision))
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            q, args = "SELECT * FROM lessons WHERE goal_id=? AND lane='method'", [goal_id]
-            if revision is not None:
-                q += " AND revision=?"
-                args.append(int(revision))
-            return [self._lesson(r) for r in c.execute(q + " ORDER BY created_at", args).fetchall()]
+            return [self._lesson(row) for row in _all(c, query + ' ORDER BY created_at', *params)]
 
     def lesson(self, p: Principal, lesson_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM lessons WHERE id=? AND brain_id=?", (lesson_id, p.brain_id)).fetchone()
-            return self._lesson(r) if r else None
+        with self._reader() as c:
+            found = _one(
+                c, 'SELECT * FROM lessons WHERE id = ? AND brain_id = ?', lesson_id, p.brain_id
+            )
+        return None if found is None else self._lesson(found)
 
-    # ───────────── làn P: reaction và bài học trình bày ─────────────
+    # ---------------------------------------------------------------- lane P: reactions and presentation lessons
+
+    _PRESENTATION_SQL = (
+        "SELECT * FROM lessons WHERE brain_id = ? AND agent_key = ? AND lane = 'presentation' AND "
+    )
 
     def presentation(self, brain_id: str, agent_key: str) -> dict:
-        """Cách trình bày có hiệu lực của một trợ lý: {khoá: giá trị} của bài học `active` (thiếu khoá là mặc định)."""
+        """The presentation an agent currently uses: {key: value} from its `active` lessons (a missing key means the
+        default)."""
         if not agent_key:
             return {}
-        with closing(self._conn()) as c:
-            return {r["key"]: r["to_value"] for r in c.execute(
-                "SELECT key, to_value FROM lessons WHERE brain_id=? AND agent_key=? AND lane='presentation' AND "
-                "status='active'", (brain_id, agent_key)).fetchall()}
+        with self._reader() as c:
+            rows = _all(c, self._PRESENTATION_SQL + "status = 'active'", brain_id, agent_key)
+        return {row['key']: row['to_value'] for row in rows}
 
     def outbox_row(self, outbox_id: int) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT o.*, g.brain_id FROM outbox o JOIN goals g ON g.id=o.goal_id WHERE o.id=?",
-                          (int(outbox_id),)).fetchone()
-            if r is None:
-                return None
-            d = dict(r)
-            d["payload"] = json.loads(d.pop("payload_json") or "{}")
-            return d
+        with self._reader() as c:
+            found = _one(
+                c,
+                'SELECT o.*, g.brain_id FROM outbox AS o JOIN goals AS g ON g.id = o.goal_id WHERE o.id = ?',
+                int(outbox_id),
+            )
+        if found is None:
+            return None
+        view = dict(found)
+        view['payload'] = json.loads(view.pop('payload_json') or '{}')
+        return view
 
     def outbox_note_presentation(self, outbox_id: int, presentation: dict) -> None:
-        """Ghi cách dựng tin đã dùng vào payload outbox (cột cũ, chỉ đổi nội dung JSON), để đề xuất quay lại biết tin
-        nào là bản rút gọn."""
+        """Remember in the outbox payload how the message was rendered (same column, only the JSON changes) so a
+        later rollback proposal knows which messages were the short form."""
         with self._Tx(self) as c:
-            r = c.execute("SELECT payload_json FROM outbox WHERE id=?", (int(outbox_id),)).fetchone()
-            if r is None:
+            found = _one(c, 'SELECT payload_json FROM outbox WHERE id = ?', int(outbox_id))
+            if found is None:
                 return
-            pay = json.loads(r["payload_json"] or "{}")
-            pay["presentation"] = dict(presentation or {})
-            c.execute("UPDATE outbox SET payload_json=? WHERE id=?", (_j(pay), int(outbox_id)))
+            body = json.loads(found['payload_json'] or '{}')
+            body['presentation'] = dict(presentation or {})
+            c.execute(
+                'UPDATE outbox SET payload_json = ? WHERE id = ?', (_dump(body), int(outbox_id))
+            )
+
+    @staticmethod
+    def _still_there(alive, row) -> bool:
+        if alive is None:
+            return True
+        try:
+            return bool(alive(row['session_id'], int(row['message_id']), row['content_sha']))
+        except Exception:  # noqa: BLE001 - an unreadable message store counts as orphaned, never guessed
+            return False
 
     def _reaction_rows(self, c, brain_id: str, agent_key: str, alive, now: float) -> list:
-        lo = float(now) - float(L.POLICY["P_WINDOW_S"])
-        out = []
-        for r in c.execute("SELECT * FROM reactions WHERE brain_id=? AND agent_key=? AND updated_at>=?",
-                           (brain_id, agent_key, lo)).fetchall():
-            ok = True
-            if alive is not None:
-                try:
-                    ok = bool(alive(r["session_id"], int(r["message_id"]), r["content_sha"]))
-                except Exception:  # noqa: BLE001 - không đọc được kho tin thì không đếm (mồ côi), không đoán
-                    ok = False
-            out.append({"message": f"{r['session_id']}:{r['message_id']}", "notice_kind": r["notice_kind"],
-                        "presentation": r["presentation"], "value": r["value"], "reason": r["reason"], "alive": ok,
-                        "updated_at": r["updated_at"], "ref": f"reaction:{r['id']}@{r['seq']}",
-                        "content_sha": r["content_sha"]})
-        return out
+        since = float(now) - float(L.POLICY['P_WINDOW_S'])
+        found = _all(
+            c,
+            'SELECT * FROM reactions WHERE brain_id = ? AND agent_key = ? AND updated_at >= ?',
+            brain_id,
+            agent_key,
+            since,
+        )
+        return [
+            {
+                'message': '%s:%s' % (row['session_id'], row['message_id']),
+                'notice_kind': row['notice_kind'],
+                'presentation': row['presentation'],
+                'value': row['value'],
+                'reason': row['reason'],
+                'alive': self._still_there(alive, row),
+                'updated_at': row['updated_at'],
+                'ref': 'reaction:%s@%s' % (row['id'], row['seq']),
+                'content_sha': row['content_sha'],
+            }
+            for row in found
+        ]
 
     def _expire_proposals(self, c, brain_id: str, agent_key: str, rows: list, now: float) -> None:
-        for ls in c.execute("SELECT * FROM lessons WHERE brain_id=? AND agent_key=? AND lane='presentation' AND "
-                            "status='proposed'", (brain_id, agent_key)).fetchall():
-            if ls["expires_at"] is not None and float(ls["expires_at"]) <= float(now):
-                self._lesson_move(c, ls["id"], ("proposed",), "expired", "ttl", "host", now)
-            elif not L.still_supported(dict(ls), rows, now):
-                self._lesson_move(c, ls["id"], ("proposed",), "expired", "evidence_gone", "host", now)
+        for lesson in _all(c, self._PRESENTATION_SQL + "status = 'proposed'", brain_id, agent_key):
+            ttl = lesson['expires_at']
+            if ttl is not None and float(ttl) <= float(now):
+                why = 'ttl'
+            elif not L.still_supported(dict(lesson), rows, now):
+                why = 'evidence_gone'
+            else:
+                continue
+            self._lesson_move(c, lesson['id'], ('proposed',), 'expired', why, 'host', now)
 
-    def _learn_presentation(self, c, brain_id: str, agent_key: str, alive, now: float) -> Optional[str]:
-        """Bộ học làn P chạy bằng code trong giao dịch ghi reaction. Chỉ ĐỀ XUẤT; không áp dụng, không gọi model,
-        không đụng lịch. Trợ lý không active hay đang tắt thì không đề xuất."""
+    def _learn_presentation(
+        self, c, brain_id: str, agent_key: str, alive, now: float
+    ) -> Optional[str]:
+        """The lane-P learner runs as code inside the transaction that writes a reaction. It only PROPOSES: it never
+        applies, never calls a model, never touches the schedule. An inactive or disabled agent gets no proposal."""
         rows = self._reaction_rows(c, brain_id, agent_key, alive, now)
         self._expire_proposals(c, brain_id, agent_key, rows, now)
-        ag = c.execute("SELECT status, enabled FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                       (agent_key, brain_id)).fetchone()
-        if ag is None or ag["status"] != "active" or not ag["enabled"]:
+        agent = _one(
+            c,
+            'SELECT status, enabled FROM resonance_agents WHERE agent_key = ? AND brain_id = ?',
+            agent_key,
+            brain_id,
+        )
+        if agent is None or not agent['enabled'] or agent['status'] != 'active':
             return None
-        act = {r["key"]: r for r in c.execute("SELECT * FROM lessons WHERE brain_id=? AND agent_key=? AND "
-                                              "lane='presentation' AND status='active'", (brain_id, agent_key))}
-        pend = [r["key"] for r in c.execute("SELECT key FROM lessons WHERE brain_id=? AND agent_key=? AND "
-                                            "lane='presentation' AND status='proposed'", (brain_id, agent_key))]
-        # Bỏ qua và Thu hồi của chủ đều chặn đề xuất lại cùng (khoá, giá trị) trong thời gian chờ (learning.v2).
-        dism = [{"key": r["key"], "to_value": r["to_value"], "decided_at": r["decided_at"] or r["updated_at"],
-                 "status": r["status"]}
-                for r in c.execute("SELECT * FROM lessons WHERE brain_id=? AND agent_key=? AND lane='presentation' AND "
-                                   "status IN ('dismissed','revoked')", (brain_id, agent_key))]
-        prop = L.propose(rows, {k: r["to_value"] for k, r in act.items()}, pend, dism, now)
-        if prop is None:
+        active = {
+            row['key']: row
+            for row in _all(c, self._PRESENTATION_SQL + "status = 'active'", brain_id, agent_key)
+        }
+        pending = [
+            row['key']
+            for row in _all(c, self._PRESENTATION_SQL + "status = 'proposed'", brain_id, agent_key)
+        ]
+        # Both the owner's Dismiss and Revoke keep the same (key, value) from being proposed again for a while.
+        declined = [
+            {
+                'key': row['key'],
+                'to_value': row['to_value'],
+                'decided_at': row['decided_at'] or row['updated_at'],
+                'status': row['status'],
+            }
+            for row in _all(
+                c,
+                self._PRESENTATION_SQL + "status IN ('dismissed', 'revoked')",
+                brain_id,
+                agent_key,
+            )
+        ]
+        current = {key: row['to_value'] for key, row in active.items()}
+        proposal = L.propose(rows, current, pending, declined, now)
+        if proposal is None:
             return None
-        base = act.get(prop["key"])
-        return self._insert_lesson(c, brain_id, agent_key, "presentation", prop["key"], prop["from_value"],
-                                   prop["to_value"], "proposed", now, reason="reactions",
-                                   evidence={"reactions": prop["evidence"]},
-                                   base_lesson_id=base["id"] if base is not None else "",
-                                   expires_at=float(now) + float(L.POLICY["P_PROPOSAL_TTL_S"]))
+        base = active.get(proposal['key'])
+        return self._insert_lesson(
+            c,
+            brain_id,
+            agent_key,
+            'presentation',
+            proposal['key'],
+            proposal['from_value'],
+            proposal['to_value'],
+            'proposed',
+            now,
+            reason='reactions',
+            evidence={'reactions': proposal['evidence']},
+            base_lesson_id='' if base is None else base['id'],
+            expires_at=float(now) + float(L.POLICY['P_PROPOSAL_TTL_S']),
+        )
 
-    def record_reaction(self, p: Principal, src: dict, value: str, reason: str, nonce: str, alive=None,
-                        now: Optional[float] = None) -> dict:
-        """Ghi reaction của owner trên MỘT tin báo do host ghi (mục 3.2, 3.3). API đặt giá trị theo từng request (không
-        tự đảo); cùng `nonce` gửi lại thì không ghi gì. Không gọi `advance`, không ghi lý do thức, không đụng lịch.
-
-        `src` do host dựng từ biên nhận báo cáo: session_id, message_id, report_key, goal_id, revision, notice_kind,
-        presentation, content_sha. `alive(session_id, message_id, content_sha)` cho biết tin còn nguyên không."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới phản hồi được")
-        value = str(value or "")
-        reason = str(reason or "") if value == "down" else ""
+    @staticmethod
+    def _check_reaction(value: str, reason: str, nonce: str) -> tuple:
+        value = str(value or '')
+        reason = str(reason or '') if value == 'down' else ''
         if value not in L.REACTION_VALUES:
-            raise R.GoalRejected(f"giá trị phản hồi không hỗ trợ: {value}")
+            raise R.GoalRejected('giá trị phản hồi không hỗ trợ: %s' % value)
         if reason and reason not in L.REACTION_REASONS:
-            raise R.GoalRejected(f"lý do không hỗ trợ: {reason}")
-        nonce = str(nonce or "").strip()[:120]
+            raise R.GoalRejected('lý do không hỗ trợ: %s' % reason)
+        nonce = str(nonce or '').strip()[:120]
         if not nonce:
-            raise R.GoalRejected("thiếu nonce của lần bấm")
+            raise R.GoalRejected('thiếu nonce của lần bấm')
+        return value, reason, nonce
+
+    def record_reaction(
+        self,
+        p: Principal,
+        src: dict,
+        value: str,
+        reason: str,
+        nonce: str,
+        alive=None,
+        now: Optional[float] = None,
+    ) -> dict:
+        """Store the owner's reaction on ONE host-written notice. The API sets the value per request (it never
+        toggles) and a resent `nonce` writes nothing. It never calls `advance`, writes no wake reason and leaves the
+        schedule alone.
+
+        The host builds `src` from the report receipt: session_id, message_id, report_key, goal_id, revision,
+        notice_kind, presentation, content_sha. `alive(session_id, message_id, content_sha)` says whether the message
+        is still intact."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới phản hồi được')
+        value, reason, nonce = self._check_reaction(value, reason, nonce)
         now = time.time() if now is None else float(now)
+        session_id, message_id = str(src['session_id']), int(src['message_id'])
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, src["goal_id"])
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            gkey = self._goal_agent(c, row["id"])
-            ag = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                           (gkey, p.brain_id)).fetchone() if gkey else None
-            if ag is None or ag["status"] == "retired":
-                raise AgentStateError("agent_retired" if ag is not None else "unassigned")
-            cur = c.execute("SELECT * FROM reactions WHERE brain_id=? AND session_id=? AND message_id=? AND "
-                            "responder=?", (p.brain_id, str(src["session_id"]), int(src["message_id"]), p.by)).fetchone()
-            if cur is not None and c.execute("SELECT 1 FROM reaction_log WHERE reaction_id=? AND nonce=?",
-                                             (cur["id"], nonce)).fetchone():
-                return {"reaction": {"value": cur["value"], "reason": cur["reason"], "seq": int(cur["seq"])},
-                        "proposal": None, "duplicate": True}
-            if cur is None:
-                rid = c.execute("INSERT INTO reactions(brain_id,agent_key,agent_config_version,goal_id,revision,"
-                                "session_id,message_id,report_key,notice_kind,presentation,content_sha,responder,value,"
-                                "reason,seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (p.brain_id, gkey, int(ag["config_version"]), row["id"], int(src["revision"]),
-                                 str(src["session_id"]), int(src["message_id"]), str(src["report_key"]),
-                                 str(src["notice_kind"]), str(src.get("presentation") or "full"),
-                                 str(src["content_sha"]), p.by, value, reason, 1, now, now)).lastrowid
-                seq = 1
+            goal = self._require_goal(c, p, src['goal_id'])
+            owner_key = self._goal_agent(c, goal['id'])
+            agent = self._keyed_agent_row(c, p.brain_id, owner_key) if owner_key else None
+            if agent is None:
+                raise AgentStateError('unassigned')
+            if agent['status'] == 'retired':
+                raise AgentStateError('agent_retired')
+            existing = _one(
+                c,
+                'SELECT * FROM reactions WHERE brain_id = ? AND session_id = ? AND message_id = ? AND responder = ?',
+                p.brain_id,
+                session_id,
+                message_id,
+                p.by,
+            )
+            if existing is not None:
+                if _one(
+                    c,
+                    'SELECT 1 FROM reaction_log WHERE reaction_id = ? AND nonce = ?',
+                    existing['id'],
+                    nonce,
+                ):
+                    stored = {
+                        'value': existing['value'],
+                        'reason': existing['reason'],
+                        'seq': int(existing['seq']),
+                    }
+                    return {'reaction': stored, 'proposal': None, 'duplicate': True}
+                reaction_id = int(existing['id'])
+                seq = int(existing['seq']) + 1
+                c.execute(
+                    'UPDATE reactions SET value = ?, reason = ?, seq = ?, content_sha = ?, updated_at = ? WHERE id = ?',
+                    (value, reason, seq, str(src['content_sha']), now, reaction_id),
+                )
             else:
-                rid, seq = int(cur["id"]), int(cur["seq"]) + 1
-                c.execute("UPDATE reactions SET value=?, reason=?, seq=?, content_sha=?, updated_at=? WHERE id=?",
-                          (value, reason, seq, str(src["content_sha"]), now, rid))
-            c.execute("INSERT INTO reaction_log(reaction_id,value,reason,nonce,created_at) VALUES(?,?,?,?,?)",
-                      (rid, value, reason, nonce, now))
-            lid = self._learn_presentation(c, p.brain_id, gkey, alive, now)
-            prop = c.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone() if lid else None
-            return {"reaction": {"value": value, "reason": reason, "seq": seq},
-                    "proposal": self._lesson(prop) if prop is not None else None, "duplicate": False}
+                seq = 1
+                reaction_id = _insert(
+                    c,
+                    'reactions',
+                    {
+                        'brain_id': p.brain_id,
+                        'agent_key': owner_key,
+                        'agent_config_version': int(agent['config_version']),
+                        'goal_id': goal['id'],
+                        'revision': int(src['revision']),
+                        'session_id': session_id,
+                        'message_id': message_id,
+                        'report_key': str(src['report_key']),
+                        'notice_kind': str(src['notice_kind']),
+                        'presentation': str(src.get('presentation') or 'full'),
+                        'content_sha': str(src['content_sha']),
+                        'responder': p.by,
+                        'value': value,
+                        'reason': reason,
+                        'seq': seq,
+                        'created_at': now,
+                        'updated_at': now,
+                    },
+                ).lastrowid
+            _insert(
+                c,
+                'reaction_log',
+                {
+                    'reaction_id': reaction_id,
+                    'value': value,
+                    'reason': reason,
+                    'nonce': nonce,
+                    'created_at': now,
+                },
+            )
+            proposed_id = self._learn_presentation(c, p.brain_id, owner_key, alive, now)
+            proposal = (
+                _one(c, 'SELECT * FROM lessons WHERE id = ?', proposed_id) if proposed_id else None
+            )
+            return {
+                'reaction': {'value': value, 'reason': reason, 'seq': seq},
+                'proposal': None if proposal is None else self._lesson(proposal),
+                'duplicate': False,
+            }
 
     def reaction_of(self, p: Principal, session_id: str, message_id: int) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT value, reason, seq FROM reactions WHERE brain_id=? AND session_id=? AND message_id=? "
-                          "AND responder=?", (p.brain_id, str(session_id), int(message_id), p.by)).fetchone()
-            return dict(r) if r else None
+        with self._reader() as c:
+            found = _one(
+                c,
+                'SELECT value, reason, seq FROM reactions '
+                'WHERE brain_id = ? AND session_id = ? AND message_id = ? AND responder = ?',
+                p.brain_id,
+                str(session_id),
+                int(message_id),
+                p.by,
+            )
+        return dict(found) if found else None
 
-    def agent_lessons(self, p: Principal, agent_key: str, alive=None, now: Optional[float] = None) -> dict:
-        """Bài học của một trợ lý cho trang trợ lý: đề xuất (đã ghi bù hết hạn), đang dùng, lịch sử ngắn, bằng chứng có
-        đánh dấu mồ côi, thống kê reaction 30 ngày."""
+    def agent_lessons(
+        self, p: Principal, agent_key: str, alive=None, now: Optional[float] = None
+    ) -> dict:
+        """Lessons of one agent for its page: proposals (expiry written back), active ones, a short history, evidence
+        with orphans marked, and 30-day reaction counts."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
             rows = self._reaction_rows(c, p.brain_id, agent_key, alive, now)
             self._expire_proposals(c, p.brain_id, agent_key, rows, now)
-            alive_refs = {r["ref"].split("@")[0]: r["alive"] for r in rows}
-            out = []
-            for ls in c.execute("SELECT * FROM lessons WHERE brain_id=? AND agent_key=? ORDER BY updated_at DESC "
-                                "LIMIT 60", (p.brain_id, agent_key)).fetchall():
-                d = self._lesson(ls)
-                refs = (d["evidence"] or {}).get("reactions") or []
-                d["evidence_missing"] = sum(1 for x in refs if not alive_refs.get(str(x).split("@")[0], False))
-                out.append(d)
-            stats = {"up": 0, "down": 0, "too_long": 0, "too_often": 0, "unclear": 0, "orphaned": 0}
-            for r in rows:
-                if not r["alive"]:
-                    stats["orphaned"] += 1
+            living = {row['ref'].split('@')[0]: row['alive'] for row in rows}
+            lessons = []
+            recent = _all(
+                c,
+                'SELECT * FROM lessons WHERE brain_id = ? AND agent_key = ? ORDER BY updated_at DESC LIMIT 60',
+                p.brain_id,
+                agent_key,
+            )
+            for found in recent:
+                view = self._lesson(found)
+                cited = (view['evidence'] or {}).get('reactions') or []
+                view['evidence_missing'] = len(
+                    [ref for ref in cited if not living.get(str(ref).split('@')[0], False)]
+                )
+                lessons.append(view)
+            counts = dict.fromkeys(
+                ('up', 'down', 'too_long', 'too_often', 'unclear', 'orphaned'), 0
+            )
+            for row in rows:
+                if not row['alive']:
+                    counts['orphaned'] += 1
                     continue
-                if r["value"] in ("up", "down"):
-                    stats[r["value"]] += 1
-                if r["reason"]:
-                    stats[r["reason"]] += 1
-            return {"lessons": out, "stats": stats}
+                if row['value'] in ('up', 'down'):
+                    counts[row['value']] += 1
+                if row['reason']:
+                    counts[row['reason']] += 1
+            return {'lessons': lessons, 'stats': counts}
 
     def _revert_in_tx(self, c, p: Principal, row, now: float) -> str:
-        prev = row["method_prev_ref"] or ""
-        if not prev:
-            return ""
-        c.execute("UPDATE goals SET method_ref=?, method_prev_ref='', method_revision=?, method_prev_revision=0, "
-                  "updated_at=? WHERE id=?", (prev, int(row["method_prev_revision"] or 0), now, row["id"]))
-        c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                  "VALUES(?,?,?,?,?,?,?)", (row["id"], row["revision"], "method_reverted", "owner",
-                                            _j({"from": row["method_ref"], "to": prev}), p.by, now))
-        return prev
+        previous = row['method_prev_ref'] or ''
+        if not previous:
+            return ''
+        c.execute(
+            "UPDATE goals SET method_ref = ?, method_prev_ref = '', method_revision = ?, method_prev_revision = 0, "
+            'updated_at = ? WHERE id = ?',
+            (previous, int(row['method_prev_revision'] or 0), now, row['id']),
+        )
+        moved = {'from': row['method_ref'], 'to': previous}
+        self._log_event(
+            c,
+            row['id'],
+            'method_reverted',
+            _dump(moved),
+            p.by,
+            now,
+            revision=row['revision'],
+            source='owner',
+        )
+        return previous
 
-    def lesson_decide(self, p: Principal, lesson_id: str, action: str, expected_status: Optional[str] = None,
-                      expected_updated_at: Optional[float] = None, now: Optional[float] = None,
-                      alive=None) -> dict:
-        """Owner quyết một bài học (mục 5.2, 6.4, 6.7). Trả {ok, lesson} hay {ok: False, conflict, lesson}.
+    def lesson_decide(
+        self,
+        p: Principal,
+        lesson_id: str,
+        action: str,
+        expected_status: Optional[str] = None,
+        expected_updated_at: Optional[float] = None,
+        now: Optional[float] = None,
+        alive=None,
+    ) -> dict:
+        """The owner decides on a lesson. Returns {ok, lesson} or {ok: False, conflict, lesson}.
 
-        - apply (làn P, `proposed`): CAS đề xuất và kiểm cấu hình nền trong cùng giao dịch; nền đổi thì `stale`.
-        - dismiss (`proposed`, `trial_pending`, `trialing`): CAS theo tập trạng thái; đã `active` thì xung đột để giao
-          diện đổi sang Thu hồi.
-        - revoke (`active`): làn P về mặc định; làn M quay lại cách cũ và trả lượt giữ, cùng giao dịch."""
-        if p.kind != "owner":
-            raise PermissionError("chỉ người dùng mới quyết bài học")
+        - apply (lane P, `proposed`): compare-and-set on the proposal plus a check of the base setting in the same
+          transaction; a changed base makes it `stale`.
+        - dismiss (`proposed`, `trial_pending`, `trialing`): compare-and-set on that set; an `active` lesson is a
+          conflict so the UI switches to Revoke.
+        - revoke (`active`): lane P returns to the default; lane M goes back to the old method and returns the hold,
+          in the same transaction."""
+        if p.kind != 'owner':
+            raise PermissionError('chỉ người dùng mới quyết bài học')
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
-            ls = c.execute("SELECT * FROM lessons WHERE id=? AND brain_id=?", (lesson_id, p.brain_id)).fetchone()
-            if ls is None:
-                raise ScopeError("bài học không tồn tại trong brain này")
-
-            def conflict(code: str) -> dict:
-                cur = c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
-                return {"ok": False, "conflict": code, "lesson": self._lesson(cur)}
-
-            if action == "apply":
-                if ls["lane"] != "presentation":
-                    raise R.GoalRejected("chỉ đề xuất trình bày mới áp dụng tay; cách làm chỉ áp dụng qua phép thử")
-                if ls["status"] != "proposed" or (expected_status and expected_status != ls["status"]):
-                    return conflict("status")
-                if expected_updated_at is not None and abs(float(expected_updated_at) - float(ls["updated_at"])) > 1e-6:
-                    return conflict("status")
-                # Review mã A3, P2-2: hạn và căn cứ kiểm NGAY trong giao dịch Áp dụng theo đồng hồ host, không dựa vào
-                # việc ai đó đã đọc lại danh sách. Hết hạn hay mất đủ số tin căn cứ thì `expired`, giữ cấu hình cũ.
-                if ls["expires_at"] is not None and float(ls["expires_at"]) <= float(now):
-                    self._lesson_move(c, lesson_id, ("proposed",), "expired", "ttl", "host", now)
-                    return conflict("expired")
-                if not L.still_supported(dict(ls), self._reaction_rows(c, p.brain_id, ls["agent_key"], alive, now),
-                                         now):
-                    self._lesson_move(c, lesson_id, ("proposed",), "expired", "evidence_gone", "host", now)
-                    return conflict("evidence_gone")
-                base = c.execute("SELECT * FROM lessons WHERE brain_id=? AND agent_key=? AND lane='presentation' AND "
-                                 "key=? AND status='active'", (p.brain_id, ls["agent_key"], ls["key"])).fetchone()
-                ok = (base is None and not ls["base_lesson_id"]) or (
-                    base is not None and base["id"] == ls["base_lesson_id"] and base["to_value"] == ls["from_value"])
-                if not ok:
-                    self._lesson_move(c, lesson_id, ("proposed",), "stale", "base_changed", p.by, now)
-                    return conflict("base_changed")
-                if base is not None:
-                    self._lesson_move(c, base["id"], ("active",), "superseded", f"by:{lesson_id}", p.by, now)
-                self._lesson_move(c, lesson_id, ("proposed",), "active", "owner_apply", p.by, now, decided_by=p.by,
-                                  decided_at=now)
-            elif action == "dismiss":
-                allowed = ("proposed", "trial_pending", "trialing")
-                if ls["status"] not in allowed:
-                    return conflict("status")
-                if not self._lesson_move(c, lesson_id, allowed, "dismissed", "owner_dismiss", p.by, now,
-                                         decided_by=p.by, decided_at=now):
-                    return conflict("status")
-            elif action == "revoke":
-                if ls["status"] != "active":
-                    return conflict("status")
-                if ls["lane"] == "method":
-                    row = c.execute("SELECT * FROM goals WHERE id=? AND brain_id=?", (ls["goal_id"], p.brain_id)).fetchone()
-                    if row is not None and row["method_ref"] == ls["to_value"] and \
-                            int(row["method_revision"] or 0) == int(ls["revision"]):
-                        self._revert_in_tx(c, p, row, now)
-                    for h in c.execute("SELECT * FROM call_holds WHERE lesson_id=? AND status='held'",
-                                       (lesson_id,)).fetchall():
-                        self._release_hold(c, h, "owner_revert", now)
-                self._lesson_move(c, lesson_id, ("active",), "revoked", "owner_revoke", p.by, now, decided_by=p.by,
-                                  decided_at=now)
+            lesson = _one(
+                c, 'SELECT * FROM lessons WHERE id = ? AND brain_id = ?', lesson_id, p.brain_id
+            )
+            if lesson is None:
+                raise ScopeError('bài học không tồn tại trong brain này')
+            if action == 'apply':
+                refusal = self._apply_lesson(
+                    c, p, lesson, expected_status, expected_updated_at, now, alive
+                )
+            elif action == 'dismiss':
+                refusal = self._dismiss_lesson(c, p, lesson, now)
+            elif action == 'revoke':
+                refusal = self._revoke_lesson(c, p, lesson, now)
             else:
-                raise R.GoalRejected(f"hành động không hỗ trợ: {action}")
-            cur = c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
-            return {"ok": True, "lesson": self._lesson(cur)}
+                raise R.GoalRejected('hành động không hỗ trợ: %s' % action)
+            latest = self._lesson(_one(c, 'SELECT * FROM lessons WHERE id = ?', lesson_id))
+            if refusal:
+                return {'ok': False, 'conflict': refusal, 'lesson': latest}
+            return {'ok': True, 'lesson': latest}
+
+    def _apply_lesson(
+        self, c, p: Principal, lesson, expected_status, expected_updated_at, now: float, alive
+    ) -> str:
+        lesson_id = lesson['id']
+        if lesson['lane'] != 'presentation':
+            raise R.GoalRejected(
+                'chỉ đề xuất trình bày mới áp dụng tay; cách làm chỉ áp dụng qua phép thử'
+            )
+        if lesson['status'] != 'proposed' or (
+            expected_status and lesson['status'] != expected_status
+        ):
+            return 'status'
+        if (
+            expected_updated_at is not None
+            and abs(float(lesson['updated_at']) - float(expected_updated_at)) > 1e-6
+        ):
+            return 'status'
+        # Expiry and supporting evidence are checked RIGHT HERE on the host clock, never trusting that someone
+        # reloaded the list. Expired or short of evidence: `expired`, and the old setting stays.
+        if lesson['expires_at'] is not None and float(lesson['expires_at']) <= float(now):
+            self._lesson_move(c, lesson_id, ('proposed',), 'expired', 'ttl', 'host', now)
+            return 'expired'
+        evidence = self._reaction_rows(c, p.brain_id, lesson['agent_key'], alive, now)
+        if not L.still_supported(dict(lesson), evidence, now):
+            self._lesson_move(c, lesson_id, ('proposed',), 'expired', 'evidence_gone', 'host', now)
+            return 'evidence_gone'
+        base = _one(
+            c,
+            self._PRESENTATION_SQL + "key = ? AND status = 'active'",
+            p.brain_id,
+            lesson['agent_key'],
+            lesson['key'],
+        )
+        if base is None:
+            base_matches = not lesson['base_lesson_id']
+        else:
+            base_matches = (
+                base['id'] == lesson['base_lesson_id'] and base['to_value'] == lesson['from_value']
+            )
+        if not base_matches:
+            self._lesson_move(c, lesson_id, ('proposed',), 'stale', 'base_changed', p.by, now)
+            return 'base_changed'
+        if base is not None:
+            self._lesson_move(
+                c, base['id'], ('active',), 'superseded', 'by:' + lesson_id, p.by, now
+            )
+        self._lesson_move(
+            c,
+            lesson_id,
+            ('proposed',),
+            'active',
+            'owner_apply',
+            p.by,
+            now,
+            decided_by=p.by,
+            decided_at=now,
+        )
+        return ''
+
+    def _dismiss_lesson(self, c, p: Principal, lesson, now: float) -> str:
+        open_states = ('proposed', 'trial_pending', 'trialing')
+        if lesson['status'] not in open_states:
+            return 'status'
+        moved = self._lesson_move(
+            c,
+            lesson['id'],
+            open_states,
+            'dismissed',
+            'owner_dismiss',
+            p.by,
+            now,
+            decided_by=p.by,
+            decided_at=now,
+        )
+        return '' if moved else 'status'
+
+    def _revoke_lesson(self, c, p: Principal, lesson, now: float) -> str:
+        if lesson['status'] != 'active':
+            return 'status'
+        if lesson['lane'] == 'method':
+            goal = _one(
+                c,
+                'SELECT * FROM goals WHERE id = ? AND brain_id = ?',
+                lesson['goal_id'],
+                p.brain_id,
+            )
+            if (
+                goal is not None
+                and goal['method_ref'] == lesson['to_value']
+                and int(goal['method_revision'] or 0) == int(lesson['revision'])
+            ):
+                self._revert_in_tx(c, p, goal, now)
+            for hold in _all(
+                c, "SELECT * FROM call_holds WHERE lesson_id = ? AND status = 'held'", lesson['id']
+            ):
+                self._release_hold(c, hold, 'owner_revert', now)
+        self._lesson_move(
+            c,
+            lesson['id'],
+            ('active',),
+            'revoked',
+            'owner_revoke',
+            p.by,
+            now,
+            decided_by=p.by,
+            decided_at=now,
+        )
+        return ''
 
     def revision_record(self, p: Principal, goal_id: str, revision: int) -> Optional[dict]:
-        """Bản ghi một revision: khung và ý định gốc (A3: dựng prompt của tình huống giữ riêng)."""
-        with closing(self._conn()) as c:
+        """One revision's frame and original intent (A3 builds the trial prompt from it)."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT frame_json, intent_id FROM goal_revisions WHERE goal_id=? AND revision=?",
-                          (goal_id, int(revision))).fetchone()
-            return {"frame": json.loads(r["frame_json"] or "{}"), "intent_id": r["intent_id"]} if r else None
+            stored = _one(
+                c,
+                'SELECT frame_json, intent_id FROM goal_revisions WHERE goal_id = ? AND revision = ?',
+                goal_id,
+                int(revision),
+            )
+        if stored is None:
+            return None
+        return {'frame': json.loads(stored['frame_json'] or '{}'), 'intent_id': stored['intent_id']}
 
     def hold_ready(self, p: Principal, goal_id: str, revision: int) -> bool:
-        """Có lượt đã giữ còn hợp lệ cho đúng revision không (cổng ngoài giao dịch của `decide`, mục 6.8)."""
-        with closing(self._conn()) as c:
+        """Whether a still-valid hold exists for exactly this revision (the out-of-transaction gate of `decide`)."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return False
             return self._valid_hold(c, goal_id, int(revision)) is not None
 
     def extend_lease(self, p: Principal, goal_id: str, owner: str, until: float) -> bool:
-        """Nới hạn khoá lượt mà CHÍNH người gọi đang giữ (phép thử nhiều lượt chạy trong một lần thức)."""
+        """Push out the turn lease the CALLER itself holds (multi-turn trials inside one wake)."""
+        deadline = float(until)
         with self._Tx(self) as c:
-            cur = c.execute("UPDATE goals SET lease_until=? WHERE id=? AND brain_id=? AND lease_owner=? AND "
-                            "lease_until<?", (float(until), goal_id, p.brain_id, owner, float(until)))
-            return cur.rowcount == 1
+            extended = c.execute(
+                'UPDATE goals SET lease_until = ? WHERE id = ? AND brain_id = ? AND lease_owner = ? AND lease_until < ?',
+                (deadline, goal_id, p.brain_id, owner, deadline),
+            ).rowcount
+            return extended == 1
 
     def method_result(self, p: Principal, hold_id: str, extra: dict) -> None:
-        """Lượt dùng lượt giữ đã xong: tin `goal.method_changed` kèm kết quả lượt làm sản phẩm (một lần mỗi phép thử)."""
+        """The turn that used a hold is done: send `goal.method_changed` with the product turn result (once per
+        trial)."""
         with self._Tx(self) as c:
-            h = c.execute("SELECT h.* FROM call_holds h JOIN goals g ON g.id=h.goal_id WHERE h.id=? AND g.brain_id=?",
-                          (hold_id, p.brain_id)).fetchone()
-            if h is not None:
-                self._method_notice(c, h["experiment_id"], extra, time.time())
+            hold = _one(
+                c,
+                'SELECT ch.* FROM call_holds AS ch JOIN goals AS g ON g.id = ch.goal_id WHERE ch.id = ? AND g.brain_id = ?',
+                hold_id,
+                p.brain_id,
+            )
+            if hold is not None:
+                self._method_notice(c, hold['experiment_id'], extra, time.time())
 
     def reaction_row(self, p: Principal, reaction_id: int) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM reactions WHERE id=? AND brain_id=?", (int(reaction_id), p.brain_id)).fetchone()
-            return dict(r) if r else None
+        with self._reader() as c:
+            found = _one(
+                c,
+                'SELECT * FROM reactions WHERE id = ? AND brain_id = ?',
+                int(reaction_id),
+                p.brain_id,
+            )
+        return dict(found) if found else None
 
-    # ═══════════════════ A4: phạm vi gốc, quyền revision, liên kết lượt, bản nộp ═══════════════════
-    #
-    # Thiết kế chốt: resonance-a4-handoff-grants. D1: A4 KHÔNG cấp quyền từ
-    # lời chat. Phạm vi gốc chỉ đến từ chủ dự án bấm Cho phép trên thẻ (`owner_approved`) hay đóng băng lúc nâng kho
-    # (`legacy_frozen`). Quyền revision là phần giao của gốc và đích DUY NHẤT revision cần. Liên kết ghim quyền vào
-    # từng lượt; mọi bản nộp đi qua một liên kết; host đăng theo bốn bước có mốc commit tuần tự với thu hồi (mục 4.5).
-    # Mục tiêu không có đường sản phẩm (hay chưa gán trợ lý) không cần phạm vi: không có gì để ghi hay đọc.
+    # ================================================================ A4: root scope, revision grants, bindings,
+    # submissions
+    # Chat text never grants authority. A root scope only comes from the owner pressing Allow on the card
+    # (`owner_approved`) or from freezing an existing store during the upgrade (`legacy_frozen`). A revision grant is
+    # the intersection of the root and the ONE target that revision needs. A binding pins authority to a single turn,
+    # every submission passes through one, and the host publishes in four steps with commit points ordered against
+    # revocation. A goal with no product path (or no agent yet) needs no scope: nothing to read or write.
 
     def _a4_migrate(self, freeze: bool) -> None:
-        """Tạo bảng A4 và, khi đây là lần đầu mã A4 mở một kho có từ trước, đóng băng phạm vi legacy TRONG CÙNG giao dịch,
-        trước khi server nhận lời gọi nào (mục 5.2, 7.4). Gốc legacy lấy đích của revision ĐANG LƯU lúc nâng, không lấy
-        revision nào model sửa sau đó. Hỏng giữa chừng thì không có bảng nào, lần mở sau làm lại từ đầu."""
+        """Create the A4 tables and, the first time A4 code opens an older store, freeze the legacy scope IN THE SAME
+        transaction, before the server takes any call. The legacy root takes the target of the revision STORED at
+        upgrade time, never a later model revision. A failure part way leaves no tables, so the next open restarts."""
         now = time.time()
         with self._Tx(self) as c:
-            for stmt in _A4_SCHEMA:
-                c.execute(stmt)
-            # Kho tạo bởi bản A4 chưa phát hành (trước review mã vòng 3) thiếu hai cột giữ bản nộp: thêm tại chỗ.
-            have = {r["name"] for r in c.execute("PRAGMA table_info(submissions)").fetchall()}
-            for col, decl in (("hold_attempts", "INTEGER NOT NULL DEFAULT 0"), ("hold_until", "REAL")):
-                if col not in have:
-                    c.execute(f"ALTER TABLE submissions ADD COLUMN {col} {decl}")
-            if not freeze:
-                return
-            for row in c.execute("SELECT * FROM goals WHERE status='active' ORDER BY created_at").fetchall():
-                agent = self._goal_agent(c, row["id"])
-                fr = self._frame(c, row["id"], int(row["revision"]))
-                key = G.deliverable_key(row["brain_id"], fr.get("criteria"))
-                if not agent or not key:
-                    continue
-                seq = self._seq_bump(c)
-                ver = self._agent_version(c, agent)
-                frame_sha = R._sha(_j(fr).encode("utf-8"))
-                root = self._insert_grant(c, kind="root", row=row, revision=0, agent_key=agent, agent_version=ver,
-                                          by="host:upgrade", source="legacy_frozen", key=key, now=now, seq=seq,
-                                          source_ref={"revision": int(row["revision"]), "frame_sha256": frame_sha})
-                self._insert_grant(c, kind="revision", row=row, revision=int(row["revision"]), agent_key=agent,
-                                   agent_version=ver, by="host:upgrade", source="legacy_frozen", key=key, now=now,
-                                   parent=root)
+            for statement in _A4_SCHEMA:
+                c.execute(statement)
+            # Stores made by an unreleased A4 build lack the two submission hold columns: add them in place.
+            present = {info['name'] for info in _all(c, 'PRAGMA table_info(submissions)')}
+            for column, decl in (
+                ('hold_attempts', 'INTEGER NOT NULL DEFAULT 0'),
+                ('hold_until', 'REAL'),
+            ):
+                if column not in present:
+                    c.execute(f'ALTER TABLE submissions ADD COLUMN {column} {decl}')
+            if freeze:
+                self._freeze_legacy_scopes(c, now)
 
-    # ───────────── đọc quyền ─────────────
+    def _freeze_legacy_scopes(self, c, now: float) -> None:
+        for goal in _all(c, "SELECT * FROM goals WHERE status = 'active' ORDER BY created_at"):
+            revision = int(goal['revision'])
+            owner_key = self._goal_agent(c, goal['id'])
+            frame = self._frame(c, goal['id'], revision)
+            target = G.deliverable_key(goal['brain_id'], frame.get('criteria'))
+            if not (owner_key and target):
+                continue
+            common = {
+                'row': goal,
+                'agent_key': owner_key,
+                'agent_version': self._agent_version(c, owner_key),
+                'by': 'host:upgrade',
+                'source': 'legacy_frozen',
+                'key': target,
+                'now': now,
+            }
+            pinned = {'revision': revision, 'frame_sha256': R._sha(_dump(frame).encode('utf-8'))}
+            root = self._insert_grant(
+                c, kind='root', revision=0, seq=self._seq_bump(c), source_ref=pinned, **common
+            )
+            self._insert_grant(c, kind='revision', revision=revision, parent=root, **common)
+
+    # ---------------------------------------------------------------- reading authority
 
     @staticmethod
     def _seq_bump(c) -> int:
-        """Thứ tự quyền do kho cấp (mục 4.2): tăng trong chính giao dịch tạo gốc, thu hồi, chấp thuận, cấp lại."""
-        c.execute("UPDATE authority_clock SET seq=seq+1 WHERE id=1")
-        return int(c.execute("SELECT seq FROM authority_clock WHERE id=1").fetchone()[0])
+        """The store-issued authority order: bumped inside the very transaction that creates a root, revokes,
+        approves or re-grants."""
+        c.execute('UPDATE authority_clock SET seq = seq + 1 WHERE id = 1')
+        return int(c.execute('SELECT seq FROM authority_clock WHERE id = 1').fetchone()[0])
 
     def authority_seq(self) -> int:
-        """Ảnh chụp thứ tự quyền cho một lượt có trợ lý, đọc TRƯỚC khi engine chạy. Lỗi thì -1 (đóng khi lỗi)."""
+        """Snapshot of the authority order for an agent turn, read BEFORE the engine runs. -1 on error (fail
+        closed)."""
         try:
-            with closing(self._conn()) as c:
-                r = c.execute("SELECT seq FROM authority_clock WHERE id=1").fetchone()
-                return int(r[0]) if r else -1
+            with self._reader() as c:
+                clock = c.execute('SELECT seq FROM authority_clock WHERE id = 1').fetchone()
         except Exception:  # noqa: BLE001
             return -1
+        return -1 if not clock else int(clock[0])
 
     @staticmethod
     def _frame(c, goal_id: str, revision: int) -> dict:
-        r = c.execute("SELECT frame_json FROM goal_revisions WHERE goal_id=? AND revision=?",
-                      (goal_id, int(revision))).fetchone()
-        return json.loads(r["frame_json"] or "{}") if r else {}
+        stored = _one(
+            c,
+            'SELECT frame_json FROM goal_revisions WHERE goal_id = ? AND revision = ?',
+            goal_id,
+            int(revision),
+        )
+        return {} if stored is None else json.loads(stored['frame_json'] or '{}')
 
     @staticmethod
     def _agent_version(c, agent_key: str) -> int:
-        r = c.execute("SELECT config_version FROM resonance_agents WHERE agent_key=?", (str(agent_key or ""),)).fetchone()
-        return int(r["config_version"]) if r else 0
+        found = _one(
+            c,
+            'SELECT config_version FROM resonance_agents WHERE agent_key = ?',
+            str(agent_key or ''),
+        )
+        return 0 if found is None else int(found['config_version'])
 
-    @staticmethod
-    def _grant(r) -> Optional[dict]:
+    _GRANT_LISTS = ('actions', 'write_paths', 'read_paths', 'recipients')
+
+    @classmethod
+    def _grant(cls, r) -> Optional[dict]:
         if r is None:
             return None
-        d = dict(r)
-        for k in ("actions", "write_paths", "read_paths", "recipients"):
-            d[k] = json.loads(d.pop(k + "_json") or "[]")
-        d["source_ref"] = json.loads(d.pop("source_ref_json") or "{}")
-        return d
+        view = dict(r)
+        for name in cls._GRANT_LISTS:
+            view[name] = json.loads(view.pop(name + '_json') or '[]')
+        view['source_ref'] = json.loads(view.pop('source_ref_json') or '{}')
+        return view
+
+    def _grant_by_id(self, c, grant_id) -> Optional[dict]:
+        return self._grant(_one(c, 'SELECT * FROM grants WHERE id = ?', grant_id))
 
     def _active_root(self, c, goal_id: str) -> Optional[dict]:
-        return self._grant(c.execute("SELECT * FROM grants WHERE goal_id=? AND kind='root' AND status='active'",
-                                     (goal_id,)).fetchone())
+        return self._grant(
+            _one(
+                c,
+                "SELECT * FROM grants WHERE goal_id = ? AND kind = 'root' AND status = 'active'",
+                goal_id,
+            )
+        )
+
+    def _latest_root(self, c, goal_id: str):
+        return _one(
+            c,
+            "SELECT * FROM grants WHERE goal_id = ? AND kind = 'root' ORDER BY created_at DESC LIMIT 1",
+            goal_id,
+        )
 
     def _active_rev_grant(self, c, goal_id: str, revision: int) -> Optional[dict]:
-        return self._grant(c.execute("SELECT * FROM grants WHERE goal_id=? AND kind='revision' AND revision=? AND "
-                                     "status='active' ORDER BY created_at DESC LIMIT 1",
-                                     (goal_id, int(revision))).fetchone())
+        found = _one(
+            c,
+            "SELECT * FROM grants WHERE goal_id = ? AND kind = 'revision' AND revision = ? AND status = 'active' "
+            'ORDER BY created_at DESC LIMIT 1',
+            goal_id,
+            int(revision),
+        )
+        return self._grant(found)
 
-    def _insert_grant(self, c, *, kind: str, row, revision: int, agent_key: str, agent_version: int, by: str,
-                      source: str, key: str, now: float, parent: Optional[dict] = None, seq: int = 0,
-                      source_ref: Optional[dict] = None) -> dict:
-        acts, write, read = list(G.ROOT_ACTIONS), [key], [key]
+    def _insert_grant(
+        self,
+        c,
+        *,
+        kind: str,
+        row,
+        revision: int,
+        agent_key: str,
+        agent_version: int,
+        by: str,
+        source: str,
+        key: str,
+        now: float,
+        parent: Optional[dict] = None,
+        seq: int = 0,
+        source_ref: Optional[dict] = None,
+    ) -> dict:
+        actions, writes, reads = list(G.ROOT_ACTIONS), [key], [key]
         if parent is not None:
-            got, why = G.narrow(parent, {"goal_id": row["id"], "brain_id": row["brain_id"], "actions": acts,
-                                         "write_paths": [key], "read_paths": [key], "recipients": []})
-            if got is None:
+            wanted = {
+                'goal_id': row['id'],
+                'brain_id': row['brain_id'],
+                'actions': actions,
+                'write_paths': [key],
+                'read_paths': [key],
+                'recipients': [],
+            }
+            narrowed, why = G.narrow(parent, wanted)
+            if narrowed is None:
                 raise GrantError(why)
-            acts, write, read = got["actions"], got["write_paths"], got["read_paths"]
-        gid = _nid("gr")
-        c.execute("INSERT INTO grants(id,kind,parent_id,parent_generation,brain_id,goal_id,revision,agent_key,"
-                  "agent_config_version,granted_by,source,source_ref_json,actions_json,write_paths_json,read_paths_json,"
-                  "recipients_json,status,generation,seq,created_at,updated_at) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (gid, kind, parent["id"] if parent else "", int(parent["generation"]) if parent else 0,
-                   row["brain_id"], row["id"], int(revision), agent_key, int(agent_version), by, source,
-                   _j(source_ref or {}), _j(acts), _j(write), _j(read), "[]", "active", 1, int(seq), now, now))
-        c.execute("INSERT INTO grant_events(grant_id,kind,by,generation,payload_json,created_at) VALUES(?,?,?,?,?,?)",
-                  (gid, "granted", by, 1, _j({"kind": kind, "source": source, "path": key, "revision": int(revision)}),
-                   now))
-        return self._grant(c.execute("SELECT * FROM grants WHERE id=?", (gid,)).fetchone())
+            actions, writes, reads = (
+                narrowed['actions'],
+                narrowed['write_paths'],
+                narrowed['read_paths'],
+            )
+        grant_id = _new_id('gr')
+        _insert(
+            c,
+            'grants',
+            {
+                'id': grant_id,
+                'kind': kind,
+                'parent_id': parent['id'] if parent else '',
+                'parent_generation': int(parent['generation']) if parent else 0,
+                'brain_id': row['brain_id'],
+                'goal_id': row['id'],
+                'revision': int(revision),
+                'agent_key': agent_key,
+                'agent_config_version': int(agent_version),
+                'granted_by': by,
+                'source': source,
+                'source_ref_json': _dump(source_ref or {}),
+                'actions_json': _dump(actions),
+                'write_paths_json': _dump(writes),
+                'read_paths_json': _dump(reads),
+                'recipients_json': '[]',
+                'status': 'active',
+                'generation': 1,
+                'seq': int(seq),
+                'created_at': now,
+                'updated_at': now,
+            },
+        )
+        self._grant_event(
+            c,
+            grant_id,
+            'granted',
+            by,
+            1,
+            {'kind': kind, 'source': source, 'path': key, 'revision': int(revision)},
+            now,
+        )
+        return self._grant_by_id(c, grant_id)
 
-    def _scope_sync(self, c, row, revision: int, frame: dict, now: float, by: str, origin_ref: str = "") -> dict:
-        """Phạm vi của revision vừa tạo, TRONG giao dịch tạo revision (mục 5.3). Cùng đích với gốc đang active: cấp quyền
-        revision mới bằng `narrow`, không hỏi. Khác đích hay chưa có gốc: ghi yêu cầu phạm vi chờ chủ dự án; KHÔNG cấp gì
-        từ lời chat (D1). Quyền revision và yêu cầu của revision cũ thành `superseded`."""
-        goal_id = row["id"]
-        c.execute("UPDATE grants SET status='superseded', updated_at=? WHERE goal_id=? AND kind='revision' AND "
-                  "status='active' AND revision<>?", (now, goal_id, int(revision)))
+    @staticmethod
+    def _grant_event(
+        c, grant_id: str, kind: str, by: str, generation: int, payload: dict, now: float
+    ) -> None:
+        _insert(
+            c,
+            'grant_events',
+            {
+                'grant_id': grant_id,
+                'kind': kind,
+                'by': by,
+                'generation': generation,
+                'payload_json': _dump(payload),
+                'created_at': now,
+            },
+        )
+
+    @staticmethod
+    def _supersede_request(c, request_id: str, now: float) -> None:
+        c.execute(
+            "UPDATE scope_requests SET status = 'superseded', decided_at = ? WHERE id = ?",
+            (now, request_id),
+        )
+
+    @staticmethod
+    def _denied_before(c, goal_id: str, revision: int, key: str) -> bool:
+        return bool(
+            _one(
+                c,
+                "SELECT 1 FROM scope_requests WHERE goal_id = ? AND revision = ? AND path = ? AND status = 'denied'",
+                goal_id,
+                int(revision),
+                key,
+            )
+        )
+
+    def _new_scope_request(
+        self,
+        c,
+        goal_id: str,
+        revision: int,
+        expand: bool,
+        key: str,
+        agent: str,
+        origin_ref: str,
+        reason: str,
+        now: float,
+    ) -> str:
+        request_id = _new_id('sr')
+        _insert(
+            c,
+            'scope_requests',
+            {
+                'id': request_id,
+                'goal_id': goal_id,
+                'revision': int(revision),
+                'kind': 'expand' if expand else 'create',
+                'path': key,
+                'agent_key': agent,
+                'agent_config_version': self._agent_version(c, agent),
+                'origin_ref': origin_ref,
+                'reason': reason,
+                'status': 'pending',
+                'created_at': now,
+            },
+        )
+        return request_id
+
+    def _scope_sync(
+        self, c, row, revision: int, frame: dict, now: float, by: str, origin_ref: str = ''
+    ) -> dict:
+        """Scope for the revision just created, INSIDE the transaction that creates it. Same target as the active
+        root: a new revision grant via `narrow`, no question asked. Different target or no root: record a scope
+        request waiting for the owner; NOTHING is granted from chat. Older revision grants and requests become
+        `superseded`."""
+        goal_id = row['id']
+        revision = int(revision)
+        c.execute(
+            "UPDATE grants SET status = 'superseded', updated_at = ? "
+            "WHERE goal_id = ? AND kind = 'revision' AND status = 'active' AND revision <> ?",
+            (now, goal_id, revision),
+        )
         agent = self._goal_agent(c, goal_id)
-        key = G.deliverable_key(row["brain_id"], frame.get("criteria"))
-        raw = G.deliverable_raw(frame.get("criteria"))
+        criteria = frame.get('criteria')
+        key = G.deliverable_key(row['brain_id'], criteria)
+        raw = G.deliverable_raw(criteria)
         root = self._active_root(c, goal_id)
-        req = c.execute("SELECT * FROM scope_requests WHERE goal_id=? AND status='pending'", (goal_id,)).fetchone()
-        if req is not None and (int(req["revision"]) != int(revision) or req["path"] != key):
-            c.execute("UPDATE scope_requests SET status='superseded', decided_at=? WHERE id=?", (now, req["id"]))
-            req = None
-        if not agent or not raw:
-            return {"scope": "none"}
+        waiting = _one(
+            c, "SELECT * FROM scope_requests WHERE goal_id = ? AND status = 'pending'", goal_id
+        )
+        if waiting is not None and (waiting['path'] != key or int(waiting['revision']) != revision):
+            self._supersede_request(c, waiting['id'], now)
+            waiting = None
+        if not (agent and raw):
+            return {'scope': 'none'}
         if not key:
-            return {"scope": "invalid"}
+            return {'scope': 'invalid'}
         if root is None:
-            last = c.execute("SELECT status FROM grants WHERE goal_id=? AND kind='root' ORDER BY created_at DESC LIMIT 1",
-                             (goal_id,)).fetchone()
-            if last is not None and last["status"] == "revoked":
-                # Đang thu hồi: lời sửa của model không được dựng lại thẻ Cho phép. Cấp lại là hành động owner riêng
-                # (Tiếp tục), không phải hệ quả của một thẻ (mục 5.3; review mã nội bộ, lỗi 5).
-                return {"scope": "revoked"}
-        if root is not None and root["write_paths"] == [key] and root["agent_key"] == agent:
-            g = self._active_rev_grant(c, goal_id, revision)
-            if g is None:
-                g = self._insert_grant(c, kind="revision", row=row, revision=revision, agent_key=agent,
-                                       agent_version=self._agent_version(c, agent), by=by, source=root["source"],
-                                       key=key, now=now, parent=root)
-            if req is not None:
-                c.execute("UPDATE scope_requests SET status='superseded', decided_at=? WHERE id=?", (now, req["id"]))
-            return {"scope": "granted", "grant_id": g["id"]}
-        if req is not None:
-            return {"scope": "pending", "request_id": req["id"]}
-        if c.execute("SELECT 1 FROM scope_requests WHERE goal_id=? AND revision=? AND path=? AND status='denied'",
-                     (goal_id, int(revision), key)).fetchone():
-            return {"scope": "denied"}
-        rid = _nid("sr")
-        c.execute("INSERT INTO scope_requests(id,goal_id,revision,kind,path,agent_key,agent_config_version,origin_ref,"
-                  "reason,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                  (rid, goal_id, int(revision), "expand" if root is not None else "create", key, agent,
-                   self._agent_version(c, agent), str(origin_ref or ""),
-                   "đích khác phạm vi đã cho" if root is not None else "đích chưa được cho phép", "pending", now))
-        return {"scope": "pending", "request_id": rid}
+            last = self._latest_root(c, goal_id)
+            if last is not None and last['status'] == 'revoked':
+                # While revoked, a model edit must not bring the Allow card back. Re-granting is a separate owner
+                # action (Continue), never a side effect of a card.
+                return {'scope': 'revoked'}
+        elif root['agent_key'] == agent and root['write_paths'] == [key]:
+            grant = self._active_rev_grant(c, goal_id, revision)
+            if grant is None:
+                grant = self._insert_grant(
+                    c,
+                    kind='revision',
+                    row=row,
+                    revision=revision,
+                    agent_key=agent,
+                    agent_version=self._agent_version(c, agent),
+                    by=by,
+                    source=root['source'],
+                    key=key,
+                    now=now,
+                    parent=root,
+                )
+            if waiting is not None:
+                self._supersede_request(c, waiting['id'], now)
+            return {'scope': 'granted', 'grant_id': grant['id']}
+        if waiting is not None:
+            return {'scope': 'pending', 'request_id': waiting['id']}
+        if self._denied_before(c, goal_id, revision, key):
+            return {'scope': 'denied'}
+        expand = root is not None
+        reason = 'đích khác phạm vi đã cho' if expand else 'đích chưa được cho phép'
+        request_id = self._new_scope_request(
+            c, goal_id, revision, expand, key, agent, str(origin_ref or ''), reason, now
+        )
+        return {'scope': 'pending', 'request_id': request_id}
 
     def _retire_old_revision(self, c, goal_id: str, new_revision: int, now: float) -> None:
-        """Revision mới thay chỗ (mục 4.2): bản nộp chưa đăng của revision cũ thành `superseded`, liên kết của revision cũ
-        `closed`. Bản đang `publishing` để mốc commit tự huỷ vì revision không còn khớp; bản đã commit đi tiếp."""
-        c.execute("UPDATE submissions SET status='superseded', status_reason='revision_changed', hold_until=NULL, "
-                  "updated_at=? WHERE goal_id=? AND revision<? AND status IN ('candidate','awaiting_scope')",
-                  (now, goal_id, int(new_revision)))
-        c.execute("UPDATE bindings SET status='closed', closed_at=? WHERE goal_id=? AND revision<? AND "
-                  "status IN ('live','sealed')", (now, goal_id, int(new_revision)))
+        """A new revision takes over: unpublished submissions of older revisions become `superseded` and their
+        bindings `closed`. A submission already `publishing` cancels itself at the commit point (the revision no
+        longer matches); a committed one carries on."""
+        newest = int(new_revision)
+        c.execute(
+            "UPDATE submissions SET status = 'superseded', status_reason = 'revision_changed', hold_until = NULL, "
+            "updated_at = ? WHERE goal_id = ? AND revision < ? AND status IN ('candidate', 'awaiting_scope')",
+            (now, goal_id, newest),
+        )
+        c.execute(
+            "UPDATE bindings SET status = 'closed', closed_at = ? "
+            "WHERE goal_id = ? AND revision < ? AND status IN ('live', 'sealed')",
+            (now, goal_id, newest),
+        )
 
-    def _open_binding(self, c, row, revision: int, origin_kind: str, origin_ref: str, agent_key: str,
-                      agent_version: int, now: float, turn_seq: Optional[int] = None, status: str = "live") -> tuple:
-        """Mở (hay trả lại) liên kết của một lượt cho đúng revision. Trả (liên kết | None, lý do).
+    @staticmethod
+    def _handoff_turn_drifted(c, goal_id: str, origin_ref: str, root, turn_seq) -> bool:
+        """A chat turn pins one root: every earlier binding of the message must use the active root, and the first
+        `grant` binding only accepts a root whose `seq` is not newer than the snapshot taken at turn start."""
+        earlier = _all(
+            c,
+            'SELECT authority, root_id, root_generation, status FROM bindings '
+            "WHERE goal_id = ? AND origin_kind = 'handoff' AND origin_ref = ?",
+            goal_id,
+            str(origin_ref),
+        )
+        pinned = (root['id'], int(root['generation']))
+        granted = [item for item in earlier if item['authority'] == 'grant']
+        if any(item['status'] == 'dead' for item in earlier):
+            return True
+        if any((item['root_id'], int(item['root_generation'])) != pinned for item in granted):
+            return True
+        if not granted and (turn_seq is None or int(root['seq']) > int(turn_seq)):
+            return True
+        return False
 
-        Cùng `(goal, revision, origin)` thì trả dòng có sẵn khi còn `live`; không bao giờ REPLACE (mục 4.2). Lượt chat
-        (`handoff`) có luật ghim gốc theo lượt: mọi liên kết trước của tin phải ghim cùng gốc đang active, và liên kết
-        `grant` đầu tiên chỉ nhận gốc có `seq` không vượt ảnh chụp đầu lượt. Chưa có quyền revision mà có yêu cầu phạm
-        vi đang chờ: lượt chat nhận liên kết `draft` (chỉ nộp nháp); lượt khác không có liên kết."""
-        goal_id = row["id"]
-        old = c.execute("SELECT * FROM bindings WHERE goal_id=? AND revision=? AND origin_kind=? AND origin_ref=?",
-                        (goal_id, int(revision), origin_kind, str(origin_ref))).fetchone()
-        if old is not None:
-            return (dict(old), "") if old["status"] == "live" else (None, "turn_closed")
+    def _open_binding(
+        self,
+        c,
+        row,
+        revision: int,
+        origin_kind: str,
+        origin_ref: str,
+        agent_key: str,
+        agent_version: int,
+        now: float,
+        turn_seq: Optional[int] = None,
+        status: str = 'live',
+    ) -> tuple:
+        """Open (or return) the binding of one turn for exactly this revision. Returns (binding | None, reason).
+
+        The same `(goal, revision, origin)` returns the existing row while it is `live`; it is never REPLACEd. Chat
+        turns (`handoff`) pin their root per turn (see `_handoff_turn_drifted`). Without a revision grant but with a
+        pending scope request a chat turn gets a `draft` binding (draft submissions only); other turns get none."""
+        goal_id = row['id']
+        revision = int(revision)
+        existing = _one(
+            c,
+            'SELECT * FROM bindings WHERE goal_id = ? AND revision = ? AND origin_kind = ? AND origin_ref = ?',
+            goal_id,
+            revision,
+            origin_kind,
+            str(origin_ref),
+        )
+        if existing is not None:
+            if existing['status'] == 'live':
+                return dict(existing), ''
+            return None, 'turn_closed'
         grant = self._active_rev_grant(c, goal_id, revision)
-        fields = None
+        authority = None
         if grant is not None:
-            root = c.execute("SELECT * FROM grants WHERE id=?", (grant["parent_id"],)).fetchone()
-            if root is None or root["status"] != "active" or int(root["generation"]) != int(grant["parent_generation"]):
-                return None, "grant_revoked"
-            if origin_kind == "handoff":
-                prev = c.execute("SELECT authority, root_id, root_generation, status FROM bindings WHERE goal_id=? AND "
-                                 "origin_kind='handoff' AND origin_ref=?", (goal_id, str(origin_ref))).fetchall()
-                if any(x["status"] == "dead" for x in prev) or any(
-                        x["authority"] == "grant" and (x["root_id"], int(x["root_generation"]))
-                        != (root["id"], int(root["generation"])) for x in prev):
-                    return None, "turn_authority_changed"
-                if not any(x["authority"] == "grant" for x in prev) and (
-                        turn_seq is None or int(root["seq"]) > int(turn_seq)):
-                    return None, "turn_authority_changed"
-            fields = ("grant", grant["id"], int(grant["generation"]), root["id"], int(root["generation"]), "")
-        elif origin_kind == "handoff":
-            req = c.execute("SELECT * FROM scope_requests WHERE goal_id=? AND status='pending' AND revision=?",
-                            (goal_id, int(revision))).fetchone()
-            if req is not None:
-                fields = ("draft", "", 0, "", 0, req["id"])
-        if fields is None:
-            return None, "grant_missing"
-        bid = _nid("bd")
-        c.execute("INSERT INTO bindings(id,goal_id,revision,authority,grant_id,grant_generation,root_id,root_generation,"
-                  "scope_request_id,agent_key,agent_config_version,origin_kind,origin_ref,status,created_at) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (bid, goal_id, int(revision), *fields, str(agent_key), int(agent_version or 0), origin_kind,
-                   str(origin_ref), status, now))
-        return dict(c.execute("SELECT * FROM bindings WHERE id=?", (bid,)).fetchone()), ""
+            root = _one(c, 'SELECT * FROM grants WHERE id = ?', grant['parent_id'])
+            if (
+                root is None
+                or root['status'] != 'active'
+                or int(root['generation']) != int(grant['parent_generation'])
+            ):
+                return None, 'grant_revoked'
+            if origin_kind == 'handoff' and self._handoff_turn_drifted(
+                c, goal_id, origin_ref, root, turn_seq
+            ):
+                return None, 'turn_authority_changed'
+            authority = {
+                'authority': 'grant',
+                'grant_id': grant['id'],
+                'grant_generation': int(grant['generation']),
+                'root_id': root['id'],
+                'root_generation': int(root['generation']),
+                'scope_request_id': '',
+            }
+        elif origin_kind == 'handoff':
+            waiting = _one(
+                c,
+                "SELECT * FROM scope_requests WHERE goal_id = ? AND status = 'pending' AND revision = ?",
+                goal_id,
+                revision,
+            )
+            if waiting is not None:
+                authority = {
+                    'authority': 'draft',
+                    'grant_id': '',
+                    'grant_generation': 0,
+                    'root_id': '',
+                    'root_generation': 0,
+                    'scope_request_id': waiting['id'],
+                }
+        if authority is None:
+            return None, 'grant_missing'
+        binding_id = _new_id('bd')
+        _insert(
+            c,
+            'bindings',
+            {
+                'id': binding_id,
+                'goal_id': goal_id,
+                'revision': revision,
+                **authority,
+                'agent_key': str(agent_key),
+                'agent_config_version': int(agent_version or 0),
+                'origin_kind': origin_kind,
+                'origin_ref': str(origin_ref),
+                'status': status,
+                'created_at': now,
+            },
+        )
+        return dict(_one(c, 'SELECT * FROM bindings WHERE id = ?', binding_id)), ''
+
+    @staticmethod
+    def _grant_drift(c, grant_id, generation) -> bool:
+        found = _one(c, 'SELECT status, generation FROM grants WHERE id = ?', grant_id)
+        return (
+            found is None
+            or found['status'] != 'active'
+            or int(found['generation']) != int(generation)
+        )
 
     def _binding_block(self, c, b, finishing: bool) -> str:
-        """Lý do liên kết KHÔNG được dùng; rỗng là được (mục 4.2). `finishing=False`: `binding_accepts` (lời nộp mới, chỉ
-        `live`). `finishing=True`: `binding_may_finish` (hoàn tất bản host đã nhận, `live` hay `sealed`, chỉ thẩm quyền
-        `grant`). Hai phép kiểm này chỉ là kiểm quyền; bước đăng vẫn chạy đủ cổng `_gate`."""
+        """Why the binding may NOT be used; '' means it may. `finishing=False` is `binding_accepts` (a new
+        submission, `live` only). `finishing=True` is `binding_may_finish` (completing what the host already got,
+        `live` or `sealed`, `grant` authority only). Both are authority checks only; publishing still runs the full
+        `_gate`."""
         if b is None:
-            return "no_open_handoff"
-        st = b["status"]
-        if st == "dead":
-            return "grant_revoked"
-        if st == "closed":
-            return "binding_closed"
-        if st == "sealed" and not finishing:
-            return "turn_closed"
-        row = c.execute("SELECT * FROM goals WHERE id=?", (b["goal_id"],)).fetchone()
-        if row is None or row["status"] != "active":
-            return "goal_closed"
-        if b["authority"] == "grant":
-            r = c.execute("SELECT status, generation FROM grants WHERE id=?", (b["root_id"],)).fetchone()
-            if r is None or r["status"] != "active" or int(r["generation"]) != int(b["root_generation"]):
-                return "grant_revoked"
-            g = c.execute("SELECT status, generation FROM grants WHERE id=?", (b["grant_id"],)).fetchone()
-            if g is None or g["status"] != "active" or int(g["generation"]) != int(b["grant_generation"]):
-                return "revision_changed"
-        elif b["authority"] == "draft":
+            return 'no_open_handoff'
+        state = b['status']
+        early = {'dead': 'grant_revoked', 'closed': 'binding_closed'}.get(state)
+        if early:
+            return early
+        if state == 'sealed' and not finishing:
+            return 'turn_closed'
+        goal = self._goal_by_id(c, b['goal_id'])
+        if goal is None or goal['status'] != 'active':
+            return 'goal_closed'
+        authority = b['authority']
+        if authority == 'grant':
+            if self._grant_drift(c, b['root_id'], b['root_generation']):
+                return 'grant_revoked'
+            if self._grant_drift(c, b['grant_id'], b['grant_generation']):
+                return 'revision_changed'
+        elif authority == 'draft':
             if finishing:
-                return "draft_only"
-            q = c.execute("SELECT * FROM scope_requests WHERE id=?", (b["scope_request_id"],)).fetchone()
-            if q is None or q["status"] != "pending" or int(q["revision"]) != int(b["revision"]) \
-                    or q["agent_key"] != b["agent_key"]:
-                return "scope_decided"
+                return 'draft_only'
+            request = _one(c, 'SELECT * FROM scope_requests WHERE id = ?', b['scope_request_id'])
+            if (
+                request is None
+                or request['status'] != 'pending'
+                or int(request['revision']) != int(b['revision'])
+                or request['agent_key'] != b['agent_key']
+            ):
+                return 'scope_decided'
         else:
-            return "invalid_binding"
-        why = self._agent_block(c, row["brain_id"], b["agent_key"], b["agent_config_version"])
-        if why:
-            return why
-        if int(row["revision"]) != int(b["revision"]):
-            return "revision_changed"
-        return ""
+            return 'invalid_binding'
+        agent_refusal = self._agent_block(
+            c, goal['brain_id'], b['agent_key'], b['agent_config_version']
+        )
+        if agent_refusal:
+            return agent_refusal
+        return 'revision_changed' if int(goal['revision']) != int(b['revision']) else ''
 
     def _binding_grant(self, c, b) -> Optional[dict]:
-        return self._grant(c.execute("SELECT * FROM grants WHERE id=?", (b["grant_id"],)).fetchone()) \
-            if b is not None and b["authority"] == "grant" else None
+        if b is None or b['authority'] != 'grant':
+            return None
+        return self._grant_by_id(c, b['grant_id'])
 
     def scope_state(self, p: Principal, goal_id: str) -> dict:
-        """Phạm vi của revision hiện tại cho cổng và thẻ. `state`: none (không cần phạm vi), granted, pending (chờ chủ dự
-        án), denied, revoked, missing (cần phạm vi mà chưa có yêu cầu: revision do mã cũ tạo, hay mục tiêu vừa gán)."""
-        with closing(self._conn()) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                return {"state": "none"}
-            return self._scope_state(c, row)
+        """Scope of the current revision for the gate and the card. `state`: none (no scope needed), granted, pending
+        (waiting for the owner), denied, revoked, missing (scope needed but no request: a revision made by older code,
+        or a goal just assigned)."""
+        with self._reader() as c:
+            goal = self._goal_row(c, p, goal_id)
+            return {'state': 'none'} if goal is None else self._scope_state(c, goal)
 
     def _scope_state(self, c, row) -> dict:
-        goal_id, rev = row["id"], int(row["revision"])
+        goal_id = row['id']
+        revision = int(row['revision'])
         agent = self._goal_agent(c, goal_id)
-        crit = self._frame(c, goal_id, rev).get("criteria")
-        key = G.deliverable_key(row["brain_id"], crit)
-        raw = G.deliverable_raw(crit)
+        criteria = self._frame(c, goal_id, revision).get('criteria')
+        key = G.deliverable_key(row['brain_id'], criteria)
         root = self._active_root(c, goal_id)
-        last = self._grant(c.execute("SELECT * FROM grants WHERE goal_id=? AND kind='root' ORDER BY created_at DESC "
-                                     "LIMIT 1", (goal_id,)).fetchone())
-        grant = self._active_rev_grant(c, goal_id, rev)
-        req = c.execute("SELECT * FROM scope_requests WHERE goal_id=? AND status='pending'", (goal_id,)).fetchone()
-        out = {"key": key, "root": root, "grant": grant, "request": dict(req) if req else None,
-               "last_root": last}
-        if not agent or not raw:
-            return {**out, "state": "none"}
-        if not key:
-            # Có đường sản phẩm mà đường không được nhận (`.`, `..`, đuôi lạ, thư mục cấm): vẫn cần phạm vi, và không
-            # bao giờ có được. Chặn, không coi như mục tiêu không có sản phẩm (review mã nội bộ, lỗi 1).
-            return {**out, "state": "invalid"}
-        if grant is not None and root is not None and grant["parent_id"] == root["id"] \
-                and int(grant["parent_generation"]) == int(root["generation"]):
-            return {**out, "state": "granted"}
-        if req is not None and int(req["revision"]) == rev:
-            return {**out, "state": "pending"}
-        if root is None and last is not None and last["status"] == "revoked":
-            return {**out, "state": "revoked"}
-        if c.execute("SELECT 1 FROM scope_requests WHERE goal_id=? AND revision=? AND path=? AND status='denied'",
-                     (goal_id, rev, key)).fetchone():
-            return {**out, "state": "denied"}
-        return {**out, "state": "missing"}
+        last = self._grant(self._latest_root(c, goal_id))
+        grant = self._active_rev_grant(c, goal_id, revision)
+        waiting = _one(
+            c, "SELECT * FROM scope_requests WHERE goal_id = ? AND status = 'pending'", goal_id
+        )
+        view = {
+            'key': key,
+            'root': root,
+            'grant': grant,
+            'request': dict(waiting) if waiting else None,
+            'last_root': last,
+        }
+        if not (agent and G.deliverable_raw(criteria)):
+            state = 'none'
+        elif not key:
+            # A product path exists but is not acceptable (`.`, `..`, odd extension, forbidden folder): scope is
+            # still needed and can never be had. Blocked, never treated as a goal with no product.
+            state = 'invalid'
+        elif (
+            grant is not None
+            and root is not None
+            and grant['parent_id'] == root['id']
+            and int(grant['parent_generation']) == int(root['generation'])
+        ):
+            state = 'granted'
+        elif waiting is not None and int(waiting['revision']) == revision:
+            state = 'pending'
+        elif root is None and last is not None and last['status'] == 'revoked':
+            state = 'revoked'
+        elif self._denied_before(c, goal_id, revision, key):
+            state = 'denied'
+        else:
+            state = 'missing'
+        view['state'] = state
+        return view
 
     def ensure_scope_request(self, p: Principal, goal_id: str) -> dict:
-        """Cần phạm vi mà chưa có yêu cầu (revision do mã cũ tạo sau khi hạ rồi nâng lại, mục tiêu vừa gán): ghi một yêu
-        cầu chờ chủ dự án. Chỉ ghi yêu cầu, KHÔNG cấp gì (mục 7.4)."""
+        """Scope needed but no request yet (a revision made by older code after a downgrade and re-upgrade, a goal
+        just assigned): record one request waiting for the owner. It only records the request and grants NOTHING."""
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            st = self._scope_state(c, row)
-            if st["state"] != "missing":
-                return st
+            goal = self._require_goal(c, p, goal_id)
+            current = self._scope_state(c, goal)
+            if current['state'] != 'missing':
+                return current
             agent = self._goal_agent(c, goal_id)
-            # Yêu cầu chờ của revision khác (mã cũ đã tạo revision mới) được thay chỗ trước: chỉ một yêu cầu chờ mỗi mục
-            # tiêu (review mã nội bộ, lỗi 2).
-            c.execute("UPDATE scope_requests SET status='superseded', decided_at=? WHERE goal_id=? AND status='pending'",
-                      (now, goal_id))
-            rid = _nid("sr")
-            c.execute("INSERT INTO scope_requests(id,goal_id,revision,kind,path,agent_key,agent_config_version,"
-                      "origin_ref,reason,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                      (rid, goal_id, int(row["revision"]), "expand" if st["root"] else "create", st["key"], agent,
-                       self._agent_version(c, agent), "", "revision chưa có quyền", "pending", now))
-            return self._scope_state(c, row)
+            # A pending request of another revision (older code made a new one) is superseded first: one pending
+            # request per goal.
+            c.execute(
+                "UPDATE scope_requests SET status = 'superseded', decided_at = ? WHERE goal_id = ? AND status = 'pending'",
+                (now, goal_id),
+            )
+            self._new_scope_request(
+                c,
+                goal_id,
+                int(goal['revision']),
+                bool(current['root']),
+                current['key'],
+                agent,
+                '',
+                'revision chưa có quyền',
+                now,
+            )
+            return self._scope_state(c, goal)
 
-    def binding_block(self, p: Principal, origin_kind: str, origin_ref: str, finishing: bool = False) -> str:
-        """Lý do liên kết của một nguồn (phép thử, lượt nền) không còn dùng được; rỗng là được. Không có liên kết (mục
-        tiêu không cần phạm vi) thì rỗng."""
-        with closing(self._conn()) as c:
-            b = c.execute("SELECT b.* FROM bindings b JOIN goals g ON g.id=b.goal_id WHERE b.origin_kind=? AND "
-                          "b.origin_ref=? AND g.brain_id=? ORDER BY b.created_at DESC LIMIT 1",
-                          (origin_kind, str(origin_ref), p.brain_id)).fetchone()
-            return "" if b is None else self._binding_block(c, b, finishing)
+    def _brain_binding(self, c, p: Principal, where: str, *params):
+        return _one(
+            c,
+            f'SELECT b.* FROM bindings AS b JOIN goals AS g ON g.id = b.goal_id WHERE {where} AND g.brain_id = ? '
+            'ORDER BY b.created_at DESC LIMIT 1',
+            *params,
+            p.brain_id,
+        )
 
-    def turn_binding(self, p: Principal, goal_id: str, revision: int, origin_ref: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
+    def binding_block(
+        self, p: Principal, origin_kind: str, origin_ref: str, finishing: bool = False
+    ) -> str:
+        """Why the binding of one source (trial, background turn) can no longer be used; '' means it can. No
+        binding at all (the goal needs no scope) is ''."""
+        with self._reader() as c:
+            binding = self._brain_binding(
+                c, p, 'b.origin_kind = ? AND b.origin_ref = ?', origin_kind, str(origin_ref)
+            )
+            return '' if binding is None else self._binding_block(c, binding, finishing)
+
+    def turn_binding(
+        self, p: Principal, goal_id: str, revision: int, origin_ref: str
+    ) -> Optional[dict]:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT * FROM bindings WHERE goal_id=? AND revision=? AND origin_kind='handoff' AND "
-                          "origin_ref=?", (goal_id, int(revision), str(origin_ref))).fetchone()
-            return dict(r) if r else None
+            found = self._handoff_binding(c, goal_id, revision, origin_ref)
+        return dict(found) if found else None
 
-    def turn_bindings(self, p: Principal, origin_ref: str, agent_key: str, agent_version: int) -> list:
-        """Mọi liên kết `handoff` của ĐÚNG lượt đang gọi (mọi trạng thái), kèm khoá đường của đích mà liên kết trỏ tới."""
-        with closing(self._conn()) as c:
-            rows = c.execute("SELECT b.* FROM bindings b JOIN goals g ON g.id=b.goal_id WHERE b.origin_kind='handoff' "
-                             "AND b.origin_ref=? AND b.agent_key=? AND b.agent_config_version=? AND g.brain_id=? "
-                             "ORDER BY b.created_at", (str(origin_ref), str(agent_key), int(agent_version or 0),
-                                                        p.brain_id)).fetchall()
-            out = []
-            for b in rows:
-                if b["authority"] == "grant":
-                    g = self._binding_grant(c, b)
-                    target = (g or {}).get("write_paths", [""])[0] if g and g.get("write_paths") else ""
-                else:
-                    q = c.execute("SELECT path FROM scope_requests WHERE id=?", (b["scope_request_id"],)).fetchone()
-                    target = q["path"] if q else ""
-                out.append({**dict(b), "target": target})
-            return out
+    def _binding_target(self, c, b) -> str:
+        if b['authority'] == 'grant':
+            grant = self._binding_grant(c, b)
+            paths = grant.get('write_paths') if grant else None
+            return paths[0] if paths else ''
+        request = _one(c, 'SELECT path FROM scope_requests WHERE id = ?', b['scope_request_id'])
+        return request['path'] if request else ''
+
+    def turn_bindings(
+        self, p: Principal, origin_ref: str, agent_key: str, agent_version: int
+    ) -> list:
+        """Every `handoff` binding of EXACTLY the calling turn (any status), with the path key of the target each
+        binding points at."""
+        with self._reader() as c:
+            found = _all(
+                c,
+                "SELECT b.* FROM bindings AS b JOIN goals AS g ON g.id = b.goal_id WHERE b.origin_kind = 'handoff' "
+                'AND b.origin_ref = ? AND b.agent_key = ? AND b.agent_config_version = ? AND g.brain_id = ? '
+                'ORDER BY b.created_at',
+                str(origin_ref),
+                str(agent_key),
+                int(agent_version or 0),
+                p.brain_id,
+            )
+            return [
+                {**dict(binding), 'target': self._binding_target(c, binding)} for binding in found
+            ]
 
     def seal_turn(self, p: Principal, goal_id: str, origin_ref: str) -> int:
-        """Lượt chat kết thúc hay hết hạn: liên kết `live` của tin thành `sealed` (hết nhận lời nộp, còn hoàn tất)."""
+        """A chat turn ended or expired: its `live` bindings become `sealed` (no new submissions, finishing still
+        allowed)."""
         with self._Tx(self) as c:
             if self._goal_row(c, p, goal_id) is None:
                 return 0
-            return c.execute("UPDATE bindings SET status='sealed' WHERE goal_id=? AND origin_kind='handoff' AND "
-                             "origin_ref=? AND status='live'", (goal_id, str(origin_ref))).rowcount
+            sealed = c.execute(
+                "UPDATE bindings SET status = 'sealed' "
+                "WHERE goal_id = ? AND origin_kind = 'handoff' AND origin_ref = ? AND status = 'live'",
+                (goal_id, str(origin_ref)),
+            )
+            return sealed.rowcount
 
-    # ───────────── bản nộp ─────────────
+    # ---------------------------------------------------------------- submissions
 
     @staticmethod
     def _sub(r) -> Optional[dict]:
         if r is None:
             return None
-        d = dict(r)
-        d["engine"] = json.loads(d.pop("engine_json") or "{}")
-        return d
+        view = dict(r)
+        view['engine'] = json.loads(view.pop('engine_json') or '{}')
+        return view
+
+    def _sub_by_id(self, c, sub_id: str) -> Optional[dict]:
+        return self._sub(_one(c, 'SELECT * FROM submissions WHERE id = ?', sub_id))
 
     def submission(self, p: Principal, sub_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            return self._sub(c.execute("SELECT * FROM submissions WHERE id=? AND brain_id=?",
-                                       (str(sub_id), p.brain_id)).fetchone())
+        with self._reader() as c:
+            return self._sub(
+                _one(
+                    c,
+                    'SELECT * FROM submissions WHERE id = ? AND brain_id = ?',
+                    str(sub_id),
+                    p.brain_id,
+                )
+            )
 
     def submission_by_idem(self, p: Principal, goal_id: str, idem: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            return self._sub(c.execute("SELECT * FROM submissions WHERE goal_id=? AND idem_key=? AND brain_id=?",
-                                       (goal_id, str(idem), p.brain_id)).fetchone())
+        with self._reader() as c:
+            found = _one(
+                c,
+                'SELECT * FROM submissions WHERE goal_id = ? AND idem_key = ? AND brain_id = ?',
+                goal_id,
+                str(idem),
+                p.brain_id,
+            )
+            return self._sub(found)
 
-    def submissions(self, p: Principal, goal_id: str, limit: int = 5, statuses: Optional[tuple] = None,
-                    revision: Optional[int] = None) -> list:
-        with closing(self._conn()) as c:
-            q, args = "SELECT * FROM submissions WHERE goal_id=? AND brain_id=?", [goal_id, p.brain_id]
-            if statuses:
-                q += " AND status IN (" + ",".join("?" for _ in statuses) + ")"
-                args += list(statuses)
-            if revision is not None:
-                q += " AND revision=?"
-                args.append(int(revision))
-            rows = c.execute(q + " ORDER BY created_at DESC, rowid DESC LIMIT ?", (*args, int(limit))).fetchall()
-            return [self._sub(r) for r in rows]
+    def submissions(
+        self,
+        p: Principal,
+        goal_id: str,
+        limit: int = 5,
+        statuses: Optional[tuple] = None,
+        revision: Optional[int] = None,
+    ) -> list:
+        query = 'SELECT * FROM submissions WHERE goal_id = ? AND brain_id = ?'
+        params: list = [goal_id, p.brain_id]
+        if statuses:
+            query += ' AND status IN (%s)' % ', '.join('?' for _ in statuses)
+            params.extend(statuses)
+        if revision is not None:
+            query += ' AND revision = ?'
+            params.append(int(revision))
+        params.append(int(limit))
+        with self._reader() as c:
+            found = _all(c, query + ' ORDER BY created_at DESC, rowid DESC LIMIT ?', *params)
+        return [self._sub(row) for row in found]
 
     def _sub_set(self, c, sub_id: str, status: str, reason: str, now: float, **cols) -> None:
-        # Mọi lần đổi trạng thái kết thúc lượt giữ bản nộp (`hold_submission`): nghĩa vụ thử lại chỉ gắn với lúc nó còn
-        # là `candidate` đã giữ.
-        cols.setdefault("hold_until", None)
-        extra = "".join(f", {k}=?" for k in cols)
-        c.execute(f"UPDATE submissions SET status=?, status_reason=?, updated_at=?{extra} WHERE id=?",
-                  (status, str(reason or "")[:80], now, *cols.values(), sub_id))
-        b = c.execute("SELECT binding_id FROM submissions WHERE id=?", (sub_id,)).fetchone()
-        if b is not None:
-            self._maybe_close_binding(c, b["binding_id"], now)
+        # Every status change ends the submission hold (`hold_submission`): the retry duty only applies while it is a
+        # held `candidate`.
+        cols.setdefault('hold_until', None)
+        assignments = ''.join(f', {name} = ?' for name in cols)
+        c.execute(
+            f'UPDATE submissions SET status = ?, status_reason = ?, updated_at = ?{assignments} WHERE id = ?',
+            (status, str(reason or '')[:80], now, *cols.values(), sub_id),
+        )
+        owner = _one(c, 'SELECT binding_id FROM submissions WHERE id = ?', sub_id)
+        if owner is not None:
+            self._maybe_close_binding(c, owner['binding_id'], now)
 
     @staticmethod
     def _maybe_close_binding(c, binding_id: str, now: float) -> None:
-        """Liên kết `sealed` thành `closed` trong cùng giao dịch đưa bản nộp cuối của nó về trạng thái cuối (mục 4.7)."""
-        b = c.execute("SELECT status FROM bindings WHERE id=?", (binding_id,)).fetchone()
-        if b is None or b["status"] != "sealed":
+        """A `sealed` binding becomes `closed` in the transaction that moves its last submission to a final state."""
+        binding = _one(c, 'SELECT status FROM bindings WHERE id = ?', binding_id)
+        if binding is None or binding['status'] != 'sealed':
             return
-        left = c.execute("SELECT 1 FROM submissions WHERE binding_id=? AND (status IN ('awaiting_scope','candidate',"
-                         "'publishing') OR (status='published' AND adopted_at IS NULL)) LIMIT 1",
-                         (binding_id,)).fetchone()
-        if left is None:
-            c.execute("UPDATE bindings SET status='closed', closed_at=? WHERE id=? AND status='sealed'",
-                      (now, binding_id))
+        unfinished = _one(
+            c,
+            'SELECT 1 FROM submissions WHERE binding_id = ? AND ('
+            "status IN ('awaiting_scope', 'candidate', 'publishing') OR (status = 'published' AND adopted_at IS NULL)"
+            ') LIMIT 1',
+            binding_id,
+        )
+        if unfinished is None:
+            c.execute(
+                "UPDATE bindings SET status = 'closed', closed_at = ? WHERE id = ? AND status = 'sealed'",
+                (now, binding_id),
+            )
 
-    def insert_submission(self, p: Principal, binding_id: str, *, sub_id: str, key: str, sha256: str, size: int,
-                          draft_ref: str, evidence_id: str, idem: str, fingerprint: str, source: str,
-                          engine: Optional[dict] = None, em_dash: int = 0) -> dict:
-        """Bước 6 của mục 4.3: MỘT giao dịch kiểm lại `binding_accepts` và quyền rồi chèn bản nộp. Liên kết `grant`:
-        quyền revision có `submit` đúng đích, trạng thái `candidate`. Liên kết `draft`: đúng đường của yêu cầu, trạng thái
-        `awaiting_scope`. Cùng khoá: trả biên nhận đã có (cùng dấu vân tay) hay `submission_conflict`."""
+    @staticmethod
+    def _refusal_status(why: str) -> str:
+        return 'superseded' if why == 'revision_changed' else 'stale'
+
+    def insert_submission(
+        self,
+        p: Principal,
+        binding_id: str,
+        *,
+        sub_id: str,
+        key: str,
+        sha256: str,
+        size: int,
+        draft_ref: str,
+        evidence_id: str,
+        idem: str,
+        fingerprint: str,
+        source: str,
+        engine: Optional[dict] = None,
+        em_dash: int = 0,
+    ) -> dict:
+        """ONE transaction re-checks `binding_accepts` and authority, then inserts the submission. A `grant` binding
+        needs `submit` on that target in the revision grant and yields `candidate`. A `draft` binding needs the
+        request's own path and yields `awaiting_scope`. A repeated key returns the existing receipt (same
+        fingerprint) or `submission_conflict`."""
         now = time.time()
         with self._Tx(self) as c:
-            b = c.execute("SELECT b.* FROM bindings b JOIN goals g ON g.id=b.goal_id WHERE b.id=? AND g.brain_id=?",
-                          (str(binding_id), p.brain_id)).fetchone()
-            if b is None:
-                return {"status": "rejected", "reason": "no_open_handoff"}
-            old = c.execute("SELECT * FROM submissions WHERE goal_id=? AND idem_key=?", (b["goal_id"], idem)).fetchone()
-            if old is not None:
-                return {"status": "replay" if old["fingerprint"] == fingerprint else "conflict",
-                        "submission": self._sub(old)}
-            why = self._binding_block(c, b, finishing=False)
-            if why:
-                return {"status": "rejected", "reason": why}
-            if b["authority"] == "grant":
-                if not G.allows(self._binding_grant(c, b), "submit", key):
-                    return {"status": "rejected", "reason": "path_not_in_scope"}
-                status = "candidate"
+            binding = _one(
+                c,
+                'SELECT b.* FROM bindings AS b JOIN goals AS g ON g.id = b.goal_id WHERE b.id = ? AND g.brain_id = ?',
+                str(binding_id),
+                p.brain_id,
+            )
+            if binding is None:
+                return {'status': 'rejected', 'reason': 'no_open_handoff'}
+            goal_id = binding['goal_id']
+            revision = int(binding['revision'])
+            earlier = _one(
+                c, 'SELECT * FROM submissions WHERE goal_id = ? AND idem_key = ?', goal_id, idem
+            )
+            if earlier is not None:
+                verdict = 'replay' if earlier['fingerprint'] == fingerprint else 'conflict'
+                return {'status': verdict, 'submission': self._sub(earlier)}
+            refusal = self._binding_block(c, binding, finishing=False)
+            if refusal:
+                return {'status': 'rejected', 'reason': refusal}
+            if binding['authority'] == 'grant':
+                in_scope = G.allows(self._binding_grant(c, binding), 'submit', key)
+                status = 'candidate'
             else:
-                q = c.execute("SELECT path FROM scope_requests WHERE id=?", (b["scope_request_id"],)).fetchone()
-                if q is None or q["path"] != key:
-                    return {"status": "rejected", "reason": "path_not_in_scope"}
-                status = "awaiting_scope"
-            c.execute("INSERT INTO submissions(id,brain_id,goal_id,revision,binding_id,source,engine_json,path,draft_ref,"
-                      "sha256,size,normalized_em_dash,evidence_id,idem_key,fingerprint,status,created_at,updated_at) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (sub_id, p.brain_id, b["goal_id"], int(b["revision"]), b["id"], source, _j(engine or {}), key,
-                       str(draft_ref), sha256, int(size), int(em_dash), str(evidence_id or ""), idem, fingerprint,
-                       status, now, now))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (b["goal_id"], int(b["revision"]), "submission_received", "host",
-                                                _j({"submission_id": sub_id, "status": status, "sha256": sha256,
-                                                    "source": source}), p.by, now))
-            return {"status": "accepted", "submission": self._sub(c.execute(
-                "SELECT * FROM submissions WHERE id=?", (sub_id,)).fetchone())}
+                in_scope = self._binding_target(c, binding) == key and bool(
+                    _one(
+                        c, 'SELECT 1 FROM scope_requests WHERE id = ?', binding['scope_request_id']
+                    )
+                )
+                status = 'awaiting_scope'
+            if not in_scope:
+                return {'status': 'rejected', 'reason': 'path_not_in_scope'}
+            _insert(
+                c,
+                'submissions',
+                {
+                    'id': sub_id,
+                    'brain_id': p.brain_id,
+                    'goal_id': goal_id,
+                    'revision': revision,
+                    'binding_id': binding['id'],
+                    'source': source,
+                    'engine_json': _dump(engine or {}),
+                    'path': key,
+                    'draft_ref': str(draft_ref),
+                    'sha256': sha256,
+                    'size': int(size),
+                    'normalized_em_dash': int(em_dash),
+                    'evidence_id': str(evidence_id or ''),
+                    'idem_key': idem,
+                    'fingerprint': fingerprint,
+                    'status': status,
+                    'created_at': now,
+                    'updated_at': now,
+                },
+            )
+            received = {
+                'submission_id': sub_id,
+                'status': status,
+                'sha256': sha256,
+                'source': source,
+            }
+            self._log_event(
+                c,
+                goal_id,
+                'submission_received',
+                _dump(received),
+                p.by,
+                now,
+                revision=revision,
+                source='host',
+            )
+            return {'status': 'accepted', 'submission': self._sub_by_id(c, sub_id)}
 
-    def submission_from_output(self, p: Principal, action_id: str, *, key: str, sha256: str, size: int,
-                               draft_ref: str, evidence_id: str) -> Optional[dict]:
-        """Lượt nền đã có đầu ra (receipt): liên kết `action`/`followup` của lượt chuyển `sealed`, rồi chèn bản nộp
-        `background_text` TRƯỚC bước đăng (mục 4.4). Quyền đã ghim không còn: bản nộp ghi `stale` hay `superseded`,
-        không đăng. Lượt không có liên kết (mục tiêu không cần phạm vi, hay lượt có trước A4): None."""
+    def submission_from_output(
+        self,
+        p: Principal,
+        action_id: str,
+        *,
+        key: str,
+        sha256: str,
+        size: int,
+        draft_ref: str,
+        evidence_id: str,
+    ) -> Optional[dict]:
+        """A background turn produced output (receipt): its `action`/`followup` binding becomes `sealed`, then a
+        `background_text` submission is inserted BEFORE publishing. Pinned authority that is gone makes it `stale`
+        or `superseded`, never published. A turn without a binding (no scope needed, or a pre-A4 turn): None."""
         now = time.time()
         with self._Tx(self) as c:
-            b = c.execute("SELECT b.* FROM bindings b JOIN goals g ON g.id=b.goal_id WHERE b.origin_kind IN "
-                          "('action','followup') AND b.origin_ref=? AND g.brain_id=?",
-                          (str(action_id), p.brain_id)).fetchone()
-            if b is None:
+            binding = _one(
+                c,
+                'SELECT b.* FROM bindings AS b JOIN goals AS g ON g.id = b.goal_id '
+                "WHERE b.origin_kind IN ('action', 'followup') AND b.origin_ref = ? AND g.brain_id = ?",
+                str(action_id),
+                p.brain_id,
+            )
+            if binding is None:
                 return None
-            if b["status"] == "live":
-                c.execute("UPDATE bindings SET status='sealed' WHERE id=?", (b["id"],))
-                b = c.execute("SELECT * FROM bindings WHERE id=?", (b["id"],)).fetchone()
-            idem = f"{b['id']}:{key}"
-            old = c.execute("SELECT * FROM submissions WHERE goal_id=? AND idem_key=?", (b["goal_id"], idem)).fetchone()
-            if old is not None:
-                return self._sub(old)
-            why = self._binding_block(c, b, finishing=True)
-            if not why and not G.allows(self._binding_grant(c, b), "submit", key):
-                why = "path_not_in_scope"
-            status = "candidate" if not why else ("superseded" if why == "revision_changed" else "stale")
-            sid = _nid("sub")
-            c.execute("INSERT INTO submissions(id,brain_id,goal_id,revision,binding_id,source,engine_json,path,draft_ref,"
-                      "sha256,size,evidence_id,idem_key,fingerprint,status,status_reason,created_at,updated_at) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (sid, p.brain_id, b["goal_id"], int(b["revision"]), b["id"], "background_text", "{}", key,
-                       str(draft_ref), sha256, int(size), str(evidence_id or ""), idem,
-                       G.fingerprint(b["id"], key, sha256, "background_text"), status, why, now, now))
-            self._maybe_close_binding(c, b["id"], now)
-            return self._sub(c.execute("SELECT * FROM submissions WHERE id=?", (sid,)).fetchone())
+            if binding['status'] == 'live':
+                c.execute("UPDATE bindings SET status = 'sealed' WHERE id = ?", (binding['id'],))
+                binding = _one(c, 'SELECT * FROM bindings WHERE id = ?', binding['id'])
+            idem = '%s:%s' % (binding['id'], key)
+            earlier = _one(
+                c,
+                'SELECT * FROM submissions WHERE goal_id = ? AND idem_key = ?',
+                binding['goal_id'],
+                idem,
+            )
+            if earlier is not None:
+                return self._sub(earlier)
+            refusal = self._binding_block(c, binding, finishing=True)
+            if not refusal and not G.allows(self._binding_grant(c, binding), 'submit', key):
+                refusal = 'path_not_in_scope'
+            sub_id = _new_id('sub')
+            _insert(
+                c,
+                'submissions',
+                {
+                    'id': sub_id,
+                    'brain_id': p.brain_id,
+                    'goal_id': binding['goal_id'],
+                    'revision': int(binding['revision']),
+                    'binding_id': binding['id'],
+                    'source': 'background_text',
+                    'engine_json': '{}',
+                    'path': key,
+                    'draft_ref': str(draft_ref),
+                    'sha256': sha256,
+                    'size': int(size),
+                    'evidence_id': str(evidence_id or ''),
+                    'idem_key': idem,
+                    'fingerprint': G.fingerprint(binding['id'], key, sha256, 'background_text'),
+                    'status': self._refusal_status(refusal) if refusal else 'candidate',
+                    'status_reason': refusal,
+                    'created_at': now,
+                    'updated_at': now,
+                },
+            )
+            self._maybe_close_binding(c, binding['id'], now)
+            return self._sub_by_id(c, sub_id)
 
-    def latest_candidate(self, p: Principal, goal_id: str, revision: int, binding_id: Optional[str] = None,
-                         supersede_older: bool = False) -> Optional[dict]:
-        """Bản `candidate` mới nhất của revision (hay của một liên kết). `supersede_older`: các bản cũ hơn CÙNG liên kết
-        thành `superseded` (bàn giao cuối lượt chỉ đăng bản mới nhất, mục 4.4)."""
+    def latest_candidate(
+        self,
+        p: Principal,
+        goal_id: str,
+        revision: int,
+        binding_id: Optional[str] = None,
+        supersede_older: bool = False,
+    ) -> Optional[dict]:
+        """Newest `candidate` of the revision (or of one binding). `supersede_older`: older ones of the SAME binding
+        become `superseded` (the end-of-turn handoff publishes only the newest)."""
+        query = "SELECT * FROM submissions WHERE goal_id = ? AND revision = ? AND status = 'candidate' AND brain_id = ?"
+        params: list = [goal_id, int(revision), p.brain_id]
+        if binding_id:
+            query += ' AND binding_id = ?'
+            params.append(binding_id)
         now = time.time()
         with self._Tx(self) as c:
-            q, args = ("SELECT * FROM submissions WHERE goal_id=? AND revision=? AND status='candidate' AND brain_id=?",
-                       [goal_id, int(revision), p.brain_id])
-            if binding_id:
-                q += " AND binding_id=?"
-                args.append(binding_id)
-            rows = c.execute(q + " ORDER BY created_at DESC, rowid DESC", args).fetchall()
-            if not rows:
+            found = _all(c, query + ' ORDER BY created_at DESC, rowid DESC', *params)
+            if not found:
                 return None
+            newest = found[0]
             if supersede_older:
-                for r in rows[1:]:
-                    if r["binding_id"] == rows[0]["binding_id"]:
-                        self._sub_set(c, r["id"], "superseded", "newer_submission", now)
-            return self._sub(rows[0])
+                for older in found[1:]:
+                    if older['binding_id'] == newest['binding_id']:
+                        self._sub_set(c, older['id'], 'superseded', 'newer_submission', now)
+            return self._sub(newest)
 
     def republish_latest(self, p: Principal, goal_id: str) -> Optional[dict]:
-        """Đăng lại (mục 4.5): file đích đã bị xoá mà revision hiện tại có bản đã đăng. Tạo bản nộp `republish` chép bản
-        đã đăng mới nhất (cùng file nháp, cùng sha), dưới liên kết MỚI ghim quyền revision ĐANG hiệu lực; không dùng lại
-        liên kết cũ. Không có quyền hiệu lực hay không có bản đã đăng: None. Không gọi model."""
+        """Republish: the target file was deleted while the current revision has a published submission. Creates a
+        `republish` submission copying the newest published one (same draft file, same sha) under a NEW binding
+        pinned to the revision grant IN FORCE; old bindings are never reused. No authority or nothing published:
+        None. No model call."""
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None or self._scope_state(c, row)["state"] != "granted":
+            goal = self._goal_row(c, p, goal_id)
+            if goal is None or self._scope_state(c, goal)['state'] != 'granted':
                 return None
-            rev = int(row["revision"])
-            s = c.execute("SELECT * FROM submissions WHERE goal_id=? AND revision=? AND status='published' "
-                          "ORDER BY updated_at DESC, rowid DESC LIMIT 1", (goal_id, rev)).fetchone()
-            if s is None:
+            revision = int(goal['revision'])
+            last = _one(
+                c,
+                "SELECT * FROM submissions WHERE goal_id = ? AND revision = ? AND status = 'published' "
+                'ORDER BY updated_at DESC, rowid DESC LIMIT 1',
+                goal_id,
+                revision,
+            )
+            if last is None:
                 return None
             agent = self._goal_agent(c, goal_id)
-            ref = _nid("rp")
-            b, _why = self._open_binding(c, row, rev, "republish", ref, agent, self._agent_version(c, agent), now,
-                                         status="sealed")
-            if b is None:
+            ref = _new_id('rp')
+            binding, _refusal = self._open_binding(
+                c,
+                goal,
+                revision,
+                'republish',
+                ref,
+                agent,
+                self._agent_version(c, agent),
+                now,
+                status='sealed',
+            )
+            if binding is None:
                 return None
-            sid = _nid("sub")
-            c.execute("INSERT INTO submissions(id,brain_id,goal_id,revision,binding_id,source,engine_json,path,draft_ref,"
-                      "sha256,size,normalized_em_dash,evidence_id,idem_key,fingerprint,derived_from,status,created_at,"
-                      "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (sid, p.brain_id, goal_id, rev, b["id"], "republish", "{}", s["path"], s["draft_ref"],
-                       s["sha256"], s["size"], s["normalized_em_dash"], s["evidence_id"], f"republish:{ref}",
-                       G.fingerprint(b["id"], s["path"], s["sha256"], "republish"), s["id"], "candidate", now, now))
-            return self._sub(c.execute("SELECT * FROM submissions WHERE id=?", (sid,)).fetchone())
+            sub_id = _new_id('sub')
+            copied = {
+                name: last[name]
+                for name in (
+                    'path',
+                    'draft_ref',
+                    'sha256',
+                    'size',
+                    'normalized_em_dash',
+                    'evidence_id',
+                )
+            }
+            _insert(
+                c,
+                'submissions',
+                {
+                    'id': sub_id,
+                    'brain_id': p.brain_id,
+                    'goal_id': goal_id,
+                    'revision': revision,
+                    'binding_id': binding['id'],
+                    'source': 'republish',
+                    'engine_json': '{}',
+                    **copied,
+                    'idem_key': 'republish:' + ref,
+                    'fingerprint': G.fingerprint(
+                        binding['id'], last['path'], last['sha256'], 'republish'
+                    ),
+                    'derived_from': last['id'],
+                    'status': 'candidate',
+                    'created_at': now,
+                    'updated_at': now,
+                },
+            )
+            return self._sub_by_id(c, sub_id)
 
-    # ───────────── đăng của host: bốn bước (mục 4.5) ─────────────
+    # ---------------------------------------------------------------- host publishing in four steps
 
-    def publish_intent(self, p: Principal, sub_id: str, rel: str, cur_sha: Optional[str], extra_intent: dict,
-                       now: Optional[float] = None) -> dict:
-        """Bước 1: kiểm `binding_may_finish`, quyền `publish` đúng đích, tạm dừng và chốt guard; đọc baseline. `cur_sha`
-        là hash đích người gọi vừa đọc (None: chưa có file). Đích đã cùng hash (nhánh `same`): ghi mốc NGAY trong giao
-        dịch này, sau khi đã kiểm quyền. Đích có bytes lạ không khớp baseline: `conflict`. Đạt: ghi hành động `publish`
-        mang liên kết và bản nộp, bản nộp sang `publishing`. `now`: đồng hồ của vòng thức (cùng đồng hồ với lượt việc
-        và hạn khoá, như begin_action)."""
+    def _brain_submission(self, c, p: Principal, sub_id: str):
+        return _one(
+            c, 'SELECT * FROM submissions WHERE id = ? AND brain_id = ?', str(sub_id), p.brain_id
+        )
+
+    @staticmethod
+    def _binding_of(c, sub):
+        return _one(c, 'SELECT * FROM bindings WHERE id = ?', sub['binding_id'])
+
+    def _insert_publish_action(
+        self, c, sub, status: str, lease, intent: dict, receipt: dict, now: float
+    ) -> str:
+        action_id = 'act_' + secrets.token_hex(8)
+        revision = int(sub['revision'])
+        _insert(
+            c,
+            'actions',
+            {
+                'id': action_id,
+                'goal_id': sub['goal_id'],
+                'revision': revision,
+                'kind': 'publish',
+                'seq': self._next_seq(c, sub['goal_id'], revision, 'publish'),
+                'status': status,
+                'lease_until': lease,
+                'intent_json': _dump(intent),
+                'receipt_json': _dump(receipt) if receipt else '{}',
+                'created_at': now,
+                'updated_at': now,
+            },
+        )
+        return action_id
+
+    @staticmethod
+    def _adoption_cols(sub, now: float) -> dict:
+        return {'adopted_at': now} if sub['source'] in HOST_SOURCES else {}
+
+    def publish_intent(
+        self,
+        p: Principal,
+        sub_id: str,
+        rel: str,
+        cur_sha: Optional[str],
+        extra_intent: dict,
+        now: Optional[float] = None,
+    ) -> dict:
+        """Step 1: check `binding_may_finish`, `publish` authority on that target, pause and guard latch; read the
+        baseline. `cur_sha` is the target hash the caller just read (None: no file yet). Target already equal (the
+        `same` branch): record the baseline RIGHT in this transaction, after the authority checks. Target holding
+        unknown bytes that do not match the baseline: `conflict`. Otherwise write a `publish` action carrying the
+        binding and submission, and move the submission to `publishing`. `now` is the wake clock (same clock as
+        turns and leases, as in begin_action)."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
-            s = c.execute("SELECT * FROM submissions WHERE id=? AND brain_id=?", (str(sub_id), p.brain_id)).fetchone()
-            if s is None:
-                return {"status": "none"}
-            if s["status"] != "candidate":
-                return {"status": "not_candidate", "submission_status": s["status"]}
-            b = c.execute("SELECT * FROM bindings WHERE id=?", (s["binding_id"],)).fetchone()
-            why = self._binding_block(c, b, finishing=True)
-            if not why and not G.allows(self._binding_grant(c, b), "publish", s["path"]):
-                why = "path_not_in_scope"
-            if why:
-                self._sub_set(c, s["id"], "superseded" if why == "revision_changed" else "stale", why, now)
-                return {"status": "stale", "reason": why}
-            row = c.execute("SELECT * FROM goals WHERE id=?", (s["goal_id"],)).fetchone()
-            held = self._publish_held(c, row, int(s["revision"]))
+            sub = self._brain_submission(c, p, sub_id)
+            if sub is None:
+                return {'status': 'none'}
+            if sub['status'] != 'candidate':
+                return {'status': 'not_candidate', 'submission_status': sub['status']}
+            binding = self._binding_of(c, sub)
+            refusal = self._binding_block(c, binding, finishing=True)
+            if not refusal and not G.allows(
+                self._binding_grant(c, binding), 'publish', sub['path']
+            ):
+                refusal = 'path_not_in_scope'
+            if refusal:
+                self._sub_set(c, sub['id'], self._refusal_status(refusal), refusal, now)
+                return {'status': 'stale', 'reason': refusal}
+            goal = self._goal_by_id(c, sub['goal_id'])
+            held = self._publish_held(c, goal, int(sub['revision']))
             if held:
-                return {"status": "held", "reason": held}
-            pub = c.execute("SELECT * FROM published WHERE goal_id=? AND path=?", (s["goal_id"], rel)).fetchone()
-            base = {"path": rel, "key": s["path"], "sha256": s["sha256"], "binding_id": s["binding_id"],
-                    "submission_id": s["id"], **(extra_intent or {})}
-            if cur_sha == s["sha256"]:
-                aid = f"act_{secrets.token_hex(8)}"
-                seq = self._next_seq(c, s["goal_id"], int(s["revision"]), "publish")
-                c.execute("INSERT INTO actions(id,goal_id,revision,kind,seq,status,lease_until,intent_json,receipt_json,"
-                          "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                          (aid, s["goal_id"], int(s["revision"]), "publish", seq, "succeeded", None,
-                           _j({**base, "before": cur_sha}), _j({"same": True, "commit_at": now, "sha256": cur_sha}),
-                           now, now))
-                self._set_published_c(c, s["goal_id"], rel, s["sha256"], aid, now)
-                self._sub_set(c, s["id"], "published", "same", now, publish_action_id=aid,
-                              **({"adopted_at": now} if s["source"] in HOST_SOURCES else {}))
-                if s["source"] not in HOST_SOURCES:
-                    # Còn bước tiếp nhận riêng: có lịch hoàn tất phòng khi bước đó lỗi (review mã A4 vòng 2, P2-2).
-                    self._wake(c, s["goal_id"], row["brain_id"], "settle", now + R.LEASE_EXTRA_S,
-                               "tiếp nhận lần đăng đã chốt", keep_earlier=True)
-                return {"status": "same", "action_id": aid, "sha256": cur_sha}
-            if cur_sha is not None and (pub is None or pub["sha256"] != cur_sha):
-                self._sub_set(c, s["id"], "conflict", "target_changed" if pub else "no_baseline", now)
-                c.execute("INSERT OR IGNORE INTO goal_events(goal_id,revision,kind,source,payload_json,by,"
-                          "idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                          (s["goal_id"], int(s["revision"]), "publish_conflict", "host",
-                           _j({"path": rel, "found_sha256": cur_sha, "submission_id": s["id"]}), p.by,
-                           f"publish_conflict:{rel}:{cur_sha[:16]}", now))
-                c.execute("INSERT OR IGNORE INTO outbox(goal_id,kind,payload_json,created_at,idem) VALUES(?,?,?,?,?)",
-                          (s["goal_id"], "goal.publish_conflict",
-                           _j({"revision": int(row["revision"]), "path": rel, "had_baseline": pub is not None}),
-                           now, f"publish_conflict:{rel}:{cur_sha[:16]}"))
-                return {"status": "conflict", "had_baseline": pub is not None}
-            aid = f"act_{secrets.token_hex(8)}"
-            seq = self._next_seq(c, s["goal_id"], int(s["revision"]), "publish")
+                return {'status': 'held', 'reason': held}
+            baseline = _one(
+                c, 'SELECT * FROM published WHERE goal_id = ? AND path = ?', sub['goal_id'], rel
+            )
+            intent = {
+                'path': rel,
+                'key': sub['path'],
+                'sha256': sub['sha256'],
+                'binding_id': sub['binding_id'],
+                'submission_id': sub['id'],
+                **(extra_intent or {}),
+                'before': cur_sha,
+            }
+            if cur_sha == sub['sha256']:
+                receipt = {'same': True, 'commit_at': now, 'sha256': cur_sha}
+                action_id = self._insert_publish_action(
+                    c, sub, 'succeeded', None, intent, receipt, now
+                )
+                self._set_published_c(c, sub['goal_id'], rel, sub['sha256'], action_id, now)
+                self._sub_set(
+                    c,
+                    sub['id'],
+                    'published',
+                    'same',
+                    now,
+                    publish_action_id=action_id,
+                    **self._adoption_cols(sub, now),
+                )
+                if sub['source'] not in HOST_SOURCES:
+                    # A separate adoption step follows: give it a completion schedule in case that step fails.
+                    self._wake(
+                        c,
+                        sub['goal_id'],
+                        goal['brain_id'],
+                        'settle',
+                        now + R.LEASE_EXTRA_S,
+                        'tiếp nhận lần đăng đã chốt',
+                        keep_earlier=True,
+                    )
+                return {'status': 'same', 'action_id': action_id, 'sha256': cur_sha}
+            if cur_sha is not None and (baseline is None or baseline['sha256'] != cur_sha):
+                return self._publish_conflict(c, p, sub, goal, rel, cur_sha, baseline, now)
             lease = now + R.LEASE_EXTRA_S
-            c.execute("INSERT INTO actions(id,goal_id,revision,kind,seq,status,lease_until,intent_json,receipt_json,"
-                      "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                      (aid, s["goal_id"], int(s["revision"]), "publish", seq, "running", lease,
-                       _j({**base, "before": cur_sha}), "{}", now, now))
-            self._reason_timer(c, s["goal_id"], row["brain_id"], "action_recovery", lease + 1, int(s["revision"]), now)
-            self._sub_set(c, s["id"], "publishing", "", now, publish_action_id=aid)
-            return {"status": "intent", "action_id": aid, "before": cur_sha}
+            action_id = self._insert_publish_action(c, sub, 'running', lease, intent, {}, now)
+            self._reason_timer(
+                c,
+                sub['goal_id'],
+                goal['brain_id'],
+                'action_recovery',
+                lease + 1,
+                int(sub['revision']),
+                now,
+            )
+            self._sub_set(c, sub['id'], 'publishing', '', now, publish_action_id=action_id)
+            return {'status': 'intent', 'action_id': action_id, 'before': cur_sha}
+
+    def _publish_conflict(
+        self, c, p: Principal, sub, goal, rel: str, cur_sha: str, baseline, now: float
+    ) -> dict:
+        had_baseline = baseline is not None
+        self._sub_set(
+            c, sub['id'], 'conflict', 'target_changed' if had_baseline else 'no_baseline', now
+        )
+        idem = 'publish_conflict:%s:%s' % (rel, cur_sha[:16])
+        found = {'path': rel, 'found_sha256': cur_sha, 'submission_id': sub['id']}
+        _insert(
+            c,
+            'goal_events',
+            {
+                'goal_id': sub['goal_id'],
+                'revision': int(sub['revision']),
+                'kind': 'publish_conflict',
+                'source': 'host',
+                'payload_json': _dump(found),
+                'by': p.by,
+                'idempotency_key': idem,
+                'created_at': now,
+            },
+            conflict='IGNORE',
+        )
+        notice = {'revision': int(goal['revision']), 'path': rel, 'had_baseline': had_baseline}
+        _insert(
+            c,
+            'outbox',
+            {
+                'goal_id': sub['goal_id'],
+                'kind': 'goal.publish_conflict',
+                'payload_json': _dump(notice),
+                'created_at': now,
+                'idem': idem,
+            },
+            conflict='IGNORE',
+        )
+        return {'status': 'conflict', 'had_baseline': had_baseline}
 
     @staticmethod
     def _next_seq(c, goal_id: str, revision: int, kind: str) -> int:
-        return int(c.execute("SELECT COALESCE(MAX(seq),0) FROM actions WHERE goal_id=? AND revision=? AND kind=?",
-                             (goal_id, int(revision), kind)).fetchone()[0]) + 1
+        top = c.execute(
+            'SELECT COALESCE(MAX(seq), 0) FROM actions WHERE goal_id = ? AND revision = ? AND kind = ?',
+            (goal_id, int(revision), kind),
+        ).fetchone()[0]
+        return int(top) + 1
 
     @staticmethod
     def _set_published_c(c, goal_id: str, rel: str, sha: str, action_id: str, now: float) -> None:
-        c.execute("INSERT INTO published VALUES(?,?,?,?,?) ON CONFLICT(goal_id,path) DO UPDATE SET "
-                  "sha256=excluded.sha256, action_id=excluded.action_id, created_at=excluded.created_at",
-                  (goal_id, rel, sha, action_id, now))
+        c.execute(
+            'INSERT INTO published (goal_id, path, sha256, action_id, created_at) VALUES (?, ?, ?, ?, ?) '
+            'ON CONFLICT (goal_id, path) DO UPDATE SET sha256 = excluded.sha256, action_id = excluded.action_id, '
+            'created_at = excluded.created_at',
+            (goal_id, rel, sha, action_id, now),
+        )
 
     def _publish_rows(self, c, p: Principal, action_id: str) -> tuple:
-        a = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.id=? AND g.brain_id=?",
-                      (str(action_id), p.brain_id)).fetchone()
-        if a is None:
-            raise ScopeError("hành động không tồn tại trong brain này")
-        it = json.loads(a["intent_json"] or "{}")
-        s = c.execute("SELECT * FROM submissions WHERE id=?", (str(it.get("submission_id") or ""),)).fetchone()
-        return a, it, s
+        action = _one(
+            c,
+            'SELECT a.* FROM actions AS a JOIN goals AS g ON g.id = a.goal_id WHERE a.id = ? AND g.brain_id = ?',
+            str(action_id),
+            p.brain_id,
+        )
+        if action is None:
+            raise ScopeError('hành động không tồn tại trong brain này')
+        intent = json.loads(action['intent_json'] or '{}')
+        sub = _one(
+            c, 'SELECT * FROM submissions WHERE id = ?', str(intent.get('submission_id') or '')
+        )
+        return action, intent, sub
+
+    @staticmethod
+    def _receipt(action) -> dict:
+        return json.loads(action['receipt_json'] or '{}')
+
+    @staticmethod
+    def _close_action(c, action_id: str, status: str, receipt: dict, now: float) -> None:
+        c.execute(
+            'UPDATE actions SET status = ?, lease_until = NULL, receipt_json = ?, updated_at = ? WHERE id = ?',
+            (status, _dump(receipt), now, action_id),
+        )
 
     def publish_commit(self, p: Principal, action_id: str, read_sha) -> dict:
-        """Bước 3, mốc commit, `BEGIN IMMEDIATE` tuần tự với thu hồi: kiểm lại `binding_may_finish`, tạm dừng, chốt
-        guard, rồi đọc lại hash đích (`read_sha()`, None khi chưa có file) so với baseline của bước 1. Đạt: ghi
-        `commit_at`. Không đạt: hành động huỷ (`aborted`), bản nộp về `candidate` nếu quyền đã ghim còn, không thì
-        `stale`; đích đổi giữa chừng thì về `candidate` để lần đăng sau báo xung đột đúng luật."""
+        """Step 3, the commit point, `BEGIN IMMEDIATE` ordered against revocation: re-check `binding_may_finish`,
+        pause and guard latch, then re-read the target hash (`read_sha()`, None when there is no file) against the
+        step-1 baseline. Pass: record `commit_at`. Fail: the action is cancelled (`aborted`) and the submission goes
+        back to `candidate` while its pinned authority holds, otherwise `stale`; a target that changed in between goes
+        back to `candidate` so the next publish reports the conflict properly."""
         now = time.time()
         with self._Tx(self) as c:
-            a, it, s = self._publish_rows(c, p, action_id)
-            if a["status"] != "running" or s is None:
-                return {"status": "gone"}
-            rc = json.loads(a["receipt_json"] or "{}")
-            if rc.get("commit_at"):
-                return {"status": "committed", "commit_at": rc["commit_at"]}
-            b = c.execute("SELECT * FROM bindings WHERE id=?", (s["binding_id"],)).fetchone()
-            why = self._binding_block(c, b, finishing=True)
-            row = c.execute("SELECT * FROM goals WHERE id=?", (a["goal_id"],)).fetchone()
-            held = "" if why else self._publish_held(c, row, int(s["revision"]))
-            moved = ""
-            if not why and not held:
-                cur = read_sha()
-                if cur != it.get("before"):
-                    moved = "target_changed"
-            if why or held or moved:
-                c.execute("UPDATE actions SET status='cancelled', lease_until=NULL, receipt_json=?, updated_at=? WHERE id=?",
-                          (_j({"error_code": "aborted", "reason": why or held or moved}), now, action_id))
-                if s["status"] == "publishing":
-                    nxt = "candidate" if not why else ("superseded" if why == "revision_changed" else "stale")
-                    self._sub_set(c, s["id"], nxt, why or held or moved, now)
-                return {"status": "aborted", "reason": why or held or moved}
-            c.execute("UPDATE actions SET receipt_json=?, updated_at=? WHERE id=?",
-                      (_j({"commit_at": now}), now, action_id))
-            # Tác động đã được phép: từ đây nó có lịch hoàn tất RIÊNG, không phụ thuộc lịch làm việc (tạm dừng, thu hồi,
-            # huỷ không làm mất đường hoàn tất; review mã A4 vòng 1, P2-2).
-            self._wake(c, a["goal_id"], row["brain_id"], "settle", float(a["lease_until"] or now) + 1,
-                       "hoàn tất lần đăng đã chốt")
-            return {"status": "committed", "commit_at": now}
+            action, intent, sub = self._publish_rows(c, p, action_id)
+            if sub is None or action['status'] != 'running':
+                return {'status': 'gone'}
+            committed = self._receipt(action).get('commit_at')
+            if committed:
+                return {'status': 'committed', 'commit_at': committed}
+            refusal = self._binding_block(c, self._binding_of(c, sub), finishing=True)
+            goal = self._goal_by_id(c, action['goal_id'])
+            stop = refusal or self._publish_held(c, goal, int(sub['revision']))
+            if not stop and read_sha() != intent.get('before'):
+                stop = 'target_changed'
+            if stop:
+                self._close_action(
+                    c, action_id, 'cancelled', {'error_code': 'aborted', 'reason': stop}, now
+                )
+                if sub['status'] == 'publishing':
+                    after = self._refusal_status(refusal) if refusal else 'candidate'
+                    self._sub_set(c, sub['id'], after, stop, now)
+                return {'status': 'aborted', 'reason': stop}
+            c.execute(
+                'UPDATE actions SET receipt_json = ?, updated_at = ? WHERE id = ?',
+                (_dump({'commit_at': now}), now, action_id),
+            )
+            # The effect is now authorised: from here it has its OWN completion schedule, independent of the work
+            # schedule (pause, revoke or cancel never lose the way to finish it).
+            self._wake(
+                c,
+                action['goal_id'],
+                goal['brain_id'],
+                'settle',
+                float(action['lease_until'] or now) + 1,
+                'hoàn tất lần đăng đã chốt',
+            )
+            return {'status': 'committed', 'commit_at': now}
 
     def publish_finish(self, p: Principal, action_id: str, got_sha: Optional[str]) -> dict:
-        """Bước 4 (luật tác động đã commit): đích bằng sha bản nộp thì ghi mốc, bản nộp `published`; khác thì
-        `conflict`. Không kiểm lại liên kết hay quyền: tác động đã được phép ở mốc commit."""
+        """Step 4 (committed-effect rule): the target equal to the submission sha records the baseline and marks the
+        submission `published`; otherwise `conflict`. Binding and authority are not re-checked: the effect was
+        authorised at the commit point."""
         now = time.time()
         with self._Tx(self) as c:
-            a, it, s = self._publish_rows(c, p, action_id)
-            rc = json.loads(a["receipt_json"] or "{}")
-            if a["status"] != "running" or s is None:
-                return {"status": "gone"}
-            if got_sha is not None and got_sha == it.get("sha256"):
-                c.execute("UPDATE actions SET status='succeeded', lease_until=NULL, receipt_json=?, updated_at=? WHERE id=?",
-                          (_j({**rc, "path": it.get("path"), "sha256": got_sha, "before": it.get("before")}), now,
-                           action_id))
-                self._set_published_c(c, a["goal_id"], it["path"], got_sha, action_id, now)
-                self._sub_set(c, s["id"], "published", "", now,
-                              **({"adopted_at": now} if s["source"] in HOST_SOURCES else {}))
-                self._settle_done(c, a["goal_id"])
-                return {"status": "published", "sha256": got_sha}
-            c.execute("UPDATE actions SET status='uncertain', lease_until=NULL, receipt_json=?, updated_at=? WHERE id=?",
-                      (_j({**rc, "path": it.get("path"), "sha256": got_sha, "error_code": "target_changed"}), now,
-                       action_id))
-            self._sub_set(c, s["id"], "conflict", "target_changed_after_commit", now)
-            self._settle_done(c, a["goal_id"])
-            return {"status": "conflict"}
+            action, intent, sub = self._publish_rows(c, p, action_id)
+            receipt = self._receipt(action)
+            if sub is None or action['status'] != 'running':
+                return {'status': 'gone'}
+            goal_id = action['goal_id']
+            if got_sha is not None and got_sha == intent.get('sha256'):
+                done = {
+                    **receipt,
+                    'path': intent.get('path'),
+                    'sha256': got_sha,
+                    'before': intent.get('before'),
+                }
+                self._close_action(c, action_id, 'succeeded', done, now)
+                self._set_published_c(c, goal_id, intent['path'], got_sha, action_id, now)
+                self._sub_set(c, sub['id'], 'published', '', now, **self._adoption_cols(sub, now))
+                self._settle_done(c, goal_id)
+                return {'status': 'published', 'sha256': got_sha}
+            moved = {
+                **receipt,
+                'path': intent.get('path'),
+                'sha256': got_sha,
+                'error_code': 'target_changed',
+            }
+            self._close_action(c, action_id, 'uncertain', moved, now)
+            self._sub_set(c, sub['id'], 'conflict', 'target_changed_after_commit', now)
+            self._settle_done(c, goal_id)
+            return {'status': 'conflict'}
 
     @staticmethod
     def _publish_held(c, row, revision: int) -> str:
-        """Can thiệp của người dùng chặn một lần đăng CHƯA qua mốc commit, đọc trong giao dịch của người gọi: tạm dừng,
-        chốt guard, và phản hồi cách hiểu mới nhất của đúng revision là "Chưa đúng ý" (review mã A4 vòng 1, P1-1).
-        Đổi lại "Đúng ý" sau đó thì phản hồi mới nhất không còn là từ chối, lần đăng sau đi tiếp."""
-        if int(row["paused"] or 0):
-            return "paused"
-        if row["block_reason"] == "guard":
-            return "guard"
-        fb = c.execute("SELECT kind FROM goal_events WHERE goal_id=? AND revision=? AND kind IN "
-                       "('feedback.goal_fit_confirmed','feedback.goal_fit_rejected') ORDER BY id DESC LIMIT 1",
-                       (row["id"], int(revision))).fetchone()
-        if fb is not None and fb["kind"] == "feedback.goal_fit_rejected":
-            return "fit_rejected"
-        return ""
+        """User interventions that stop a publish NOT yet past the commit point, read in the caller's transaction:
+        pause, guard latch, and the newest fit feedback of exactly this revision being "not what I meant". Switching
+        back to "that's right" later lifts it, so the next publish proceeds."""
+        if int(row['paused'] or 0):
+            return 'paused'
+        if row['block_reason'] == 'guard':
+            return 'guard'
+        newest = _one(
+            c,
+            'SELECT kind FROM goal_events WHERE goal_id = ? AND revision = ? '
+            "AND kind IN ('feedback.goal_fit_confirmed', 'feedback.goal_fit_rejected') ORDER BY id DESC LIMIT 1",
+            row['id'],
+            int(revision),
+        )
+        if newest is not None and newest['kind'] == 'feedback.goal_fit_rejected':
+            return 'fit_rejected'
+        return ''
 
-    @staticmethod
-    def _settle_left(c, goal_id: str) -> int:
-        """Số nghĩa vụ hoàn tất còn mở của một mục tiêu: lần đăng đã commit chưa xong, và bản nộp đã đăng mà chưa tiếp
-        nhận (nguồn cần bước tiếp nhận riêng). Lịch `settle` sống tới khi số này về 0 (review mã A4 vòng 2, P2-2)."""
-        running = [r for r in c.execute("SELECT receipt_json FROM actions WHERE goal_id=? AND kind='publish' AND "
-                                        "status='running'", (goal_id,)).fetchall()
-                   if json.loads(r["receipt_json"] or "{}").get("commit_at")]
-        unadopted = c.execute("SELECT COUNT(*) FROM submissions WHERE goal_id=? AND status='published' AND "
-                              "adopted_at IS NULL AND source IN ('submit_tool','approved_draft')",
-                              (goal_id,)).fetchone()[0]
-        # Bản `candidate` được giữ vì file nháp tạm thời không đọc được (review mã A4 vòng 3): chưa qua mốc commit nhưng
-        # đã là bản hợp lệ chờ đăng lại bằng code.
-        held = c.execute("SELECT COUNT(*) FROM submissions WHERE goal_id=? AND status='candidate' AND "
-                         "hold_until IS NOT NULL", (goal_id,)).fetchone()[0]
-        return len(running) + int(unadopted) + int(held)
+    _UNADOPTED_SQL = (
+        "FROM submissions WHERE goal_id = ? AND status = 'published' AND adopted_at IS NULL "
+        "AND source IN ('submit_tool', 'approved_draft')"
+    )
+    _HELD_SQL = (
+        "FROM submissions WHERE goal_id = ? AND status = 'candidate' AND hold_until IS NOT NULL"
+    )
+
+    @classmethod
+    def _committed_running(cls, c, goal_id: str) -> list:
+        rows = _all(
+            c,
+            "SELECT lease_until, receipt_json FROM actions WHERE goal_id = ? AND kind = 'publish' AND status = 'running'",
+            goal_id,
+        )
+        return [row for row in rows if cls._receipt(row).get('commit_at')]
+
+    @classmethod
+    def _settle_left(cls, c, goal_id: str) -> int:
+        """Open completion duties of a goal: committed publishes not yet finished, published submissions not yet
+        adopted (sources with their own adoption step), and `candidate` submissions held because their draft could
+        not be read for a moment (valid, waiting to be republished by code). The `settle` schedule lives until this
+        reaches 0."""
+        running = len(cls._committed_running(c, goal_id))
+        unadopted = c.execute('SELECT COUNT(*) ' + cls._UNADOPTED_SQL, (goal_id,)).fetchone()[0]
+        held = c.execute('SELECT COUNT(*) ' + cls._HELD_SQL, (goal_id,)).fetchone()[0]
+        return running + int(unadopted) + int(held)
 
     @classmethod
     def _settle_next(cls, c, goal_id: str, now: float) -> Optional[float]:
-        """Giờ sớm nhất một nghĩa vụ hoàn tất còn mở tới lượt xét lại: hạn của lần đăng đã commit, hạn giữ bản nộp, hay
-        ngay sau một khoảng ngắn cho bản chưa tiếp nhận. None khi không còn nghĩa vụ."""
-        due = []
-        for r in c.execute("SELECT lease_until, receipt_json FROM actions WHERE goal_id=? AND kind='publish' AND "
-                           "status='running'", (goal_id,)).fetchall():
-            if json.loads(r["receipt_json"] or "{}").get("commit_at"):
-                due.append(float(r["lease_until"] or now) + 1)
-        for r in c.execute("SELECT hold_until FROM submissions WHERE goal_id=? AND status='candidate' AND "
-                           "hold_until IS NOT NULL", (goal_id,)).fetchall():
-            due.append(float(r["hold_until"]) + 1)
-        if c.execute("SELECT 1 FROM submissions WHERE goal_id=? AND status='published' AND adopted_at IS NULL AND "
-                     "source IN ('submit_tool','approved_draft') LIMIT 1", (goal_id,)).fetchone():
+        """Earliest time an open completion duty is due again: the lease of a committed publish, a submission hold,
+        or a short delay for one not yet adopted. None when nothing is left."""
+        due = [float(row['lease_until'] or now) + 1 for row in cls._committed_running(c, goal_id)]
+        due += [
+            float(row['hold_until']) + 1
+            for row in _all(c, 'SELECT hold_until ' + cls._HELD_SQL, goal_id)
+        ]
+        if _one(c, 'SELECT 1 ' + cls._UNADOPTED_SQL + ' LIMIT 1', goal_id):
             due.append(float(now) + R.LEASE_EXTRA_S)
-        return min(due) if due else None
+        return min(due, default=None)
 
     @classmethod
     def _settle_done(cls, c, goal_id: str) -> None:
-        """Không còn nghĩa vụ hoàn tất nào: bỏ lịch `settle`, và gỡ gác `publish_settling` để lịch làm việc xét tiếp các
-        lý do đang chờ (review mã A4 vòng 2, P2-3)."""
+        """No completion duty left: drop the `settle` schedule and lift the `publish_settling` guard so the work
+        schedule looks at pending reasons again."""
         if cls._settle_left(c, goal_id):
             return
-        c.execute("DELETE FROM wakeups WHERE goal_id=? AND kind='settle'", (goal_id,))
-        cur = c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=? AND "
-                        "block_reason='publish_settling'", (time.time(), goal_id))
-        if cur.rowcount:
+        c.execute("DELETE FROM wakeups WHERE goal_id = ? AND kind = 'settle'", (goal_id,))
+        lifted = c.execute(
+            "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? "
+            "WHERE id = ? AND block_reason = 'publish_settling'",
+            (time.time(), goal_id),
+        ).rowcount
+        if lifted:
             cls._recompute_wake(c, goal_id)
 
     def settle_pending(self, p: Principal, goal_id: str) -> int:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return 0
             return self._settle_left(c, goal_id)
 
     def ensure_settle(self, p: Principal, goal_id: str, due_at: float) -> None:
-        """Bảo đảm có lịch `settle` khi còn nghĩa vụ hoàn tất (giữ mốc sớm hơn nếu đã có)."""
+        """Make sure a `settle` schedule exists while completion duties remain (an earlier time is kept)."""
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is not None and self._settle_left(c, goal_id):
-                self._wake(c, goal_id, row["brain_id"], "settle", float(due_at), "hoàn tất lần đăng đã chốt",
-                           keep_earlier=True)
+            goal = self._goal_row(c, p, goal_id)
+            if goal is None or not self._settle_left(c, goal_id):
+                return
+            self._wake(
+                c,
+                goal_id,
+                goal['brain_id'],
+                'settle',
+                float(due_at),
+                'hoàn tất lần đăng đã chốt',
+                keep_earlier=True,
+            )
 
     def reject_submission(self, p: Principal, sub_id: str, reason: str) -> None:
-        """Bản nháp mất hay sai hash: không bao giờ đăng bytes khác sha đã nhận. Bản nộp `rejected` với lý do RIÊNG
-        (không phải xung đột file đích); hành động đăng đang chạy của nó (nếu có) chốt `failed` (review A4 vòng 2, P2-1)."""
+        """The draft is missing or its hash is wrong: bytes other than the received sha are never published. The
+        submission becomes `rejected` with its OWN reason (not a target conflict); its running publish action (if any)
+        ends `failed`."""
         now = time.time()
         with self._Tx(self) as c:
-            s = c.execute("SELECT * FROM submissions WHERE id=? AND brain_id=?", (str(sub_id), p.brain_id)).fetchone()
-            if s is None or s["status"] not in ("candidate", "publishing"):
+            sub = self._brain_submission(c, p, sub_id)
+            if sub is None or sub['status'] not in ('candidate', 'publishing'):
                 return
-            if s["publish_action_id"]:
-                a = c.execute("SELECT * FROM actions WHERE id=?", (s["publish_action_id"],)).fetchone()
-                if a is not None and a["status"] == "running":
-                    rc = json.loads(a["receipt_json"] or "{}")
-                    c.execute("UPDATE actions SET status='failed', lease_until=NULL, receipt_json=?, updated_at=? "
-                              "WHERE id=?", (_j({**rc, "error_code": reason}), now, a["id"]))
-            self._sub_set(c, s["id"], "rejected", reason, now)
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (s["goal_id"], int(s["revision"]), "submission_draft_lost", "host",
-                                                _j({"submission_id": s["id"], "reason": reason}), p.by, now))
-            self._settle_done(c, s["goal_id"])
+            if sub['publish_action_id']:
+                action = _one(c, 'SELECT * FROM actions WHERE id = ?', sub['publish_action_id'])
+                if action is not None and action['status'] == 'running':
+                    self._close_action(
+                        c,
+                        action['id'],
+                        'failed',
+                        {**self._receipt(action), 'error_code': reason},
+                        now,
+                    )
+            self._sub_set(c, sub['id'], 'rejected', reason, now)
+            lost = {'submission_id': sub['id'], 'reason': reason}
+            self._log_event(
+                c,
+                sub['goal_id'],
+                'submission_draft_lost',
+                _dump(lost),
+                p.by,
+                now,
+                revision=int(sub['revision']),
+                source='host',
+            )
+            self._settle_done(c, sub['goal_id'])
+
+    @staticmethod
+    def _backoff(attempt: int) -> float:
+        """60 seconds, doubling, capped at one hour."""
+        return min(3600.0, 60.0 * 2 ** min(attempt - 1, 6))
 
     def publish_retry(self, p: Principal, action_id: str, now: float) -> dict:
-        """Lần đăng ĐÃ commit chưa hoàn tất được vì lỗi đọc hay ghi tạm thời (file đang mở, khoá chia sẻ): KHÔNG chốt
-        xung đột. Giữ hành động `running`, nới hạn với giãn cách tăng dần, hẹn lịch `settle` để đối soát lại (review mã
-        A4 vòng 1, P2-1). Chỉ chốt xung đột khi đọc được đích và nó khác cả baseline lẫn bản nộp."""
+        """A COMMITTED publish could not finish because of a transient read or write error (file open, sharing lock):
+        NO conflict is recorded. The action stays `running`, its lease grows with backoff and a `settle` schedule is
+        set to reconcile again. A conflict is only recorded once the target is readable and differs from both the
+        baseline and the submission."""
         with self._Tx(self) as c:
-            a, _it, _s = self._publish_rows(c, p, action_id)
-            rc = json.loads(a["receipt_json"] or "{}")
-            if a["status"] != "running" or not rc.get("commit_at"):
-                return {"status": "skip"}
-            n = int(rc.get("recovery_attempts") or 0) + 1
-            delay = min(3600.0, 60.0 * (2 ** min(n - 1, 6)))
-            until = float(now) + delay
-            c.execute("UPDATE actions SET lease_until=?, receipt_json=?, updated_at=? WHERE id=?",
-                      (until, _j({**rc, "recovery_attempts": n, "last_error": "io_transient"}), time.time(), action_id))
-            row = c.execute("SELECT brain_id FROM goals WHERE id=?", (a["goal_id"],)).fetchone()
-            c.execute("INSERT INTO wakeups(goal_id,brain_id,kind,due_at,reason,updated_at) VALUES(?,?,?,?,?,?) "
-                      "ON CONFLICT(goal_id,kind) DO UPDATE SET due_at=excluded.due_at, reason=excluded.reason, "
-                      "updated_at=excluded.updated_at",
-                      (a["goal_id"], row["brain_id"], "settle", until + 1, "thử lại hoàn tất lần đăng đã chốt",
-                       time.time()))
-            return {"status": "retry", "attempts": n, "next_at": until + 1}
+            action, _intent, _sub = self._publish_rows(c, p, action_id)
+            receipt = self._receipt(action)
+            if action['status'] != 'running' or not receipt.get('commit_at'):
+                return {'status': 'skip'}
+            attempt = int(receipt.get('recovery_attempts') or 0) + 1
+            until = float(now) + self._backoff(attempt)
+            retried = {**receipt, 'recovery_attempts': attempt, 'last_error': 'io_transient'}
+            c.execute(
+                'UPDATE actions SET lease_until = ?, receipt_json = ?, updated_at = ? WHERE id = ?',
+                (until, _dump(retried), time.time(), action_id),
+            )
+            brain_id = _one(c, 'SELECT brain_id FROM goals WHERE id = ?', action['goal_id'])[
+                'brain_id'
+            ]
+            self._wake(
+                c,
+                action['goal_id'],
+                brain_id,
+                'settle',
+                until + 1,
+                'thử lại hoàn tất lần đăng đã chốt',
+            )
+            return {'status': 'retry', 'attempts': attempt, 'next_at': until + 1}
 
     def committed_publishes(self, p: Principal, goal_id: str) -> list:
-        """Lần đăng đã qua mốc commit mà chưa xong, của một mục tiêu (mọi trạng thái mục tiêu)."""
-        with closing(self._conn()) as c:
-            rows = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.goal_id=? AND "
-                             "g.brain_id=? AND a.kind='publish' AND a.status='running' ORDER BY a.created_at",
-                             (goal_id, p.brain_id)).fetchall()
-            return [self._action(r) for r in rows if json.loads(r["receipt_json"] or "{}").get("commit_at")]
+        """Publishes of one goal that passed the commit point but are not finished (any goal status)."""
+        with self._reader() as c:
+            rows = _all(
+                c,
+                'SELECT a.* FROM actions AS a JOIN goals AS g ON g.id = a.goal_id WHERE a.goal_id = ? AND g.brain_id = ? '
+                "AND a.kind = 'publish' AND a.status = 'running' ORDER BY a.created_at",
+                goal_id,
+                p.brain_id,
+            )
+            return [self._action(row) for row in rows if self._receipt(row).get('commit_at')]
 
     def settle_cleanup(self, p: Principal, goal_id: str, now: Optional[float] = None) -> None:
-        """Cuối lần thức `settle`: hết nghĩa vụ thì bỏ lịch và gỡ gác; còn thì đặt lịch đúng giờ nghĩa vụ sớm nhất (thay
-        mốc nhận lịch của tick), không thức dày khi lỗi còn kéo dài."""
+        """End of a `settle` wake: no duties left drops the schedule and lifts the guard; otherwise the schedule moves
+        to the earliest duty (replacing the tick's claim mark), so a lasting error does not wake it densely."""
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
+            goal = self._goal_row(c, p, goal_id)
+            if goal is None:
                 return
             self._settle_done(c, goal_id)
-            nxt = self._settle_next(c, goal_id, time.time() if now is None else float(now))
-            if nxt is not None:
-                self._wake(c, goal_id, row["brain_id"], "settle", nxt, "hoàn tất lần đăng đã chốt")
+            upcoming = self._settle_next(c, goal_id, time.time() if now is None else float(now))
+            if upcoming is not None:
+                self._wake(
+                    c, goal_id, goal['brain_id'], 'settle', upcoming, 'hoàn tất lần đăng đã chốt'
+                )
 
     def hold_submission(self, p: Principal, sub_id: str, reason: str, now: float) -> dict:
-        """Bản `candidate` chưa đăng được vì file nháp tạm thời không đọc được (lỗi I/O, chưa qua mốc commit): giữ bản
-        nộp, hẹn lịch `settle` thử lại với giãn cách tăng dần (60 giây, gấp đôi, trần 1 giờ). Trong lúc giữ, lịch làm việc
-        gác `publish_settling`, không gọi model (review mã A4 vòng 3)."""
+        """A `candidate` could not be published because its draft was briefly unreadable (I/O error, before the
+        commit point): keep the submission and set a `settle` retry with backoff (60 seconds, doubling, capped at one
+        hour). Meanwhile the work schedule is guarded by `publish_settling` and no model is called."""
         with self._Tx(self) as c:
-            s = c.execute("SELECT * FROM submissions WHERE id=? AND brain_id=?", (str(sub_id), p.brain_id)).fetchone()
-            if s is None or s["status"] != "candidate":
-                return {"status": "skip"}
-            n = int(s["hold_attempts"] or 0) + 1
-            until = float(now) + min(3600.0, 60.0 * (2 ** min(n - 1, 6)))
-            c.execute("UPDATE submissions SET hold_attempts=?, hold_until=?, status_reason=?, updated_at=? WHERE id=?",
-                      (n, until, str(reason or "")[:80], time.time(), s["id"]))
-            row = c.execute("SELECT brain_id FROM goals WHERE id=?", (s["goal_id"],)).fetchone()
-            self._wake(c, s["goal_id"], row["brain_id"], "settle", until + 1, "thử đăng lại bản nộp đã giữ",
-                       keep_earlier=True)
-            return {"status": "held", "attempts": n, "next_at": until + 1}
+            sub = self._brain_submission(c, p, sub_id)
+            if sub is None or sub['status'] != 'candidate':
+                return {'status': 'skip'}
+            attempt = int(sub['hold_attempts'] or 0) + 1
+            until = float(now) + self._backoff(attempt)
+            c.execute(
+                'UPDATE submissions SET hold_attempts = ?, hold_until = ?, status_reason = ?, updated_at = ? WHERE id = ?',
+                (attempt, until, str(reason or '')[:80], time.time(), sub['id']),
+            )
+            brain_id = _one(c, 'SELECT brain_id FROM goals WHERE id = ?', sub['goal_id'])[
+                'brain_id'
+            ]
+            self._wake(
+                c,
+                sub['goal_id'],
+                brain_id,
+                'settle',
+                until + 1,
+                'thử đăng lại bản nộp đã giữ',
+                keep_earlier=True,
+            )
+            return {'status': 'held', 'attempts': attempt, 'next_at': until + 1}
 
     def held_submissions(self, p: Principal, goal_id: str) -> list:
-        with closing(self._conn()) as c:
-            return [self._sub(r) for r in c.execute(
-                "SELECT * FROM submissions WHERE goal_id=? AND brain_id=? AND status='candidate' AND hold_until IS NOT "
-                "NULL ORDER BY created_at", (goal_id, p.brain_id)).fetchall()]
+        with self._reader() as c:
+            rows = _all(
+                c,
+                'SELECT * ' + self._HELD_SQL + ' AND brain_id = ? ORDER BY created_at',
+                goal_id,
+                p.brain_id,
+            )
+        return [self._sub(row) for row in rows]
 
     def release_hold(self, p: Principal, sub_id: str) -> None:
-        """Hết lý do giữ (file nháp đọc lại được, hay bản này không còn là bản sẽ đăng): bỏ nghĩa vụ thử lại, bản nộp vẫn
-        `candidate`; nghĩa vụ về 0 thì gỡ gác để lịch làm việc đăng bản đã giữ rồi mới đánh giá."""
+        """The reason to hold is gone (the draft reads again, or this is no longer the one to publish): drop the retry
+        duty, the submission stays `candidate`; with no duties left the guard lifts so the work schedule publishes the
+        held one before assessing."""
         with self._Tx(self) as c:
-            s = c.execute("SELECT * FROM submissions WHERE id=? AND brain_id=?", (str(sub_id), p.brain_id)).fetchone()
-            if s is None or s["hold_until"] is None:
+            sub = self._brain_submission(c, p, sub_id)
+            if sub is None or sub['hold_until'] is None:
                 return
-            c.execute("UPDATE submissions SET hold_until=NULL, status_reason='', updated_at=? WHERE id=?",
-                      (time.time(), s["id"]))
-            self._settle_done(c, s["goal_id"])
+            c.execute(
+                "UPDATE submissions SET hold_until = NULL, status_reason = '', updated_at = ? WHERE id = ?",
+                (time.time(), sub['id']),
+            )
+            self._settle_done(c, sub['goal_id'])
 
     def publish_abort(self, p: Principal, action_id: str, reason: str) -> dict:
-        """Hành động đăng CHƯA qua mốc commit bị bỏ (đối soát, lỗi ghi file trước mốc): huỷ, bản nộp về `candidate` nếu
-        quyền đã ghim còn, không thì `stale`. Hành động đã commit thì không đụng (luật tác động đã commit)."""
+        """A publish action NOT yet past the commit point is dropped (reconciliation, a write error before the
+        commit): cancelled, and the submission goes back to `candidate` while its pinned authority holds, otherwise
+        `stale`. A committed action is left alone (committed-effect rule)."""
         now = time.time()
         with self._Tx(self) as c:
-            a, it, s = self._publish_rows(c, p, action_id)
-            rc = json.loads(a["receipt_json"] or "{}")
-            if a["status"] != "running" or rc.get("commit_at"):
-                return {"status": "skip"}
-            c.execute("UPDATE actions SET status='cancelled', lease_until=NULL, receipt_json=?, updated_at=? WHERE id=?",
-                      (_j({"error_code": "aborted", "reason": reason, "reconciled": True}), now, action_id))
-            if s is not None and s["status"] == "publishing":
-                b = c.execute("SELECT * FROM bindings WHERE id=?", (s["binding_id"],)).fetchone()
-                why = self._binding_block(c, b, finishing=True)
-                self._sub_set(c, s["id"], "candidate" if not why else
-                              ("superseded" if why == "revision_changed" else "stale"), why or reason, now)
-            return {"status": "aborted"}
+            action, _intent, sub = self._publish_rows(c, p, action_id)
+            if action['status'] != 'running' or self._receipt(action).get('commit_at'):
+                return {'status': 'skip'}
+            dropped = {'error_code': 'aborted', 'reason': reason, 'reconciled': True}
+            self._close_action(c, action_id, 'cancelled', dropped, now)
+            if sub is not None and sub['status'] == 'publishing':
+                refusal = self._binding_block(c, self._binding_of(c, sub), finishing=True)
+                after = self._refusal_status(refusal) if refusal else 'candidate'
+                self._sub_set(c, sub['id'], after, refusal or reason, now)
+            return {'status': 'aborted'}
 
     def adopt_submission(self, p: Principal, sub_id: str) -> str:
-        """Tiếp nhận một bản nộp đã đăng (bản tách của `finish_handoff`, mục 4.4): nối bằng chứng `chat_output`, sự kiện
-        `artifact_adopted` khoá `adopt:<submission_id>`, đóng bàn giao, nhả lịch, ghi `adopted_at`. MỘT giao dịch, chạy lại
-        không nhân đôi. Không ghi `published` lần nữa. Đã thu hồi sau commit: vẫn ghi bằng chứng và sự kiện (tác động là
-        thật) nhưng không nhả lịch."""
+        """Adopt a published submission (the split-out half of `finish_handoff`): link `chat_output` evidence, log
+        `artifact_adopted` keyed `adopt:<submission_id>`, close the handoff, release the schedule and set
+        `adopted_at`. ONE transaction, rerunning never duplicates, and `published` is not written again. Revoked after
+        the commit: evidence and event are still written (the effect is real) but the schedule is not released."""
         now = time.time()
         with self._Tx(self) as c:
-            s = c.execute("SELECT * FROM submissions WHERE id=? AND brain_id=?", (str(sub_id), p.brain_id)).fetchone()
-            if s is None or s["status"] != "published":
-                return "not_published"
-            if s["adopted_at"] is not None:
-                return "already"
-            row = c.execute("SELECT * FROM goals WHERE id=?", (s["goal_id"],)).fetchone()
-            b = c.execute("SELECT * FROM bindings WHERE id=?", (s["binding_id"],)).fetchone()
-            rev = int(s["revision"])
-            if s["evidence_id"]:
-                c.execute("INSERT OR IGNORE INTO evidence_links VALUES(?,?,?,?,?,?,?)",
-                          (s["goal_id"], rev, f"sub:{s['id']}", s["evidence_id"], "chat_output", s["sha256"], now))
-            src = "owner_approval" if s["source"] == "approved_draft" else "host"
-            ref = (b["origin_ref"] if b is not None and b["origin_kind"] == "handoff" else "")
-            c.execute("INSERT OR IGNORE INTO goal_events(goal_id,revision,kind,source,message_ref,payload_json,by,"
-                      "idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                      (s["goal_id"], rev, "artifact_adopted", src, ref,
-                       _j({"path": s["path"], "sha256": s["sha256"], "evidence_id": s["evidence_id"],
-                           "submission_id": s["id"], "source": s["source"]}), p.by, f"adopt:{s['id']}", now))
-            if b is not None and b["origin_kind"] == "handoff":
-                c.execute("UPDATE handoffs SET status='done', updated_at=? WHERE goal_id=? AND revision=? AND "
-                          "message_ref=? AND status IN ('pending','expired')", (now, s["goal_id"], rev, b["origin_ref"]))
-            c.execute("UPDATE submissions SET adopted_at=?, updated_at=? WHERE id=?", (now, now, s["id"]))
-            self._settle_done(c, s["goal_id"])
-            live = row is not None and row["status"] == "active" and not int(row["paused"] or 0) \
-                and int(row["revision"]) == rev and not self._binding_block(c, b, finishing=True)
-            if live:
-                ref_key = (f"handoff:{rev}" if b is not None and b["origin_kind"] == "handoff"
-                           else f"approval:{b['origin_ref'] if b is not None else s['id']}")
-                self._reason_event(c, s["goal_id"], row["brain_id"], "handoff_done", ref_key, rev)
-            if b is not None:
-                self._maybe_close_binding(c, b["id"], now)
-            return "adopted"
+            sub = self._brain_submission(c, p, sub_id)
+            if sub is None or sub['status'] != 'published':
+                return 'not_published'
+            if sub['adopted_at'] is not None:
+                return 'already'
+            goal = self._goal_by_id(c, sub['goal_id'])
+            binding = self._binding_of(c, sub)
+            from_chat = binding is not None and binding['origin_kind'] == 'handoff'
+            revision = int(sub['revision'])
+            if sub['evidence_id']:
+                _insert(
+                    c,
+                    'evidence_links',
+                    {
+                        'goal_id': sub['goal_id'],
+                        'revision': revision,
+                        'action_id': 'sub:' + sub['id'],
+                        'evidence_id': sub['evidence_id'],
+                        'kind': 'chat_output',
+                        'content_hash': sub['sha256'],
+                        'created_at': now,
+                    },
+                    conflict='IGNORE',
+                )
+            adopted = {name: sub[name] for name in ('path', 'sha256', 'evidence_id')}
+            adopted.update(submission_id=sub['id'], source=sub['source'])
+            _insert(
+                c,
+                'goal_events',
+                {
+                    'goal_id': sub['goal_id'],
+                    'revision': revision,
+                    'kind': 'artifact_adopted',
+                    'source': 'owner_approval' if sub['source'] == 'approved_draft' else 'host',
+                    'message_ref': binding['origin_ref'] if from_chat else '',
+                    'payload_json': _dump(adopted),
+                    'by': p.by,
+                    'idempotency_key': 'adopt:' + sub['id'],
+                    'created_at': now,
+                },
+                conflict='IGNORE',
+            )
+            if from_chat:
+                c.execute(
+                    "UPDATE handoffs SET status = 'done', updated_at = ? WHERE goal_id = ? AND revision = ? "
+                    "AND message_ref = ? AND status IN ('pending', 'expired')",
+                    (now, sub['goal_id'], revision, binding['origin_ref']),
+                )
+            c.execute(
+                'UPDATE submissions SET adopted_at = ?, updated_at = ? WHERE id = ?',
+                (now, now, sub['id']),
+            )
+            self._settle_done(c, sub['goal_id'])
+            still_live = (
+                goal is not None
+                and goal['status'] == 'active'
+                and not int(goal['paused'] or 0)
+                and int(goal['revision']) == revision
+                and not self._binding_block(c, binding, finishing=True)
+            )
+            if still_live:
+                if from_chat:
+                    ref = 'handoff:%d' % revision
+                else:
+                    ref = 'approval:%s' % (
+                        binding['origin_ref'] if binding is not None else sub['id']
+                    )
+                self._reason_event(
+                    c, sub['goal_id'], goal['brain_id'], 'handoff_done', ref, revision
+                )
+            if binding is not None:
+                self._maybe_close_binding(c, binding['id'], now)
+            return 'adopted'
 
     def unadopted_published(self, p: Principal, goal_id: str) -> list:
-        """Bản nộp đã đăng mà chưa tiếp nhận xong (tiến trình chết giữa bước đăng và bước tiếp nhận, mục 4.7)."""
-        with closing(self._conn()) as c:
-            return [self._sub(r) for r in c.execute(
-                "SELECT * FROM submissions WHERE goal_id=? AND brain_id=? AND status='published' AND adopted_at IS NULL "
-                "ORDER BY created_at", (goal_id, p.brain_id)).fetchall()]
+        """Published submissions whose adoption never finished (the process died between publishing and adopting)."""
+        with self._reader() as c:
+            rows = _all(
+                c,
+                "SELECT * FROM submissions WHERE goal_id = ? AND brain_id = ? AND status = 'published' "
+                'AND adopted_at IS NULL ORDER BY created_at',
+                goal_id,
+                p.brain_id,
+            )
+        return [self._sub(row) for row in rows]
 
-    def record_observed_write(self, c, b, key: str, sha256: str, draft_ref: str, evidence_id: str, now: float) -> None:
-        """Ghi dòng sổ `observed_write` đã tiếp nhận tại chỗ (gọi trong giao dịch `finish_handoff`)."""
-        sid = _nid("sub")
-        idem = f"{b['id']}:observed:{sha256[:16]}"
-        if c.execute("SELECT 1 FROM submissions WHERE goal_id=? AND idem_key=?", (b["goal_id"], idem)).fetchone():
+    def record_observed_write(
+        self, c, b, key: str, sha256: str, draft_ref: str, evidence_id: str, now: float
+    ) -> None:
+        """Ledger row for an `observed_write` adopted in place (called inside the `finish_handoff` transaction)."""
+        idem = '%s:observed:%s' % (b['id'], sha256[:16])
+        if _one(
+            c, 'SELECT 1 FROM submissions WHERE goal_id = ? AND idem_key = ?', b['goal_id'], idem
+        ):
             return
-        c.execute("INSERT INTO submissions(id,brain_id,goal_id,revision,binding_id,source,engine_json,path,draft_ref,"
-                  "sha256,size,evidence_id,idem_key,fingerprint,status,adopted_at,created_at,updated_at) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (sid, (c.execute("SELECT brain_id FROM goals WHERE id=?", (b["goal_id"],)).fetchone() or {"brain_id": ""})
-                   ["brain_id"], b["goal_id"], int(b["revision"]), b["id"], "observed_write", "{}", key, draft_ref,
-                   sha256, 0, str(evidence_id or ""), idem, G.fingerprint(b["id"], key, sha256, "observed_write"),
-                   "adopted_in_place", now, now, now))
+        goal = _one(c, 'SELECT brain_id FROM goals WHERE id = ?', b['goal_id'])
+        _insert(
+            c,
+            'submissions',
+            {
+                'id': _new_id('sub'),
+                'brain_id': goal['brain_id'] if goal else '',
+                'goal_id': b['goal_id'],
+                'revision': int(b['revision']),
+                'binding_id': b['id'],
+                'source': 'observed_write',
+                'engine_json': '{}',
+                'path': key,
+                'draft_ref': draft_ref,
+                'sha256': sha256,
+                'size': 0,
+                'evidence_id': str(evidence_id or ''),
+                'idem_key': idem,
+                'fingerprint': G.fingerprint(b['id'], key, sha256, 'observed_write'),
+                'status': 'adopted_in_place',
+                'adopted_at': now,
+                'created_at': now,
+                'updated_at': now,
+            },
+        )
 
-    # ───────────── lệnh của chủ dự án: cho phép, không, thu hồi, cấp lại ─────────────
+    # ---------------------------------------------------------------- owner commands: allow, deny, revoke, regrant
 
-    def approve_scope(self, p: Principal, goal_id: str, request_id: str, path: str,
-                      submission_id: str = "", sha256: str = "") -> dict:
-        """Chủ dự án Cho phép MỘT yêu cầu cụ thể (mục 5.3). Một giao dịch `BEGIN IMMEDIATE`, kiểm hết rồi mới ghi: yêu cầu
-        còn `pending`, đúng revision hiện hành, đường gửi lên bằng đường của yêu cầu, trợ lý không đổi, và đúng bản nháp
-        thẻ đã hiện (mới nhất, đúng sha). Sai điều nào: ConflictError `scope_request_stale`, không tạo gốc nào.
+    @staticmethod
+    def _drafts_of_request(c, request_id: str, columns: str = 's.*') -> list:
+        return _all(
+            c,
+            f'SELECT {columns} FROM submissions AS s JOIN bindings AS b ON b.id = s.binding_id '
+            "WHERE b.scope_request_id = ? AND s.status = 'awaiting_scope' ORDER BY s.created_at DESC, s.rowid DESC",
+            request_id,
+        )
 
-        Đạt: gốc `owner_approved` mới (gốc cũ của yêu cầu `expand` thành `superseded`), quyền revision, yêu cầu
-        `approved`, liên kết `draft` `closed`. Có bản nháp: bản đó `promoted`, liên kết `approval` (`sealed`, ghim gốc
-        mới) và bản nộp `approved_draft` ở `candidate`; người gọi đăng nó, không gọi model."""
+    def _approval_staleness(self, c, goal, request, path: str) -> str:
+        if request is None or request['status'] != 'pending' or goal['status'] != 'active':
+            return 'yêu cầu không còn chờ'
+        if int(request['revision']) != int(goal['revision']):
+            return 'mục tiêu đã sang revision khác'
+        if G.path_key(goal['brain_id'], path) != request['path']:
+            return 'đường không khớp yêu cầu'
+        agent_changed = self._goal_agent(c, goal['id']) != request[
+            'agent_key'
+        ] or self._agent_block(
+            c, goal['brain_id'], request['agent_key'], request['agent_config_version']
+        )
+        return 'trợ lý đã đổi' if agent_changed else ''
+
+    def approve_scope(
+        self,
+        p: Principal,
+        goal_id: str,
+        request_id: str,
+        path: str,
+        submission_id: str = '',
+        sha256: str = '',
+    ) -> dict:
+        """The owner Allows ONE specific request. One `BEGIN IMMEDIATE` transaction that checks everything before
+        writing: the request is still `pending`, at the current revision, the posted path equals the request's, the
+        agent has not changed, and the draft the card showed is still the newest with that sha. Any miss raises
+        ConflictError `scope_request_stale` and no root is created.
+
+        On success: a new `owner_approved` root (the old root of an `expand` request becomes `superseded`), a
+        revision grant, the request `approved`, the `draft` binding `closed`. With a draft: it becomes `promoted`,
+        an `approval` binding (`sealed`, pinned to the new root) and an `approved_draft` submission in `candidate`;
+        the caller publishes it without calling a model."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            req = c.execute("SELECT * FROM scope_requests WHERE id=? AND goal_id=?", (str(request_id), goal_id)).fetchone()
-            stale = None
-            if req is None or req["status"] != "pending" or row["status"] != "active":
-                stale = "yêu cầu không còn chờ"
-            elif int(req["revision"]) != int(row["revision"]):
-                stale = "mục tiêu đã sang revision khác"
-            elif G.path_key(row["brain_id"], path) != req["path"]:
-                stale = "đường không khớp yêu cầu"
-            elif self._goal_agent(c, goal_id) != req["agent_key"] or self._agent_block(
-                    c, row["brain_id"], req["agent_key"], req["agent_config_version"]):
-                stale = "trợ lý đã đổi"
-            drafts = [] if stale else c.execute(
-                "SELECT s.* FROM submissions s JOIN bindings b ON b.id=s.binding_id WHERE b.scope_request_id=? AND "
-                "s.status='awaiting_scope' ORDER BY s.created_at DESC, s.rowid DESC", (req["id"],)).fetchall()
-            latest = drafts[0] if drafts else None
-            if not stale and submission_id and (latest is None or latest["id"] != submission_id
-                                                or latest["sha256"] != str(sha256 or "")):
-                stale = "bản nháp đã đổi"
-            elif not stale and not submission_id and latest is not None:
-                stale = "đã có bản nháp mới"
+            goal = self._require_goal(c, p, goal_id)
+            request = _one(
+                c,
+                'SELECT * FROM scope_requests WHERE id = ? AND goal_id = ?',
+                str(request_id),
+                goal_id,
+            )
+            stale = self._approval_staleness(c, goal, request, path)
+            drafts = [] if stale else self._drafts_of_request(c, request['id'])
+            newest = drafts[0] if drafts else None
+            if not stale:
+                if submission_id:
+                    if (
+                        newest is None
+                        or newest['id'] != submission_id
+                        or newest['sha256'] != str(sha256 or '')
+                    ):
+                        stale = 'bản nháp đã đổi'
+                elif newest is not None:
+                    stale = 'đã có bản nháp mới'
             if stale:
-                raise ConflictError(f"scope_request_stale: {stale}")
+                raise ConflictError('scope_request_stale: ' + stale)
+            revision = int(goal['revision'])
             seq = self._seq_bump(c)
-            agent, ver = req["agent_key"], self._agent_version(c, req["agent_key"])
-            old_root = self._active_root(c, goal_id)
-            if old_root is not None:
-                c.execute("UPDATE grants SET status='superseded', updated_at=? WHERE id=?", (now, old_root["id"]))
-                c.execute("UPDATE grants SET status='superseded', updated_at=? WHERE parent_id=? AND status='active'",
-                          (now, old_root["id"]))
-            root = self._insert_grant(c, kind="root", row=row, revision=0, agent_key=agent, agent_version=ver, by=p.by,
-                                      source="owner_approved", key=req["path"], now=now, seq=seq,
-                                      source_ref={"scope_request_id": req["id"], "by": p.by})
-            grant = self._insert_grant(c, kind="revision", row=row, revision=int(row["revision"]), agent_key=agent,
-                                       agent_version=ver, by=p.by, source="owner_approved", key=req["path"], now=now,
-                                       parent=root)
-            c.execute("UPDATE scope_requests SET status='approved', decided_by=?, decided_at=?, decided_submission_id=? "
-                      "WHERE id=?", (p.by, now, latest["id"] if latest is not None else "", req["id"]))
-            for d in drafts[1:]:
-                self._sub_set(c, d["id"], "superseded", "newer_submission", now)
-            out = {"root_id": root["id"], "grant_id": grant["id"], "submission_id": ""}
-            if latest is not None:
-                self._sub_set(c, latest["id"], "promoted", "owner_approved", now)
-                ab, why = self._open_binding(c, row, int(row["revision"]), "approval", req["id"], agent, ver, now,
-                                             status="sealed")
-                if ab is None:
-                    raise GrantError(why)
-                sid = _nid("sub")
-                c.execute("INSERT INTO submissions(id,brain_id,goal_id,revision,binding_id,source,engine_json,path,"
-                          "draft_ref,sha256,size,normalized_em_dash,evidence_id,idem_key,fingerprint,derived_from,status,"
-                          "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                          (sid, p.brain_id, goal_id, int(row["revision"]), ab["id"], "approved_draft",
-                           latest["engine_json"], latest["path"], latest["draft_ref"], latest["sha256"], latest["size"],
-                           latest["normalized_em_dash"], latest["evidence_id"], f"approval:{req['id']}",
-                           G.fingerprint(ab["id"], latest["path"], latest["sha256"], "approved_draft"), latest["id"],
-                           "candidate", now, now))
-                out["submission_id"] = sid
-            c.execute("UPDATE bindings SET status='closed', closed_at=? WHERE scope_request_id=? AND authority='draft' "
-                      "AND status IN ('live','sealed')", (now, req["id"]))
-            if row["block_reason"] in ("scope_pending", "grant_missing", "scope_denied"):
-                c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=?", (now, goal_id))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, int(row["revision"]), "scope_approved", "owner",
-                                                _j({"request_id": req["id"], "path": req["path"], **out}), p.by, now))
-            if latest is None:
-                self._reason_event(c, goal_id, p.brain_id, "scope_granted", f"scope:{req['id']}", int(row["revision"]))
+            agent = request['agent_key']
+            version = self._agent_version(c, agent)
+            previous = self._active_root(c, goal_id)
+            if previous is not None:
+                c.execute(
+                    "UPDATE grants SET status = 'superseded', updated_at = ? WHERE id = ?",
+                    (now, previous['id']),
+                )
+                c.execute(
+                    "UPDATE grants SET status = 'superseded', updated_at = ? WHERE parent_id = ? AND status = 'active'",
+                    (now, previous['id']),
+                )
+            common = {
+                'row': goal,
+                'agent_key': agent,
+                'agent_version': version,
+                'by': p.by,
+                'source': 'owner_approved',
+                'key': request['path'],
+                'now': now,
+            }
+            root = self._insert_grant(
+                c,
+                kind='root',
+                revision=0,
+                seq=seq,
+                source_ref={'scope_request_id': request['id'], 'by': p.by},
+                **common,
+            )
+            grant = self._insert_grant(c, kind='revision', revision=revision, parent=root, **common)
+            c.execute(
+                "UPDATE scope_requests SET status = 'approved', decided_by = ?, decided_at = ?, decided_submission_id = ? "
+                'WHERE id = ?',
+                (p.by, now, newest['id'] if newest is not None else '', request['id']),
+            )
+            for older in drafts[1:]:
+                self._sub_set(c, older['id'], 'superseded', 'newer_submission', now)
+            result = {'root_id': root['id'], 'grant_id': grant['id'], 'submission_id': ''}
+            if newest is not None:
+                result['submission_id'] = self._promote_draft(
+                    c, p, goal, request, newest, agent, version, now
+                )
+            c.execute(
+                "UPDATE bindings SET status = 'closed', closed_at = ? "
+                "WHERE scope_request_id = ? AND authority = 'draft' AND status IN ('live', 'sealed')",
+                (now, request['id']),
+            )
+            if goal['block_reason'] in ('scope_pending', 'grant_missing', 'scope_denied'):
+                c.execute(
+                    "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? WHERE id = ?",
+                    (now, goal_id),
+                )
+            approved = {'request_id': request['id'], 'path': request['path'], **result}
+            self._log_event(
+                c,
+                goal_id,
+                'scope_approved',
+                _dump(approved),
+                p.by,
+                now,
+                revision=revision,
+                source='owner',
+            )
+            if newest is None:
+                self._reason_event(
+                    c, goal_id, p.brain_id, 'scope_granted', 'scope:' + request['id'], revision
+                )
             else:
                 self._recompute_wake(c, goal_id)
-            return out
+            return result
+
+    def _promote_draft(
+        self, c, p: Principal, goal, request, draft, agent: str, version: int, now: float
+    ) -> str:
+        revision = int(goal['revision'])
+        self._sub_set(c, draft['id'], 'promoted', 'owner_approved', now)
+        binding, refusal = self._open_binding(
+            c, goal, revision, 'approval', request['id'], agent, version, now, status='sealed'
+        )
+        if binding is None:
+            raise GrantError(refusal)
+        sub_id = _new_id('sub')
+        copied = {
+            name: draft[name]
+            for name in (
+                'engine_json',
+                'path',
+                'draft_ref',
+                'sha256',
+                'size',
+                'normalized_em_dash',
+                'evidence_id',
+            )
+        }
+        _insert(
+            c,
+            'submissions',
+            {
+                'id': sub_id,
+                'brain_id': p.brain_id,
+                'goal_id': goal['id'],
+                'revision': revision,
+                'binding_id': binding['id'],
+                'source': 'approved_draft',
+                **copied,
+                'idem_key': 'approval:' + request['id'],
+                'fingerprint': G.fingerprint(
+                    binding['id'], draft['path'], draft['sha256'], 'approved_draft'
+                ),
+                'derived_from': draft['id'],
+                'status': 'candidate',
+                'created_at': now,
+                'updated_at': now,
+            },
+        )
+        return sub_id
 
     def deny_scope(self, p: Principal, goal_id: str, request_id: str) -> dict:
-        """Chủ dự án bấm Không: yêu cầu `denied`, bản nháp `rejected`, liên kết `draft` `closed`. Mục tiêu vẫn chờ; host
-        không tự tạo lại yêu cầu cho cùng revision và đường (mục 5.3)."""
+        """The owner presses No: request `denied`, draft `rejected`, `draft` binding `closed`. The goal keeps
+        waiting; the host never re-creates a request for the same revision and path by itself."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            req = c.execute("SELECT * FROM scope_requests WHERE id=? AND goal_id=?", (str(request_id), goal_id)).fetchone()
-            if req is None or req["status"] != "pending" or int(req["revision"]) != int(row["revision"]):
-                raise ConflictError("scope_request_stale: yêu cầu không còn chờ")
-            c.execute("UPDATE scope_requests SET status='denied', decided_by=?, decided_at=? WHERE id=?",
-                      (p.by, now, req["id"]))
-            for d in c.execute("SELECT s.id FROM submissions s JOIN bindings b ON b.id=s.binding_id WHERE "
-                               "b.scope_request_id=? AND s.status='awaiting_scope'", (req["id"],)).fetchall():
-                self._sub_set(c, d["id"], "rejected", "owner_denied", now)
-            c.execute("UPDATE bindings SET status='closed', closed_at=? WHERE scope_request_id=? AND status IN "
-                      "('live','sealed')", (now, req["id"]))
-            c.execute("UPDATE goals SET run_state='blocked', block_reason='scope_denied', updated_at=? WHERE id=?",
-                      (now, goal_id))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, int(row["revision"]), "scope_denied", "owner",
-                                                _j({"request_id": req["id"], "path": req["path"]}), p.by, now))
+            goal = self._require_goal(c, p, goal_id)
+            request = _one(
+                c,
+                'SELECT * FROM scope_requests WHERE id = ? AND goal_id = ?',
+                str(request_id),
+                goal_id,
+            )
+            if (
+                request is None
+                or request['status'] != 'pending'
+                or int(request['revision']) != int(goal['revision'])
+            ):
+                raise ConflictError('scope_request_stale: yêu cầu không còn chờ')
+            c.execute(
+                "UPDATE scope_requests SET status = 'denied', decided_by = ?, decided_at = ? WHERE id = ?",
+                (p.by, now, request['id']),
+            )
+            for draft in self._drafts_of_request(c, request['id'], 's.id'):
+                self._sub_set(c, draft['id'], 'rejected', 'owner_denied', now)
+            c.execute(
+                "UPDATE bindings SET status = 'closed', closed_at = ? WHERE scope_request_id = ? AND status IN ('live', 'sealed')",
+                (now, request['id']),
+            )
+            c.execute(
+                "UPDATE goals SET run_state = 'blocked', block_reason = 'scope_denied', updated_at = ? WHERE id = ?",
+                (now, goal_id),
+            )
+            denied = {'request_id': request['id'], 'path': request['path']}
+            self._log_event(
+                c,
+                goal_id,
+                'scope_denied',
+                _dump(denied),
+                p.by,
+                now,
+                revision=int(goal['revision']),
+                source='owner',
+            )
             self._recompute_wake(c, goal_id)
-            return {"ok": True}
+            return {'ok': True}
 
-    def revoke_scope(self, p: Principal, goal_id: str, expected_revision: Optional[int] = None) -> dict:
-        """Thu hồi (mục 5.3), một giao dịch `BEGIN IMMEDIATE`: gốc `revoked` và `generation` + 1; quyền revision
-        `revoked`; bản nộp `candidate`, `awaiting_scope` và `publishing` CHƯA commit thành `stale` (bản đã commit đi tiếp
-        theo luật tác động đã commit); liên kết `live`/`sealed` thành `dead`; yêu cầu đang chờ `withdrawn`; tạm dừng."""
+    @classmethod
+    def _publish_committed(cls, c, sub) -> bool:
+        if sub['status'] != 'publishing' or not sub['publish_action_id']:
+            return False
+        action = _one(c, 'SELECT receipt_json FROM actions WHERE id = ?', sub['publish_action_id'])
+        return action is not None and bool(cls._receipt(action).get('commit_at'))
+
+    def revoke_scope(
+        self, p: Principal, goal_id: str, expected_revision: Optional[int] = None
+    ) -> dict:
+        """Revoke, in one `BEGIN IMMEDIATE` transaction: the root becomes `revoked` with `generation` + 1; revision
+        grants `revoked`; `candidate`, `awaiting_scope` and NOT yet committed `publishing` submissions become `stale`
+        (committed ones continue under the committed-effect rule); `live`/`sealed` bindings become `dead`; pending
+        requests `withdrawn`; the goal is paused."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            if expected_revision is not None and int(row["revision"]) != int(expected_revision):
-                raise ConflictError(f"mục tiêu đang ở revision {row['revision']}, không phải {expected_revision}")
+            goal = self._require_goal(c, p, goal_id)
+            if expected_revision is not None and int(goal['revision']) != int(expected_revision):
+                raise ConflictError(
+                    'mục tiêu đang ở revision %s, không phải %s'
+                    % (goal['revision'], expected_revision)
+                )
             root = self._active_root(c, goal_id)
             if root is None:
-                return {"ok": False, "reason": "no_scope"}
+                return {'ok': False, 'reason': 'no_scope'}
             self._seq_bump(c)
-            gen = int(root["generation"]) + 1
-            c.execute("UPDATE grants SET status='revoked', generation=?, updated_at=? WHERE id=?", (gen, now, root["id"]))
-            c.execute("UPDATE grants SET status='revoked', generation=generation+1, updated_at=? WHERE parent_id=? AND "
-                      "status='active'", (now, root["id"]))
-            c.execute("INSERT INTO grant_events(grant_id,kind,by,generation,payload_json,created_at) VALUES(?,?,?,?,?,?)",
-                      (root["id"], "revoked", p.by, gen, "{}", now))
-            for s in c.execute("SELECT * FROM submissions WHERE goal_id=? AND status IN ('candidate','awaiting_scope',"
-                               "'publishing')", (goal_id,)).fetchall():
-                if s["status"] == "publishing" and s["publish_action_id"]:
-                    a = c.execute("SELECT receipt_json FROM actions WHERE id=?", (s["publish_action_id"],)).fetchone()
-                    if a is not None and json.loads(a["receipt_json"] or "{}").get("commit_at"):
-                        continue
-                c.execute("UPDATE submissions SET status='stale', status_reason='grant_revoked', hold_until=NULL, "
-                          "updated_at=? WHERE id=?",
-                          (now, s["id"]))
-            c.execute("UPDATE bindings SET status='dead', closed_at=? WHERE goal_id=? AND status IN ('live','sealed')",
-                      (now, goal_id))
-            c.execute("UPDATE scope_requests SET status='withdrawn', decided_at=? WHERE goal_id=? AND status='pending'",
-                      (now, goal_id))
-            c.execute("UPDATE goals SET paused=1, updated_at=? WHERE id=?", (now, goal_id))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, int(row["revision"]), "scope_revoked", "owner",
-                                                _j({"root_id": root["id"], "generation": gen}), p.by, now))
-            c.execute("INSERT INTO goal_events(goal_id,kind,source,payload_json,by,created_at) VALUES(?,?,?,?,?,?)",
-                      (goal_id, "paused", "owner", "{}", p.by, now))
+            generation = int(root['generation']) + 1
+            c.execute(
+                "UPDATE grants SET status = 'revoked', generation = ?, updated_at = ? WHERE id = ?",
+                (generation, now, root['id']),
+            )
+            c.execute(
+                "UPDATE grants SET status = 'revoked', generation = generation + 1, updated_at = ? "
+                "WHERE parent_id = ? AND status = 'active'",
+                (now, root['id']),
+            )
+            _insert(
+                c,
+                'grant_events',
+                {
+                    'grant_id': root['id'],
+                    'kind': 'revoked',
+                    'by': p.by,
+                    'generation': generation,
+                    'payload_json': '{}',
+                    'created_at': now,
+                },
+            )
+            open_subs = _all(
+                c,
+                "SELECT * FROM submissions WHERE goal_id = ? AND status IN ('candidate', 'awaiting_scope', 'publishing')",
+                goal_id,
+            )
+            for sub in open_subs:
+                if self._publish_committed(c, sub):
+                    continue
+                c.execute(
+                    "UPDATE submissions SET status = 'stale', status_reason = 'grant_revoked', hold_until = NULL, "
+                    'updated_at = ? WHERE id = ?',
+                    (now, sub['id']),
+                )
+            c.execute(
+                "UPDATE bindings SET status = 'dead', closed_at = ? WHERE goal_id = ? AND status IN ('live', 'sealed')",
+                (now, goal_id),
+            )
+            c.execute(
+                "UPDATE scope_requests SET status = 'withdrawn', decided_at = ? WHERE goal_id = ? AND status = 'pending'",
+                (now, goal_id),
+            )
+            c.execute('UPDATE goals SET paused = 1, updated_at = ? WHERE id = ?', (now, goal_id))
+            revoked = {'root_id': root['id'], 'generation': generation}
+            self._log_event(
+                c,
+                goal_id,
+                'scope_revoked',
+                _dump(revoked),
+                p.by,
+                now,
+                revision=int(goal['revision']),
+                source='owner',
+            )
+            self._log_event(c, goal_id, 'paused', '{}', p.by, now, source='owner')
             self._recompute_wake(c, goal_id)
-            return {"ok": True, "root_id": root["id"], "generation": gen}
+            return {'ok': True, 'root_id': root['id'], 'generation': generation}
 
     def regrant_scope(self, p: Principal, goal_id: str) -> dict:
-        """Cấp lại, hành động owner riêng (Tiếp tục khi đang thu hồi): gốc MỚI `owner_approved`, đích như gốc cũ; quyền
-        revision mới nếu revision hiện tại vẫn cùng đích, không thì yêu cầu phạm vi. Không đảo dòng cũ, không đổi liên kết
-        cũ; bản nộp `stale` không được đăng (mục 5.3)."""
+        """Re-grant, a separate owner action (Continue while revoked): a NEW `owner_approved` root with the old
+        target; a new revision grant when the current revision still has that target, otherwise a scope request.
+        Old rows and bindings are never flipped back, and `stale` submissions are not published."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            st = self._scope_state(c, row)
-            if st["state"] != "revoked":
-                return {"ok": False, "state": st["state"]}
-            last = st["last_root"]
+            goal = self._require_goal(c, p, goal_id)
+            current = self._scope_state(c, goal)
+            if current['state'] != 'revoked':
+                return {'ok': False, 'state': current['state']}
+            previous = current['last_root']
             seq = self._seq_bump(c)
             agent = self._goal_agent(c, goal_id)
-            root = self._insert_grant(c, kind="root", row=row, revision=0, agent_key=agent,
-                                      agent_version=self._agent_version(c, agent), by=p.by, source="owner_approved",
-                                      key=last["write_paths"][0], now=now, seq=seq,
-                                      source_ref={"regrant_of": last["id"], "by": p.by})
-            res = self._scope_sync(c, row, int(row["revision"]), self._frame(c, goal_id, int(row["revision"])), now,
-                                   p.by)
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, int(row["revision"]), "scope_regranted", "owner",
-                                                _j({"root_id": root["id"], **res}), p.by, now))
-            return {"ok": True, "root_id": root["id"], **res}
+            revision = int(goal['revision'])
+            root = self._insert_grant(
+                c,
+                kind='root',
+                row=goal,
+                revision=0,
+                agent_key=agent,
+                agent_version=self._agent_version(c, agent),
+                by=p.by,
+                source='owner_approved',
+                key=previous['write_paths'][0],
+                now=now,
+                seq=seq,
+                source_ref={'regrant_of': previous['id'], 'by': p.by},
+            )
+            synced = self._scope_sync(
+                c, goal, revision, self._frame(c, goal_id, revision), now, p.by
+            )
+            regranted = {'root_id': root['id'], **synced}
+            self._log_event(
+                c,
+                goal_id,
+                'scope_regranted',
+                _dump(regranted),
+                p.by,
+                now,
+                revision=revision,
+                source='owner',
+            )
+            return {'ok': True, 'root_id': root['id'], **synced}
 
-    # ═══════════════════ A5: đội một agent làm, một agent review ═══════════════════
-    # Thiết kế: resonance-a5-maker-reviewer. Cặp lưu theo `agent_key` (không
-    # theo slug hay tag); đội gắn trong giao dịch `create`; mọi lượt của hai vai đi qua sổ vai; kết luận review gắn đúng
-    # bộ ghim và chỉ dùng được khi bộ ghim còn khớp lúc chốt. Tag không tham gia ở đâu cả (mục 4.5).
+    # ================================================================ A5: one agent makes, one agent reviews
+    # Pairs are stored by `agent_key` (never by slug or tag). The team is attached inside the `create` transaction,
+    # every turn of both roles goes through the role ledger, and a review verdict is bound to its exact bundle and only
+    # counts while that bundle still matches at settle time. Tags play no part anywhere.
 
     @staticmethod
     def _team_row(c, goal_id: str):
-        """Đội `active` của mục tiêu, hay None (không có đội, hoặc đã tách)."""
-        return c.execute("SELECT * FROM goal_team WHERE goal_id=? AND status='active'", (goal_id,)).fetchone()
+        """The goal's `active` team, or None (no team, or detached)."""
+        return _one(c, "SELECT * FROM goal_team WHERE goal_id = ? AND status = 'active'", goal_id)
+
+    @staticmethod
+    def _enabled_pair(c, maker_key: str, brain_id: str):
+        return _one(
+            c,
+            'SELECT * FROM team_pairs WHERE maker_agent_key = ? AND brain_id = ? AND enabled = 1',
+            maker_key,
+            brain_id,
+        )
 
     def _attach_team(self, c, goal_id: str, brain_id: str, maker_key: str, now: float) -> bool:
-        """Gắn đội cho mục tiêu MỚI, trong giao dịch `create` (R1). Cặp tắt hay không có cặp: không làm gì, mục tiêu chạy
-        như A4. Reviewer đang không dùng được vẫn gắn: cổng vai review chặn ở lần thức đầu, không lặng lẽ bỏ review."""
-        pr = c.execute("SELECT * FROM team_pairs WHERE maker_agent_key=? AND brain_id=? AND enabled=1",
-                       (maker_key, brain_id)).fetchone()
-        if pr is None:
+        """Attach a team to a NEW goal inside the `create` transaction. A disabled or missing pair does nothing and the
+        goal runs as in A4. A reviewer that cannot work right now is still attached: the review role gate blocks at the
+        first wake instead of silently dropping the review."""
+        pair = self._enabled_pair(c, maker_key, brain_id)
+        if pair is None:
             return False
-        rv = c.execute("SELECT config_version FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                       (pr["reviewer_agent_key"], brain_id)).fetchone()
-        c.execute("INSERT INTO goal_team(goal_id,maker_agent_key,reviewer_agent_key,reviewer_version_at_attach,"
-                  "pair_config_version,max_rounds,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                  (goal_id, maker_key, pr["reviewer_agent_key"], int(rv["config_version"]) if rv else 0,
-                   int(pr["config_version"]), TEAM_MAX_ROUNDS, "active", now))
+        reviewer = pair['reviewer_agent_key']
+        reviewer_row = self._keyed_agent_row(c, brain_id, reviewer)
+        _insert(
+            c,
+            'goal_team',
+            {
+                'goal_id': goal_id,
+                'maker_agent_key': maker_key,
+                'reviewer_agent_key': reviewer,
+                'reviewer_version_at_attach': int(reviewer_row['config_version'])
+                if reviewer_row
+                else 0,
+                'pair_config_version': int(pair['config_version']),
+                'max_rounds': TEAM_MAX_ROUNDS,
+                'status': 'active',
+                'created_at': now,
+            },
+        )
         for role, cap in TEAM_ROLE_CAPS:
-            c.execute("INSERT INTO team_calls(goal_id,role,cap,used) VALUES(?,?,?,0)", (goal_id, role, int(cap)))
-        c.execute("UPDATE goals SET budget_calls=? WHERE id=?", (TEAM_DEFAULT_CALLS, goal_id))
-        c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) VALUES(?,?,?,?,?,?,?)",
-                  (goal_id, 1, "team_attached", "host",
-                   _j({"maker_agent_key": maker_key, "reviewer_agent_key": pr["reviewer_agent_key"],
-                       "pair_config_version": int(pr["config_version"]), "budget_calls": TEAM_DEFAULT_CALLS,
-                       "caps": dict(TEAM_ROLE_CAPS), "max_rounds": TEAM_MAX_ROUNDS}), "host", now))
+            _insert(c, 'team_calls', {'goal_id': goal_id, 'role': role, 'cap': int(cap), 'used': 0})
+        c.execute('UPDATE goals SET budget_calls = ? WHERE id = ?', (TEAM_DEFAULT_CALLS, goal_id))
+        attached = {
+            'maker_agent_key': maker_key,
+            'reviewer_agent_key': reviewer,
+            'pair_config_version': int(pair['config_version']),
+            'budget_calls': TEAM_DEFAULT_CALLS,
+            'caps': dict(TEAM_ROLE_CAPS),
+            'max_rounds': TEAM_MAX_ROUNDS,
+        }
+        self._log_event(
+            c, goal_id, 'team_attached', _dump(attached), 'host', now, revision=1, source='host'
+        )
         return True
 
-    def team_pair_set(self, p: Principal, maker_key: str, reviewer_key: Optional[str]) -> Optional[dict]:
-        """Chủ dự án chọn (hay bỏ chọn) người review cho một agent làm. Chỉ owner. Hai mã phải là agent `active` của brain
-        và khác nhau. Mỗi lần đổi tăng `config_version` của cặp; đổi cặp KHÔNG ảnh hưởng mục tiêu đã có đội."""
+    @staticmethod
+    def _pair_of(c, maker_key: str):
+        return _one(c, 'SELECT * FROM team_pairs WHERE maker_agent_key = ?', maker_key)
+
+    def team_pair_set(
+        self, p: Principal, maker_key: str, reviewer_key: Optional[str]
+    ) -> Optional[dict]:
+        """The owner picks (or clears) the reviewer for one maker agent. Owner only. Both keys must be distinct
+        `active` agents of the brain. Every change bumps the pair's `config_version`; changing a pair does NOT affect
+        goals that already have a team."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            mk = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                           (str(maker_key or ""), p.brain_id)).fetchone()
-            if mk is None or mk["status"] != "active":
-                raise AgentStateError("maker_not_active")
-            old = c.execute("SELECT * FROM team_pairs WHERE maker_agent_key=?", (mk["agent_key"],)).fetchone()
+            maker = self._keyed_agent_row(c, p.brain_id, maker_key)
+            if maker is None or maker['status'] != 'active':
+                raise AgentStateError('maker_not_active')
+            maker_key = maker['agent_key']
+            existing = self._pair_of(c, maker_key)
             if not reviewer_key:
-                if old is not None and old["enabled"]:
-                    c.execute("UPDATE team_pairs SET enabled=0, config_version=config_version+1, updated_at=?, by=? "
-                              "WHERE maker_agent_key=?", (now, p.by, mk["agent_key"]))
-                r = c.execute("SELECT * FROM team_pairs WHERE maker_agent_key=?", (mk["agent_key"],)).fetchone()
-                return dict(r) if r else None
-            rv = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                           (str(reviewer_key), p.brain_id)).fetchone()
-            if rv is None or rv["status"] != "active":
-                raise AgentStateError("reviewer_not_active")
-            if rv["agent_key"] == mk["agent_key"]:
-                raise AgentStateError("reviewer_is_maker")
-            if old is None:
-                c.execute("INSERT INTO team_pairs(maker_agent_key,brain_id,reviewer_agent_key,enabled,config_version,"
-                          "updated_at,by) VALUES(?,?,?,1,1,?,?)", (mk["agent_key"], p.brain_id, rv["agent_key"], now, p.by))
-            elif not old["enabled"] or old["reviewer_agent_key"] != rv["agent_key"]:
-                c.execute("UPDATE team_pairs SET reviewer_agent_key=?, enabled=1, config_version=config_version+1, "
-                          "updated_at=?, by=? WHERE maker_agent_key=?", (rv["agent_key"], now, p.by, mk["agent_key"]))
-            return dict(c.execute("SELECT * FROM team_pairs WHERE maker_agent_key=?", (mk["agent_key"],)).fetchone())
+                if existing is not None and existing['enabled']:
+                    c.execute(
+                        'UPDATE team_pairs SET enabled = 0, config_version = config_version + 1, updated_at = ?, by = ? '
+                        'WHERE maker_agent_key = ?',
+                        (now, p.by, maker_key),
+                    )
+                cleared = self._pair_of(c, maker_key)
+                return dict(cleared) if cleared else None
+            reviewer = _one(
+                c,
+                'SELECT * FROM resonance_agents WHERE agent_key = ? AND brain_id = ?',
+                str(reviewer_key),
+                p.brain_id,
+            )
+            if reviewer is None or reviewer['status'] != 'active':
+                raise AgentStateError('reviewer_not_active')
+            reviewer_key = reviewer['agent_key']
+            if reviewer_key == maker_key:
+                raise AgentStateError('reviewer_is_maker')
+            if existing is None:
+                _insert(
+                    c,
+                    'team_pairs',
+                    {
+                        'maker_agent_key': maker_key,
+                        'brain_id': p.brain_id,
+                        'reviewer_agent_key': reviewer_key,
+                        'enabled': 1,
+                        'config_version': 1,
+                        'updated_at': now,
+                        'by': p.by,
+                    },
+                )
+            elif existing['reviewer_agent_key'] != reviewer_key or not existing['enabled']:
+                c.execute(
+                    'UPDATE team_pairs SET reviewer_agent_key = ?, enabled = 1, config_version = config_version + 1, '
+                    'updated_at = ?, by = ? WHERE maker_agent_key = ?',
+                    (reviewer_key, now, p.by, maker_key),
+                )
+            return dict(self._pair_of(c, maker_key))
 
     def team_pair(self, brain_id: str, maker_key: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute("SELECT * FROM team_pairs WHERE maker_agent_key=? AND brain_id=?",
-                          (str(maker_key or ""), brain_id)).fetchone()
-            return dict(r) if r else None
+        with self._reader() as c:
+            found = _one(
+                c,
+                'SELECT * FROM team_pairs WHERE maker_agent_key = ? AND brain_id = ?',
+                str(maker_key or ''),
+                brain_id,
+            )
+        return dict(found) if found else None
 
     def goal_team(self, p: Principal, goal_id: str) -> Optional[dict]:
-        """Đội của mục tiêu (cả khi đã tách, để thẻ và hồ sơ đọc), kèm lượt theo vai. None khi không có đội."""
-        with closing(self._conn()) as c:
+        """The goal's team (even once detached, so the card and the record can read it) with turns per role. None
+        when there is no team."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT * FROM goal_team WHERE goal_id=?", (goal_id,)).fetchone()
-            if r is None:
+            team = _one(c, 'SELECT * FROM goal_team WHERE goal_id = ?', goal_id)
+            if team is None:
                 return None
-            calls = {x["role"]: {"cap": int(x["cap"]), "used": int(x["used"])}
-                     for x in c.execute("SELECT * FROM team_calls WHERE goal_id=?", (goal_id,)).fetchall()}
-            return {**dict(r), "calls": calls}
+            ledger = _all(c, 'SELECT * FROM team_calls WHERE goal_id = ?', goal_id)
+        calls = {
+            line['role']: {'cap': int(line['cap']), 'used': int(line['used'])} for line in ledger
+        }
+        return {**dict(team), 'calls': calls}
 
     def team_detach(self, p: Principal, goal_id: str) -> bool:
-        """Chủ dự án bỏ yêu cầu review cho MỘT mục tiêu (D5). Chỉ owner; không tool hay đường model nào gọi được. Lượt đã
-        dùng giữ nguyên làm hồ sơ. Gỡ chặn thuộc đội và hẹn thức một lần để mục tiêu chốt theo luật A4/A2 như cũ."""
+        """The owner drops the review requirement for ONE goal. Owner only; no tool or model path can call it. Spent
+        turns stay as record. Team blocks are lifted and one wake is scheduled so the goal settles under the A4/A2
+        rules as before."""
         self._owner_only(p)
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
-            cur = c.execute("UPDATE goal_team SET status='detached', detached_at=?, detached_by=? WHERE goal_id=? AND "
-                            "status='active'", (now, p.by, goal_id))
-            if cur.rowcount != 1:
+            goal = self._require_goal(c, p, goal_id)
+            detached = c.execute(
+                "UPDATE goal_team SET status = 'detached', detached_at = ?, detached_by = ? "
+                "WHERE goal_id = ? AND status = 'active'",
+                (now, p.by, goal_id),
+            ).rowcount
+            if detached != 1:
                 return False
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (goal_id, int(row["revision"]), "team_detached", "owner", "{}", p.by, now))
-            if row["status"] == "active":
-                if row["block_reason"] in TEAM_BLOCKS:
-                    c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=?", (now, goal_id))
-                # Lý do của vai review không còn ai phục vụ: chốt, để chúng không nằm chờ kéo lịch.
-                c.execute("UPDATE wake_reasons SET state='superseded', settled_at=?, settled_by='team_detached' WHERE "
-                          "goal_id=? AND state='pending' AND code IN ('review_due','review_retry','review_recheck')",
-                          (now, goal_id))
-                self._reason_event(c, goal_id, row["brain_id"], "team_detached", f"td:{goal_id}",
-                                   int(row["revision"]))
-                self._recompute_wake(c, goal_id)
+            revision = int(goal['revision'])
+            self._log_event(
+                c, goal_id, 'team_detached', '{}', p.by, now, revision=revision, source='owner'
+            )
+            if goal['status'] != 'active':
+                return True
+            if goal['block_reason'] in TEAM_BLOCKS:
+                c.execute(
+                    "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? WHERE id = ?",
+                    (now, goal_id),
+                )
+            # Nobody serves the review role any more: settle its reasons so they stop pulling the schedule.
+            c.execute(
+                "UPDATE wake_reasons SET state = 'superseded', settled_at = ?, settled_by = 'team_detached' "
+                "WHERE goal_id = ? AND state = 'pending' AND code IN ('review_due', 'review_retry', 'review_recheck')",
+                (now, goal_id),
+            )
+            self._reason_event(
+                c, goal_id, goal['brain_id'], 'team_detached', 'td:' + goal_id, revision
+            )
+            self._recompute_wake(c, goal_id)
             return True
 
     def team_reviewer_enable(self, p: Principal, goal_id: str, agent_key: str) -> dict:
-        """Nút "Bật lại người review" trên thẻ (review mã A5 vòng 1, R2): bật Cộng hưởng cho ĐÚNG mã reviewer mà thẻ
-        đang hiện. Một giao dịch: đội của mục tiêu còn hiệu lực và vẫn ghim đúng mã đó, mã đó còn `active` trong brain;
-        rồi mới bật. Mã khác (agent mới cùng slug, reviewer đã nghỉ, đội đã bỏ) thì ConflictError, KHÔNG bật gì. Chỉ
-        owner. Lượt và vòng của đội không đổi; đã bật sẵn thì trả nguyên dòng."""
+        """The "re-enable reviewer" button on the card: switch Resonance on for EXACTLY the reviewer key the card
+        shows. One transaction: the goal's team is still in force and still pins that key, and the key is still
+        `active` in the brain; only then is it enabled. Any other key (a new agent with the same slug, a retired
+        reviewer, a dropped team) raises ConflictError and enables NOTHING. Owner only. Team turns and rounds do not
+        change; an already enabled reviewer returns its row as is."""
         self._owner_only(p)
-        key = str(agent_key or "").strip()
+        key = str(agent_key or '').strip()
         now = time.time()
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
-                raise ScopeError("mục tiêu không tồn tại trong brain này")
+            goal = self._require_goal(c, p, goal_id)
             team = self._team_row(c, goal_id)
-            if row["status"] != "active" or team is None or team["status"] != "active":
-                raise ConflictError("team_inactive")
-            if not key or team["reviewer_agent_key"] != key:
-                raise ConflictError("reviewer_changed")
-            r = c.execute("SELECT * FROM resonance_agents WHERE agent_key=? AND brain_id=?",
-                          (key, p.brain_id)).fetchone()
-            if r is None or r["status"] != "active":
-                raise ConflictError("reviewer_" + (r["status"] if r is not None else "missing"))
-            if bool(r["enabled"]):
-                return self._agent(r)
-            # T2 (review P2-3): mọi đường bật Cộng hưởng ghi mốc bật lại, kể cả đường bật người review của A5.
-            self._mark_resumed(c, r["agent_key"], now)
-            return self._bump_agent(c, r, "enabled", p.by, now, {"via": "team_reviewer_enable", "goal_id": goal_id},
-                                    enabled=1)
+            if team is None or team['status'] != 'active' or goal['status'] != 'active':
+                raise ConflictError('team_inactive')
+            if not key or key != team['reviewer_agent_key']:
+                raise ConflictError('reviewer_changed')
+            reviewer = self._keyed_agent_row(c, p.brain_id, key)
+            if reviewer is None:
+                raise ConflictError('reviewer_missing')
+            if reviewer['status'] != 'active':
+                raise ConflictError('reviewer_' + reviewer['status'])
+            if reviewer['enabled']:
+                return self._agent(reviewer)
+            # Every path that switches Resonance on records the resume mark, this A5 path included.
+            self._mark_resumed(c, reviewer['agent_key'], now)
+            origin = {'via': 'team_reviewer_enable', 'goal_id': goal_id}
+            return self._bump_agent(c, reviewer, 'enabled', p.by, now, origin, enabled=1)
 
-    def rearm_review_due(self, p: Principal, goal_id: str, bundle_ref: str, now: Optional[float] = None) -> bool:
-        """`review_due` của một bộ ghim CHƯA có hàng review nào mà lý do đã bị phục vụ (ví dụ lần thức trước thấy bản chưa
-        đạt kiểm khách quan): đặt lại thành chờ. Có hàng review rồi thì không (một bộ ghim chỉ một lần review đầu; thử lại
-        đi qua `review_retry`). Cùng (mã, ref) nên một sự kiện gửi lặp vẫn chỉ là một lý do."""
+    def rearm_review_due(
+        self, p: Principal, goal_id: str, bundle_ref: str, now: Optional[float] = None
+    ) -> bool:
+        """Put `review_due` of a bundle back to pending when it has NO review row yet but its reason was already served
+        (say the previous wake saw an output that failed the objective check). Once a review row exists it is not
+        (one first review per bundle; retries go through `review_retry`). Same (code, ref), so a repeated event is
+        still one reason."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None or row["status"] != "active":
+            goal = self._goal_row(c, p, goal_id)
+            if goal is None or goal['status'] != 'active':
                 return False
-            if c.execute("SELECT 1 FROM reviews WHERE bundle_ref=?", (bundle_ref,)).fetchone():
+            if _one(c, 'SELECT 1 FROM reviews WHERE bundle_ref = ?', bundle_ref):
                 return False
-            cur = c.execute("UPDATE wake_reasons SET state='pending', settled_at=NULL, settled_by='', due_at=? WHERE "
-                            "goal_id=? AND code='review_due' AND source_ref=? AND state!='pending'",
-                            (now, goal_id, bundle_ref))
-            if cur.rowcount:
+            rearmed = c.execute(
+                "UPDATE wake_reasons SET state = 'pending', settled_at = NULL, settled_by = '', due_at = ? "
+                "WHERE goal_id = ? AND code = 'review_due' AND source_ref = ? AND state != 'pending'",
+                (now, goal_id, bundle_ref),
+            ).rowcount
+            if rearmed:
                 self._recompute_wake(c, goal_id)
-            return cur.rowcount > 0
+            return rearmed > 0
 
     def team_legacy(self, p: Principal, goal_id: str) -> bool:
-        """Mục tiêu cũ gán qua `assign_goal` khi agent đã có cặp: không có đội (D11). Thẻ nói rõ "không có người review"."""
-        with closing(self._conn()) as c:
+        """An older goal assigned via `assign_goal` while its agent already had a pair has no team; the card says
+        plainly that nobody reviews it."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return False
-            r = c.execute("SELECT payload_json FROM goal_events WHERE goal_id=? AND kind='agent_assigned' ORDER BY id DESC "
-                          "LIMIT 1", (goal_id,)).fetchone()
-            return bool(r) and json.loads(r["payload_json"] or "{}").get("team") == "not_attached_legacy"
+            assigned = _one(
+                c,
+                "SELECT payload_json FROM goal_events WHERE goal_id = ? AND kind = 'agent_assigned' ORDER BY id DESC LIMIT 1",
+                goal_id,
+            )
+        if not assigned:
+            return False
+        return json.loads(assigned['payload_json'] or '{}').get('team') == 'not_attached_legacy'
 
     def team_left(self, p: Principal, goal_id: str) -> dict:
-        """Lượt còn lại {"total", "maker", "reviewer"} của mục tiêu có đội."""
-        with closing(self._conn()) as c:
-            row = self._goal_row(c, p, goal_id)
-            if row is None:
+        """Turns left {"total", "maker", "reviewer"} of a goal with a team."""
+        with self._reader() as c:
+            goal = self._goal_row(c, p, goal_id)
+            if goal is None:
                 return {}
-            out = {"total": max(0, int(row["budget_calls"]) - int(row["calls_used"]))}
-            for x in c.execute("SELECT * FROM team_calls WHERE goal_id=?", (goal_id,)).fetchall():
-                out[x["role"]] = max(0, int(x["cap"]) - int(x["used"]))
-            return out
+            left = {'total': max(0, int(goal['budget_calls']) - int(goal['calls_used']))}
+            for line in _all(c, 'SELECT * FROM team_calls WHERE goal_id = ?', goal_id):
+                left[line['role']] = max(0, int(line['cap']) - int(line['used']))
+            return left
 
     @staticmethod
     def _review(r) -> dict:
-        d = dict(r)
-        d["criteria"] = json.loads(d.pop("criteria_json") or "[]")
-        return d
+        view = dict(r)
+        view['criteria'] = json.loads(view.pop('criteria_json') or '[]')
+        return view
 
     def reviews_for_bundle(self, p: Principal, goal_id: str, bundle_ref: str) -> list:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            return [self._review(r) for r in c.execute(
-                "SELECT * FROM reviews WHERE goal_id=? AND bundle_ref=? ORDER BY seq", (goal_id, bundle_ref)).fetchall()]
+            rows = _all(
+                c,
+                'SELECT * FROM reviews WHERE goal_id = ? AND bundle_ref = ? ORDER BY seq',
+                goal_id,
+                bundle_ref,
+            )
+        return [self._review(row) for row in rows]
 
-    def reviews(self, p: Principal, goal_id: str, revision: Optional[int] = None, limit: int = 20) -> list:
-        with closing(self._conn()) as c:
+    def reviews(
+        self, p: Principal, goal_id: str, revision: Optional[int] = None, limit: int = 20
+    ) -> list:
+        query = 'SELECT * FROM reviews WHERE goal_id = ?'
+        params: list = [goal_id]
+        if revision is not None:
+            query += ' AND revision = ?'
+            params.append(int(revision))
+        params.append(int(limit))
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return []
-            q, args = "SELECT * FROM reviews WHERE goal_id=?", [goal_id]
-            if revision is not None:
-                q += " AND revision=?"
-                args.append(int(revision))
-            return [self._review(r) for r in c.execute(q + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
-                                                        (*args, int(limit))).fetchall()]
+            rows = _all(c, query + ' ORDER BY created_at DESC, rowid DESC LIMIT ?', *params)
+        return [self._review(row) for row in rows]
 
     def review_rounds(self, p: Principal, goal_id: str, revision: int) -> int:
-        """Số kết luận `needs_changes` HỢP LỆ (không lỗi thời, không lệch) của revision: bộ đếm vòng sửa (mục 5.4)."""
-        with closing(self._conn()) as c:
+        """VALID `needs_changes` verdicts (neither stale nor mismatched) of the revision: the fix-round counter."""
+        with self._reader() as c:
             return self._rounds(c, goal_id, int(revision))
 
     @staticmethod
     def _rounds(c, goal_id: str, revision: int) -> int:
-        return int(c.execute("SELECT COUNT(*) FROM reviews WHERE goal_id=? AND revision=? AND status='done' AND "
-                             "verdict='needs_changes' AND reason_code=''", (goal_id, int(revision))).fetchone()[0])
+        counted = c.execute(
+            "SELECT COUNT(*) FROM reviews WHERE goal_id = ? AND revision = ? AND status = 'done' "
+            "AND verdict = 'needs_changes' AND reason_code = ''",
+            (goal_id, int(revision)),
+        ).fetchone()[0]
+        return int(counted)
 
     def review_charged(self, p: Principal, goal_id: str, bundle_ref: str) -> int:
-        with closing(self._conn()) as c:
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return 0
             return self._charged(c, bundle_ref)
 
     @staticmethod
     def _charged(c, bundle_ref: str) -> int:
-        """Số lần TÍNH của một bộ ghim (mục 5.6): hàng có thể đã gọi engine. Hàng `cancelled/not_run` không tính."""
-        return int(c.execute("SELECT COUNT(*) FROM reviews WHERE bundle_ref=? AND charged=1",
-                             (bundle_ref,)).fetchone()[0])
+        """How many CHARGED attempts a bundle has (rows that may have called the engine). `cancelled/not_run` rows do
+        not count."""
+        return int(
+            c.execute(
+                'SELECT COUNT(*) FROM reviews WHERE bundle_ref = ? AND charged = 1', (bundle_ref,)
+            ).fetchone()[0]
+        )
 
-    def submission_for_publish(self, p: Principal, goal_id: str, publish_action_id: str, sha256: str) -> Optional[dict]:
-        """Bản nộp đã thành mốc đăng hiện tại (A4 `publish_action_id`, cùng sha): nguồn ảnh chụp review."""
-        with closing(self._conn()) as c:
+    def submission_for_publish(
+        self, p: Principal, goal_id: str, publish_action_id: str, sha256: str
+    ) -> Optional[dict]:
+        """The submission behind the current publish baseline (A4 `publish_action_id`, same sha): the source of the
+        review snapshot."""
+        with self._reader() as c:
             if self._goal_row(c, p, goal_id) is None:
                 return None
-            r = c.execute("SELECT * FROM submissions WHERE goal_id=? AND publish_action_id=? AND sha256=? "
-                          "ORDER BY updated_at DESC LIMIT 1", (goal_id, str(publish_action_id or ""), sha256)).fetchone()
-            if r is None:
-                # Mốc ghi ngay trong giao dịch ý định (đích đã cùng hash, A4 nhánh `same`): bản nộp mang đúng sha.
-                r = c.execute("SELECT * FROM submissions WHERE goal_id=? AND sha256=? AND status='published' "
-                              "ORDER BY updated_at DESC LIMIT 1", (goal_id, sha256)).fetchone()
-            return dict(r) if r else None
+            found = _one(
+                c,
+                'SELECT * FROM submissions WHERE goal_id = ? AND publish_action_id = ? AND sha256 = ? '
+                'ORDER BY updated_at DESC LIMIT 1',
+                goal_id,
+                str(publish_action_id or ''),
+                sha256,
+            )
+            if found is None:
+                # Baseline written straight in the intent transaction (target already equal, A4 `same` branch): the
+                # submission carries the same sha.
+                found = _one(
+                    c,
+                    "SELECT * FROM submissions WHERE goal_id = ? AND sha256 = ? AND status = 'published' "
+                    'ORDER BY updated_at DESC LIMIT 1',
+                    goal_id,
+                    sha256,
+                )
+        return dict(found) if found else None
+
+    @staticmethod
+    def _reviewer_version(c, agent_key: str):
+        found = _one(
+            c, 'SELECT config_version FROM resonance_agents WHERE agent_key = ?', agent_key
+        )
+        return None if found is None else int(found['config_version'])
 
     def _review_pass_block(self, c, goal_id: str, revision: int, team, review_id: str) -> str:
-        """Lý do một review KHÔNG đủ để chốt đạt, đọc trong giao dịch của người gọi; rỗng là đủ."""
-        r = c.execute("SELECT * FROM reviews WHERE id=? AND goal_id=?", (review_id, goal_id)).fetchone()
-        if r is None:
-            return "no_review"
-        if r["status"] != "done" or r["verdict"] != "pass" or r["reason_code"]:
-            return "not_pass"
-        if int(r["revision"]) != int(revision):
-            return "revision"
-        if r["reviewer_agent_key"] != team["reviewer_agent_key"]:
-            return "reviewer"
-        rv = c.execute("SELECT config_version FROM resonance_agents WHERE agent_key=?",
-                       (team["reviewer_agent_key"],)).fetchone()
-        if rv is None or int(rv["config_version"]) != int(r["reviewer_config_version"]):
-            return "reviewer_version"
-        pubs = c.execute("SELECT action_id, sha256 FROM published WHERE goal_id=?", (goal_id,)).fetchall()
-        if pubs and not any(x["action_id"] == r["accepted_ref"] and x["sha256"] == r["artifact_sha"] for x in pubs):
-            return "accepted_changed"
-        return ""
+        """Why a review is NOT enough to settle as passed, read in the caller's transaction; '' means it is."""
+        review = _one(c, 'SELECT * FROM reviews WHERE id = ? AND goal_id = ?', review_id, goal_id)
+        if review is None:
+            return 'no_review'
+        if review['reason_code'] or review['status'] != 'done' or review['verdict'] != 'pass':
+            return 'not_pass'
+        if int(review['revision']) != int(revision):
+            return 'revision'
+        if review['reviewer_agent_key'] != team['reviewer_agent_key']:
+            return 'reviewer'
+        if self._reviewer_version(c, team['reviewer_agent_key']) != int(
+            review['reviewer_config_version']
+        ):
+            return 'reviewer_version'
+        baselines = _all(c, 'SELECT action_id, sha256 FROM published WHERE goal_id = ?', goal_id)
+        if baselines and not any(
+            line['action_id'] == review['accepted_ref'] and line['sha256'] == review['artifact_sha']
+            for line in baselines
+        ):
+            return 'accepted_changed'
+        return ''
 
-    def record_review(self, p: Principal, action_id: str, out: dict, current_bundle_ref: str,
-                      now: Optional[float] = None) -> dict:
-        """Ghi kết luận của MỘT lượt review (mục 5.2, 5.4, 5.6), một giao dịch. CAS hàng `reviews` từ `running`: ghi lần
-        hai cùng hành động bị bỏ qua. Kết luận lệch hành động (`review_mismatch`) hay lỗi thời so với bộ ghim hiện tại
-        (`stale`) được lưu để xem lại nhưng không tính vòng, không sinh lý do sửa, không dùng để chốt. Hợp lệ thì quyết
-        định bước kế tiếp trong cùng giao dịch: sửa (k <= max_rounds), chặn hết vòng, thử lại theo backoff, hay chốt."""
+    _DIAG_KEYS = (
+        'engine',
+        'usage',
+        'tool_calls_observed',
+        'engine_error_code',
+        'engine_error_detail',
+    )
+
+    def _brain_action_row(self, c, p: Principal, action_id: str):
+        return _one(
+            c,
+            'SELECT a.* FROM actions AS a JOIN goals AS g ON g.id = a.goal_id WHERE a.id = ? AND g.brain_id = ?',
+            action_id,
+            p.brain_id,
+        )
+
+    def _review_unusable(
+        self, c, action, review, goal, team, current_bundle_ref: str, reason: str
+    ) -> str:
+        intent = json.loads(action['intent_json'] or '{}')
+        if (
+            intent.get('review_id') != review['id']
+            or intent.get('bundle_ref') != review['bundle_ref']
+        ):
+            return 'review_mismatch'
+        current_version = self._reviewer_version(c, review['reviewer_agent_key'])
+        if (
+            review['bundle_ref'] != str(current_bundle_ref or '')
+            or team is None
+            or goal['status'] != 'active'
+            or int(review['revision']) != int(goal['revision'])
+            or current_version is None
+            or current_version != int(review['reviewer_config_version'])
+        ):
+            return 'stale'
+        return reason
+
+    def record_review(
+        self,
+        p: Principal,
+        action_id: str,
+        out: dict,
+        current_bundle_ref: str,
+        now: Optional[float] = None,
+    ) -> dict:
+        """Record the verdict of ONE review turn in one transaction. Compare-and-set on the `reviews` row from
+        `running`, so a second write for the same action is ignored. A verdict that does not match its action
+        (`review_mismatch`) or is out of date against the current bundle (`stale`) is kept for inspection but counts
+        no round, raises no fix reason and never settles. A valid one decides the next step in the same transaction:
+        fix (k <= max_rounds), block once rounds run out, retry with backoff, or settle."""
         now = time.time() if now is None else float(now)
-        verdict = str((out or {}).get("verdict") or "unknown")
-        if verdict not in ("pass", "needs_changes", "unknown"):
-            verdict = "unknown"
+        out = out or {}
+        verdict = str(out.get('verdict') or 'unknown')
+        if verdict not in ('pass', 'needs_changes', 'unknown'):
+            verdict = 'unknown'
         with self._Tx(self) as c:
-            a = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.id=? AND g.brain_id=?",
-                          (action_id, p.brain_id)).fetchone()
-            r = c.execute("SELECT * FROM reviews WHERE action_id=?", (action_id,)).fetchone()
-            if a is None or r is None:
-                raise ScopeError("lượt review không tồn tại trong brain này")
-            if r["status"] != "running":
-                return {"recorded": False, "status": r["status"], "review_id": r["id"]}
-            g = c.execute("SELECT * FROM goals WHERE id=?", (r["goal_id"],)).fetchone()
-            team = self._team_row(c, r["goal_id"])
-            it = json.loads(a["intent_json"] or "{}")
-            reason = str((out or {}).get("reason_code") or "")
-            if it.get("review_id") != r["id"] or it.get("bundle_ref") != r["bundle_ref"]:
-                reason = "review_mismatch"
-            else:
-                rv = c.execute("SELECT config_version FROM resonance_agents WHERE agent_key=?",
-                               (r["reviewer_agent_key"],)).fetchone()
-                if (str(current_bundle_ref or "") != r["bundle_ref"] or team is None or g["status"] != "active"
-                        or int(g["revision"]) != int(r["revision"]) or rv is None
-                        or int(rv["config_version"]) != int(r["reviewer_config_version"])):
-                    reason = "stale"
-            final = "done" if verdict in ("pass", "needs_changes") else "failed"
-            # Chẩn đoán của lượt engine (provider, model, usage, lỗi gốc) chỉ để truy vết ở pilot; không dự phần quyết định.
-            dg = (out or {}).get("diag") or {}
-            diag = {k: dg[k] for k in ("engine", "usage", "tool_calls_observed", "engine_error_code",
-                                       "engine_error_detail") if dg.get(k) not in (None, "", {}, [])}
-            c.execute("UPDATE reviews SET status=?, verdict=?, reason_code=?, criteria_json=?, fixes=?, evidence_id=?, "
-                      "finished_at=? WHERE id=? AND status='running'",
-                      (final, verdict, reason[:40], _j((out or {}).get("criteria") or []),
-                       str((out or {}).get("fixes") or "")[:4000], str((out or {}).get("evidence_id") or ""), now, r["id"]))
-            c.execute("UPDATE actions SET status=?, receipt_json=?, lease_until=NULL, updated_at=? WHERE id=? AND "
-                      "status='running'",
-                      ("succeeded" if final == "done" else "failed",
-                       _j({"action_id": action_id, "review_id": r["id"], "verdict": verdict, "reason_code": reason,
-                           "evidence_ids": [out.get("evidence_id")] if (out or {}).get("evidence_id") else [],
-                           **diag, **({"error_code": reason or "unknown"} if final == "failed" else {})}), now, action_id))
-            c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) "
-                      "VALUES(?,?,?,?,?,?,?)", (r["goal_id"], int(r["revision"]), "review_recorded", "host",
-                                                _j({"review_id": r["id"], "verdict": verdict, "reason_code": reason,
-                                                    "bundle_ref": r["bundle_ref"]}), "host", now))
-            c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=? AND run_state='running'",
-                      (now, r["goal_id"]))
-            nxt = ""
-            if reason not in ("review_mismatch", "stale") and team is not None and g["status"] == "active":
-                nxt = self._after_review(c, g, team, r, verdict, reason, now)
-            elif g["status"] == "active":
-                # Kết luận không dùng được: thức một lần (chỉ kiểm) để xét lại theo bộ ghim HIỆN TẠI, không gọi model.
-                self._reason_event(c, g["id"], g["brain_id"], "review_done", f"rd:{r['id']}", int(g["revision"]))
-            self._drop_idle_action_recovery(c, r["goal_id"], now)
-            self._recompute_wake(c, r["goal_id"])
-            return {"recorded": True, "review_id": r["id"], "verdict": verdict, "reason_code": reason, "next": nxt}
+            action = self._brain_action_row(c, p, action_id)
+            review = _one(c, 'SELECT * FROM reviews WHERE action_id = ?', action_id)
+            if action is None or review is None:
+                raise ScopeError('lượt review không tồn tại trong brain này')
+            if review['status'] != 'running':
+                return {'recorded': False, 'status': review['status'], 'review_id': review['id']}
+            goal_id = review['goal_id']
+            goal = self._goal_by_id(c, goal_id)
+            team = self._team_row(c, goal_id)
+            reason = self._review_unusable(
+                c, action, review, goal, team, current_bundle_ref, str(out.get('reason_code') or '')
+            )
+            final = 'done' if verdict in ('pass', 'needs_changes') else 'failed'
+            # Engine diagnostics (provider, model, usage, root error) are for pilot tracing only; they never decide.
+            raw_diag = out.get('diag') or {}
+            diag = {
+                name: raw_diag[name]
+                for name in self._DIAG_KEYS
+                if raw_diag.get(name) not in (None, '', {}, [])
+            }
+            evidence_id = out.get('evidence_id')
+            c.execute(
+                'UPDATE reviews SET status = ?, verdict = ?, reason_code = ?, criteria_json = ?, fixes = ?, '
+                "evidence_id = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+                (
+                    final,
+                    verdict,
+                    reason[:40],
+                    _dump(out.get('criteria') or []),
+                    str(out.get('fixes') or '')[:4000],
+                    str(evidence_id or ''),
+                    now,
+                    review['id'],
+                ),
+            )
+            receipt = {
+                'action_id': action_id,
+                'review_id': review['id'],
+                'verdict': verdict,
+                'reason_code': reason,
+                'evidence_ids': [evidence_id] if evidence_id else [],
+                **diag,
+            }
+            if final == 'failed':
+                receipt['error_code'] = reason or 'unknown'
+            c.execute(
+                "UPDATE actions SET status = ?, receipt_json = ?, lease_until = NULL, updated_at = ? WHERE id = ? AND status = 'running'",
+                ('succeeded' if final == 'done' else 'failed', _dump(receipt), now, action_id),
+            )
+            recorded = {
+                'review_id': review['id'],
+                'verdict': verdict,
+                'reason_code': reason,
+                'bundle_ref': review['bundle_ref'],
+            }
+            self._log_event(
+                c,
+                goal_id,
+                'review_recorded',
+                _dump(recorded),
+                'host',
+                now,
+                revision=int(review['revision']),
+                source='host',
+            )
+            self._release_running(c, goal_id, now)
+            following = ''
+            if goal['status'] == 'active':
+                if reason not in ('review_mismatch', 'stale') and team is not None:
+                    following = self._after_review(c, goal, team, review, verdict, reason, now)
+                else:
+                    # An unusable verdict: wake once (checks only) to look again at the CURRENT bundle, no model call.
+                    self._reason_event(
+                        c,
+                        goal['id'],
+                        goal['brain_id'],
+                        'review_done',
+                        'rd:' + review['id'],
+                        int(goal['revision']),
+                    )
+            self._drop_idle_action_recovery(c, goal_id, now)
+            self._recompute_wake(c, goal_id)
+            return {
+                'recorded': True,
+                'review_id': review['id'],
+                'verdict': verdict,
+                'reason_code': reason,
+                'next': following,
+            }
+
+    @staticmethod
+    def _release_running(c, goal_id: str, now: float) -> None:
+        c.execute(
+            "UPDATE goals SET run_state = 'ready', block_reason = '', updated_at = ? WHERE id = ? AND run_state = 'running'",
+            (now, goal_id),
+        )
 
     def _after_review(self, c, g, team, r, verdict: str, reason: str, now: float) -> str:
-        """Bước kế tiếp sau một kết luận HỢP LỆ, trong giao dịch ghi kết luận."""
-        gid, rev, brain = g["id"], int(g["revision"]), g["brain_id"]
-        if verdict == "pass":
-            # Lý do chỉ kiểm (lớp CHECK): lần thức kế tiếp đánh giá lại và chốt theo kết luận, không gọi model.
-            self._reason_event(c, gid, brain, "review_done", f"rd:{r['id']}", rev)
-            return "settle"
-        if verdict == "needs_changes":
-            k = self._rounds(c, gid, rev)            # đã gồm hàng vừa ghi (mục 5.4: đếm SAU khi ghi)
-            if k <= int(team["max_rounds"]):
-                self._reason_event(c, gid, brain, "review_changes", f"rc:{r['id']}", rev)
-                c.execute("UPDATE goals SET run_state='waiting', block_reason='review_changes', updated_at=? WHERE id=?",
-                          (now, gid))
-                return "changes"
-            self._team_block(c, g, "review_rounds", "goal.review_exhausted", {"rounds": k}, f"review_exhausted:{rev}",
-                             now)
-            return "rounds"
-        return self._after_unknown(c, g, team, r["bundle_ref"], r["id"], reason, now)
+        """The next step after a VALID verdict, inside the transaction that records it."""
+        goal_id = g['id']
+        revision = int(g['revision'])
+        if verdict == 'pass':
+            # A check-only reason: the next wake re-assesses and settles on the verdict without calling a model.
+            self._reason_event(c, goal_id, g['brain_id'], 'review_done', 'rd:' + r['id'], revision)
+            return 'settle'
+        if verdict != 'needs_changes':
+            return self._after_unknown(c, g, team, r['bundle_ref'], r['id'], reason, now)
+        rounds = self._rounds(
+            c, goal_id, revision
+        )  # includes the row just written (counted AFTER writing)
+        if rounds > int(team['max_rounds']):
+            self._team_block(
+                c,
+                g,
+                'review_rounds',
+                'goal.review_exhausted',
+                {'rounds': rounds},
+                'review_exhausted:%d' % revision,
+                now,
+            )
+            return 'rounds'
+        self._reason_event(c, goal_id, g['brain_id'], 'review_changes', 'rc:' + r['id'], revision)
+        c.execute(
+            "UPDATE goals SET run_state = 'waiting', block_reason = 'review_changes', updated_at = ? WHERE id = ?",
+            (now, goal_id),
+        )
+        return 'changes'
 
-    def _after_unknown(self, c, g, team, bundle_ref: str, review_id: str, reason: str, now: float) -> str:
-        """Kết luận `unknown` (mục 6.4): lỗi cố định thì chờ người xử lý; lỗi tạm thời thử lại theo backoff khi số lần
-        TÍNH của bộ ghim còn dưới trần và vai review còn ít nhất hai lượt (lượt cuối giữ cho bản sau tin mới)."""
-        gid, rev = g["id"], int(g["revision"])
+    def _after_unknown(
+        self, c, g, team, bundle_ref: str, review_id: str, reason: str, now: float
+    ) -> str:
+        """An `unknown` verdict: a fixed error waits for someone to handle it; a transient one retries with backoff
+        while the bundle's CHARGED attempts stay under the ceiling and the review role keeps at least two turns (the
+        last one is kept for the version after a new message)."""
+        goal_id = g['id']
         if reason in REVIEW_FIXED:
-            self._team_block(c, g, "review_input", "goal.review_blocked", {"code": reason},
-                             f"review_input:{bundle_ref}", now)
-            return "input"
-        n = self._charged(c, bundle_ref)
-        tc = c.execute("SELECT cap, used FROM team_calls WHERE goal_id=? AND role='reviewer'", (gid,)).fetchone()
-        role_left = max(0, int(tc["cap"]) - int(tc["used"])) if tc else 0
-        left = min(role_left, max(0, int(g["budget_calls"]) - int(g["calls_used"])))
-        if n < REVIEW_MAX_CHARGED and left > int(HB.POLICY["AUTO_RESERVE_CALLS"]):
-            self._reason_event(c, gid, g["brain_id"], "review_retry", f"rr:{review_id}", rev,
-                               due_at=HB.error_due(n, now))
-            c.execute("UPDATE goals SET run_state='waiting', block_reason='review_retry', updated_at=? WHERE id=?",
-                      (now, gid))
-            return "retry"
-        self._team_block(c, g, "review_unknown", "goal.review_blocked",
-                         {"code": "review_unknown", "charged": n, "reviewer_left": role_left},
-                         f"review_unknown:{bundle_ref}", now)
-        return "unknown"
+            self._team_block(
+                c,
+                g,
+                'review_input',
+                'goal.review_blocked',
+                {'code': reason},
+                'review_input:' + bundle_ref,
+                now,
+            )
+            return 'input'
+        charged = self._charged(c, bundle_ref)
+        ledger = _one(
+            c, "SELECT cap, used FROM team_calls WHERE goal_id = ? AND role = 'reviewer'", goal_id
+        )
+        role_left = max(0, int(ledger['cap']) - int(ledger['used'])) if ledger else 0
+        goal_left = max(0, int(g['budget_calls']) - int(g['calls_used']))
+        if charged < REVIEW_MAX_CHARGED and min(role_left, goal_left) > int(
+            HB.POLICY['AUTO_RESERVE_CALLS']
+        ):
+            self._reason_event(
+                c,
+                goal_id,
+                g['brain_id'],
+                'review_retry',
+                'rr:' + review_id,
+                int(g['revision']),
+                due_at=HB.error_due(charged, now),
+            )
+            c.execute(
+                "UPDATE goals SET run_state = 'waiting', block_reason = 'review_retry', updated_at = ? WHERE id = ?",
+                (now, goal_id),
+            )
+            return 'retry'
+        details = {'code': 'review_unknown', 'charged': charged, 'reviewer_left': role_left}
+        self._team_block(
+            c,
+            g,
+            'review_unknown',
+            'goal.review_blocked',
+            details,
+            'review_unknown:' + bundle_ref,
+            now,
+        )
+        return 'unknown'
 
     @staticmethod
     def _drop_idle_action_recovery(c, goal_id: str, now: float) -> None:
-        """Hẹn `action_recovery` (chỉ đối soát bằng code) không mang mã hành động. Khi mục tiêu không còn hành động nào
-        `running` thì không còn gì để đối soát: bỏ hẹn, để lịch vật lý đúng giờ của nghĩa vụ thật (ví dụ backoff)."""
-        if c.execute("SELECT 1 FROM actions WHERE goal_id=? AND status='running' LIMIT 1", (goal_id,)).fetchone():
+        """An `action_recovery` timer (code-only reconciliation) carries no action id. Once no action of the goal is
+        `running` there is nothing left to reconcile: drop it so the physical schedule follows the real duty (for
+        example a backoff)."""
+        if _one(
+            c, "SELECT 1 FROM actions WHERE goal_id = ? AND status = 'running' LIMIT 1", goal_id
+        ):
             return
-        c.execute("UPDATE wake_reasons SET state='superseded', settled_at=? WHERE goal_id=? AND origin='timer' AND "
-                  "state='pending' AND code='action_recovery'", (now, goal_id))
+        c.execute(
+            "UPDATE wake_reasons SET state = 'superseded', settled_at = ? "
+            "WHERE goal_id = ? AND origin = 'timer' AND state = 'pending' AND code = 'action_recovery'",
+            (now, goal_id),
+        )
 
     @staticmethod
     def _team_block(c, g, code: str, notify: str, payload: dict, idem: str, now: float) -> None:
-        c.execute("UPDATE goals SET run_state='blocked', block_reason=?, updated_at=? WHERE id=?", (code, now, g["id"]))
-        c.execute("INSERT INTO goal_events(goal_id,revision,kind,source,payload_json,by,created_at) VALUES(?,?,?,?,?,?,?)",
-                  (g["id"], int(g["revision"]), "run.blocked", "host", _j({"reason": code, **payload}), "host", now))
-        c.execute("INSERT OR IGNORE INTO outbox(goal_id,kind,payload_json,created_at,idem) VALUES(?,?,?,?,?)",
-                  (g["id"], notify, _j({"revision": int(g["revision"]), "reason": code, **payload}), now, idem))
+        goal_id = g['id']
+        revision = int(g['revision'])
+        c.execute(
+            "UPDATE goals SET run_state = 'blocked', block_reason = ?, updated_at = ? WHERE id = ?",
+            (code, now, goal_id),
+        )
+        _insert(
+            c,
+            'goal_events',
+            {
+                'goal_id': goal_id,
+                'revision': revision,
+                'kind': 'run.blocked',
+                'source': 'host',
+                'payload_json': _dump({'reason': code, **payload}),
+                'by': 'host',
+                'created_at': now,
+            },
+        )
+        _insert(
+            c,
+            'outbox',
+            {
+                'goal_id': goal_id,
+                'kind': notify,
+                'payload_json': _dump({'revision': revision, 'reason': code, **payload}),
+                'created_at': now,
+                'idem': idem,
+            },
+            conflict='IGNORE',
+        )
 
-    def review_interrupted(self, p: Principal, action_id: str, code: str = "interrupted",
-                           now: Optional[float] = None) -> dict:
-        """Đối soát lượt review dở (khởi động lại, khoá đã hết) hay bị huỷ khi engine CÓ THỂ đã chạy (mục 5.6): hàng
-        `failed`, `charged` giữ 1 (vẫn tính lượt và tính lần), hành động `failed`. Chỉ code, không gọi model; SAU đó mới
-        xét luật thử lại (backoff, trần, lượt còn). Chạy lặp không làm gì thêm."""
+    def review_interrupted(
+        self, p: Principal, action_id: str, code: str = 'interrupted', now: Optional[float] = None
+    ) -> dict:
+        """Reconcile a review turn left half done (restart, lease expired) or cancelled when the engine MAY have run:
+        the row becomes `failed` with `charged` kept at 1 (the turn and the attempt still count), the action `failed`.
+        Code only, no model call; only THEN do the retry rules apply (backoff, ceiling, turns left). Repeated runs do
+        nothing more."""
         now = time.time() if now is None else float(now)
         with self._Tx(self) as c:
-            a = c.execute("SELECT a.* FROM actions a JOIN goals g ON g.id=a.goal_id WHERE a.id=? AND g.brain_id=?",
-                          (action_id, p.brain_id)).fetchone()
-            if a is None or a["kind"] != "review":
-                return {"ok": False}
-            cur = c.execute("UPDATE actions SET status='failed', receipt_json=?, lease_until=NULL, updated_at=? WHERE id=? "
-                            "AND status='running'",
-                            (_j({"action_id": action_id, "status": "failed", "reconciled": code == "interrupted",
-                                 "error_code": code,
-                                 "error_detail": "lượt review dừng giữa chừng; engine có thể đã chạy nên lượt vẫn tính"}),
-                             now, action_id))
-            if cur.rowcount != 1:
-                return {"ok": False}
-            r = c.execute("SELECT * FROM reviews WHERE action_id=?", (action_id,)).fetchone()
-            nxt = ""
-            c.execute("UPDATE goals SET run_state='ready', block_reason='', updated_at=? WHERE id=? AND run_state='running'",
-                      (now, a["goal_id"]))
-            if r is not None and r["status"] == "running":
-                c.execute("UPDATE reviews SET status='failed', verdict='unknown', reason_code=?, finished_at=? WHERE id=?",
-                          (code, now, r["id"]))
-                g = c.execute("SELECT * FROM goals WHERE id=?", (a["goal_id"],)).fetchone()
-                team = self._team_row(c, a["goal_id"])
-                if team is not None and g["status"] == "active" and int(g["revision"]) == int(r["revision"]):
-                    nxt = self._after_unknown(c, g, team, r["bundle_ref"], r["id"], code, now)
-                elif g["status"] == "active":
-                    self._reason_event(c, g["id"], g["brain_id"], "review_done", f"rd:{r['id']}", int(g["revision"]))
-            self._drop_idle_action_recovery(c, a["goal_id"], now)
-            self._recompute_wake(c, a["goal_id"])
-            return {"ok": True, "next": nxt}
+            action = self._brain_action_row(c, p, action_id)
+            if action is None or action['kind'] != 'review':
+                return {'ok': False}
+            receipt = {
+                'action_id': action_id,
+                'status': 'failed',
+                'reconciled': code == 'interrupted',
+                'error_code': code,
+                'error_detail': 'lượt review dừng giữa chừng; engine có thể đã chạy nên lượt vẫn tính',
+            }
+            closed = c.execute(
+                "UPDATE actions SET status = 'failed', receipt_json = ?, lease_until = NULL, updated_at = ? "
+                "WHERE id = ? AND status = 'running'",
+                (_dump(receipt), now, action_id),
+            ).rowcount
+            if closed != 1:
+                return {'ok': False}
+            goal_id = action['goal_id']
+            review = _one(c, 'SELECT * FROM reviews WHERE action_id = ?', action_id)
+            self._release_running(c, goal_id, now)
+            following = ''
+            if review is not None and review['status'] == 'running':
+                c.execute(
+                    "UPDATE reviews SET status = 'failed', verdict = 'unknown', reason_code = ?, finished_at = ? WHERE id = ?",
+                    (code, now, review['id']),
+                )
+                goal = self._goal_by_id(c, goal_id)
+                team = self._team_row(c, goal_id)
+                if goal['status'] == 'active':
+                    if team is not None and int(goal['revision']) == int(review['revision']):
+                        following = self._after_unknown(
+                            c, goal, team, review['bundle_ref'], review['id'], code, now
+                        )
+                    else:
+                        self._reason_event(
+                            c,
+                            goal['id'],
+                            goal['brain_id'],
+                            'review_done',
+                            'rd:' + review['id'],
+                            int(goal['revision']),
+                        )
+            self._drop_idle_action_recovery(c, goal_id, now)
+            self._recompute_wake(c, goal_id)
+            return {'ok': True, 'next': following}

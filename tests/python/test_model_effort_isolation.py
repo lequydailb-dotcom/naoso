@@ -382,8 +382,8 @@ check(
 src_t = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')
 check(
     "only the work step takes the assistant's model; a 'light' job keeps the assistant's level",
-    'spec = self._agent_spec(task) if tag_suffix == "execute" else None' in src_t
-    and 'not getattr(cli, "naota_agent_spec", None)' in src_t,
+    "own_spec = self._agent_spec(task) if tag_suffix == 'execute' else None" in src_t
+    and "not getattr(cli, 'naota_agent_spec', None)" in src_t,
 )
 
 # An assistant's chat follows the assistant's CURRENT model unless the owner picked one in that window.

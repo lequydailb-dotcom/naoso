@@ -106,7 +106,7 @@ check('3. a job that ended before the change does not hold it back', 'nam' in go
 
 # 4. wiring
 for rel, needle in (
-    ('server/tasks.py', 'memory_control.background_writer(task.get("brain_root")'),
+    ('server/tasks.py', "memory_control.background_writer(task.get('brain_root')"),
     (
         'server/reminders.py',
         'memory_control.background_writer(self.deps.brain_root(brain), muc_quyen_cua(rem))',

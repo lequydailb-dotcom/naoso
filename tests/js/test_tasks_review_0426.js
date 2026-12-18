@@ -23,51 +23,52 @@ function check(name, ok) {
 // ---- loops: Edit opens a form with the loop's own fields and saves through POST /loops
 check(
   'loops get Edit in the menu',
-  /\|\| src === "loop"\) out\.push\(\["edit", "pencil", "nv\.a\.edit"\]\)/.test(js),
+  /\|\| sources === 'loop'\)\s*out\.push\(\['edit', 'pencil', 'nv\.a\.edit'\]\)/.test(js),
 );
 check(
   "the form starts from the loop's name, body, level and interval",
-  /S\.form = \{ loop: it\.ref, name: lp\.name \|\| it\.ref, text: lp\.body \|\| "", lmode: lp\.mode \|\| "full", iv: String\(lp\.interval_min \|\| 60\) \}/.test(
+  /state\.form = \{\s*loop: entry\.ref,\s*name: loop\.name \|\| entry\.ref,\s*text: loop\.body \|\| '',\s*lmode: loop\.mode \|\| 'full',\s*iv: String\(loop\.interval_min \|\| 60\),\s*\}/.test(
     js,
   ),
 );
 check(
   'the form has name, body, level and interval fields',
   js.includes('id="nvLn"') &&
-    js.includes('seg("lmode"') &&
+    js.includes("seg('lmode'") &&
     js.includes('id="nvIv" type="number" min="5"'),
 );
 check(
   'save posts the loop by its slug with mode and an interval of at least 5',
-  /postForm\("\/loops", \{ brain: b, slug: f\.loop,[\s\S]{0,120}mode: f\.lmode \|\| "full",\s*interval_min: String\(Math\.max\(5, Number\(f\.iv\) \|\| 60\)\)/.test(
+  /sendForm\('\/loops', \{\s*brain: b,\s*slug: file\.loop,[\s\S]{0,120}mode: file\.lmode \|\| 'full',\s*interval_min: String\(Math\.max\(5, Number\(file\.iv\) \|\| 60\)\)/.test(
     js,
   ),
 );
 check(
   'typed name and interval survive a re-render',
-  /S\.form\.name = g\("#nvLn"\)\.value/.test(js) && /S\.form\.iv = g\("#nvIv"\)\.value/.test(js),
+  /state\.form\.name = grp\('#nvLn'\)\.value/.test(js) &&
+    /state\.form\.iv = grp\('#nvIv'\)\.value/.test(js),
 );
 
 // ---- reminder options
 check(
   'options only when it will be a reminder',
-  /if \(f\.script \|\| \(!f\.edit && !f\.date && !f\.rule && f\.mode !== "remind"\)\) return "";/.test(
+  /if \(file\.script \|\| \(!file\.edit && !file\.date && !file\.rule && file\.mode !== 'remind'\)\)\s*return '';/.test(
     js,
   ),
 );
 check(
   'create sends level, call, read aloud and remember last',
-  /createReminder\(txt, f\.mode, f\.date, f\.time, f\.rule, \{ muc_quyen: f\.mq \|\| "full", call: !!f\.call, speak: !!f\.speak, remember_last: f\.mode === "do" && !!f\.last \}\)/.test(
+  /makeReminder\(textValue, file\.mode, file\.date, file\.time, file\.rule, \{\s*muc_quyen: file\.mq \|\| 'full',\s*call: !!file\.call,\s*speak: !!file\.speak,\s*remember_last: file\.mode === 'do' && !!file\.last,\s*\}\)/.test(
     js,
   ),
 );
 check(
   'createReminder merges the options before the schedule',
-  /opts \|\| \{\}, naotaSchedule\(rule/.test(js),
+  /opts \|\| \{\},\s*reminderSchedule\(rule/.test(js),
 );
 check(
   'edit loads the stored options',
-  /mq: raw\.muc_quyen \|\| "full", call: raw\.call \? "1" : "", speak: raw\.speak \? "1" : "", last: raw\.remember_last \? "1" : ""/.test(
+  /mq: raw\.muc_quyen \|\| 'full',\s*call: raw\.call \? '1' : '',\s*speak: raw\.speak \? '1' : '',\s*last: raw\.remember_last \? '1' : '',/.test(
     js,
   ),
 );
@@ -75,7 +76,7 @@ check(
 // ---- Naota shows a job on screen
 check(
   'tasks.js exports show() and ready()',
-  /window\.NaotaTasks = \{ mount: mount, unmount: unmount, show: show, ready:/.test(js),
+  /window\.NaotaTasks = \{\s*mount: mountPage,\s*unmount: unmountPage,\s*show: showJob,\s*ready:/.test(js),
 );
 check(
   'open_task goes to the Tasks page and waits for its data',
@@ -91,28 +92,28 @@ check(
 // ---- what the old pages also had
 check(
   "a job queued now keeps 'review the result when done', explanation behind (i)",
-  /needs_approval: f\.appr \? "1" : "0"/.test(js) &&
-    /J\.body\(esc\(tw\("kanban\.need_approve_info"\)\)\)/.test(js),
+  /needs_approval: file\.appr \? '1' : '0'/.test(js) &&
+    /J\.body\(escapeHtml\(phrase\('kanban\.need_approve_info'\)\)\)/.test(js),
 );
 check(
   'details show the level a reminder or loop runs at',
-  /kv\(tw\("nv\.lp\.mode"\), '<span class="nv-lvl'/.test(js),
+  /pairHtml\(\s*phrase\('nv\.lp\.mode'\),\s*\[\s*`<span class="nv-lvl/.test(js),
 );
 check(
   'editing a script job sends no type or options',
-  /var fields = f\.script \? \{ id: f\.edit, brain: b, text: txt \} :/.test(js),
+  /const fields = file\.script\s*\? \{ id: file\.edit, brain: b, text: textValue \}\s*:/.test(js),
 );
 check(
   'no report channel: the Naota tab says results reach no one, with a way to Channels',
-  /var nt = S\.notify \|\| \{\}, bad = nt\.ok === false/.test(js) &&
-    /case "gochan":/.test(js) &&
-    /S\.notify = \(res\[2\] && res\[2\]\.notify\)/.test(js),
+  /const nt = state\.notify \|\| \{\},\s*bad = nt\.ok === false/.test(js) &&
+    /case 'gochan':/.test(js) &&
+    /state\.notify = \(res\[2\] && res\[2\]\.notify\)/.test(js),
 );
 
 // ---- granting real actions asks first
 check(
   'grant asks before acting',
-  /case "grant":\s*if \(!window\.confirm\(tw\("kanban\.confirm_grant"\)\)\) return;/.test(js) &&
+  /case 'grant':\s*if \(!window\.confirm\(phrase\('kanban\.confirm_grant'\)\)\) return;/.test(js) &&
     vi['kanban.confirm_grant'],
 );
 
@@ -127,7 +128,10 @@ check(
   'renderKanban and renderSelfImprove left console.js',
   !/function renderKanban|function renderSelfImprove|NaotaKanbanShow/.test(cons + uia),
 );
-check('old ids still open the Tasks page', /kanban: "tasks", selfimprove: "tasks"/.test(cons));
+check(
+  'old ids still open the Tasks page',
+  /kanban: ['"]tasks['"],\s*selfimprove: ['"]tasks['"]/.test(cons),
+);
 
 const keys = [
   'nv.lp.edit',

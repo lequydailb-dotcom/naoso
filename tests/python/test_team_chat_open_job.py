@@ -286,7 +286,7 @@ vi = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='ut
 en = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
 check(
     'the team limits form has the daily allowance',
-    '"auto_jobs"' in tjs.split('var CAP_FIELDS', 1)[1][:300]
+    "'auto_jobs'" in tjs.split('var OWNER_CAP_FIELDS', 1)[1][:300]
     and 'teams.cap.auto_jobs' in tjs
     and vi.get('teams.cap.auto_jobs')
     and en.get('teams.cap.auto_jobs'),

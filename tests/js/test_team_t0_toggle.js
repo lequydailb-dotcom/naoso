@@ -191,7 +191,7 @@ global.fetch = function (url, init) {
   check(
     'trang Cộng sự đọc /resonance/agents bằng MỘT request riêng (không theo từng dòng); lỗi không làm hỏng danh sách',
     (WS.match(/\/resonance\/agents\?brain=/g) || []).length === 1 &&
-      /api\("\/resonance\/agents\?brain=" \+ encodeURIComponent\(b0\)\)\.catch\(function \(\) \{ return null; \}\)/.test(
+      /getJson\('\/resonance\/agents\?brain=' \+ encodeURIComponent\(brainAtStart\)\)\.catch\(\s*function \(\) \{\s*return null;\s*\},?\s*\)/.test(
         WS,
       ),
   );
@@ -206,7 +206,7 @@ global.fetch = function (url, init) {
   const APP = fs.readFileSync(path.join(ROOT, 'dashboard', 'app.js'), 'latin1');
   check(
     'app.js đổi gói WS resonance_agents thành sự kiện',
-    APP.includes('"resonance_agents"') && APP.includes('naota:resonance-agents-changed'),
+    APP.includes("'resonance_agents'") && APP.includes('naota:resonance-agents-changed'),
   );
   const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'resonance-agent.js'), 'utf8');
   check(
@@ -223,7 +223,7 @@ global.fetch = function (url, init) {
   const RAW = fs.readFileSync(path.join(ROOT, 'dashboard', 'workspace.js'), 'utf8');
   check(
     'Important 2: đọc Cộng hưởng KHÔNG nằm trong Promise.all của danh sách (chậm thì danh sách vẫn hiện)',
-    !/Promise\.all\(\[[^\]]*\/resonance\/agents/.test(WS) && /loadResonance\(\)/.test(WS),
+    !/Promise\.all\(\[[^\]]*\/resonance\/agents/.test(WS) && /fetchAutoState\(\)/.test(WS),
   );
   check(
     'định danh mới tiếng Anh (không còn banDoCongHuong, taiCongHuong)',

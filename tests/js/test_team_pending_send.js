@@ -18,8 +18,8 @@ function check(name, cond, extra) {
   if (!cond) fails++;
 }
 function fnBody(name) {
-  const i = teamsJs.indexOf('  function ' + name + '(');
-  return teamsJs.slice(i, teamsJs.indexOf('\n  }\n', i) + 4);
+  const i = teamsJs.indexOf('\tfunction ' + name + '(');
+  return teamsJs.slice(i, teamsJs.indexOf('\n\t}\n', i) + 4);
 }
 
 let h = T.pendingHtml({
@@ -69,31 +69,31 @@ check(
     !!en['teams.send_remove'],
 );
 
-const send = fnBody('send');
+const send = fnBody('sendFn');
 check(
   'send: queues the message with a fresh client id and frees the composer before the POST',
-  /var entry = \{ cid: newClientId\(\),/.test(send) &&
-    /client_msg_id: entry\.cid/.test(send) &&
-    /S\.outbox\.push\(entry\);/.test(send) &&
-    send.indexOf('input.value = "";') < send.indexOf('postEntry(entry);') &&
-    /drawMsgs\(true\);/.test(send),
+  /var outboxEntry = \{\s*cid: newClientId\(\),/.test(send) &&
+    /client_msg_id: outboxEntry\.cid/.test(send) &&
+    /state\.outbox\.push\(outboxEntry\);/.test(send) &&
+    send.indexOf("inputEl.value = '';") < send.indexOf('sendOutboxEntry(outboxEntry);') &&
+    /renderMessages\(true\);/.test(send),
 );
-const post = fnBody('postEntry');
+const post = fnBody('sendOutboxEntry');
 check(
   "POST ok: kept as sent until the server's copy is really in the list (a failed or late reload no longer " +
     "takes the owner's message away)",
-  /entry\.state = "sent";/.test(post) &&
-    /loadMsgs\(false\)\.then\(function \(\) \{ pruneOutbox\(\); drawMsgs\(false\); \}\);/.test(
+  /outboxEntry\.state = 'sent';/.test(post) &&
+    /fetchMessages\(false\)\.then\(function \(\) \{\s*trimOutbox\(\);\s*renderMessages\(false\);\s*\}\);/.test(
       post,
     ) &&
-    !/dropEntry\(entry, true\)/.test(post),
+    !/discardEntry\(outboxEntry, true\)/.test(post),
 );
-const prune = fnBody('pruneOutbox');
+const prune = fnBody('trimOutbox');
 check(
   'pruneOutbox drops only delivered entries whose copy is on screen',
-  /p\.state === "sent" && \(have\[p\.cid\] \|\| \(p\.mid && ids\[Number\(p\.mid\)\]\)\)/.test(
+  /part\.state === 'sent' && \(haveSet\[part\.cid\] \|\| \(part\.mid && idList\[Number\(part\.mid\)\]\)\)/.test(
     prune,
-  ) && /dropEntry\(p, true\)/.test(prune),
+  ) && /discardEntry\(part, true\)/.test(prune),
 );
 h = T.pendingHtml({ cid: 'c-3', text: 'x', ts: 1, state: 'sent', atts: [] });
 check(
@@ -106,52 +106,52 @@ check(
 );
 check(
   'sending while one job is filtered goes back to the whole chat, where the message lands',
-  /if \(S\.filterTask\) \{ S\.filterTask = ""; S\.taskDetail = null; drawFilterbar\(\); \}/.test(
+  /if \(state\.filterTask\) \{\s*state\.filterTask = '';\s*state\.taskDetail = null;\s*renderFilterbar\(\);\s*\}/.test(
     send,
-  ) && send.indexOf('S.filterTask = ""') < send.indexOf('postEntry(entry);'),
+  ) && send.indexOf("state.filterTask = ''") < send.indexOf('sendOutboxEntry(outboxEntry);'),
 );
-const lm = fnBody('loadMsgs');
+const lm = fnBody('fetchMessages');
 check(
   'only the latest load of the newest page replaces the list (a late older load is ignored)',
-  /var seq = older \? S\.msgsSeq : \(S\.msgsSeq = \(S\.msgsSeq \|\| 0\) \+ 1\);/.test(lm) &&
-    /seq !== S\.msgsSeq\) return;/.test(lm),
+  /var sequence = olderList \? state\.msgsSeq : \(state\.msgsSeq = \(state\.msgsSeq \|\| 0\) \+ 1\);/.test(lm) &&
+    /sequence !== state\.msgsSeq\s*\)\s*return;/.test(lm),
 );
 check(
   'messages the socket brought while the load was on its way are kept',
-  /got = got\.concat\(S\.msgs\.filter\(function \(m\) \{ return Number\(m\.id\) > last; \}\)\);/.test(
+  /received = received\.concat\(\s*state\.msgs\.filter\(function \(msg\) \{\s*return Number\(msg\.id\) > lastItem;\s*\}\),\s*\);/.test(
     lm,
   ),
 );
 check(
   'refused (4xx) with an empty composer: the draft goes back with the error, as before',
-  /r\.code >= 400 && r\.code < 500 && inp && !inp\.value\.trim\(\)/.test(post) &&
-    /inp\.value = entry\.typed;/.test(post) &&
-    /fail\(r\); drawHint\(\);/.test(post),
+  /resp\.code >= 400 &&\s*resp\.code < 500 &&\s*field &&\s*!field\.value\.trim\(\)/.test(post) &&
+    /field\.value = outboxEntry\.typed;/.test(post) &&
+    /showError\(resp\);\s*renderHint\(\);/.test(post),
 );
 check(
   'network error, timeout or 5xx: Not sent',
-  /failed\(tw\("teams\.err_network"\)\)/.test(post) &&
-    /entry\.state = "failed"; entry\.err = why;/.test(post),
+  /hasFailed\(tr\('teams\.err_network'\)\)/.test(post) &&
+    /outboxEntry\.state = 'failed';\s*outboxEntry\.err = whyVal;/.test(post),
 );
 check(
   "the server's copy replaces the bubble as soon as it is in the list (socket or reload), matched by client id or id",
-  /if \(m\.client_msg_id\) have\[m\.client_msg_id\] = true;/.test(fnBody('pendingEntries')) &&
-    /return S\.outbox\.filter\(function \(p\) \{ return !have\[p\.cid\] && !\(p\.mid && ids\[Number\(p\.mid\)\]\); \}\);/.test(
-      fnBody('pendingEntries'),
+  /if \(msg\.client_msg_id\) haveSet\[msg\.client_msg_id\] = true;/.test(fnBody('pendingRows')) &&
+    /return state\.outbox\.filter\(function \(part\) \{\s*return !haveSet\[part\.cid\] && !\(part\.mid && idList\[Number\(part\.mid\)\]\);\s*\}\);/.test(
+      fnBody('pendingRows'),
     ) &&
-    /pendingEntries\(\)\.forEach\(function \(p\) \{ items\.push\(\{ key: "p" \+ p\.cid, html: pendingHtml\(p\) \}\); \}\);/.test(
+    /pendingRows\(\)\.forEach\(function \(part\) \{\s*itemList\.push\(\{ key: 'p' \+ part\.cid, html: pendingHtml\(part\) \}\);\s*\}\);/.test(
       teamsJs,
     ),
 );
 check(
   'Try again re-posts the same entry (same body, same client id)',
-  /if \(oe && oe\.state === "failed"\) \{ postEntry\(oe\); drawMsgs\(false\); \}/.test(teamsJs),
+  /if \(openEl && openEl\.state === 'failed'\) \{\s*sendOutboxEntry\(openEl\);\s*renderMessages\(false\);\s*\}/.test(teamsJs),
 );
-check('Remove puts the words back into an empty composer', /oi\.value = od\.typed;/.test(teamsJs));
+check('Remove puts the words back into an empty composer', /optIdx\.value = openDetails\.typed;/.test(teamsJs));
 check(
   'a team switch empties the outbox; a pending bubble is not swiped',
-  /S\.outbox = \[\]; stopReveal\(\);/.test(teamsJs) &&
-    /!m\.classList\.contains\("tm-msg-pending"\)/.test(teamsJs),
+  /state\.outbox = \[\];\s*haltReveal\(\);/.test(teamsJs) &&
+    /!msg\.classList\.contains\('tm-msg-pending'\)/.test(teamsJs),
 );
 check(
   'CSS: pending faded, failed in red, 16px on phones',

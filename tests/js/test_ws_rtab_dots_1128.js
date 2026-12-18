@@ -30,36 +30,38 @@ check(
 );
 
 // 2. Both tabs carry a dot, drawn with the list and on a tab switch.
-check('history tab has a dot', /data-rtab="lichsu"[^\n]*\n[^\n]*rtabDotHtml\("lichsu"\)/.test(ws));
-check('jobs tab has a dot', /data-rtab="viec"[^\n]*\n[^\n]*rtabDotHtml\("viec"\)/.test(ws));
-const ve = ws.slice(ws.indexOf('function veDanhSach()'), ws.indexOf('function veDanhSach()') + 400);
+// The right column's tabs come from one tab(name, icon, label, withDot) helper.
+const tabMaker = /withDot \? rightTabDotMarkup\(name\) : ''/.test(ws);
+check('history tab has a dot', tabMaker && /tab\('lichsu', '[^']+', '[^']+', true\)/.test(ws));
+check('jobs tab has a dot', tabMaker && /tab\('viec', '[^']+', '[^']+', true\)/.test(ws));
+const ve = ws.slice(ws.indexOf('function drawList()'), ws.indexOf('function drawList()') + 400);
 check(
   'dots redrawn with the list (unread and job counts reload it)',
-  ve.includes('drawRtabDots(el);'),
+  ve.includes('paintRightTabDots(root);'),
 );
 const ct = ws.slice(
-  ws.indexOf('function chonTabPhai(tab)'),
-  ws.indexOf('function chonTabPhai(tab)') + 1200,
+  ws.indexOf('function pickRightTab(tab)'),
+  ws.indexOf('function pickRightTab(tab)') + 1200,
 );
-check('dots redrawn on a tab switch', ct.includes('drawRtabDots(el);'));
+check('dots redrawn on a tab switch', ct.includes('paintRightTabDots(root);'));
 check('jobs dot label in both languages', !!vi['ws.rtab_jobs_need'] && !!en['ws.rtab_jobs_need']);
 
 // Behaviour of the helpers, cut out of workspace.js and run against a tiny fake.
-const start = ws.indexOf('  function rtabDotHtml(tab)'),
-  end = ws.indexOf('  function unreadHidden()');
+const start = ws.indexOf('\tfunction rightTabDotMarkup(tab)'),
+  end = ws.indexOf('\tfunction unreadFilteredOut()');
 const doan = ws.slice(start, end);
 const dots = {
   lichsu: { hidden: true, getAttribute: () => 'lichsu' },
   viec: { hidden: true, getAttribute: () => 'viec' },
 };
 const ctx = {
-  S: { loai: 'agent', jc: {}, un: {} },
+  view: { loai: 'agent', jc: {}, un: {} },
   chon: { slug: 'a' },
-  dangChon() {
+  selectedItem() {
     return this.chon;
   },
-  chuaDoc: (slug) => (ctx.S.un[slug] ? ctx.S.un[slug].n : 0),
-  esc: (s) => String(s),
+  unreadCount: (slug) => (ctx.view.un[slug] ? ctx.view.un[slug].n : 0),
+  escapeHtml: (s) => String(s),
   t: (k) => k,
   window: {
     NaotaAgentJobs: {
@@ -67,34 +69,34 @@ const ctx = {
     },
   },
 };
-ctx.dangChon = ctx.dangChon.bind(ctx);
+ctx.selectedItem = ctx.selectedItem.bind(ctx);
 vm.createContext(ctx);
 vm.runInContext(doan, ctx);
 const el = { querySelectorAll: () => [dots.lichsu, dots.viec] };
 
-ctx.drawRtabDots(el);
+ctx.paintRightTabDots(el);
 check('nothing waiting: both dots hidden', dots.lichsu.hidden && dots.viec.hidden);
-ctx.S.un.a = { n: 2 };
-ctx.drawRtabDots(el);
+ctx.view.un.a = { n: 2 };
+ctx.paintRightTabDots(el);
 check('unread in another chat: history dot shows', !dots.lichsu.hidden && dots.viec.hidden);
-ctx.S.jc.a = { needs_you: 1 };
-ctx.drawRtabDots(el);
+ctx.view.jc.a = { needs_you: 1 };
+ctx.paintRightTabDots(el);
 check('a job needs you: jobs dot shows', !dots.viec.hidden);
-ctx.S.jc.a = { running: 1 };
-ctx.drawRtabDots(el);
+ctx.view.jc.a = { running: 1 };
+ctx.paintRightTabDots(el);
 check('a running job is not a red dot', dots.viec.hidden);
-ctx.S.jc.a = { failed: 1 };
-ctx.S.loai = 'workflow';
-ctx.drawRtabDots(el);
+ctx.view.jc.a = { failed: 1 };
+ctx.view.loai = 'workflow';
+ctx.paintRightTabDots(el);
 check('workflows have no jobs tab dot', dots.viec.hidden);
-ctx.S.loai = 'agent';
+ctx.view.loai = 'agent';
 ctx.chon = null;
-ctx.drawRtabDots(el);
+ctx.paintRightTabDots(el);
 check('no partner chosen: both dots hidden', dots.lichsu.hidden && dots.viec.hidden);
 check(
   'dot markup starts hidden and is labelled',
-  /hidden><\/span>/.test(ctx.rtabDotHtml('viec')) &&
-    ctx.rtabDotHtml('viec').includes('ws.rtab_jobs_need'),
+  /hidden><\/span>/.test(ctx.rightTabDotMarkup('viec')) &&
+    ctx.rightTabDotMarkup('viec').includes('ws.rtab_jobs_need'),
 );
 
 if (fails) {

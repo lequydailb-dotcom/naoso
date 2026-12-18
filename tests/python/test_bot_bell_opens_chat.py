@@ -16,6 +16,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -156,7 +157,12 @@ check(
 nt = (ROOT / 'dashboard' / 'notifications.js').read_text(encoding='utf-8')
 check('the bell opens the customer chat', 'chatbot-chat:' in nt and 'window.NaotaOpenConv(' in nt)
 js = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
-check('form: the tick is drawn and saved', 'id="cbEscPrivate"' in js and 'escalate_private:' in js)
+check(
+    'form: the tick is drawn and saved',
+    bool(re.search(r"tickRow\(\s*'cbEscPrivate',", js))
+    and '<input type="checkbox" id="${id}"' in js
+    and "escalate_private: flag(tickOf('#cbEscPrivate'))" in js,
+)
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
     check(

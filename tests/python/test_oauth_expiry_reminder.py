@@ -17,6 +17,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import tempfile
 import time
 
@@ -221,8 +222,14 @@ oauth_expiry.review = _orig_review
 
 # ---- 5. the card ----
 js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check("the card shows the server's line", 'rec.expiry_note' in js)
-check('an expiring sign-in gets the Reconnect button', 'rec.expires_soon)) return;' in js)
+check(
+    "the card shows the server's line",
+    re.search(r"if \((\w+)\.expiry_note\) \w+ \+= ' · ' \+ \1\.expiry_note;", js) is not None,
+)
+check(
+    'an expiring sign-in gets the Reconnect button',
+    re.search(r'\|\| (\w+)\.expires_soon\)\s*\)\s*return;', js) is not None,
+)
 check(
     'the health snapshot carries a ready line with the date',
     'Signed in until' in snap.get('expiry_note', '')

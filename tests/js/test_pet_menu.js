@@ -507,17 +507,18 @@ check(
   );
   check(
     'Settings > Mascot shows the Mascot menu card',
-    /NaotaPetMenu\.renderSettings\(el\.querySelector\("#petMenuBody"\)\)/.test(con),
+    /NaotaPetMenu\.renderSettings\(node\.querySelector\('#petMenuBody'\)\)/.test(con),
   );
   check(
     'leaving a page with unsaved changes asks first',
     /if \(window\.NaotaLeaveGuard && !window\.NaotaLeaveGuard\.ok\(\)\) return;/.test(con) &&
       /window\.NaotaLeaveGuard = \{/.test(con) &&
-      /"beforeunload"/.test(con),
+      /'beforeunload'/.test(con),
   );
   check(
     'NaotaNav tells the icon and whether a page exists',
-    /iconName\(id\) \{ return VIEW_ICON\[id\]/.test(con) && /has\(id\) \{/.test(con),
+    /iconName\((\w+)\) \{\s*return VIEW_ICON\[\1\]/.test(con) &&
+      /has\(\w+\) \{\s*return Object\.prototype\.hasOwnProperty\.call\(VIEW_META/.test(con),
   );
   check('pet-menu.js loads before pet.js', napTruoc('pet-menu.js', ['pet.js'], html));
   [

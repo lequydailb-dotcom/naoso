@@ -126,13 +126,13 @@ check(
 # Đây mới là chỗ người dùng và model gặp lỗi. Trước đây _guard trả nguyên văn lỗi tiếng Anh
 # nên model tự suy diễn và suy sai.
 src = Path(mcp_hub.__file__).read_text(encoding='utf-8')
-than_guard = src.split('def _guard(')[1].split('\n# =====')[0]
+than_guard = src.split('def _guard(')[1].split('\n# ---- account MCP')[0]
 check('_guard có gắn chẩn đoán vào kết quả lỗi của tool', 'chan_doan_loi' in than_guard)
 check(
     '_guard GIỮ nguyên văn lỗi gốc (chỉ gắn thêm, không thay thế)',
-    '[Naota chẩn đoán]' in than_guard and '{result}' in than_guard,
+    '[Naota chẩn đoán]' in than_guard and '{outcome}' in than_guard,
 )
-check('chỉ gắn khi thật sự là lỗi', 'startswith("ERROR:")' in than_guard)
+check('chỉ gắn khi thật sự là lỗi', "startswith('ERROR:')" in than_guard)
 
 # ---- 5. validate_connection phải THẬT SỰ đi qua bộ dịch này ----
 src = Path(mcp_hub.__file__).read_text(encoding='utf-8')

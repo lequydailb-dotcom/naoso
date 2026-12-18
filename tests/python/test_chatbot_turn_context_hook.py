@@ -477,13 +477,11 @@ src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 # live bot turn does the same. The "Try bot" turn still awaits it alone.
 check(
     'all three turn kinds attach the plugin context',
-    src.count('cfg["_ngu_canh_plugin"] = await plugin_context(') == 1
-    and 'tl, cfg["_ngu_canh_plugin"], (text_engine, cfg["_anh"]), cfg["_avatar_hint"] = await asyncio.gather('
-    in src
-    and 'plugin_context(cfg, meta, kenh, _aid),' in src
-    and 'tl, cfg["_avatar_hint"], cfg["_ngu_canh_plugin"], (text_engine, cfg["_anh"]) = await asyncio.gather('
-    in src
-    and 'plugin_context(cfg, meta or {}, kenh_luot, aid_luot),' in src,
+    src.count("cfg['_ngu_canh_plugin'] = await plugin_context(") == 1
+    # Inbox turn and live turn: the plugin slot of each asyncio.gather is filled by plugin_context.
+    and src.count("cfg['_ngu_canh_plugin'],\n") == 2
+    and src.count('plugin_context(cfg, meta, channel, account),') == 2
+    and src.count('= await asyncio.gather(') >= 2,
 )
 check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 

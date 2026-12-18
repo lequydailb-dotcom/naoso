@@ -86,13 +86,13 @@ _ui = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
 _teams = (ROOT / 'dashboard' / 'teams.js').read_text(encoding='utf-8')
 check(
     'CANARY: the documents drawer (project, chat, agent) asks for folders too',
-    'include_dirs=true' in _ui.split('async function timFile', 1)[1].split('\n  function ', 1)[0],
+    'include_dirs=true' in _ui.split('async function findFiles', 1)[1].split('\n\tfunction ', 1)[0],
 )
 check(
     'CANARY: both team boxes (create, Info tab) ask for folders too',
     _teams.count('mode=name&include_dirs=true') == 2,
 )
-check("CANARY: a folder row has no 'delete from the brain' button", 'xoaDuoc: con && !dir' in _ui)
+check("CANARY: a folder row has no 'delete from the brain' button", 'xoaDuoc: present && !isDir' in _ui)
 
 # ---- a chat -------------------------------------------------------------------------------------------------------------
 SID = 'folder-docs-chat'

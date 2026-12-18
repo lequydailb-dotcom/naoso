@@ -62,36 +62,41 @@ check(
   at('src="/static/text-edit-dialog.js') > 0 &&
     at('src="/static/text-edit-dialog.js') < at('src="/static/sessions-ui.js'),
 );
-// Project name and chat title still ask one short line with prompt(); the drawer's texts (pdT keys) never do.
-const drawerPrompts = SU.split('\n').filter((l) => /\bprompt\(pdT\(/.test(l));
+// Project name and chat title still ask one short line with prompt(); the drawer's texts (phrase keys) never do.
+const drawerPrompts = SU.split('\n').filter((l) => /\bprompt\(phrase\(/.test(l));
 check(
   'no drawer text is edited with prompt() any more',
   drawerPrompts.length === 0,
   drawerPrompts.join(' | '),
 );
 check(
-  'prompt() stays only as the fallback inside editText',
-  /if \(E && E\.open\) return E\.open\(o\);\s*var text = prompt\(o\.title/.test(SU),
+  'prompt() stays only as the fallback inside openTextEditor',
+  /if \(textEditor && textEditor\.open\) return textEditor\.open\(opts\);\s*const text = prompt\(opts\.title/.test(
+    SU,
+  ),
 );
 check(
-  'note, lesson and description edits go through editText',
-  /async function editNote[\s\S]{0,80}editText\(/.test(SU) &&
-    /async function suaBaiHoc[\s\S]{0,80}editText\(/.test(SU) &&
-    /async function editAssetDescription[\s\S]{0,80}editText\(/.test(SU),
+  'note, lesson and description edits go through openTextEditor',
+  /async function reviseProjectNote[\s\S]{0,80}openTextEditor\(/.test(SU) &&
+    /async function reviseLesson[\s\S]{0,80}openTextEditor\(/.test(SU) &&
+    /async function describeAsset[\s\S]{0,80}openTextEditor\(/.test(SU),
 );
 check(
   'adding a note or a lesson opens the same box',
-  /async function addNote[\s\S]{0,120}editText\(/.test(SU) &&
-    /async function themBaiHoc[\s\S]{0,80}editText\(/.test(SU),
+  /async function createProjectNote[\s\S]{0,120}openTextEditor\(/.test(SU) &&
+    /async function createLesson[\s\S]{0,80}openTextEditor\(/.test(SU),
 );
-check('the note box offers the kinds', /kinds: noteKinds\(\), kind: noteKindOf\(n\)/.test(SU));
+check(
+  'the note box offers the kinds',
+  /kinds: kindOptions\(\),\s*kind: kindOfNote\(note\),/.test(SU),
+);
 check(
   'a description may be emptied (removes it)',
-  /editAssetDescription[\s\S]{0,400}allowEmpty: true/.test(SU),
+  /describeAsset[\s\S]{0,400}allowEmpty: true/.test(SU),
 );
 check(
   "the team panel's description uses the same box",
-  /function describeDoc[\s\S]{0,700}NaotaTextEdit/.test(TM),
+  /function explainDoc[\s\S]{0,700}NaotaTextEdit/.test(TM),
 );
 check(
   'the box sits above the project drawer',
@@ -113,17 +118,18 @@ check(
 
 // ---- 3. Pages and search ----
 const grab = (name) => {
-  const m = SU.match(new RegExp('  function ' + name + '\\([\\s\\S]*?\\n  \\}\\n'));
+  const m = SU.match(new RegExp('\\tfunction ' + name + '\\([\\s\\S]*?\\n\\t\\}\\n'));
   return m ? m[0] : '';
 };
 const lib = new Function(
-  'var LIST_PAGE = 20;\n' +
-    grab('pageSlice') +
-    grab('foldText') +
-    grab('matchesQuery') +
-    'return { pageSlice: pageSlice, matchesQuery: matchesQuery };',
+  'var ROWS_PER_PAGE = 20;\n' +
+    grab('attempt') +
+    grab('pageWindow') +
+    grab('plainText') +
+    grab('textMatches') +
+    'return { pageSlice: pageWindow, matchesQuery: textMatches };',
 )();
-check('20 rows a page', /var LIST_PAGE = 20;/.test(SU));
+check('20 rows a page', /const ROWS_PER_PAGE = 20;/.test(SU));
 const s1 = lib.pageSlice(30, 1);
 check(
   'page two of 30 rows shows rows 21 to 30',
@@ -143,24 +149,26 @@ check(
 check('every word must match', !lib.matchesQuery('hosting zalo', ['Hosting của langchaixua.vn']));
 check(
   'both tabs draw the search box and the pager',
-  /findHtml\("learned"/.test(SU) &&
-    /findHtml\("files"/.test(SU) &&
-    /pagerHtml\(sl\)/.test(SU.split('function noteRowsHtml')[1] || '') &&
-    /pagerHtml\(sl\)/.test(SU.split('function dsFileHtml')[1] || '') &&
-    /pagerHtml\(sl\)/.test(SU.split('function hocRowsHtml')[1] || ''),
+  /searchBoxHtml\('learned'/.test(SU) &&
+    /searchBoxHtml\('files'/.test(SU) &&
+    /pagerButtonsHtml\(span\)/.test(grab('projectNotesHtml')) &&
+    /pagerButtonsHtml\(span\)/.test(grab('documentListHtml')) &&
+    /pagerButtonsHtml\(span\)/.test(grab('lessonRowsHtml')),
 );
 check(
   'a group title is repeated at the top of a page that starts inside it',
-  /if \(h\.group !== nhom\) \{ nhom = h\.group; if \(nhom\) ds \+= nhomHtml\(nhom\); \}/.test(SU),
+  /if \(entry\.group !== currentGroup\) \{\s*currentGroup = entry\.group;\s*if \(currentGroup\) markup \+= groupTitleHtml\(currentGroup\);\s*\}/.test(
+    SU,
+  ),
 );
 check(
   'lighting up a row turns to its page first',
-  /v\.page = Math\.floor\(at \/ LIST_PAGE\);/.test(SU),
+  /view\.page = Math\.floor\(index \/ ROWS_PER_PAGE\);/.test(SU),
 );
-check('each drawer opens on page one', (SU.match(/resetListViews\(\);/g) || []).length === 3);
+check('each drawer opens on page one', (SU.match(/\bclearPagers\(\);/g) || []).length === 3);
 check(
   'the learned list filters by kind',
-  /function noteChipsHtml/.test(SU) && /\.pd-chip\.on/.test(CSS),
+  /function kindFilterHtml/.test(SU) && /\.pd-chip\.on/.test(CSS),
 );
 check(
   'styles for the search box and pager',
@@ -199,7 +207,7 @@ for (const [lang, d] of [
 }
 check(
   'no long dash in the new code',
-  !/[\u2013\u2014]/.test(DLG_SRC) && !/[\u2013\u2014]/.test(grab('pageSlice')),
+  !/[\u2013\u2014]/.test(DLG_SRC) && !/[\u2013\u2014]/.test(grab('pageWindow')),
 );
 
 console.log();

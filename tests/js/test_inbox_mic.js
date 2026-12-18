@@ -22,47 +22,47 @@ const check = (name, cond) => {
 };
 
 const comp = CV.slice(
-  CV.indexOf('  function veCompose(c) {'),
-  CV.indexOf('  async function gui(c) {'),
+  CV.indexOf('\tfunction composeHtml(conv) {'),
+  CV.indexOf('\tasync function sendReply(conv) {'),
 );
 check(
   'the reply box draws the mic next to the A.I. and Send buttons',
-  /micHtml\(c\) \+/.test(comp) &&
-    comp.indexOf('micHtml(c)') < comp.indexOf('ib-ask') &&
-    comp.indexOf('micHtml(c)') < comp.indexOf('ht-send'),
+  /micHtml\(conv\) \+/.test(comp) &&
+    comp.indexOf('micHtml(conv)') < comp.indexOf('ib-ask') &&
+    comp.indexOf('micHtml(conv)') < comp.indexOf('ht-send'),
 );
 check(
-  'the mic shows for every chat, with or without a bot (not inside the laBot branch)',
-  /'"><\/textarea>' \+\s*\n\s*micHtml\(c\) \+/.test(comp),
+  'the mic shows for every chat, with or without a bot (not inside the hasBot branch)',
+  /'"><\/textarea>' \+\s*\n\s*micHtml\(conv\) \+/.test(comp),
 );
 
-const vt = CV.slice(
-  CV.indexOf('  function veThread() {'),
-  CV.indexOf('  // The phone\'s "who replies" sheet'),
-);
+const vt = CV.slice(CV.indexOf('\tfunction drawThread() {'), CV.indexOf('\tfunction setSheet('));
 check(
   'the redraw wires the mic and keeps the box read only while listening',
-  /mic\.onclick = function \(\) \{ toggleMic\(c\); \}/.test(vt) &&
-    /ta\.readOnly = dictOn\(c\)/.test(vt),
+  /micBtn\.onclick = function \(\) \{\s*toggleMic\(conv\);\s*\}/.test(vt) &&
+    /input\.readOnly = dictOn\(conv\)/.test(vt),
 );
 
-const tm = CV.slice(CV.indexOf('  function toggleMic(c) {'), CV.indexOf('  function dropMic() {'));
+const tm = CV.slice(
+  CV.indexOf('\tfunction toggleMic(conv) {'),
+  CV.indexOf('\tfunction dropMic() {'),
+);
 check(
   'it uses the shared engine and joins the words after what was typed',
   /window\.NaotaDictate/.test(tm) &&
-    /D\.create\(/.test(tm) &&
-    /D\.joinText\(_dictBase, heard\)/.test(tm) &&
+    /dictate\.create\(/.test(tm) &&
+    /dictate\.joinText\(_dictBase, heardText\)/.test(tm) &&
     /context: dictContext/.test(tm),
 );
 check('words only land in the chat the recording started in', /_chon !== _dictConv/.test(tm));
 check(
   'a second press stops listening',
-  /_dictState === "listening"\) \{ _dict\.stop\(\); return; \}/.test(tm),
+  /_dictState === 'listening'\) \{\s*_dict\.stop\(\);\s*return;\s*\}/.test(tm),
 );
 check(
   'nothing is sent unless Send was pressed',
-  /if \(send\) \{ gui\(_conv\); return; \}/.test(tm) &&
-    !/gui\(/.test(tm.replace('if (send) { gui(_conv); return; }', '')),
+  /if \(sendAfter\) \{\s*sendReply\(_conv\);\s*return;\s*\}/.test(tm) &&
+    !/sendReply\(/.test(tm.replace(/if \(sendAfter\) \{\s*sendReply\(_conv\);\s*return;\s*\}/, '')),
 );
 check(
   'errors use the shared dictation notes (iPhone gets its own)',
@@ -70,18 +70,18 @@ check(
 );
 
 const g = CV.slice(
-  CV.indexOf('  async function gui(c) {'),
-  CV.indexOf('  async function gui(c) {') + 300,
+  CV.indexOf('\tasync function sendReply(conv) {'),
+  CV.indexOf('\tasync function sendReply(conv) {') + 300,
 );
 check(
   'Send while listening stops first, then sends the final text',
-  /if \(dictOn\(c\)\) \{ _dictSend = true;/.test(g),
+  /if \(dictOn\(conv\)\) \{\s*_dictSend = true;/.test(g),
 );
 check(
   'opening another chat, closing it or leaving the page drops the recording',
-  /_msheet = false; dropMic\(\); \}/.test(CV) &&
-    /function dongThread\(\) \{\s*\n\s*dropMic\(\);/.test(CV) &&
-    /closeRowMenu\(false\); dropMic\(\); return;/.test(CV),
+  /_msheet = false;\s*dropMic\(\);\s*\}/.test(CV) &&
+    /function closeThread\(\) \{\s*\n\s*dropMic\(\);/.test(CV) &&
+    /closeRowMenu\(false\);\s*dropMic\(\);\s*return;/.test(CV),
 );
 
 check(

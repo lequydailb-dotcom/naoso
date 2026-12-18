@@ -81,26 +81,34 @@ check(
 );
 
 // ---- 3. Bộ chặn được gắn đúng chỗ, đúng pha ----
-const chan = src.slice(src.indexOf('// TAI FILE TREN IPHONE'), src.indexOf('// Checkbox task'));
+const chan = src.slice(
+  src.indexOf('const appleDownload = (event) => {'),
+  src.indexOf('const taskBoxClicked'),
+);
 check('có bộ chặn tải file trên iPhone', chan.length > 500);
 check(
   'gắn ở pha CAPTURE (chạy trước mọi handler khác)',
-  /\}, true\);\s*$/.test(chan.trim() + '\n'),
+  /document\.addEventListener\('click', appleDownload, true\);/.test(src),
 );
-check('chỉ chạy trên iOS', /if \(!laIOS\(\)\) return;/.test(chan));
-check('chặn điều hướng trong cùng cửa sổ', /e\.preventDefault\(\);/.test(chan));
-check('ảnh trong chat mở lightbox ngay trong app', /moLightbox\(xem, ten\)/.test(chan));
+check(
+  'chỉ chạy trên iOS',
+  /if \(!isAppleMobile\(\) \|\| event\.defaultPrevented \|\| !isPlainClick\(event\)\) return;/.test(
+    chan,
+  ),
+);
+check('chặn điều hướng trong cùng cửa sổ', /event\.preventDefault\(\);/.test(chan));
+check('ảnh trong chat mở lightbox ngay trong app', /openOverlay\(viewUrl, fileName\)/.test(chan));
 check(
   'file còn lại mở ở CỬA SỔ MỚI (iOS có nút Xong)',
-  /window\.open\([\s\S]{0,160}?"_blank"\);/.test(chan),
+  /window\.open\([\s\S]{0,160}?'_blank'\);/.test(chan),
 );
 check(
   'blob đi qua bảng chia sẻ của iOS',
-  /chiaSeBlob\(href/.test(chan) && /navigator\.share\(\{ files:/.test(src),
+  /shareBlob\(url/.test(chan) && /navigator\.share\(\{ files:/.test(src),
 );
 check(
   'không nhận cú bấm đã có người xử lý (ảnh -> lightbox)',
-  /if \(e\.defaultPrevented\) return;/.test(chan),
+  /event\.defaultPrevented/.test(chan),
 );
 
 const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
@@ -112,13 +120,14 @@ check(
 // (ghi nhận: bấm Tải về trong khung xem ảnh trên iPhone chỉ mở một trang mới). Ảnh lưu vào máy qua
 // bảng chia sẻ của iOS ("Lưu hình ảnh"); bảng đó phải mở ngay trong cú bấm, nên ảnh được tải sẵn khi hiện lên.
 const taiVe = src.slice(
-  src.indexOf('function _lbTaiVe()'),
-  src.indexOf('function _lbTaiVe()') + 900,
+  src.indexOf('const downloadShown = () =>'),
+  src.indexOf('const downloadShown = () =>') + 900,
 );
 check(
   'iPhone: bấm Tải về mở bảng chia sẻ với ảnh đã tải sẵn (có nút Lưu hình ảnh)',
-  /if \(laIOS\(\) && _lbTep && _lbTep\.url === _lbUrl && navigator\.share\)/.test(taiVe) &&
-    /navigator\.share\(\{ files: \[tep\] \}\)/.test(taiVe),
+  /if \(isAppleMobile\(\) && preparedFile && preparedFile\.url === shownUrl && navigator\.share\)/.test(
+    taiVe,
+  ) && /navigator\.share\(\{ files: \[file\] \}\)/.test(taiVe),
 );
 check(
   'bảng chia sẻ gọi NGAY trong cú bấm, không đợi mạng',
@@ -127,16 +136,20 @@ check(
 );
 check(
   'tự đóng bảng chia sẻ thì thôi; lỗi khác thì mở ảnh ở cửa sổ mới như cũ',
-  /err\.name === "AbortError"\) return;/.test(taiVe) && /window\.open\(xem, "_blank"\)/.test(taiVe),
+  /problem\.name === 'AbortError'\) return;/.test(taiVe) &&
+    /window\.open\(viewUrl, '_blank'\)/.test(taiVe),
 );
 check(
   'ảnh đang xem được tải sẵn thành File, chỉ trên iOS, bỏ khi đã sang ảnh khác',
-  /_lbChuanBiTep\(_lbUrl, _lbTen\);/.test(src) &&
-    /if \(!url \|\| !laIOS\(\)/.test(src) &&
-    /if \(_lbUrl !== url \|\| !b \|\| !b\.size\) return;/.test(src) &&
-    /credentials: "same-origin"/.test(src),
+  /prepareShareFile\(shownUrl, shownName\);/.test(src) &&
+    /url &&\s*isAppleMobile\(\) &&/.test(src) &&
+    /if \(shownUrl !== url \|\| !data \|\| !data\.size\) return;/.test(src) &&
+    /credentials: 'same-origin'/.test(src),
 );
-check('đóng khung xem thì bỏ ảnh đã tải sẵn', /_lbChuyen = null; _lbTep = null;/.test(src));
+check(
+  'đóng khung xem thì bỏ ảnh đã tải sẵn',
+  /stepGallery = null;\s*preparedFile = null;/.test(src),
+);
 check(
   'tên file lưu luôn có đuôi ảnh',
   CR.lightboxFileName('bao-gia.png', 'image/png') === 'bao-gia.png' &&

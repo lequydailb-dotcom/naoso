@@ -107,11 +107,13 @@ const CSS = read('dashboard/console.css');
 const SRC = read('dashboard/gate-brain.js');
 check('the Connections page has a spot for the card and mounts it', () => {
   assert.ok(CON.includes('id="mcpGate"'));
-  assert.ok(CON.includes('window.NaotaGateBrain.mount(document.getElementById("mcpGate"))'));
+  assert.ok(
+    /window\.NaotaGateBrain\.mount\(document\.getElementById\(['"]mcpGate['"]\)\)/.test(CON),
+  );
 });
 check('the Connected tab search hides the card unless it matches', () => {
   assert.ok(
-    /getElementById\("mcpGate"\)[\s\S]{0,200}gate\.textContent\.toLowerCase\(\)\.includes\(q\)/.test(
+    /(\w+) = document\.getElementById\(['"]mcpGate['"]\)[\s\S]{0,200}\1\.textContent\.toLowerCase\(\)\.includes\((\w+)\)[\s\S]{0,60}\1\.style\.display/.test(
       CON,
     ),
   );

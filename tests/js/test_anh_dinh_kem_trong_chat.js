@@ -42,7 +42,9 @@ const fn = new Function(
   'escapeHtml',
   'ic',
   't',
-  catHam('attachHtml') + catHam('anhHetHan') + '\nreturn { attachHtml, anhHetHan };',
+  catHam('attachmentsMarkup') +
+    catHam('isImageExpired') +
+    '\nreturn { attachHtml: attachmentsMarkup, anhHetHan: isImageExpired };',
 )(
   (s) =>
     String(s == null ? '' : s)
@@ -108,21 +110,21 @@ check('tên file có HTML bị escape ở thẻ ảnh', !/<b>/.test(xss2), xss2)
 // ============================================================
 check(
   'lịch sử lưu cả url (thiếu nó thì F5 xong ảnh không còn gì để trỏ tới)',
-  /recordTurn\("user", msg, atts\.map\(a => \(\{ name: a\.name, kind: a\.kind, url: a\.url/.test(
+  /logTurn\(\s*'user',\s*note,\s*files\.map\(\(item\) => \(\{ name: item\.name, kind: item\.kind, url: item\.url/.test(
     APP,
   ),
 );
-check('uploadFile nhận url từ máy chủ', /att\.url = up\.url/.test(APP));
-check('bong bóng gắn xử lý ảnh 404 (vaAnhHong)', /vaAnhHong\(div\)/.test(APP));
+check('sendFile nhận url từ máy chủ', /attEntry\.url = upper\.url/.test(APP));
+check('bong bóng gắn xử lý ảnh 404 (patchBrokenImages)', /patchBrokenImages\(elem\)/.test(APP));
 check('ô ảnh ở thanh đính kèm cũng bấm phóng to được', /nt-img-link chip-thumb/.test(APP));
 check(
   'lightbox đọc data-img-ten thay vì đoán tên từ đường dẫn',
-  /getAttribute\("data-img-ten"\)/.test(RENDER),
+  /getAttribute\('data-img-ten'\)/.test(RENDER),
 );
 check(
   'nút Tải về của lightbox biết cả /upload/raw',
   /\(files\|upload\)\\\/raw/.test(RENDER),
-  RENDER.match(/a\.href = .*/)[0],
+  (RENDER.match(/link\.href = .*/) || [''])[0],
 );
 check('CSS có khung .att-mat', /\.msg-attach \.att-mat\b/.test(CSS));
 check('CSS cho ảnh đính kèm con trỏ zoom-in', /\.att-img\s*\{[^}]*zoom-in/.test(CSS));

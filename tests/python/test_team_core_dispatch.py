@@ -405,7 +405,7 @@ VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='ut
 EN = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
 check(
     "khung chat nhóm ghi 'qua Naota Core' trên tin Core gửi",
-    'meta.via_core' in JS
+    'metaObj.via_core' in JS
     and VI.get('teams.via_core') == 'qua Naota Core'
     and EN.get('teams.via_core') == 'via Naota Core',
 )

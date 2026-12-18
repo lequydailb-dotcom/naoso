@@ -16,65 +16,65 @@ function check(name, ok) {
 
 check(
   'typed text during a turn is sent as an add-on, not dropped',
-  /if \(!\(_tuGiong \|\| handsFree\)\) \{\s*const _goal = [^\n]*\n\s*if \(guiBoSung\(msg, atts, _goal\)/.test(
+  /if \(!\(fromVoice \|\| talkMode\)\) \{\s*const hasGoal = [^\n]*\n\s*if \(sendAddon\(note, files, hasGoal\)/.test(
     app,
-  ) && !/if \(!\(_tuGiong \|\| handsFree\)\) return;/.test(app),
+  ) && !/if \(!\(fromVoice \|\| talkMode\)\) return;/.test(app),
 );
 // 2026-11-16: a running /goal round is no longer stopped by typed text; the text joins the goal.
 check(
   'typed text during a /goal round joins the goal, no stop',
-  /window\.NaotaLenh\.gopBoSung\(sid, msg\)/.test(app) &&
-    !/dangCoMucTieu\(\) && !\(_tuGiong \|\| handsFree\)\) \{\s*chatInput\.value = ""; chatInput\.style\.height = "auto";\s*stopCurrent\(\)/.test(
+  /window\.NaotaLenh\.gopBoSung\(chatId, note\)/.test(app) &&
+    !/dangCoMucTieu\(\) && !\(fromVoice \|\| talkMode\)\) \{\s*chatInput\.value = '';\s*chatInput\.style\.height = 'auto';\s*stopTurn\(\)/.test(
       app,
     ),
 );
 check(
   'steer_read tells the goal its round read the message',
-  /window\.NaotaLenh\.boSungDaDoc\(data\.session_id\)/.test(app) &&
-    /data\.mode === "goal" \? "app\.steer_goal"/.test(app),
+  /window\.NaotaLenh\.boSungDaDoc\(pkt\.session_id\)/.test(app) &&
+    /pkt\.mode === 'goal'\s*\? 'app\.steer_goal'/.test(app),
 );
 const g = app.slice(
-  app.indexOf('function guiBoSung(msg, atts, goal) {'),
-  app.indexOf('function trangThaiBoSung(data) {'),
+  app.indexOf('function sendAddon(note, files, goalInfo) {'),
+  app.indexOf('function addonStatus(pkt) {'),
 );
 check(
-  'guiBoSung sends action steer with the chat id',
-  /action: "steer", session_id: sid, message: chu, client_id: cid, goal: !!goal/.test(g),
+  'sendAddon sends action steer with the chat id',
+  /action: 'steer',\s*session_id: chatId,\s*message: message,\s*client_id: clientId,\s*goal: !!goalInfo,/.test(g),
 );
 check(
   'the message shows at once with a status line, input cleared',
-  /appendUserMessage\(msg, tep\)/.test(g) &&
+  /appendUserMessage\(note, fileAtts\)/.test(g) &&
     /steer-note/.test(g) &&
-    /chatInput\.value = "";/.test(g),
+    /chatInput\.value = '';/.test(g),
 );
-check('files attached go along as their paths', /"\\uD83D\\uDCCE " \+ a\.path/.test(g));
+check('files attached go along as their paths', /'\\uD83D\\uDCCE ' \+ item\.path/.test(g));
 check(
   'the send button comes back next to Stop when there is text',
   // outside a turn send shows only with text (voice chat sits there otherwise); tested in test_composer_dictate.js.
-  /sendBtn\.style\.display = \(active \? boSung : coNoiDung\) \? "flex" : "none";/.test(app) &&
-    /if \(isProcessing\) syncActiveUI\(\);/.test(app),
+  /sendBtn\.style\.display = \(busyNow \? canAddon : hasContent\) \? 'flex' : 'none';/.test(app) &&
+    /if \(isBusyTurn\) syncBusyUi\(\);/.test(app),
 );
 check(
   'not in a voice call (that has its own queue)',
-  /isProcessing && !handsFreeActive\(\)/.test(app),
+  /isBusyTurn &&\s*!handsFreeActive\(\)/.test(app),
 );
 check(
   'status frames handled and never revive a turn',
-  /data\.type === "steer_ack" \|\| data\.type === "steer_read" \|\| data\.type === "steer_turn" \|\| data\.type === "steer_dropped"/.test(
+  /pkt\.type === 'steer_ack' \|\|\s*pkt\.type === 'steer_read' \|\|\s*pkt\.type === 'steer_turn' \|\|\s*pkt\.type === 'steer_dropped'/.test(
     app,
-  ) && !/KHUNG_LUOT = \[[^\]]*steer/.test(app),
+  ) && !/TURN_FRAMES = \[[^\]]*steer/.test(app),
 );
 // Stop ended the turn a message waited for (server steer_dropped): its line stops saying it runs next, found by steer id
 // or, for a message queued without one, by the client_id it was sent with.
 const tb = app.slice(
-  app.indexOf('function trangThaiBoSung(data) {'),
-  app.indexOf('function moveTurnBelow(t) {'),
+  app.indexOf('function addonStatus(pkt) {'),
+  app.indexOf('function placeTurnLast(run) {'),
 );
 check(
   'steer_dropped relabels the message by steer id and by client id',
-  /data\.type === "steer_dropped" \? "app\.steer_dropped"/.test(tb) &&
-    /_boSungEl\["s" \+ id\], key/.test(tb) &&
-    /\(data\.client_ids \|\| \[\]\)\.forEach\(c => ghi\(_boSungEl\[c\], key\)\)/.test(tb),
+  /pkt\.type === 'steer_dropped'\s*\? 'app\.steer_dropped'/.test(tb) &&
+    /addonStatusEls\['s' \+ sessId\], labelKey/.test(tb) &&
+    /\(pkt\.client_ids \|\| \[\]\)\.forEach\(\(each\) => saveLabel\(addonStatusEls\[each\], labelKey\)\)/.test(tb),
 );
 const keys = [
   'app.steer_send',

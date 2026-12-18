@@ -31,22 +31,22 @@ function check(name, cond, extra) {
 }
 
 // ---- 1. Mic mở cả khi đang xử lý ----
-const vongGiu = (app.match(/if \(handsFree && voiceMode !== "live"[\s\S]*?\}, 500\);/) || [''])[0];
+const vongGiu = (app.match(/if \(\s*talkMode &&\s*callMode !== 'live'[\s\S]*?\}, 500\);/) || [''])[0];
 check('tìm được vòng giữ mic', !!vongGiu);
-check('CANARY: vòng giữ mic KHÔNG còn đòi !isProcessing', !/!isProcessing/.test(vongGiu));
+check('CANARY: vòng giữ mic KHÔNG còn đòi !isProcessing', !/!isBusyTurn/.test(vongGiu));
 check(
   'vẫn không mở mic trong lúc Naota đang ĐỌC (ngắt lời lo phần đó)',
   /!voice\.isSpeaking\(\)/.test(vongGiu),
 );
 check(
   'vẫn chỉ mở khi đang rảnh tay và không phải bậc Live',
-  /handsFree && voiceMode !== "live"/.test(vongGiu),
+  /talkMode &&\s*callMode !== 'live'/.test(vongGiu),
 );
 check('vẫn giữ chốt mic hỏng (không mở lại vô hạn khi mic chết)', /micHong/.test(vongGiu));
 
 // Execute the production keepalive body with capture closed before first audio.
 const keepaliveBody = vongGiu.slice(0, vongGiu.lastIndexOf('}, 500);'));
-const keepalive = new Function('handsFree', 'voiceMode', 'voice', 'adaptive', keepaliveBody);
+const keepalive = new Function('talkMode', 'callMode', 'voice', 'adaptUi', keepaliveBody);
 const starts = [];
 const pendingVoice = {
   isListening: false,
@@ -71,48 +71,48 @@ check('hidden/suspended adaptive session cannot reopen capture', starts.length =
 // ---- 2. Tin chen ngang được HOÃN tới khi lượt cũ dừng hẳn ----
 check(
   'sendMessage: đang chạy + tin từ mic -> stopCurrent rồi ĐẶT TIN CHỜ, không gửi ngay',
-  /stopCurrent\(\);\s*\n\s*datTinCho\(msg, opts\);[\s\S]{0,80}return;/.test(app),
+  /stopTurn\(\);\s*\n\s*queueFiller\(note, options\);[\s\S]{0,80}return;/.test(app),
 );
 check(
   'turn_done tới thì mới gửi tin đang chờ',
-  /if \(isActive && _tinChoLuot\) guiTinCho\(\);/.test(app),
+  /if \(isViewed && queuedFiller\) flushFiller\(\);/.test(app),
 );
 check(
   'có lưới thời gian phòng khi lượt cũ chết mà không báo turn_done',
-  /_tinChoTimer = setTimeout\(guiTinCho, 5000\);/.test(app),
+  /fillerTimer = setTimeout\(flushFiller, 5000\);/.test(app),
 );
 // lưới 1,5 giây nổ TRƯỚC turn_done là tin gửi đúng lúc server còn job (bị từ chối),
 // hoặc turn_done cũ về sau và xoá sạch lượt mới. Lưới phải rộng hơn thời gian giết engine.
-check('lưới không còn là 1,5 giây', !/setTimeout\(guiTinCho, 1500\)/.test(app));
+check('lưới không còn là 1,5 giây', !/setTimeout\(flushFiller, 1500\)/.test(app));
 check(
   'trong lúc chờ, câu vừa nói vẫn ở lại màn hình (bong bóng nháp)',
-  /function datTinCho\(text, opts\) \{[\s\S]{0,550}nhapGiong\(_tinChoLuot\)/.test(app),
+  /function queueFiller\(txt, options\) \{[\s\S]{0,550}nhapGiong\(queuedFiller\)/.test(app),
 );
 check(
   'lượt bị dừng được ghi nhớ theo id, và turn_done muộn của nó không đụng lượt mới',
-  /_luotDaDung\[sid\] = turns\[sid\]\.id/.test(app) &&
-    /if \(t && t\.id && t\.id !== _idDung\) return;/.test(app),
+  /stoppedTurns\[chatId\] = turns\[chatId\]\.id/.test(app) &&
+    /if \(run && run\.id && run\.id !== stoppedTurnId\) return;/.test(app),
 );
 check(
   'khung của lượt mới về thì thôi chờ turn_done cũ (không kẹt cờ running)',
-  /t\.id !== _luotDaDung\[sid\]\) delete _luotDaDung\[sid\];/.test(app),
+  /run\.id !== stoppedTurns\[chatId\]\s*\)\s*delete stoppedTurns\[chatId\];/.test(app),
 );
 check(
   'socket nối lại thì xoá sạch danh sách chờ',
-  /_luotDaDung = \{\};\s*\/\/ socket mới/.test(app),
+  /stoppedTurns = \{\};\s*\/\/ new socket/.test(app),
 );
 
 // Chạy THẬT cặp datTinCho/guiTinCho lấy từ nguồn, để chắc nó không gửi hai lần.
 const src =
-  (app.match(/let _tinChoLuot = null, _tinChoTimer = null;[\s\S]*?\n\}\n/) || [''])[0] +
-  (app.match(/function guiTinCho\(\) \{[\s\S]*?\n\}/) || [''])[0];
-check('nhấc được cặp hàm tin chờ', src.indexOf('function guiTinCho') > 0);
+  (app.match(/let queuedFiller = null,\s*fillerTimer = null;[\s\S]*?\n\}\n/) || [''])[0] +
+  (app.match(/function flushFiller\(\) \{[\s\S]*?\n\}/) || [''])[0];
+check('nhấc được cặp hàm tin chờ', src.indexOf('function flushFiller') > 0);
 const daGui = [];
 const moPhong = new Function(
   'sendMessage',
   'setTimeout',
   'clearTimeout',
-  src + '\nreturn { datTinCho: datTinCho, guiTinCho: guiTinCho, xem: () => _tinChoLuot };',
+  src + '\nreturn { datTinCho: queueFiller, guiTinCho: flushFiller, xem: () => queuedFiller };',
 );
 const api = moPhong(
   (t) => daGui.push(t),

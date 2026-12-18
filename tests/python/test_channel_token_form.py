@@ -22,6 +22,7 @@ Guarded here:
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import os
+import re
 import tempfile
 import types
 
@@ -228,6 +229,13 @@ check(
 )
 
 js = (DASHBOARD / 'conversations.js').read_text(encoding='utf-8')
+
+
+def js_has(pattern):
+    """True when the dashboard source matches pattern (spacing matched by \\s*)."""
+    return re.search(pattern, js) is not None
+
+
 gf = channels._token_form(
     mod(
         {
@@ -249,20 +257,27 @@ gk = {x['key']: x for x in gf['fields']}
 check('6. generate kept on a password field', gk['secret'].get('generate') is True)
 check('6. generate must be exactly true', 'generate' not in gk['plain'])
 check('6. generate ignored on a select', 'generate' not in gk['pick'])
-check('5. renderer exists', 'function drawTokenForm(host, form, account, onChange, covered)' in js)
+check(
+    '5. renderer exists',
+    'function drawTokenForm(mount, spec, existing, onInput, coveredNets)' in js,
+)
 check(
     '5. add form uses it',
-    'tokenForm = fhost.hidden ? null : drawTokenForm(fhost, k.token_form, null' in js,
+    js_has(
+        r'formApi = formHost\.hidden\s*\? null\s*: drawTokenForm\(\s*formHost,\s*channel\.token_form,\s*null,'
+    ),
 )
 check(
     '5. edit form uses it',
-    'drawTokenForm(box.querySelector("#htFormTK"), k.token_form, a, null, coveredNetworks())' in js,
+    js_has(
+        r"drawTokenForm\(\s*dialog\.querySelector\('#htFormTK'\),\s*channel\.token_form,\s*account,\s*null,\s*coveredNetworks\(\),?\s*\)"
+    ),
 )
 check('5. both forms send the duplicate acknowledgement', js.count('dup_ack') >= 2)
-check('5. one JSON token', 'return JSON.stringify(out);' in js)
+check('5. one JSON token', 'return JSON.stringify(values);' in js)
 check(
     '5. dependent list is a POST body',
-    'await api(op.url, { method: "POST", body: fd(body) })' in js,
+    "await api(optSpec.url, { method: 'POST', body: fd(payload) })" in js,
 )
 check('5. no Zernio branch in the dashboard', 'zernio' not in js.lower())
 
@@ -301,11 +316,13 @@ check(
 check('8. a form without it says false', f['fields'][0]['options']['open_connections'] is False)
 check(
     '8. dashboard draws the Open Connections button',
-    'f.options.open_connections' in js and 'data-conn=' in js and 'window.t("ht.mo_ket_noi")' in js,
+    'field.options.open_connections' in js
+    and 'data-conn=' in js
+    and "window.t('ht.mo_ket_noi')" in js,
 )
 check(
     '8. the button closes the form and opens the Connections page',
-    'host.closest(".ht-modal")' in js and 'window.NaotaNav.go("mcp")' in js,
+    "mount.closest('.ht-modal')" in js and "window.NaotaNav.go('mcp')" in js,
 )
 
 css = (DASHBOARD / 'console.css').read_text(encoding='utf-8')
@@ -336,12 +353,14 @@ check(
 )
 check(
     "10. a declared form's how-to goes behind an (i) on the label",
-    'box.querySelector("#htTokenNote").textContent = tokenForm ? "" : howTo;' in js
-    and 'lab.insertAdjacentHTML("afterend", infoBody(esc(howTo.trim())));' in js,
+    "dialog.querySelector('#htTokenNote').textContent = formApi ? '' : tokenHint;" in js
+    and "labelEl.insertAdjacentHTML('afterend', infoBody(esc(tokenHint.trim())));" in js,
 )
 check(
     '9. the add form hides it for a declared form',
-    '#htTokenRow").hidden = !!k.khoa_tu_sinh || !!(k.token_form && k.token_form.fields)' in js,
+    js_has(
+        r"#htTokenRow'\)\.hidden =\s*!!channel\.khoa_tu_sinh \|\| !!\(channel\.token_form && channel\.token_form\.fields\)"
+    ),
 )
 
 print('\n' + ('ALL OK' if not fails else f'{len(fails)} FAIL: {fails}'))

@@ -17,12 +17,13 @@ function check(name, cond) {
 }
 
 const start = consoleSrc.indexOf('async function refreshConnHealth(');
-const body = start === -1 ? '' : consoleSrc.slice(start, consoleSrc.indexOf('\n  }\n', start));
+const body = start === -1 ? '' : consoleSrc.slice(start, consoleSrc.indexOf('\n\t}\n', start));
 check('refreshConnHealth exists in console.js', start !== -1);
 check(
   'a starting connection gets the amber dot (hunk), checked before the red branch',
-  /kind === "starting"\)\s*\{[\s\S]{0,200}classList\.add\("hunk"\)/.test(body) &&
-    body.indexOf('kind === "starting"') < body.indexOf('classList.add("herr")'),
+  /kind === ['"]starting['"]\)\s*\{[\s\S]{0,200}classList\.add\(['"]hunk['"]\)/.test(body) &&
+    body.search(/kind === ['"]starting['"]/) >= 0 &&
+    body.search(/kind === ['"]starting['"]/) < body.search(/classList\.add\(['"]herr['"]\)/),
 );
 check('the amber dot class exists in console.css', /\.cdot\.hunk\s*\{[^}]*warn/.test(css));
 check(

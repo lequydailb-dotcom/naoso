@@ -266,14 +266,14 @@ check(
 // ───────────── nối vào dashboard ─────────────
 const app = fs.readFileSync(path.join(ROOT, 'dashboard', 'app.js'), 'latin1');
 check(
-  'app.js: bóc khối và vẽ thẻ trong appendNaotaMessage',
-  app.includes('window.NaotaResonance.tach(tv.clean)') &&
-    app.includes('window.NaotaResonance.ve(div, c)'),
+  'app.js: bóc khối và vẽ thẻ trong addAssistantMessage',
+  app.includes('window.NaotaResonance.tach(taskInfo.clean)') &&
+    app.includes('window.NaotaResonance.ve(elem, each)'),
 );
 check(
   'app.js: giọng đọc bỏ khối thẻ (bóc trước dòng _doc, giữ nguyên dòng canary của chat-viec)',
   app.includes(
-    'if (window.NaotaResonance) data.content = window.NaotaResonance.tach(data.content || "").clean;',
+    "if (window.NaotaResonance) pkt.content = window.NaotaResonance.tach(pkt.content || '').clean;",
   ),
 );
 const html = fs.readFileSync(path.join(ROOT, 'dashboard', 'index.html'), 'utf8');

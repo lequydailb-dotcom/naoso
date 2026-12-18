@@ -17,6 +17,7 @@ Hai báo cáo:
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -266,7 +267,9 @@ check('thẻ Claude Code cũng kiểm binary', 'item["cli_found"] = bool(find_cl
 cjs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(
     'UI có cảnh báo thiếu CLI ngay trên thẻ provider',
-    'cliWarn' in cjs and 'cliWarn("codex")' in cjs and 'cliWarn("claude")' in cjs,
+    'cliWarn' in cjs
+    and re.search(r"""cliWarn\(['"]codex['"]\)""", cjs)
+    and re.search(r"""cliWarn\(['"]claude['"]\)""", cjs),
 )
 check(
     'cảnh báo chỉ nổ khi cli_found === false (thẻ không thuộc diện thì im)',

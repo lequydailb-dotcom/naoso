@@ -321,12 +321,12 @@ check(
 src = real_open(os.path.join(SERVER, 'zalo_personal_channel.py'), encoding='utf-8').read()
 check(
     'the read loop runs the history turn after each successful read, on a worker thread',
-    'await asyncio.to_thread(_history_turn, conn, tt)' in src,
+    'await asyncio.to_thread(_history_turn, conn, state)' in src,
 )
 check(
     'the catch-up never calls the MCP',
     'zalo_search_history'
-    not in src[src.index('# Catching up from the history') : src.index('# Vòng đọc\n')],
+    not in src[src.index('# Catching up from the history') : src.index('# The read loop\n')],
 )
 
 check('no em dash', chr(0x2014) not in open(__file__, encoding='utf-8').read())

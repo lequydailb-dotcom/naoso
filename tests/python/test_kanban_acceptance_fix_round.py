@@ -12,6 +12,7 @@ worker with the reason, a second miss waits for the owner as `acceptance_failed`
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
+import re
 
 import task_store as ts_mod
 from task_store import ACCEPTANCE_FAILED, TaskStore
@@ -297,9 +298,10 @@ def test_old_question_cards_move_to_the_new_state_on_start(tmp_path):
 
 def test_route_and_dashboard_are_wired():
     src = (SERVER / 'tasks.py').read_text(encoding='utf-8')
-    assert '"/kanban/task/acceptance"' in src
+    assert "'/kanban/task/acceptance'" in src
     js = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
-    assert 'k === "acceptance_failed"' in js and '/kanban/task/acceptance' in js
+    # A failed acceptance check counts as "waiting for the owner" (either quote style, any name).
+    assert re.search(r"(\w+) === (['\"])acceptance_failed\2", js) and '/kanban/task/acceptance' in js
     assert 'data-act="accfix"' in js and 'data-act="accok"' in js
     for lang in ('vi', 'en'):
         d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

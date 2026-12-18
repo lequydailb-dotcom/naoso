@@ -222,8 +222,11 @@ check(
     'CANARY: _chon_duong đo bằng _do_dai_argv, không phải len()',
     '_do_dai_argv(full)' in _cd and 'len(full)' not in _cd,
 )
-check('CANARY: lượt argv được giữ lỗi lại để còn đường lùi', 'giu_loi=(duong != "file")' in _src)
-check('CANARY: có nhánh chạy lại khi vượt trần argv', 'ket.get("qua_tran_argv")' in _src)
+check(
+    'CANARY: lượt argv được giữ lỗi lại để còn đường lùi',
+    'self._mot_luot(opening, prompt, route, outcome, True)' in _src,
+)
+check('CANARY: có nhánh chạy lại khi vượt trần argv', "outcome.get('qua_tran_argv')" in _src)
 
 print()
 if _fails:

@@ -1,3431 +1,4236 @@
-// ============================================================
-// Naota - Sidebar "Lịch sử hội thoại" TRONG chat workspace (cột trái khi phóng to chat).
-// chat-zoom.js tạo khung <aside id="chatSide"> và gọi window.NaotaChatSide.mount/refresh;
-// module này render nội dung: + Hội thoại mới, tìm kiếm, danh sách nhóm theo thời gian,
-// đổi tên/xoá, highlight phiên đang mở. Mở phiên qua window.NaotaSessions (app.js).
-// (Thay panel trượt bên phải cũ - nút "Lịch sử" góc phải giờ mở thẳng workspace.)
-//
-// The four icons on each row (pin, move to project, rename,
-// delete) fold into one "..." menu, the same menu as the bot inbox rows (conversations.js, classes ht-rmenu/ht-rm-*):
-// a dropdown on a wide screen, a bottom sheet on a phone; right click or a long press opens it too. It adds share,
-// export as .md, mark as unread and ARCHIVE. Archived chats leave the list but keep every message; the "Archived"
-// row pinned at the bottom of the column opens them. "Xem thêm" is gone: the list loads more by itself at its end.
-// ============================================================
-(function () {
-  "use strict";
-
-  // Locale để định dạng số/ngày. Lấy từ i18n chứ KHÔNG khoá "vi-VN": người dùng đổi
-  // ngôn ngữ giao diện thì ngày giờ phải đổi theo, nếu không thì nửa màn hình tiếng Anh
-  // mà ngày vẫn dd/mm/yyyy kiểu Việt.
-  const LOC = () => (window.NaotaI18n && NaotaI18n.locale()) || "vi-VN";
-  function el(html) { var d = document.createElement("div"); d.innerHTML = html.trim(); return d.firstChild; }
-  function esc(s) { return (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
-  function brain() { try { return (window.NaotaSessions && window.NaotaSessions.brain()) || "brain"; } catch (e) { return "brain"; } }
-  function currentId() { try { return (window.NaotaSessions && window.NaotaSessions.current()) || null; } catch (e) { return null; } }
-
-  // unread chats. The server marks a chat unread when Naota answered after the owner last looked at it; the
-  // chat open on a visible screen counts as read, so its row never shows the dot and the server is told.
-  function chatOnScreen() {
-    if (document.visibilityState && document.visibilityState !== "visible") return false;
-    var area = document.getElementById("chatArea");
-    return !!(area && area.getClientRects().length);
-  }
-  // 2026-11-20 (owner): "a chat still working, already read, keeps the folder dot on; it should show only once it has
-  // finished and is unread". A running chat shows its spinner, not a dot, and the chat on screen is being read, so
-  // both are left out of every unread count the server makes (the `skip` query of /projects and the rail).
-  function isRunning(sid) { return !!(sid && window.NaotaRunning && window.NaotaRunning.has(sid)); }
-  // 2026-11-20 (owner: "thêm nút đánh dấu chưa đọc thì sẽ hiện lại các phần chấm đỏ, dễ kiểm soát những việc chưa hoàn
-  // thành hơn"): "Mark as unread" also works on the chat open on screen. That chat is kept unread while it stays open,
-  // so its dot shows at once, and is read again only once the owner opens another chat and comes back, or a new turn
-  // starts in it.
-  var heldUnread = null;
-  function isHeldUnread(sid) {
-    if (!heldUnread) return false;
-    if (heldUnread !== currentId() || isRunning(heldUnread)) { heldUnread = null; return false; }
-    return sid === heldUnread;
-  }
-  function unreadSkipIds() {
-    var ids = [];
-    if (window.NaotaRunning) window.NaotaRunning.forEach(function (id) { if (id && ids.length < 50) ids.push(String(id)); });
-    var cur = currentId();
-    if (cur && chatOnScreen() && !isHeldUnread(cur) && ids.indexOf(cur) < 0) ids.push(cur);
-    return ids;
-  }
-  function unreadSkipQuery() {
-    var ids = unreadSkipIds();
-    return ids.length ? "&skip=" + encodeURIComponent(ids.join(",")) : "";
-  }
-  // One timer per chat: a quick switch from chat A to chat B must still report A as read.
-  var readTimers = {};
-  function markRead(sid) {
-    if (!sid || readTimers[sid]) return;
-    // Several events fire for one turn; they collapse into one request.
-    readTimers[sid] = setTimeout(function () {
-      delete readTimers[sid];
-      try { fetch("/sessions/" + encodeURIComponent(sid) + "/read", { method: "POST" }).catch(function () {}); } catch (e) {}
-    }, 400);
-  }
-  function markCurrentRead() {
-    var sid = currentId();
-    if (sid && chatOnScreen() && !isHeldUnread(sid)) { markRead(sid); clearDot(sid); }
-  }
-  // Drop the dot of one chat from the rows on screen and from the cached list, without reloading.
-  function clearDot(sid) {
-    if (cached && cached.items) cached.items.forEach(function (x) { if (x.id === sid) x.unread = false; });
-    if (!listEl) return;
-    var rows = listEl.querySelectorAll(".cside-item[data-sid]");
-    for (var i = 0; i < rows.length; i++) {
-      if (rows[i].getAttribute("data-sid") !== sid) continue;
-      rows[i].classList.remove("has-unread");
-      var dot = rows[i].querySelector(".ci-unread");
-      if (dot && dot.parentNode) dot.parentNode.removeChild(dot);
-    }
-  }
-
-  function fmtT(ts) {
-    try {
-      var d = new Date(ts * 1000), now = new Date();
-      if (d.toDateString() === now.toDateString())
-        return d.toLocaleTimeString(LOC(), { hour: "2-digit", minute: "2-digit" });
-      var dd = String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0");
-      return d.getFullYear() === now.getFullYear() ? dd : dd + "/" + String(d.getFullYear()).slice(2);
-    } catch (e) { return ""; }
-  }
-
-  function groupOf(ts) {
-    var d0 = new Date(); d0.setHours(0, 0, 0, 0);
-    var start = d0.getTime() / 1000;
-    // Khoá riêng của danh sách hội thoại: usage.ky.* là nhãn ô chọn kỳ bên trang Mức dùng,
-    // mượn sang đây là một hôm sửa nhãn bên kia thì nhóm ngày bên này đổi theo mà không ai ngờ.
-    if (ts >= start) return window.t("sess.grp_hom_nay");
-    if (ts >= start - 86400) return window.t("sess.grp_hom_qua");
-    if (ts >= start - 6 * 86400) return window.t("sess.grp_7days");
-    return window.t("cs.cl_older");
-  }
-
-  var side = null, listEl = null, searchEl = null, searchTimer = null, refreshTimer = null;
-  // CHẾ ĐỘ LỌC THEO KÊNH (trang Cộng sự). Cột lịch sử ở đó phải là ĐÚNG cột này -
-  // cùng ô tìm, cùng nhóm theo ngày, cùng ghim/đổi tên/xoá, cùng nút "Xem thêm" - chỉ khác
-  // là nó chỉ thấy hội thoại của một trợ lý (kênh "agent:<slug>") hay một quy trình.
-  // Dựng bản thứ hai cho cột đó là chép lại gần 200 dòng rồi để hai bản trôi lệch nhau.
-  //
-  // Module này giữ trạng thái ở mức file (side/listEl/...), tức MỘT chỗ gắn tại một thời
-  // điểm. Không sao: trang Trò chuyện và trang Cộng sự không bao giờ hiện cùng lúc, và mỗi
-  // trang đều gọi mount() lúc dựng, nên chỗ gắn luôn là trang đang xem.
-  var kenhLoc = "";        // "" = cột lịch sử thường; "agent:x"/"workflow:y" = lọc đúng kênh
-  var hamTaoMoi = null;    // nút "Hội thoại mới" ở chế độ lọc: trang Cộng sự tự lo (đúng kênh)
-  // Hàm TRANG TRÍ một hàng hội thoại, do nơi gắn cột cấp (trang Cộng sự). Trả
-  // {dau, meta}: `dau` là HTML đứng trước tiêu đề (trang Cộng sự bày avatar những trợ lý đã
-  // phối hợp trong lần chạy đó), `meta` là một nhãn nhỏ trong hàng meta (xong / lỗi / chờ
-  // duyệt). Cột này KHÔNG tự đi hỏi dữ liệu ấy: nó không biết gì về quy trình, và nhét một
-  // request của trang khác vào đây là buộc hai thứ vào nhau mà chẳng bên nào cần.
-  var hamTrangTri = null;
-  // Cột trái có HAI tab: hội thoại và cây thư mục brain. Nhớ tab đã chọn qua localStorage -
-  // ai dùng cây làm chính thì mỗi lần mở chat lại phải bấm sang là phiền vô ích.
-  var TAB_KEY = "naota.chatside.tab";
-  var tabHienTai = "chat", cayEl = null;
-
-  function tabDaLuu() {
-    try { return localStorage.getItem(TAB_KEY) === "files" ? "files" : "chat"; }
-    catch (e) { return "chat"; }
-  }
-
-  // ===== Project (nhóm hội thoại) =====
-  // Project đang mở là CHỖ ĐỨNG của người dùng trên MỘT máy, không phải dữ liệu chung, nên
-  // nhớ ở localStorage theo brain chứ không lưu server. Ba giá trị: "" = tất cả,
-  // "none" = các cuộc chưa xếp nhóm, còn lại là id project ("none" là chuỗi cố định, không
-  // bao giờ đụng id thật vì id là uuid hex).
-  var PROJ_KEY = "naota.chatside.project";
-  var projects = [];      // [{id,name,icon,session_count}] của brain đang xem
-  var projBar = null;
-  var ungroupedUnread = 0; // unread chats in no project (/projects ungrouped_unread), the dot on "Chưa xếp nhóm"
-  var autoProject = false; // Chats go into the project they clearly belong to (/projects auto_project)
-  var projectRefreshTimer = null, projectRequest = 0;
-  var projectsChannel = "";   // the column whose counts `projects` holds (unread_count, session_count)
-
-  // Each history column keeps its own pick. The Chat page's list and the history of each assistant (Partners page)
-  // are different lists, so picking a project for one assistant must not filter Naota's own chats, nor another
-  // assistant's. The Chat page keeps the key it always had.
-  function projKeyFor(channel) { return PROJ_KEY + "." + brain() + (channel ? "|" + channel : ""); }
-  function projKey() { return projKeyFor(kenhLoc); }
-  function curProject() {
-    try { return localStorage.getItem(projKey()) || ""; } catch (e) { return ""; }
-  }
-  // The Chat page's pick, whichever column is mounted. A chat whose id the dashboard mints itself is always one of
-  // Naota's own chats (an assistant's chat is made by the server first), so claim() and the chip read this one.
-  function mainProject() {
-    try { return localStorage.getItem(projKeyFor("")) || ""; } catch (e) { return ""; }
-  }
-  // Which columns group their chats into projects: the Chat page, an assistant's history and the Coding page. A
-  // workflow's history does not: a workflow run takes no project context on the server.
-  function projectsOnFor(channel) { return !channel || /^(agent|coding):/.test(String(channel)); }
-  function projectsOn() { return projectsOnFor(kenhLoc); }
-  // The project the list is filtered on ("" = all of them).
-  function listProject() { return projectsOn() ? curProject() : ""; }
-  // The channel part of the history's queries (/sessions, /sessions/search, /projects). An assistant's history also
-  // holds the chats of the bots that use it (`bots=1`, see main.py _agent_history_channels).
-  function chanQuery() {
-    if (!kenhLoc) return "";
-    return "&channel=" + encodeURIComponent(kenhLoc) + (kenhLoc.indexOf("agent:") === 0 ? "&bots=1" : "");
-  }
-  function setCurProject(id) {
-    try {
-      if (id) localStorage.setItem(projKey(), id);
-      else localStorage.removeItem(projKey());
-    } catch (e) {}
-  }
-  function projById(id) {
-    for (var i = 0; i < projects.length; i++) if (projects[i].id === id) return projects[i];
-    return null;
-  }
-  // The selected project's unread chats already have dots in the history. Only other projects need a folder alert.
-  function projectNeedsAttention(p) {
-    return p.id !== curProject() && Number(p.unread_count) > 0;
-  }
-  // 2026-11-20 (owner): chats in no project light "Chưa xếp nhóm" the same way, so they are easy to spot.
-  function ungroupedNeedsAttention() {
-    return curProject() !== "none" && ungroupedUnread > 0;
-  }
-  function anyNeedsAttention() {
-    return ungroupedNeedsAttention() || projects.some(projectNeedsAttention);
-  }
-  function rowNeedsAttention(id) {
-    if (id === "none") return ungroupedNeedsAttention();
-    var p = projById(id);
-    return !!(p && projectNeedsAttention(p));
-  }
-  function projectUnreadHtml(unread) {
-    var label = esc(window.t("sess.proj_unread"));
-    return '<span class="cs-proj-unread" role="img" title="' + label + '" aria-label="' + label + '"' +
-      (unread ? '' : ' hidden') + '></span>';
-  }
-  function updateProjectUnread() {
-    if (projBar) {
-      var dot = projBar.querySelector(".cs-proj-unread");
-      if (dot) dot.hidden = !anyNeedsAttention();
-    }
-    // Update an open picker in place so a reply or a read in another tab never closes it or steals focus.
-    if (menuEl) menuEl.querySelectorAll("[data-unread-project]").forEach(function (row) {
-      var dot = row.querySelector(".cs-proj-unread");
-      if (dot) dot.hidden = !rowNeedsAttention(row.getAttribute("data-unread-project"));
-    });
-  }
-  function refreshProjects() {
-    if (!projBar) return;
-    clearTimeout(projectRefreshTimer);
-    projectRefreshTimer = setTimeout(function () { loadProjects(); }, 150);
-  }
-  // Nhãn project trả về HTML (icon là thẻ <svg>, không phải ký tự) nên phần CHỮ phải tự
-  // escape ở đây - tên project do người dùng gõ.
-  function projLabelHtml() {
-    var cur = curProject();
-    if (!cur) return ic("layers") + " " + window.t("sess.proj_all");
-    if (cur === "none") return ic("circle") + " " + window.t("sess.proj_none");
-    var p = projById(cur);
-    if (!p) return ic("layers") + " " + window.t("sess.proj_all");
-    return projIcon(p) + " " + esc(p.name);
-  }
-
-  // Icon của một project. Chưa đặt thì lấy icon thư mục làm mặc định - hàng nào cũng có icon
-  // thì mắt quét theo cột icon được, và nhìn là biết chỗ này đổi icon được.
-  function projIcon(p) { return iconHtml((p || {}).icon) || ic("folder"); }
-
-  async function post(url, fields) {
-    var fd = new FormData();
-    Object.keys(fields || {}).forEach(function (k) { fd.append(k, fields[k]); });
-    try { return await (await fetch(url, { method: "POST", body: fd })).json(); }
-    catch (e) { return { error: String(e) }; }
-  }
-
-  async function loadProjects() {
-    var requestedBrain = brain(), requestedChannel = kenhLoc, request = ++projectRequest;
-    var previousLabel = projLabelHtml();
-    try {
-      // The counts belong to the column on screen: an assistant's history counts that assistant's chats.
-      var d = await (await fetch("/projects?brain=" + encodeURIComponent(requestedBrain) + chanQuery() +
-                                 unreadSkipQuery())).json();
-      if (request !== projectRequest || requestedBrain !== brain() || requestedChannel !== kenhLoc) return;
-      projects = d.projects || [];
-      projectsChannel = requestedChannel;
-      ungroupedUnread = Number(d.ungrouped_unread) || 0;
-      autoProject = d.auto_project === true;
-    } catch (e) { return; }
-    // Project đang mở vừa bị xoá (ở tab khác, hoặc brain khác) → về "Tất cả". Không có nhát
-    // này thì danh sách rỗng trơn mà người dùng không hiểu vì sao.
-    var cur = curProject();
-    if (cur && cur !== "none" && !projById(cur)) setCurProject("");
-    // Most refreshes change only unread counts. Keep the selector node, its keyboard focus and the menu anchor.
-    if (previousLabel !== projLabelHtml() || (projBar && !projBar.querySelector(".cs-proj-cur"))) renderProjBar();
-    renderProjChip();
-    fillProjTags();
-    updateProjectUnread();
-  }
-
-  // each chat row carries a small folder tag with its project's name, so the owner sees which group a
-  // chat belongs to without opening it. The row is drawn before /projects may have answered, so the tag is a
-  // placeholder keyed by project id that this fills in (and refills after a rename, a new icon or a delete).
-  function projTagHtml(pid) {
-    var p = projById(pid);
-    return p ? projIcon(p) + '<span class="ci-proj-name">' + esc(p.name || "") + '</span>' : "";
-  }
-  function fillProjTags() {
-    if (!listEl) return;
-    listEl.querySelectorAll(".ci-proj[data-pid]").forEach(function (tag) {
-      var p = projById(tag.getAttribute("data-pid"));
-      tag.innerHTML = projTagHtml(tag.getAttribute("data-pid"));
-      tag.title = p ? window.t("sess.proj_tag_title", { ten: p.name || "" }) : "";
-    });
-  }
-
-  function renderProjBar() {
-    if (!projBar) return;
-    var cur = curProject();
-    projBar.innerHTML =
-      '<button class="cs-proj-cur" type="button" title="' + esc(window.t("sess.proj_pick_title")) + '">' +
-        '<span class="cs-proj-name">' + projLabelHtml() + '</span>' +
-        projectUnreadHtml(anyNeedsAttention()) +
-        '<span class="cs-proj-caret">' + ic("chevron-down") + '</span>' +
-      '</button>' +
-      (cur ? '<button class="cs-proj-x" type="button" title="' + esc(window.t("sess.proj_clear_title")) + '">' + ic("x") + '</button>' : '') +
-      '<button class="cs-proj-add" type="button" title="' + esc(window.t("sess.proj_add_title")) + '">' + ic("folder-plus") + '</button>';
-    projBar.querySelector(".cs-proj-cur").onclick = function (e) { openProjMenu(e.currentTarget); };
-    projBar.querySelector(".cs-proj-add").onclick = function () { newProject(); };
-    var x = projBar.querySelector(".cs-proj-x");
-    if (x) x.onclick = function () { chonProject(""); };
-  }
-
-  function chonProject(id) {
-    setCurProject(id);
-    shown = PAGE;
-    cached = null;          // bộ lọc đổi thì cache của bộ lọc cũ không dùng lại được
-    renderProjBar();
-    renderProjChip();
-    loadList();
-  }
-
-  function openProjMenu(anchor) {
-    var cur = curProject();
-    var rows = [
-      { label: window.t("sess.proj_all"), icon: "layers", on: !cur, run: function () { chonProject(""); } },
-      // projectId "none" puts the unread dot on this row too; no real project id is ever "none" (ids are uuid hex).
-      { label: window.t("sess.proj_none"), icon: "circle", on: cur === "none", projectId: "none",
-        unread: ungroupedNeedsAttention(), run: function () { chonProject("none"); } },
-    ];
-    if (projects.length) rows.push({ sep: true });
-    projects.forEach(function (p) {
-      rows.push({
-        label: p.name,
-        icon: p.icon || "folder",
-        right: p.session_count == null ? "" : String(p.session_count),   // null: this column's counts are on the way
-        on: cur === p.id,
-        projectId: p.id,
-        unread: projectNeedsAttention(p),
-        run: function () { chonProject(p.id); },
-        pinIcon: p.pinned ? "pin" : "",
-        // MỘT nút ba chấm thay cho bốn icon hiện-khi-rê-chuột. Ba
-        // lý do, không chỉ chuyện gọn mắt:
-        //   - Bốn icon ăn ~100px trong một popover rộng 280px, nên tên project dài bị cắt
-        //     cụt đúng lúc người dùng cần đọc nó để chọn.
-        //   - Hover KHÔNG tồn tại trên màn cảm ứng, nên trên máy tính bảng bốn nút đó là
-        //     bốn chức năng không có đường nào bấm tới.
-        //   - Icon trần bắt người dùng đoán nghĩa; hộp chức năng ghi bằng CHỮ thì không.
-        acts: [{ icon: "ellipsis-vertical", title: window.t("sess.proj_acts"),
-                 run: function () { openProjActs(anchor, p); } }],
-      });
-    });
-    rows.push({ sep: true });
-    rows.push({ label: window.t("sess.proj_new"), run: function () { newProject(); } });
-    // A chat in no project goes into the project it clearly belongs to (a line with Undo), or gets one
-    // "may belong to" line. Off unless ticked here.
-    if (projects.length) {
-      rows.push({ label: window.t("sess.auto_project"), icon: autoProject ? "circle-check" : "circle", on: autoProject,
-                  run: function () { toggleAutoProject(); } });
-    }
-    // drag the projects into the owner's own order (reorder-dialog.js), like the brain picker.
-    if (projects.length > 1 && window.NaotaReorder) {
-      rows.push({ label: window.t("reorder.menu_projects"), icon: "arrow-up-down", run: function () { reorderProjects(); } });
-    }
-    openMenu(anchor, rows);
-  }
-
-  function toggleAutoProject() {
-    var want = !autoProject, fd = new FormData();
-    fd.append("section", "chat");
-    fd.append("data", JSON.stringify({ auto_project: want }));
-    fetch("/settings", { method: "POST", body: fd, credentials: "same-origin" }).then(function (r) { return r.json(); })
-      .then(function (d) {
-        if (!d || d.ok === false) throw new Error("save");
-        autoProject = want;
-        if (window.NaotaToast) window.NaotaToast(window.t(want ? "sess.auto_project_on" : "sess.auto_project_off"));
-      }).catch(function () {
-        if (window.NaotaToast) window.NaotaToast(window.t("sess.auto_project_fail"), true);
-      });
-  }
-
-  function reorderProjects() {
-    var R = window.NaotaReorder, b = brain();
-    R.open({ title: window.t("reorder.title_projects"),
-      items: projects.map(function (p) { return { id: p.id, label: p.name, icon: p.icon || "folder" }; }),
-      save: function (ids) {
-        return R.post("/projects/order", { brain: b, order: JSON.stringify(ids) }).then(function (res) {
-          if (!res.ok) return (res.d && res.d.error) || window.t("reorder.save_err");
-          return Promise.resolve(loadProjects()).then(function () { return ""; });
-        });
-      } });
-  }
-
-  // Drag the pinned chats into the owner's own order. `pins` are the pinned rows shown in the list.
-  function reorderPins(pins) {
-    var R = window.NaotaReorder;
-    R.open({ title: window.t("reorder.title_pins"),
-      items: pins.map(function (s) { return { id: s.id, label: s.title || s.preview || window.t("sess.untitled"), icon: "pin" }; }),
-      save: function (ids) {
-        return R.post("/sessions/pin-order", { order: JSON.stringify(ids) }).then(function (res) {
-          if (!res.ok) return (res.d && res.d.error) || window.t("reorder.save_err");
-          cached = null;
-          return Promise.resolve(loadList()).then(function () { return ""; });
-        });
-      } });
-  }
-
-  /** Hộp chức năng của MỘT project. Đi sâu vào cùng một popover (có hàng quay lại) chứ không
-   *  bung popover thứ hai: hai lớp nổi chồng nhau thì phải tự lo đóng đúng thứ tự, mà bấm ra
-   *  ngoài lớp trong lại đóng nhầm cả hai. */
-  function openProjActs(anchor, p) {
-    openMenu(anchor, [
-      // Hàng đầu là TÊN project, cho XUỐNG DÒNG chứ không cắt ba chấm: đây là chỗ người dùng
-      // liếc để chắc mình đang thao tác lên đúng project, mà một cái tên cụt thì không chắc
-      // được. Hàng này không có số đếm cũng không có nút nên xuống dòng không phá bố cục.
-      { label: p.name, icon: p.icon || "folder", wrap: true,
-        run: function () { chonProject(p.id); } },
-      { sep: true },
-      { label: p.pinned ? window.t("sess.proj_unpin") : window.t("sess.proj_pin"),
-        icon: "pin", run: function () { ghimProject(p); } },
-      { label: window.t("sess.proj_drawer"), icon: "sliders-horizontal",
-        run: function () { openProjDrawer(p.id); } },
-      { label: window.t("sess.proj_icon"), icon: "palette",
-        run: function () {
-          pickIcon(anchor, p.icon || "", function (v) {
-            post("/projects/" + encodeURIComponent(p.id) + "/update", { icon: v }).then(loadProjects);
-          });
-        } },
-      { label: window.t("proj.rename"), icon: "pencil", run: function () { renameProject(p); } },
-      { sep: true },
-      { label: window.t("sess.proj_delete"), icon: "trash-2", run: function () { delProject(p); } },
-      { sep: true },
-      { label: window.t("sess.proj_back"), icon: "chevron-left",
-        run: function () { openProjMenu(anchor); } },
-    ]);
-  }
-
-  async function ghimProject(p) {
-    await post("/projects/" + encodeURIComponent(p.id) + "/pin",
-               { pinned: p.pinned ? "0" : "1" });
-    await loadProjects();
-    // Neo cũ đã bị renderProjBar() thay bằng node mới, nên phải hỏi lại chứ không giữ tham
-    // chiếu: neo đã rời khỏi DOM thì menu sẽ được đặt vào một toạ độ vô nghĩa.
-    var neo = projBar && projBar.querySelector(".cs-proj-cur");
-    // Về DANH SÁCH chứ không về hộp chức năng: ghim là thao tác về THỨ TỰ, nên thứ cần nhìn
-    // ngay sau đó là danh sách đã xếp lại.
-    if (neo) openProjMenu(neo);
-  }
-
-  async function newProject() {
-    var name = prompt(window.t("sess.proj_new_q"), "");
-    if (name == null || !name.trim()) return;
-    var r = await post("/projects", { name: name.trim(), brain: brain() });
-    await loadProjects();
-    if (!r || !r.id) return;
-    chonProject(r.id);
-    // Mở sẵn một hội thoại trống: bộ lọc vừa trỏ vào project mới nên tin đầu tiên rơi đúng
-    // vào đó (NaotaProjects.claim). Rồi mở luôn khung project kèm banner chào - một project
-    // rỗng thì chưa đổi được gì cho lượt chat nào, phải nói ra chỗ để đổ hướng dẫn vào.
-    // An assistant's history opens a new chat with THAT assistant (its page makes the chat in the project, see
-    // NaotaProjects.forChannel), never a plain Naota chat.
-    try {
-      if (hamTaoMoi) hamTaoMoi();
-      else if (window.NaotaSessions) window.NaotaSessions.new();
-    } catch (e) {}
-    quenPhienProj();
-    pdOnboard = true;
-    openProjDrawer(r.id);
-  }
-
-  async function renameProject(p) {
-    var name = prompt(window.t("sess.proj_rename_q"), p.name || "");
-    if (name == null || !name.trim()) return;
-    await post("/projects/" + encodeURIComponent(p.id) + "/update", { name: name.trim() });
-    await loadProjects();
-    renderProjBar();
-  }
-
-  async function delProject(p) {
-    // Nói THẲNG hội thoại không mất. Người dùng gom nhóm để đỡ rối, không ai muốn một cú bấm
-    // nhầm cuốn theo cả tháng trò chuyện - và cũng không có đường hoàn tác nào.
-    // Every chat of the project, on every page (Naota's own and each assistant's), archived ones too: deleting the
-    // project unlinks all of them, while `session_count` counts only the column on screen.
-    var n = p.total_count != null ? Number(p.total_count) || 0 : (p.session_count || 0);
-    if (!confirm(window.t("sess.proj_del_q", { ten: p.name || "" }) + "\n\n" +
-                 (n ? window.t("sess.proj_del_n", { count: n })
-                    : window.t("sess.proj_del_empty")))) return;
-    await post("/projects/" + encodeURIComponent(p.id) + "/delete", {});
-    if (projChiTiet && projChiTiet.id === p.id) { projChiTiet = null; closeProjDrawer(); }
-    quenPhienProj();
-    if (curProject() === p.id) setCurProject("");
-    await loadProjects();
-    loadList();
-  }
-
-  // ============================================================
-  // Khung project: hướng dẫn + tài liệu + link
-  // ============================================================
-  // Chip nằm ở thanh tiêu đề khung chat, bấm vào mở ngăn kéo này. Cả hai sống trong CÙNG
-  // closure với danh sách project ở trên: một mảng `projects`, một chỗ biết brain nào đang
-  // mở, nên không có bản thứ hai để trôi lệch.
-  //
-  // Chip nói về project CỦA LƯỢT CHAT, không phải bộ lọc cột trái. Hai thứ đó khác nhau và
-  // server bơm hướng dẫn theo cái thứ nhất (`sessions.project_id`): mở lại một cuộc cũ thuộc
-  // project A trong khi cột trái đang lọc project B thì Naota vẫn nhận hướng dẫn của A. Chip
-  // mà đọc bộ lọc là nó nói dối đúng vào lúc người dùng cần tin nó nhất.
-
-  var PROJ_INSTR_MAX = 4000;       // gương của PROJECT_INSTRUCTIONS_MAX (server/sessions.py)
-  var projChiTiet = null;          // {id,name,icon,instructions,files,links} của project đang mở
-  var projTab = "instr";
-  var pdEl = null;                 // node ngăn kéo, dựng MỘT lần rồi gắn vào body
-  var pdLuuTimer = null;
-  var pdOnboard = false;           // banner chào chỉ hiện ngay sau khi tạo project
-  // pdFileMode: "search" (a file of the brain), "upload" (from this device) or "link" (paste an address). Files, folders
-  // and links share ONE list and ONE add form since 2026-11-13 (owner: gom File & Link vào 1 chỗ).
-  var pdFormFile = false, pdFileMode = "search";
-  // "project" = khung của project | "cuoc" = của cuộc trò chuyện | "agent" = của MỘT trợ lý
-  var pdCheDo = "project";
-  var phienProj = { sid: "", pid: "", title: "", archived: false };     // cache "phiên đang mở thuộc project nào"
-
-  function pdT(k, bien) { return (window.t ? window.t(k, bien) : k); }
-
-  /** Project ĐANG CÓ HIỆU LỰC cho lượt chat hiện tại. */
-  async function duAnCuaLuot() {
-    var sid = currentId();
-    // An unsaved chat is one of Naota's own (an assistant's chat exists on the server before its first message), so
-    // the Chat page's pick is the one its first message is claimed into. The exception is the Partners page between
-    // "New conversation" and the server's answer: that chat will be born in the assistant column's pick.
-    var loc = partnersPageOnScreen() ? curProject() : mainProject();
-    var locThat = (loc && loc !== "none") ? loc : "";
-    // Chưa có phiên = khung chat trống. Tin sau sẽ được NaotaProjects.claim() gắn vào đúng
-    // project đang lọc, nên chip báo trước điều đó là đúng chứ không phải đoán.
-    if (!sid) return locThat;
-    if (phienProj.sid === sid) return phienProj.pid;
-    var pid = "", title = "", archived = false;
-    try {
-      var r = await fetch("/sessions/" + encodeURIComponent(sid) + "/meta");
-      if (r.ok) {
-        var d = await r.json();
-        pid = (d && d.project_id) || "";
-        title = (d && d.title) || "";
-        archived = !!(d && d.archived);
-      } else {
-        // 404 = id đã mint ở client nhưng chưa gửi tin nào, hàng trong DB chưa tồn tại.
-        pid = locThat;
-      }
-    } catch (e) { return locThat; }   // mạng hỏng: đừng ghi cache một câu trả lời sai
-    phienProj = { sid: sid, pid: pid, title: title, archived: archived };
-    return pid;
-  }
-
-  function quenPhienProj() { phienProj = { sid: "", pid: "", title: "", archived: false }; }
-  // The Partners page is the page on screen and the column mounted is an assistant's (its chip host only lives there).
-  function partnersPageOnScreen() {
-    var h = document.querySelector(".proj-chip-host[data-proj-only]");
-    return !!(kenhLoc && h && h.getClientRects().length);
-  }
-
-  // ── Conversation title ─────────────────────────────────────────────
-  // The open conversation's name, next to the collapse button on the Chat and Code pages. It
-  // rides on the /meta fetch the chip already makes, so it costs no extra request. A saved
-  // conversation renames on click; an unsaved one just says "New conversation".
-  function renderTitle() {
-    var hosts = document.querySelectorAll(".cp-conv-host");
-    if (!hosts.length) return;
-    var sid = currentId();
-    var saved = !!(sid && phienProj.sid === sid && phienProj.title);
-    var text = saved ? phienProj.title : pdT("top.new_chat");
-    hosts.forEach(function (h) {
-      var old = h.querySelector(".cp-conv");
-      if (old && old.dataset.sid === (sid || "") && old.dataset.text === text) return;   // no flicker on a redraw
-      var tip = saved ? pdT("cs.cp_title_rename", { ten: text }) : text;
-      h.innerHTML = '<button class="cp-conv' + (saved ? "" : " is-new") + '" type="button" title="' + esc(tip) +
-        '" aria-label="' + esc(tip) + '"><span class="cp-conv-t">' + esc(text) + "</span>" +
-        (saved ? ic("pencil") : "") + "</button>";
-      var b = h.querySelector(".cp-conv");
-      b.dataset.sid = sid || "";
-      b.dataset.text = text;
-      if (saved) b.onclick = function () { renSession({ id: sid, title: text }); };
-    });
-  }
-
-  // ── Chip ─────────────────────────────────────────────────────────────────────
-  async function renderProjChip() {
-    var hosts = document.querySelectorAll(".proj-chip-host");
-    if (!hosts.length) return;
-    var pid = await duAnCuaLuot();
-    renderTitle();
-    var p = pid ? projById(pid) : null;
-    // Mở thẳng trang chat sau F5 thì `projects` có thể chưa nạp. Nạp rồi thôi, KHÔNG gọi
-    // loadProjects() ở đây (nó gọi ngược lại hàm này - vòng lặp vô tận).
-    if (pid && !p && !projects.length) {
-      try {
-        // Same counts as the mounted column's own load (chanQuery), so whichever answer lands last is right.
-        var requestedChannel = kenhLoc;
-        var d = await (await fetch("/projects?brain=" + encodeURIComponent(brain()) + chanQuery())).json();
-        if (!projects.length && requestedChannel === kenhLoc) {
-          projects = d.projects || [];
-          projectsChannel = requestedChannel;
-        }
-        p = projById(pid);
-      } catch (e) {}
-    }
-    // Nút xem file/link của CUỘC TRÒ CHUYỆN. Luôn có mặt khi cuộc đã được lưu, không phụ
-    // thuộc project: chat dài đẻ ra tài liệu là chuyện xảy ra ở mọi cuộc, kể cả cuộc chưa
-    // xếp vào nhóm nào.
-    // Icon GHIM GIẤY, cùng icon với nút "File & link" của trang Cộng sự (workspace.js #wsFiles).
-    // Ba màn (Đồ thị, Trò chuyện, Cộng sự) mở ra CÙNG MỘT ngăn kéo, nên mang ba icon khác nhau
-    // thì người dùng phải học lại nút ấy ở mỗi trang.
-    // Nút CHIA SẺ HỘI THOẠI đứng ngay cạnh: cùng điều kiện (cuộc đã được lưu), cùng cỡ.
-    var html = currentId()
-      ? '<button class="cts-btn" type="button" title="' + esc(pdT("cts.open")) + '">' +
-          ic("paperclip") + "</button>" +
-        '<button class="cts-btn cts-share" type="button" title="' + esc(pdT("cts.share")) + '"' +
-          ' aria-label="' + esc(pdT("cts.share")) + '">' + ic("share-2") + "</button>"
-      : "";
-    var chipHtml = "";
-    if (p) {
-      var meta = "";
-      if (p.file_count) meta += '<span class="pc-n">' + ic("file-text") + (p.file_count) + '</span>';
-      if (p.link_count) meta += '<span class="pc-n">' + ic("link") + (p.link_count) + '</span>';
-      var coGi = !!(p.has_instructions || p.file_count || p.link_count);
-      // CỘNG THÊM, không gán đè. Bản cũ viết `html =` ở đây nên hễ cuộc thuộc một project
-      // là nút "file & link của cuộc" bị xoá sạch - mà đó lại là trường hợp thường gặp nhất,
-      // nên nút coi như không tồn tại.
-      chipHtml = '<button class="proj-chip' + (coGi ? " co-gi" : "") + '" type="button" title="' +
-               esc(pdT("proj.chip_title")) + '">' +
-               '<span class="pc-ico">' + projIcon(p) + '</span>' +
-               '<span class="pc-name">' + esc(p.name) + '</span>' +
-               (meta ? '<span class="pc-meta">' + meta + '</span>' : '') +
-               '<span class="pc-dot"></span>' +
-             '</button>';
-      html += chipHtml;
-    }
-    // the chat on screen is archived. Say it in the title bar, with the way back to the list.
-    var sidNay = currentId();
-    if (sidNay && phienProj.sid === sidNay && phienProj.archived) {
-      html = '<button class="cs-arch-chip" type="button" title="' + esc(pdT("sess.arch_back")) + '">' + ic("archive") +
-        '<span>' + esc(pdT("sess.arch_chip")) + '</span><b>' + esc(pdT("sess.arch_back")) + '</b></button>' + html;
-    }
-    // The Partners page bar has its own paperclip (documents of the assistant or of this chat), so its
-    // host (`data-proj-only`) takes the project chip alone: which project this chat with the assistant is in.
-    hosts.forEach(function (h) {
-      h.innerHTML = h.hasAttribute("data-proj-only") ? chipHtml : html;
-      var ab = h.querySelector(".cs-arch-chip");
-      if (ab) ab.onclick = function () { luuTru({ id: sidNay }, false); };
-      var b = h.querySelector(".proj-chip");
-      if (b) b.onclick = function () { openProjDrawer(pid); };
-      var c = h.querySelector(".cts-btn:not(.cts-share)");
-      if (c) c.onclick = function () { openCuocDrawer(); };
-      var sh = h.querySelector(".cts-share");
-      if (sh) sh.onclick = function () { moChiaSeHoiThoai(sh); };
-    });
-  }
-
-  // ── Chia sẻ hội thoại ──────────────────────────────────────────────
-  // Bấm nút là TẠO link luôn (ý định đã rõ), rồi mở một khung nhỏ: chép, mở xem, cập nhật tới tin
-  // mới nhất, thu hồi. Link là ảnh chụp tới lúc bấm (server: share_store), nên "Cập nhật" là cách
-  // duy nhất để người cầm link thấy phần chat sau đó; token giữ nguyên, không phải gửi lại link.
-  var _shPop = null;
-  function dongChiaSe() {
-    if (_shPop) { _shPop.remove(); _shPop = null; }
-    document.removeEventListener("keydown", _shPhim, true);
-  }
-  function _shPhim(e) { if (e.key === "Escape") dongChiaSe(); }
-  function chepChu(chu) {
-    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(chu);
-    return new Promise(function (ok) {
-      var o = document.createElement("textarea");
-      o.value = chu; o.style.cssText = "position:fixed;opacity:0";
-      document.body.appendChild(o); o.select();
-      try { document.execCommand("copy"); } catch (e) {}
-      o.remove(); ok();
-    });
-  }
-  async function taoLinkHoiThoai(sid) {
-    var r = await fetch("/share/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-                                         body: JSON.stringify({ session_id: sid }) });
-    var d = {};
-    try { d = await r.json(); } catch (e) {}
-    if (!r.ok || !d.ok) throw new Error((d && d.error) || pdT("cts.share_fail"));
-    return d;
-  }
-  async function moChiaSeHoiThoai(nut, sidMenu) {
-    var sid = sidMenu || currentId();
-    if (!sid) return;
-    dongChiaSe();
-    var pop = el('<div class="cts-share-pop" role="dialog" aria-label="' + esc(pdT("cts.share_head")) + '">' +
-      '<div class="csp-head"><b>' + esc(pdT("cts.share_head")) + '</b>' +
-      '<button class="csp-x" type="button" aria-label="' + esc(pdT("common.close")) + '">' + ic("x") + '</button></div>' +
-      '<div class="csp-body">' + ic("loader", { cls: "ic-spin" }) + '</div></div>');
-    document.body.appendChild(pop);
-    _shPop = pop;
-    // Đặt ngay dưới nút trên màn rộng; màn hẹp thì CSS biến nó thành tấm trượt từ đáy.
-    try {
-      var r = nut.getBoundingClientRect();
-      pop.style.top = Math.round(r.bottom + 8) + "px";
-      pop.style.left = Math.round(Math.max(12, Math.min(window.innerWidth - 372, r.right - 360))) + "px";
-    } catch (e) {}
-    pop.querySelector(".csp-x").onclick = dongChiaSe;
-    document.addEventListener("keydown", _shPhim, true);
-    var body = pop.querySelector(".csp-body");
-    var d;
-    try { d = await taoLinkHoiThoai(sid); }
-    catch (e) { body.textContent = String(e.message || e); return; }
-    if (_shPop !== pop) return;
-    var url = location.origin + d.path;
-    body.innerHTML =
-      '<p class="csp-note">' + esc(pdT("cts.share_note")) + '</p>' +
-      '<input class="csp-url" type="text" readonly value="' + esc(url) + '">' +
-      '<div class="csp-acts">' +
-        '<button class="gcard-btn" type="button" data-csp="copy">' + ic("copy") + " " + esc(pdT("cts.share_copy")) + '</button>' +
-        '<a class="gcard-btn ghost" href="' + esc(url) + '" target="_blank" rel="noopener">' + ic("external-link") + " " + esc(pdT("cts.share_open")) + '</a>' +
-      '</div>' +
-      '<div class="csp-acts">' +
-        '<button class="gcard-btn ghost" type="button" data-csp="update">' + ic("rotate-cw") + " " + esc(pdT("cts.share_update")) + '</button>' +
-        '<button class="gcard-btn ghost csp-danger" type="button" data-csp="revoke">' + esc(pdT("cts.share_revoke")) + '</button>' +
-      '</div>' +
-      '<a class="csp-manage" href="#" data-csp="manage">' + esc(pdT("cts.share_manage")) + ' →</a>';
-    var o = body.querySelector(".csp-url");
-    o.onclick = function () { o.select(); };
-    var nutChep = body.querySelector('[data-csp="copy"]');
-    function chep() {
-      chepChu(url).then(function () {
-        nutChep.innerHTML = ic("check") + " " + esc(pdT("cts.share_copied"));
-        setTimeout(function () { nutChep.innerHTML = ic("copy") + " " + esc(pdT("cts.share_copy")); }, 1400);
-      }, function () {});
-    }
-    nutChep.onclick = chep;
-    chep();                                    // vừa tạo xong là chép luôn: việc người ta cần làm tiếp
-    var nutCN = body.querySelector('[data-csp="update"]');
-    nutCN.onclick = async function () {
-      nutCN.disabled = true;
-      try { await taoLinkHoiThoai(sid); nutCN.innerHTML = ic("check") + " " + esc(pdT("cts.share_updated")); }
-      catch (e) { nutCN.textContent = String(e.message || e); }
-      setTimeout(function () { nutCN.disabled = false; nutCN.innerHTML = ic("rotate-cw") + " " + esc(pdT("cts.share_update")); }, 1600);
-    };
-    body.querySelector('[data-csp="revoke"]').onclick = async function () {
-      try {
-        await fetch("/share/revoke", { method: "POST", headers: { "Content-Type": "application/json" },
-                                       body: JSON.stringify({ token: d.token }) });
-      } catch (e) {}
-      dongChiaSe();
-    };
-    body.querySelector('[data-csp="manage"]').onclick = function (e) {
-      e.preventDefault();
-      dongChiaSe();
-      try { window.NaotaNav.go("share"); } catch (err) {}
-    };
-  }
-
-  // ── Ngăn kéo ─────────────────────────────────────────────────────────────────
-  function pdDung() {
-    if (pdEl) return pdEl;
-    pdEl = el(
-      '<div class="pd-wrap" id="projDrawer">' +
-        '<div class="pd-scrim"></div>' +
-        '<div class="pd-panel" role="dialog" aria-modal="true">' +
-          '<div class="pd-grip"></div>' +
-          '<div class="pd-head">' +
-            '<span class="pd-ico"></span>' +
-            '<span class="pd-name"></span>' +
-            '<button class="pd-hbtn pd-pin" type="button"></button>' +
-            '<button class="pd-hbtn pd-ren" type="button"></button>' +
-            '<button class="pd-hbtn pd-x" type="button"></button>' +
-          '</div>' +
-          // 2026-11-16: the tabs sit ABOVE the scope switch. "Of the assistant / only this chat" is a choice inside the
-          // Documents tab; the Learned tab belongs to the assistant alone and hides the switch.
-          '<div class="pd-tabs"></div>' +
-          '<div class="pd-scope" hidden></div>' +
-          '<div class="pd-body"></div>' +
-        '</div>' +
-      '</div>');
-    document.body.appendChild(pdEl);
-    noiThaFile(pdEl.querySelector(".pd-panel"));
-    pdEl.querySelector(".pd-scrim").onclick = closeProjDrawer;
-    pdEl.querySelector(".pd-x").onclick = closeProjDrawer;
-    pdEl.querySelector(".pd-x").innerHTML = ic("x");
-    pdEl.querySelector(".pd-x").title = pdT("proj.close");
-    pdEl.querySelector(".pd-ren").innerHTML = ic("pencil");
-    pdEl.querySelector(".pd-ren").title = pdT("proj.rename");
-    pdEl.querySelector(".pd-ren").onclick = function () {
-      if (!projChiTiet) return;
-      renameProject(projChiTiet).then(function () {
-        var p = projById(projChiTiet.id);
-        if (p) projChiTiet.name = p.name;
-        veDrawer();
-      });
-    };
-    return pdEl;
-  }
-
-  /** Cả tấm ngăn kéo là một vùng thả, không riêng cái ô gạch đứt.
-   *
-   *  Trước đây chỉ nút .pd-drop bắt sự kiện, mà thả xong nó KHÔNG chặn nổi bọt lên window -
-   *  app.js có một tay bắt drop toàn cục đẩy mọi file vào khung chat. Kết quả: kéo file vào
-   *  ô "kéo thả vào đây" thì file nhảy sang khung chat, đúng lỗi đã gặp. Nay
-   *  panel mang cờ data-localdrop để app.js biết đây là vùng tự lo, và tự nó chặn bọt. */
-  function noiThaFile(panel) {
-    if (!panel) return;
-    var coFile = function (e) {
-      var t = e.dataTransfer && e.dataTransfer.types;
-      return !!t && [].indexOf.call(t, "Files") >= 0;
-    };
-    panel.addEventListener("dragover", function (e) {
-      if (!coFile(e)) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "copy";
-      panel.classList.add("tha-file");
-    });
-    panel.addEventListener("dragleave", function (e) {
-      if (!panel.contains(e.relatedTarget)) panel.classList.remove("tha-file");
-    });
-    panel.addEventListener("drop", function (e) {
-      panel.classList.remove("tha-file");
-      if (!coFile(e)) return;
-      e.preventDefault();
-      e.stopPropagation();          // không để app.js đẩy tiếp vào khung chat
-      var fs = e.dataTransfer.files;
-      if (fs && fs.length) nhanThaFile(fs);
-    });
-  }
-
-  /** Thả file xuống bất cứ đâu trên ngăn kéo = gắn tài liệu vào thứ đang mở (project HOẶC
-   *  cuộc trò chuyện). Tự mở tab File ở chế độ tải lên rồi đẩy qua đúng đường tải sẵn có.
-   *
-   *  Trước 0.55 chế độ cuộc nhường file cho khung chat vì cuộc chưa có chỗ chứa tài liệu.
-   *  Nay nó có, và ngăn kéo đang MỞ che gần hết màn hình - thả trúng nó mà file nhảy sang ô
-   *  chat là đúng cái phản xạ bị phụ đã sửa cho project. */
-  async function nhanThaFile(files) {
-    var p = pdDuLieu();
-    if (!p || p.dangTai || p.loi) return;
-    projTab = "files"; pdFormFile = true; pdFileMode = "upload";
-    veDrawer();
-    var pane = pdEl.querySelector('[data-pane="files"]');
-    var drop = pane && pane.querySelector(".pd-drop");
-    if (drop) await taiLenNhieu(files, drop);
-  }
-
-  // ── Chế độ CUỘC TRÒ CHUYỆN: file & link của cuộc đang mở ────────────────────
-  // Dùng lại đúng vỏ ngăn kéo của project (đầu khung, tab, thân) chứ không dựng khung thứ
-  // hai: hai danh sách này trông giống nhau, hành xử giống nhau, chỉ khác nguồn dữ liệu.
-  //
-  // Danh sách của cuộc trộn HAI nguồn: phần Naota tự dò ra từ tin nhắn (`manual: false`,
-  // không gỡ/ghim được vì nó không phải một bản ghi) và phần người dùng TỰ GẮN (`manual:
-  // true`, có id nên đủ nút như bên project). Server lo phần trộn; ở đây chỉ chia nhóm.
-  var cuocTS = null;      // {files, links, dangTai, loi} của cuộc đang xem
-
-  function pdLaCuoc() { return pdCheDo === "cuoc"; }
-  function pdLaAgent() { return pdCheDo === "agent"; }
-  /** 2026-11-15: a project and an assistant also list GitHub repos, which every chat of theirs gets on its own branch.
-   *  A plain chat picks its repos in the composer (github-connect.js), so its drawer has no repo part. */
-  function pdCoRepo() { return pdCheDo === "project" || pdCheDo === "agent"; }
-  function pdDuLieu() { return pdLaCuoc() ? cuocTS : pdLaAgent() ? agentTS : projChiTiet; }
-
-  /** Gốc URL của thứ đang mở. Ba chế độ có ba bộ route giống hệt nhau về hình dạng
-   *  (.../files, .../files/<id>/pin, .../links...), nên mọi hàm thêm/gỡ/ghim bên dưới chỉ
-   *  cần đổi đúng cái gốc này thay vì phải rẽ nhánh ở từng chỗ. */
-  function pdApi() {
-    if (pdLaAgent()) return "/agents/" + encodeURIComponent((agentTS || {}).slug || "") + "/assets";
-    return pdLaCuoc()
-      ? "/sessions/" + encodeURIComponent(currentId() || "") + "/assets"
-      : "/projects/" + encodeURIComponent((projChiTiet || {}).id || "");
-  }
-
-  /** Trường ĐI KÈM mọi lời gọi ghi của chế độ đang mở.
-   *
-   *  Trợ lý là một FILE trong brain, nên server không tự tra ra nó thuộc brain nào như với
-   *  project và hội thoại (hai thứ đó nằm trong DB). Thiếu `brain` là mọi thao tác rơi vào
-   *  brain mặc định - im lặng và sai. */
-  function pdKem() { return pdLaAgent() ? { brain: brain() } : {}; }
-
-  function pdPost(duoi, fields) {
-    var body = pdKem();
-    Object.keys(fields || {}).forEach(function (k) { body[k] = fields[k]; });
-    return post(pdApi() + duoi, body);
-  }
-
-  /** Khoá từ điển theo chế độ: ba chế độ dùng CHUNG một ngăn kéo nhưng nói về ba thứ khác
-   *  nhau ("gỡ khỏi project" / "khỏi cuộc này" / "khỏi trợ lý"). Mọi khoá gọi qua đây phải
-   *  có đủ ở cả ba tiền tố, không thì chữ trên màn hình là chính cái mã khoá. */
-  function pdK(ten) { return (pdLaCuoc() ? "cts." : pdLaAgent() ? "ags." : "proj.") + ten; }
-
-  async function napLaiChiTiet() {
-    if (pdLaCuoc()) await napCuocTS();
-    else if (pdLaAgent()) await napAgentTS((agentTS || {}).slug || "", (agentTS || {}).name || "");
-    else await napProjChiTiet((projChiTiet || {}).id || "");
-  }
-
-  /** Số file/link của project hiện trên chip, nên chỉ project mới cần nạp lại danh sách. */
-  function napLaiChip() { if (pdCheDo === "project") loadProjects(); }
-
-  function tabsHienTai() {
-    var p = pdDuLieu() || {};
-    // Files, folders and links in ONE tab (owner 13/11/2026: "gom File & Link vào 1 chỗ để tiết kiệm diện tích"); each
-    // row's icon tells them apart.
-    var tabDocs = { k: "files", ico: "files", nhan: pdT("proj.tab_docs"),
-                    n: (p.files || []).length + (p.links || []).length + (pdCoRepo() ? (p.repos || []).length : 0) };
-    // Hướng dẫn chỉ có ở project. Trợ lý đã có system prompt riêng trong trình sửa của nó,
-    // bày thêm một ô hướng dẫn ở đây là hai chỗ nói cùng một việc.
-    // 2026-11-16 (owner): an assistant also has a Learned tab, what it learnt while working. Opened from the Cộng sự
-    // page it stays there on both scopes: the lessons belong to the assistant, whichever documents scope is showing.
-    if (laHocTroLy()) return [tabDocs, { k: "learned", ico: "brain", nhan: pdT("proj.tab_learned"), n: soBaiHoc() }];
-    if (pdLaCuoc() || pdLaAgent()) return [tabDocs];
-    // 2026-11-13: what Naota learnt about the project while working in it. Right after the instructions: both are
-    // context that rides on every turn, one written by the owner and one mostly by Naota.
-    var tabLearned = { k: "learned", ico: "brain", nhan: pdT("proj.tab_learned"), n: (p.notes || []).length };
-    return [{ k: "instr", ico: "scroll-text", nhan: pdT("proj.tab_instr"), n: 0 }, tabLearned, tabDocs];
-  }
-
-  function veThanhTab() {
-    var ds = tabsHienTai();
-    if (ds.map(function (t) { return t.k; }).indexOf(projTab) < 0) projTab = ds[0].k;
-    var host = pdEl.querySelector(".pd-tabs");
-    // A chat and an assistant have only the documents tab: a bar with one tab is a row of space that says nothing.
-    host.style.display = ds.length > 1 ? "" : "none";
-    host.innerHTML = ds.map(function (t) {
-      return '<button class="pd-tab' + (t.k === projTab ? " on" : "") + '" data-tab="' + t.k +
-             '" type="button">' + ic(t.ico) + " " + esc(t.nhan) +
-             (t.n ? ' <span class="pd-tab-n">' + t.n + "</span>" : "") + "</button>";
-    }).join("");
-    host.querySelectorAll(".pd-tab").forEach(function (b) {
-      b.onclick = function () { showProjTab(b.dataset.tab); };
-    });
-  }
-
-  async function openCuocDrawer(giuCongSu) {
-    var sid = currentId();
-    if (!sid) return;
-    pdDung();
-    if (!giuCongSu) pdCongSu = null;
-    pdCheDo = "cuoc";
-    resetListViews();       // a new drawer starts on page one, with no search left over
-    pdOnboard = false;
-    // Reset y như openProjDrawer: form tìm/tải còn mở từ lần trước là mở khung ra đã thấy
-    // một ô nhập lạ, không rõ nó thuộc về cái gì.
-    pdFormFile = false; pdFileMode = "search";
-    pdEl.classList.add("on");
-    document.body.classList.add("pd-open");
-    cuocTS = { files: [], links: [], dangTai: true };
-    veDrawer();
-    await napCuocTS();
-    veDrawer();
-  }
-
-  async function napCuocTS() {
-    var sid = currentId();
-    if (!sid) { cuocTS = { files: [], links: [], loi: true }; return; }
-    try {
-      var d = await (await fetch("/sessions/" + encodeURIComponent(sid) + "/assets?brain=" +
-                                 encodeURIComponent(brain()))).json();
-      cuocTS = (d && d.ok) ? { files: d.files || [], links: d.links || [] }
-                           : { files: [], links: [], loi: true };
-    } catch (e) { cuocTS = { files: [], links: [], loi: true }; }
-  }
-
-  function ghiChuCuoc() {
-    return '<div class="pd-note">' + ic("info") + "<span>" + esc(pdT("cts.note")) + "</span></div>";
-  }
-
-  // ── Chế độ TRỢ LÝ: file & link gắn vào một cộng sự ──────────────────────────
-  // Cùng vỏ ngăn kéo, cùng luật ghim, chỉ khác chỗ chứa: tài liệu của trợ lý nằm trong
-  // frontmatter của chính file trợ lý (server/agent_assets.py), nên nó đi theo trợ lý khi
-  // xuất ra hay copy brain. Phạm vi cũng khác project và cuộc: mọi lần trợ lý này làm việc
-  // đều thấy, kể cả khi nó chạy như một bước quy trình.
-  var agentTS = null;      // {slug, name, files, links, dangTai, loi} của trợ lý đang xem
-
-  async function openAgentDrawer(slug, ten, giuCongSu) {
-    if (!slug) return;
-    pdDung();
-    if (!giuCongSu) pdCongSu = null;
-    pdCheDo = "agent";
-    resetListViews();       // a new drawer starts on page one, with no search left over
-    pdOnboard = false;
-    pdFormFile = false; pdFileMode = "search";
-    // Trợ lý không có tab Hướng dẫn, mà projTab có thể còn đứng ở "instr" từ lần mở project
-    // trước. veThanhTab() tự nắn lại, nhưng nắn SAU khi veDrawer đã vẽ thân theo tab cũ.
-    projTab = "files";
-    pdEl.classList.add("on");
-    document.body.classList.add("pd-open");
-    agentTS = { slug: slug, name: ten || slug, files: [], links: [], dangTai: true };
-    napHocVaVe(slug);
-    veDrawer();
-    await napAgentTS(slug, ten);
-    veDrawer();
-  }
-
-  async function napAgentTS(slug, ten) {
-    if (!slug) { agentTS = { slug: "", name: ten || "", files: [], links: [], loi: true }; return; }
-    var co = { slug: slug, name: ten || (agentTS && agentTS.name) || slug };
-    try {
-      var d = await (await fetch("/agents/" + encodeURIComponent(slug) + "/assets?brain=" +
-                                 encodeURIComponent(brain()))).json();
-      agentTS = (d && d.ok)
-        ? { slug: slug, name: d.name || co.name, files: d.files || [], links: d.links || [], repos: d.repos || [] }
-        : { slug: slug, name: co.name, files: [], links: [], loi: true };
-    } catch (e) { agentTS = { slug: slug, name: co.name, files: [], links: [], loi: true }; }
-  }
-
-  /** Câu cuối mỗi ngăn: nói rõ thứ đang xem thuộc về ĐÂU. Project không cần - tên project
-   *  đã nằm ngay trên đầu khung - nhưng cuộc và trợ lý thì cần, vì cả hai trông giống hệt
-   *  nhau và gắn nhầm chỗ là tài liệu biến mất khỏi nơi người dùng tưởng nó có. */
-  function ghiChuCuoi() {
-    // Mở từ trang Cộng sự thì công tắc phạm vi trên đầu đã nói rõ thuộc về đâu; nhắc lại ở
-    // cuối là hai câu nói cùng một việc.
-    if (pdCongSu) return "";
-    return pdLaCuoc() ? ghiChuCuoc() : pdLaAgent() ? ghiChuAgent() : "";
-  }
-
-  function ghiChuAgent() {
-    return '<div class="pd-note">' + ic("info") + "<span>" + esc(pdT("ags.note")) + "</span></div>";
-  }
-
-  // ── Trang Cộng sự: MỘT ngăn kéo tài liệu, công tắc phạm vi ở đầu ─────────────────
-  // Trước đây trang Cộng sự có HAI lối vào trông giống hệt nhau: nút "File & link" trên
-  // thanh đầu (tài liệu của CUỘC đang mở) và nút "Tài liệu" trong Cài đặt (tài liệu của TRỢ
-  // LÝ). Cùng một khung, cùng hai tab File/Link, chỉ khác một câu ghi chú nhỏ ở cuối.
-  // Hai lối vào dễ gây nhầm lẫn: gắn một chỗ rồi đi tìm ở chỗ kia. Nay cả hai nút mở
-  // cùng một ngăn, trên đầu là công tắc hai phạm vi kèm số lượng, bấm là chuyển.
-  var pdCongSu = null;     // {slug, name} khi ngăn kéo mở từ trang Cộng sự; null = không bày công tắc
-  var KHOA_PHAM_VI = "naota_pd_pham_vi";
-
-  function phamViDaNho() {
-    try { return localStorage.getItem(KHOA_PHAM_VI) === "cuoc" ? "cuoc" : "agent"; } catch (e) { return "agent"; }
-  }
-
-  /** Mở tài liệu cho một trợ lý ở trang Cộng sự. `phamVi`: "agent" | "cuoc" | bỏ trống =
-   *  phạm vi lần trước người dùng chọn (mặc định: của trợ lý, vì đó là chỗ tài liệu SỐNG LÂU,
-   *  còn tài liệu của một cuộc mất tăm khi mở cuộc mới). */
-  async function openTaiLieuCongSu(slug, ten, phamVi) {
-    if (!slug) return;
-    pdCongSu = { slug: slug, name: ten || slug };
-    projTab = "files";        // the button opens on the documents; a tab left over from a project must not win
-    if (!agentHoc || agentHoc.slug !== slug) agentHoc = null;
-    napHocVaVe(slug);
-    var pv = phamVi || phamViDaNho();
-    if (pv === "cuoc" && !currentId()) pv = "agent";   // chưa có cuộc thì chưa có chỗ gắn
-    // Nạp phạm vi KIA song song để công tắc hiện đúng số ngay từ đầu.
-    if (pv === "agent") {
-      if (currentId()) napCuocTS().then(function () { if (pdCongSu) veThanhPhamVi(); });
-      else cuocTS = null;
-      await openAgentDrawer(slug, ten, true);
-    } else {
-      napAgentTS(slug, ten).then(function () { if (pdCongSu) veThanhPhamVi(); });
-      await openCuocDrawer(true);
-    }
-  }
-
-  function doiPhamVi(pv) {
-    if (!pdCongSu || (pv === "cuoc" ? pdLaCuoc() : pdLaAgent())) return;
-    if (pv === "cuoc" && !currentId()) return;
-    try { localStorage.setItem(KHOA_PHAM_VI, pv); } catch (e) {}
-    if (pv === "agent") openAgentDrawer(pdCongSu.slug, pdCongSu.name, true);
-    else openCuocDrawer(true);
-  }
-
-  function soTaiLieu(d) { return d && !d.dangTai && !d.loi ? (d.files || []).length + (d.links || []).length : null; }
-
-  function veThanhPhamVi() {
-    if (!pdEl) return;
-    var host = pdEl.querySelector(".pd-scope");
-    if (!host) return;
-    if (!pdCongSu || !(pdLaAgent() || pdLaCuoc()) || projTab === "learned") { host.hidden = true; host.innerHTML = ""; return; }
-    host.hidden = false;
-    var coCuoc = !!currentId();
-    var nut = function (pv, ico, nhan, phu, n, tat) {
-      var on = pv === "agent" ? pdLaAgent() : pdLaCuoc();
-      return '<button type="button" class="pd-sc' + (on ? " on" : "") + '" data-pv="' + pv + '"' +
-        (tat ? ' disabled title="' + esc(pdT("pds.chat_none")) + '"' : "") + ' aria-pressed="' + on + '">' +
-        '<span class="pd-sc-ico">' + ic(ico) + "</span>" +
-        '<span class="pd-sc-txt"><b>' + esc(nhan) + (n != null ? ' <span class="pd-sc-n">' + n + "</span>" : "") +
-        "</b><small>" + esc(phu) + "</small></span></button>";
-    };
-    host.innerHTML =
-      '<div class="pd-sc-row" role="group">' +
-        nut("agent", "bot", pdT("pds.agent"), pdT("pds.agent_sub"), soTaiLieu(agentTS && agentTS.slug === pdCongSu.slug ? agentTS : null), false) +
-        nut("cuoc", "message-circle", pdT("pds.chat"), coCuoc ? pdT("pds.chat_sub") : pdT("pds.chat_none_short"), coCuoc ? soTaiLieu(cuocTS) : null, !coCuoc) +
-      "</div>" +
-      '<div class="pd-sc-hint">' + esc(pdT(pdLaAgent() ? "pds.hint_agent" : "pds.hint_chat")) + "</div>";
-    host.querySelectorAll(".pd-sc").forEach(function (b) {
-      b.onclick = function () { doiPhamVi(b.dataset.pv); };
-    });
-  }
-
-  async function openProjDrawer(pid) {
-    var id = pid || (projChiTiet && projChiTiet.id) || "";
-    if (!id) return;
-    pdDung();
-    pdCheDo = "project";
-    pdCongSu = null;      // project không có công tắc phạm vi của trang Cộng sự
-    resetListViews();       // a new drawer starts on page one, with no search left over
-    pdFormFile = false; pdFileMode = "search";
-    pdEl.classList.add("on");
-    document.body.classList.add("pd-open");
-    projChiTiet = { id: id, name: (projById(id) || {}).name || "", icon: (projById(id) || {}).icon || "", files: [], links: [], instructions: "", dangTai: true };
-    veDrawer();
-    await napProjChiTiet(id);
-    veDrawer();
-  }
-
-  function closeProjDrawer() {
-    // Lưu ngay cái đang gõ dở. Debounce 800ms nghĩa là đóng nhanh tay là mất chữ vừa gõ,
-    // và người dùng không có cách nào biết đã mất.
-    xaLuuHuongDan();
-    if (pdEl) pdEl.classList.remove("on");
-    document.body.classList.remove("pd-open");
-    pdOnboard = false;
-    pdCongSu = null;
-  }
-
-  async function napProjChiTiet(id) {
-    try {
-      var r = await fetch("/projects/" + encodeURIComponent(id));
-      var d = await r.json();
-      if (d && d.project) { projChiTiet = d.project; return; }
-    } catch (e) {}
-    projChiTiet = { id: id, name: (projById(id) || {}).name || "", loi: true, files: [], links: [] };
-  }
-
-  function showProjTab(tab) {
-    xaLuuHuongDan();              // rời tab cũng là rời ô nhập
-    // "links" was its own tab before 2026-11-13; it is the documents tab now.
-    projTab = (tab === "files" || tab === "links") ? "files" : tab === "learned" ? "learned"
-            : (pdCheDo === "cuoc" ? "files" : "instr");
-    pdFormFile = false;
-    veDrawer();
-  }
-
-  function veDrawer() {
-    if (!pdEl) return;
-    var laCuoc = pdLaCuoc();
-    var p = pdDuLieu();
-    if (!p) return;
-    // Cả ba chế độ đều nhận file thả vào (cuộc trò chuyện và trợ lý giờ cũng có chỗ chứa tài
-    // liệu), nên cờ này luôn bật để app.js biết đây là vùng tự lo, đừng đẩy file sang khung chat.
-    pdEl.querySelector(".pd-panel").setAttribute("data-localdrop", "1");
-    pdEl.querySelector(".pd-ico").innerHTML =
-      laCuoc ? ic("files") : pdLaAgent() ? ic("bot") : projIcon(projById(p.id) || p);
-    // Mở từ trang Cộng sự thì đầu khung luôn là TÊN TRỢ LÝ; còn "của trợ lý hay của cuộc này"
-    // nói bằng công tắc ngay bên dưới, không bằng tiêu đề đổi qua đổi lại.
-    if (pdCongSu) pdEl.querySelector(".pd-ico").innerHTML = ic("bot");
-    pdEl.querySelector(".pd-name").textContent = pdCongSu ? pdCongSu.name
-      : laCuoc ? pdT("cts.title") : (p.name || "");
-    // Đổi tên chỉ có nghĩa với project. Cuộc trò chuyện đổi tên ở cột trái, trợ lý đổi tên
-    // trong trình sửa của nó; bày lại ở đây là hai chỗ làm cùng một việc.
-    pdEl.querySelector(".pd-ren").style.display = (laCuoc || pdLaAgent()) ? "none" : "";
-    veThanhTab();
-    veThanhPhamVi();          // after the tab bar: it settles projTab, and the Learned tab hides the switch
-    veNutGhimPhien();
-    var body = pdEl.querySelector(".pd-body");
-    if (projTab === "learned" && laHocTroLy()) { body.innerHTML = paneHocTroLy(); wireHocTroLy(); return; }
-    if (p.dangTai) { body.innerHTML = '<div class="pd-empty pg-loading">' + esc(pdT("proj.loading")) + "…</div>"; return; }
-    if (p.loi) { body.innerHTML = '<div class="pd-empty">' + esc(pdT(pdK("err_load"))) + "</div>"; return; }
-    body.innerHTML =
-      (pdOnboard
-        ? '<div class="pd-onboard">' + ic("sparkles") + "<span>" + esc(pdT("proj.onboard")) + "</span>" +
-          '<button class="pd-ob-x" type="button">' + esc(pdT("proj.onboard_close")) + "</button></div>"
-        : "") +
-      (projTab === "learned" ? paneLearned(p) : projTab === "instr" ? paneHuongDan(p) : paneFile(p));
-    var obx = body.querySelector(".pd-ob-x");
-    if (obx) obx.onclick = function () { pdOnboard = false; veDrawer(); };
-    if (projTab === "instr") noiHuongDan();
-    else if (projTab === "learned") wireLearned();
-    else noiFile();
-  }
-
-  // Nút ghim ở đầu ngăn kéo ghim HỘI THOẠI đang mở lên đầu danh sách - đó là chức năng ghim
-  // toàn cục đã có, chỉ bày lại ở đây. Không có phiên đã lưu thì không có gì để ghim, nên ẩn
-  // hẳn nút thay vì để nó bấm ra lỗi 404 im lặng.
-  function veNutGhimPhien() {
-    var b = pdEl.querySelector(".pd-pin");
-    var sid = currentId();
-    var s = null;
-    // Chế độ trợ lý nói về một cộng sự, không về cuộc đang mở - ghim hội thoại ở đây là một
-    // nút làm chuyện của màn hình khác.
-    if (pdLaAgent()) { b.style.display = "none"; return; }
-    if (sid && cached && cached.items) {
-      for (var i = 0; i < cached.items.length; i++) if (cached.items[i].id === sid) s = cached.items[i];
-    }
-    if (!s) { b.style.display = "none"; return; }
-    b.style.display = "";
-    b.innerHTML = ic("pin");
-    b.classList.toggle("on", !!s.pinned);
-    b.title = pdT("proj.pin_session");
-    b.onclick = function () { togglePin(s); b.classList.toggle("on"); };
-  }
-
-  // ── Tab Hướng dẫn ────────────────────────────────────────────────────────────
-  function paneHuongDan(p) {
-    var txt = p.instructions || "";
-    return '<div class="pd-pane">' +
-      '<textarea class="pd-instr" maxlength="' + PROJ_INSTR_MAX + '" placeholder="' +
-        esc(pdT("proj.instr_ph")) + '">' + esc(txt) + "</textarea>" +
-      '<div class="pd-instr-foot">' +
-        '<span class="pd-hint">' + esc(pdT("proj.instr_hint")) + "</span>" +
-        '<span class="pd-save"></span>' +
-      "</div>" +
-      '<div class="pd-count"></div>' +
-      "</div>";
-  }
-
-  function noiHuongDan() {
-    var ta = pdEl.querySelector(".pd-instr");
-    if (!ta) return;
-    demChu();
-    ta.oninput = function () {
-      demChu();
-      datTrangThaiLuu("saving");
-      clearTimeout(pdLuuTimer);
-      pdLuuTimer = setTimeout(function () { luuHuongDan(ta.value); }, 800);
-    };
-    ta.onblur = function () { xaLuuHuongDan(); };
-  }
-
-  function demChu() {
-    var ta = pdEl && pdEl.querySelector(".pd-instr");
-    var box = pdEl && pdEl.querySelector(".pd-count");
-    if (!ta || !box) return;
-    var n = ta.value.length;
-    var day = n >= PROJ_INSTR_MAX;
-    box.className = "pd-count" + (day ? " day" : "");
-    box.textContent = day ? pdT("proj.instr_full") : n + "/" + PROJ_INSTR_MAX;
-  }
-
-  /** Đẩy ngay cái đang chờ debounce. Gọi khi đóng ngăn kéo / rời tab / rời ô nhập. */
-  function xaLuuHuongDan() {
-    if (!pdLuuTimer) return;
-    clearTimeout(pdLuuTimer); pdLuuTimer = null;
-    var ta = pdEl && pdEl.querySelector(".pd-instr");
-    if (ta) luuHuongDan(ta.value);
-  }
-
-  function datTrangThaiLuu(tt) {
-    var s = pdEl && pdEl.querySelector(".pd-save");
-    if (!s) return;
-    s.className = "pd-save " + tt;
-    s.textContent = tt === "saved" ? pdT("proj.instr_saved")
-                  : tt === "err" ? pdT("proj.instr_err")
-                  : pdT("proj.instr_saving") + "…";
-  }
-
-  async function luuHuongDan(v) {
-    pdLuuTimer = null;
-    if (!projChiTiet) return;
-    var r = await post("/projects/" + encodeURIComponent(projChiTiet.id) + "/update",
-                       { instructions: v });
-    if (r && r.ok) {
-      projChiTiet.instructions = v;
-      datTrangThaiLuu("saved");
-      // Chip đọc `has_instructions` từ danh sách, nên phải nạp lại thì chấm báo mới đúng.
-      loadProjects();
-    } else {
-      datTrangThaiLuu("err");
-    }
-  }
-
-  // ── Long lists in the drawer: search and pages (2026-11-19) ─────────────────
-  // Owner, 19/11/2026: "thêm phân trang giúp anh ở tài liệu và đã học nếu mà nó quá nhiều, hiển thị đẹp hơn". A project
-  // worked in for a while holds dozens of learned notes and documents, and the drawer became one long scroll. House rule
-  // for a long list (docs/dev/design-style.md, section 5): 20 rows a page, with a search box. The box shows from
-  // LIST_FIND_MIN rows up; the page buttons only when there is more than one page. Search ignores Vietnamese marks, so
-  // "su that" finds "sự thật".
-  var LIST_PAGE = 20;
-  var LIST_FIND_MIN = 10;
-  var listState = {};
-  function listView(key) { return listState[key] || (listState[key] = { page: 0, q: "", kind: "" }); }
-  function resetListViews() { listState = {}; }
-
-  /** Which rows page `page` shows out of `total`, the page pulled back into range (a removal can empty the last one). */
-  function pageSlice(total, page, size) {
-    size = size || LIST_PAGE;
-    var pages = Math.max(1, Math.ceil(total / size));
-    var p = Math.min(Math.max(0, page || 0), pages - 1);
-    return { page: p, pages: pages, from: p * size, to: Math.min(total, (p + 1) * size) };
-  }
-  function foldText(s) {
-    var v = String(s == null ? "" : s).toLowerCase();
-    try { v = v.normalize("NFD").replace(/[̀-ͯ]/g, ""); } catch (e) {}
-    return v.replace(/\u0111/g, "d");
-  }
-  /** Every word of the query appears somewhere in the row's text. */
-  function matchesQuery(q, parts) {
-    var words = foldText(q).trim().split(/\s+/).filter(Boolean);
-    if (!words.length) return true;
-    var hay = foldText((parts || []).join(" "));
-    return words.every(function (w) { return hay.indexOf(w) >= 0; });
-  }
-
-  function pagerHtml(sl) {
-    if (sl.pages <= 1) return "";
-    return '<div class="pd-pager">' +
-      '<button class="pd-pg" type="button" data-step="-1" title="' + esc(pdT("proj.page_prev")) + '" aria-label="' +
-        esc(pdT("proj.page_prev")) + '"' + (sl.page > 0 ? "" : " disabled") + ">" + ic("chevron-left") + "</button>" +
-      '<span class="pd-pg-n">' + esc(pdT("proj.page_of", { page: sl.page + 1, pages: sl.pages })) + "</span>" +
-      '<button class="pd-pg" type="button" data-step="1" title="' + esc(pdT("proj.page_next")) + '" aria-label="' +
-        esc(pdT("proj.page_next")) + '"' + (sl.page < sl.pages - 1 ? "" : " disabled") + ">" + ic("chevron-right") + "</button>" +
-      "</div>";
-  }
-  function findShown(key, total) { return total >= LIST_FIND_MIN || !!listView(key).q; }
-  function findHtml(key, total, placeholder) {
-    return '<label class="pd-find"' + (findShown(key, total) ? "" : " hidden") + ">" + ic("search") +
-      '<input class="pd-find-in" type="search" enterkeyhint="search" value="' + esc(listView(key).q) + '" placeholder="' +
-        esc(placeholder) + '" aria-label="' + esc(placeholder) + '"></label>';
-  }
-  /** The row above a list: the search box (when the list is long) and the add button. The add button sits up here,
-   *  not under the list, so adding never means scrolling past twenty rows first. */
-  function listToolsHtml(find, add) { return '<div class="pd-ltools">' + find + add + "</div>"; }
-  /** Show or hide the search box after a redraw: an add or a removal can cross the LIST_FIND_MIN line. */
-  function syncFind(pane, key, total) {
-    var box = pane && pane.querySelector(".pd-find");
-    if (box) box.hidden = !findShown(key, total);
-  }
-  function wireListTools(pane, key, redraw) {
-    var inp = pane.querySelector(".pd-find-in");
-    if (inp) inp.oninput = function () { var v = listView(key); v.q = inp.value; v.page = 0; redraw(); };
-    pane.querySelectorAll(".pd-pg").forEach(function (b) {
-      b.onclick = function () {
-        listView(key).page += Number(b.dataset.step) || 0;
-        redraw();
-        var body = pdEl && pdEl.querySelector(".pd-body");
-        if (body) body.scrollTop = 0;
-      };
-    });
-  }
-  function noMatchHtml() { return '<div class="pd-empty">' + esc(pdT("proj.find_none")) + "</div>"; }
-
-  /** The one roomy box for writing or fixing a short text (text-edit-dialog.js). Falls back to prompt() only if the
-   *  script did not load, so editing never disappears. */
-  function editText(o) {
-    var E = window.NaotaTextEdit;
-    if (E && E.open) return E.open(o);
-    var text = prompt(o.title, o.value || "");
-    if (text == null) return Promise.resolve(false);
-    return Promise.resolve(o.save(text.trim(), o.kind || "")).then(function (err) {
-      if (err) alert(err);
-      return !err;
-    });
-  }
-  function errText(prefix, r) { return pdT(prefix) + ((r && r.error) ? ": " + r.error : ""); }
-
-  // ── Tab "Đã học" (2026-11-13) ────────────────────────────────────────────────
-  // What Naota learnt about the project while working in it: short notes (a fact, a settled decision, a term).
-  // Naota writes most of them itself (tool naota_project); here the owner reads, edits, removes and adds. A note the
-  // owner writes or edits becomes theirs: listed first and never dropped to make room.
-  // 2026-11-19: 20 notes a page with a search box and a filter by kind; the text shows up to four lines and a tap opens
-  // it whole in the edit box; adding and editing use that same box instead of an inline form and prompt().
-  var NOTE_KINDS = ["fact", "decision", "term"];
-  // Whole dictionary keys, never a key built from a prefix: a key the source does not spell out cannot be checked
-  // against vi.json and en.json.
-  var NOTE_KIND_KEY = { fact: "proj.kind_fact", decision: "proj.kind_decision", term: "proj.kind_term" };
-  var PROJ_NOTE_MAX = 300;
-  var ASSET_DESC_MAX = 200;   // sessions.PROJECT_ASSET_NOTE_MAX and agent_assets.DESCRIPTION_MAX
-
-  function noteKinds() {
-    return NOTE_KINDS.map(function (k) { return { value: k, label: pdT(NOTE_KIND_KEY[k]) }; });
-  }
-  function noteKindOf(n) { return NOTE_KINDS.indexOf(n.kind) >= 0 ? n.kind : "fact"; }
-  function sortedNotes(p) {
-    return ((p || {}).notes || []).slice().sort(function (a, b) {
-      if ((a.source === "owner") !== (b.source === "owner")) return a.source === "owner" ? -1 : 1;
-      return (b.created_at || 0) - (a.created_at || 0);
-    });
-  }
-
-  /** One learned row, shared by the project notes and the assistant lessons: the text (tap to open it whole in the
-   *  edit box), a meta line, a pencil and an x. */
-  function learnedRowHtml(id, textHtml, metaHtml, editTitle, removeTitle) {
-    return '<div class="pd-nrow" data-id="' + esc(id) + '">' +
-        '<span class="pd-nbody" title="' + esc(editTitle) + '">' +
-          '<span class="pd-ntext">' + textHtml + "</span>" +
-          '<span class="pd-nmeta">' + metaHtml + "</span>" +
-        "</span>" +
-        '<button class="pd-row-act pd-nedit" type="button" title="' + esc(editTitle) + '" aria-label="' + esc(editTitle) + '">' +
-          ic("pencil") + "</button>" +
-        '<button class="pd-row-act pd-go pd-ndel" type="button" title="' + esc(removeTitle) + '" aria-label="' +
-          esc(removeTitle) + '">' + ic("x") + "</button>" +
-      "</div>";
-  }
-
-  /** The kind chips above the notes: All, then each kind with its count. Only when the notes hold two kinds or more. */
-  function noteChipsHtml(notes) {
-    var v = listView("learned");
-    var counts = {};
-    notes.forEach(function (n) { var k = noteKindOf(n); counts[k] = (counts[k] || 0) + 1; });
-    var used = NOTE_KINDS.filter(function (k) { return counts[k]; });
-    if (used.length < 2 && !v.kind) return "";
-    var chip = function (k, label, n) {
-      var on = (v.kind || "") === k;
-      return '<button class="pd-chip' + (on ? " on" : "") + (k ? " k-" + k : "") + '" type="button" data-kind="' + k +
-        '" aria-pressed="' + on + '">' + esc(label) + ' <span class="pd-chip-n">' + n + "</span></button>";
-    };
-    return '<div class="pd-chips" role="group">' + chip("", pdT("proj.kind_all"), notes.length) +
-      used.map(function (k) { return chip(k, pdT(NOTE_KIND_KEY[k]), counts[k]); }).join("") + "</div>";
-  }
-
-  function noteRowsHtml(p) {
-    var notes = sortedNotes(p);
-    if (!notes.length) return '<div class="pd-empty">' + esc(pdT("proj.learned_empty")) + "</div>";
-    var v = listView("learned");
-    if (v.kind && !notes.some(function (n) { return noteKindOf(n) === v.kind; })) v.kind = "";
-    var shown = notes.filter(function (n) {
-      return (!v.kind || noteKindOf(n) === v.kind) && matchesQuery(v.q, [n.text]);
-    });
-    var sl = pageSlice(shown.length, v.page);
-    v.page = sl.page;
-    return noteChipsHtml(notes) +
-      (shown.length ? shown.slice(sl.from, sl.to).map(function (n) {
-        var kind = noteKindOf(n);
-        return learnedRowHtml(n.id, esc(n.text),
-          '<span class="pd-ntag k-' + kind + '">' + esc(pdT(NOTE_KIND_KEY[kind])) + "</span>" +
-          '<span class="pd-nsrc' + (n.source === "owner" ? " own" : "") + '">' +
-            esc(pdT(n.source === "owner" ? "proj.src_owner" : "proj.src_naota")) + "</span>",
-          pdT("proj.note_edit"), pdT("proj.note_remove"));
-      }).join("") : noMatchHtml()) +
-      pagerHtml(sl);
-  }
-
-  function paneLearned(p) {
-    var info = window.NaotaInfo;
-    var explain = esc(pdT("proj.learned_info"));
-    return '<div class="pd-pane" data-pane="learned">' +
-      '<div class="pd-learn-head"><span class="pd-hint">' + esc(pdT("proj.learned_hint")) + "</span>" +
-        (info ? info.btn(pdT("info.more")) : "") + "</div>" +
-      (info ? info.body(explain) : '<div class="pd-note">' + ic("info") + "<span>" + explain + "</span></div>") +
-      listToolsHtml(findHtml("learned", (p.notes || []).length, pdT("proj.find_notes")),
-        '<button class="pd-add pd-nadd" type="button">' + ic("plus") + " " + esc(pdT("proj.note_add")) + "</button>") +
-      '<div class="pd-list">' + noteRowsHtml(p) + "</div>" +
-      '<div class="pd-fmsg pd-nmsg" role="status" hidden></div>' +
-      "</div>";
-  }
-
-  function noteMsg(text) {
-    var box = pdEl && pdEl.querySelector(".pd-nmsg");
-    if (!box) return;
-    box.hidden = !text;
-    box.className = "pd-fmsg pd-nmsg" + (text ? " loi" : "");
-    box.textContent = text || "";
-  }
-
-  /** Redraw only the list, its tools and the tab counts, from what is already loaded: the search box keeps its focus. */
-  function redrawLearned() {
-    var pane = pdEl && pdEl.querySelector('[data-pane="learned"]');
-    var box = pane && pane.querySelector(".pd-list");
-    if (!box) { veDrawer(); return; }
-    if (laHocTroLy()) {
-      var h = hocHienTai();
-      if (!h || h.loi) { veDrawer(); return; }
-      box.innerHTML = hocRowsHtml(h);
-      syncFind(pane, "learned", h.lessons.length);
-      wireHocRows(pane);
-    } else {
-      if (!projChiTiet) { veDrawer(); return; }
-      box.innerHTML = noteRowsHtml(projChiTiet);
-      syncFind(pane, "learned", (projChiTiet.notes || []).length);
-      wireNoteRows(pane);
-    }
-    wireListTools(box, "learned", redrawLearned);
-    veSoTab();
-  }
-
-  /** Reload the project, then redraw the list. */
-  async function reloadNotes() {
-    await napProjChiTiet((projChiTiet || {}).id || "");
-    redrawLearned();
-  }
-
-  function wireNoteRows(pane) {
-    var notes = (projChiTiet || {}).notes || [];
-    pane.querySelectorAll(".pd-nrow").forEach(function (row) {
-      var n = notes.filter(function (x) { return x.id === row.dataset.id; })[0];
-      if (!n) return;
-      row.querySelector(".pd-nbody").onclick = function () { editNote(n); };
-      row.querySelector(".pd-nedit").onclick = function () { editNote(n); };
-      row.querySelector(".pd-ndel").onclick = function () { removeNote(n); };
-    });
-    pane.querySelectorAll(".pd-chip").forEach(function (b) {
-      b.onclick = function () { var v = listView("learned"); v.kind = b.dataset.kind || ""; v.page = 0; redrawLearned(); };
-    });
-  }
-
-  function wireLearned() {
-    var pane = pdEl.querySelector('[data-pane="learned"]');
-    if (!pane) return;
-    wireNoteRows(pane);
-    wireListTools(pane, "learned", redrawLearned);
-    pane.querySelector(".pd-nadd").onclick = function () { addNote(); };
-  }
-
-  function noteUrl(suffix) {
-    return "/projects/" + encodeURIComponent((projChiTiet || {}).id || "") + "/notes" + (suffix || "");
-  }
-
-  async function addNote() {
-    var v = listView("learned");
-    var saved = await editText({
-      title: pdT("proj.note_add"), value: "", max: PROJ_NOTE_MAX, placeholder: pdT("proj.note_ph"),
-      kinds: noteKinds(), kind: v.kind || "fact", kindLabel: pdT("proj.note_kind"), saveLabel: pdT("proj.add"),
-      save: async function (text, kind) {
-        var r = await post(noteUrl(""), { text: text, kind: kind || "fact" });
-        return r && r.ok ? "" : errText("proj.err_note", r);
-      },
-    });
-    if (!saved) return;
-    // The new note is the owner's, so it sits at the top of the list: show page one, with no search hiding it.
-    v.page = 0; v.q = "";
-    var inp = pdEl && pdEl.querySelector('[data-pane="learned"] .pd-find-in');
-    if (inp) inp.value = "";
-    noteMsg("");
-    await reloadNotes();
-  }
-
-  async function editNote(n) {
-    var saved = await editText({
-      title: pdT("proj.note_edit"), value: n.text || "", max: PROJ_NOTE_MAX, placeholder: pdT("proj.note_ph"),
-      kinds: noteKinds(), kind: noteKindOf(n), kindLabel: pdT("proj.note_kind"),
-      save: async function (text, kind) {
-        var fields = { text: text };
-        if (kind && kind !== noteKindOf(n)) fields.kind = kind;
-        var r = await post(noteUrl("/" + encodeURIComponent(n.id) + "/update"), fields);
-        return r && r.ok ? "" : errText("proj.err_note", r);
-      },
-    });
-    if (!saved) return;
-    noteMsg("");
-    await reloadNotes();
-  }
-
-  async function removeNote(n) {
-    if (!confirm(pdT("proj.confirm_remove_note"))) return;
-    await post(noteUrl("/" + encodeURIComponent(n.id) + "/delete"), {});
-    await reloadNotes();
-  }
-
-  // ── Tab "Đã học" of an ASSISTANT (2026-11-16) ─────────────────────────────────
-  // Owner, 16/11/2026: bring the project's self-learning into the Cộng sự page. An assistant already learns lessons on
-  // its own (NAOTA_LESSON); this tab shows the ones it uses and lets the owner edit, remove and add, like the project
-  // tab above. The server reads the same store the prompt reads (server/agent_learned.py), so the list is what the
-  // assistant really uses. No scopes to pick and no promote button: that is what the owner removed earlier.
-  // Same pages, search and edit box as the project tab.
-  var agentHoc = null;       // {slug, lessons, loi} of the assistant whose Learned tab is showing
-  var hocDangNap = null;     // {slug, p}: one load per assistant at a time
-  var AGENT_LESSON_MAX = 300;
-  // "customers": taught from the inbox, used only when the assistant answers customers.
-  var HOC_WHERE_KEY = { all: "ags.where_all", dm: "ags.where_dm", team: "ags.where_team", customers: "ags.where_customers" };
-  var HOC_SRC_KEY = { owner: "ags.src_owner", learnt: "ags.src_learnt", legacy: "ags.src_legacy" };
-
-  /** The drawer is about an assistant: its own drawer, or a chat of it opened from the Cộng sự page. */
-  function laHocTroLy() { return pdLaAgent() || (pdLaCuoc() && !!pdCongSu); }
-  function slugHoc() { return pdLaAgent() ? ((agentTS || {}).slug || "") : pdCongSu ? pdCongSu.slug : ""; }
-  function hocHienTai() { return agentHoc && agentHoc.slug === slugHoc() ? agentHoc : null; }
-  function soBaiHoc() { var h = hocHienTai(); return h && !h.loi ? h.lessons.length : 0; }
-
-  function napHoc(slug) {
-    if (hocDangNap && hocDangNap.slug === slug) return hocDangNap.p;
-    var p = (async function () {
-      var out;
-      try {
-        var d = await (await fetch("/agents/" + encodeURIComponent(slug) + "/learned?brain=" +
-                                   encodeURIComponent(brain()))).json();
-        out = (d && d.ok) ? { slug: slug, lessons: d.lessons || [], memory: d.memory || null }
-                          : { slug: slug, lessons: [], loi: true };
-      } catch (e) { out = { slug: slug, lessons: [], loi: true }; }
-      agentHoc = out;
-      if (hocDangNap && hocDangNap.p === p) hocDangNap = null;
-    })();
-    hocDangNap = { slug: slug, p: p };
-    return p;
-  }
-
-  /** Load the lessons in the background; then the tab count, and the list when the tab is open, follow. */
-  function napHocVaVe(slug) {
-    if (!slug) return;
-    napHoc(slug).then(function () {
-      if (!pdEl || slugHoc() !== slug || !laHocTroLy()) return;
-      if (projTab === "learned") veDrawer(); else veSoTab();
-    });
-  }
-
-  function hocRowsHtml(h) {
-    if (!h.lessons.length) return '<div class="pd-empty">' + esc(pdT("ags.learned_empty")) + "</div>";
-    var v = listView("learned");
-    var shown = h.lessons.filter(function (n) { return matchesQuery(v.q, [n.text]); });
-    var sl = pageSlice(shown.length, v.page);
-    v.page = sl.page;
-    if (!shown.length) return noMatchHtml();
-    return shown.slice(sl.from, sl.to).map(function (n) {
-      var meta = '<span class="pd-nsrc' + (n.source === "owner" ? " own" : "") + '">' +
-        esc(pdT(HOC_SRC_KEY[n.source] || "ags.src_learnt")) + "</span>" +
-        (n.source === "legacy" ? "" : '<span class="pd-nsrc">' + esc(pdT(HOC_WHERE_KEY[n.where] || "ags.where_all")) + "</span>");
-      return learnedRowHtml(n.id, esc(n.text), meta, pdT("ags.lesson_edit"), pdT("ags.lesson_remove"));
-    }).join("") + pagerHtml(sl);
-  }
-
-  function paneHocTroLy() {
-    var h = hocHienTai();
-    if (!h) return '<div class="pd-empty pg-loading">' + esc(pdT("proj.loading")) + "…</div>";
-    if (h.loi) return '<div class="pd-empty">' + esc(pdT("ags.err_learned")) + "</div>";
-    var info = window.NaotaInfo;
-    var explain = esc(pdT("ags.learned_info"));
-    return '<div class="pd-pane" data-pane="learned">' +
-      '<div class="pd-learn-head"><span class="pd-hint">' + esc(pdT("ags.learned_hint")) + "</span>" +
-        (info ? info.btn(pdT("info.more")) : "") + "</div>" +
-      (info ? info.body(explain) : '<div class="pd-note">' + ic("info") + "<span>" + explain + "</span></div>") +
-      (window.NaotaMemStrip ? window.NaotaMemStrip(h.memory) : "") +
-      listToolsHtml(findHtml("learned", h.lessons.length, pdT("proj.find_notes")),
-        '<button class="pd-add pd-nadd" type="button">' + ic("plus") + " " + esc(pdT("ags.lesson_add")) + "</button>") +
-      '<div class="pd-list">' + hocRowsHtml(h) + "</div>" +
-      '<div class="pd-fmsg pd-nmsg" role="status" hidden></div>' +
-      "</div>";
-  }
-
-  function wireHocRows(pane) {
-    var h = hocHienTai();
-    if (!h) return;
-    pane.querySelectorAll(".pd-nrow").forEach(function (row) {
-      var n = h.lessons.filter(function (x) { return x.id === row.dataset.id; })[0];
-      if (!n) return;
-      row.querySelector(".pd-nbody").onclick = function () { suaBaiHoc(n); };
-      row.querySelector(".pd-nedit").onclick = function () { suaBaiHoc(n); };
-      row.querySelector(".pd-ndel").onclick = function () { xoaBaiHoc(n); };
-    });
-  }
-
-  function wireHocTroLy() {
-    var pane = pdEl.querySelector('[data-pane="learned"]');
-    if (!pane) return;
-    wireHocRows(pane);
-    wireListTools(pane, "learned", redrawLearned);
-    pane.querySelector(".pd-nadd").onclick = function () { themBaiHoc(); };
-  }
-
-  function hocUrl(suffix) { return "/agents/" + encodeURIComponent(slugHoc()) + "/learned" + (suffix || ""); }
-  function hocLoi(r) { noteMsg(errText("ags.err_lesson", r)); }
-
-  /** Reload, then redraw only the list and the tab count. */
-  async function napLaiHoc() {
-    await napHoc(slugHoc());
-    redrawLearned();
-  }
-
-  async function themBaiHoc() {
-    var saved = await editText({
-      title: pdT("ags.lesson_add"), value: "", max: AGENT_LESSON_MAX, placeholder: pdT("ags.lesson_ph"),
-      saveLabel: pdT("proj.add"),
-      save: async function (text) {
-        var r = await post(hocUrl(""), { text: text, brain: brain() });
-        return r && r.ok ? "" : errText("ags.err_lesson", r);
-      },
-    });
-    if (!saved) return;
-    var v = listView("learned");
-    v.page = 0; v.q = "";
-    var inp = pdEl && pdEl.querySelector('[data-pane="learned"] .pd-find-in');
-    if (inp) inp.value = "";
-    noteMsg("");
-    await napLaiHoc();
-  }
-
-  async function suaBaiHoc(n) {
-    var saved = await editText({
-      title: pdT("ags.lesson_edit"), value: n.text || "", max: AGENT_LESSON_MAX, placeholder: pdT("ags.lesson_ph"),
-      save: async function (text) {
-        var r = await post(hocUrl("/" + encodeURIComponent(n.id) + "/update"), { text: text, brain: brain() });
-        return r && r.ok ? "" : errText("ags.err_lesson", r);
-      },
-    });
-    if (!saved) return;
-    noteMsg("");
-    await napLaiHoc();
-  }
-
-  async function xoaBaiHoc(n) {
-    if (!confirm(pdT("ags.confirm_remove_lesson"))) return;
-    var r = await post(hocUrl("/" + encodeURIComponent(n.id) + "/delete"), { brain: brain() });
-    if (!r || !r.ok) { hocLoi(r); return; }
-    await napLaiHoc();
-  }
-
-  /** One line saying what an attached file or link holds. Naota writes it when it attaches or reads the document;
-   *  the owner can write or fix it here, in the same edit box as a note. Empty removes it. A project and an assistant
-   *  keep one; a plain chat does not. */
-  async function editAssetDescription(m, isFile) {
-    var saved = await editText({
-      title: pdT("proj.desc_edit"), value: m.description || "", max: ASSET_DESC_MAX, placeholder: pdT("proj.desc_ph"),
-      hint: m.label || m.name || m.url || m.path || "", allowEmpty: true,
-      save: async function (text) {
-        // pdApi() + "/describe": /projects/<id>/describe or /agents/<slug>/assets/describe (pdPost adds the brain).
-        var r = await pdPost("/describe", { kind: isFile ? "file" : "link", ref: isFile ? m.path : m.url,
-                                           description: text });
-        return r && r.ok ? "" : errText("proj.err_desc", r);
-      },
-    });
-    if (!saved) return;
-    await napLaiChiTiet();
-    veLaiDanhSach();
-  }
-
-  // ── Tab File ─────────────────────────────────────────────────────────────────
-  // Trả về TÊN icon, không phải chuỗi <svg>: chỗ gọi lo dữ liệu, chỗ vẽ mới gọi ic().
-  function icoFile(ten) {
-    var e = (String(ten).split(".").pop() || "").toLowerCase();
-    if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"].indexOf(e) >= 0) return "image";
-    if (["md", "txt", "csv", "json", "yaml", "yml", "log"].indexOf(e) >= 0) return "file-text";
-    return "file";
-  }
-
-  // 2026-11-12 (owner: "chọn được cả thư mục"): a row whose stored path ends in "/" is a whole folder. The server
-  // marks the rows of a chat with `dir`; project and agent rows come back as stored, so the slash is read here.
-  function isFolderRow(f) { return !!(f && (f.dir || /\/$/.test(String(f.path || "")))); }
-  function folderPath(p) { return String(p == null ? "" : p).replace(/\/+$/, "") + "/"; }
-
-  /** Nút CHÉP ĐƯỜNG DẪN của một hàng. Có ở MỌI hàng, kể cả hàng tự dò và hàng file đã mất:
-   *  người dùng hay cần đúng chuỗi đường dẫn để dán sang chỗ khác làm tiếp, và với file đã đổi
-   *  chỗ thì đường dẫn CŨ chính là thứ cần chép đi tra. Đường dẫn nằm sẵn ở dòng mô tả nhưng
-   *  dòng đó cắt đuôi bằng ba chấm, nên bôi đen bằng chuột là chép thiếu.
-   *  `o.sao` là chuỗi sẽ chép (đường dẫn file, hoặc URL với hàng link). */
-  function nutSao(o) {
-    if (!o.sao) return "";
-    var title = o.saoTitle || pdT("common.copy_path");
-    return '<button class="pd-row-act pd-sao" type="button" data-sao="' + esc(o.sao) + '" title="' +
-      esc(title + ": " + o.sao) + '">' + ic("copy") + "</button>";
-  }
-
-  function hangMuc(o) {
-    // Hàng TỰ DÒ (chỉ có ở chế độ cuộc): Naota suy ra từ tin nhắn chứ không phải một bản ghi,
-    // nên không có id để gỡ hay ghim. Vẫn mở ra đọc được - đó mới là việc chính của nó.
-    if (o.tuDong) {
-      return '<div class="pd-row' + (o.mat ? " mat" : "") + '" data-path="' + esc(o.duong || "") + '">' +
-        '<span class="pd-row-ico">' + ic(o.icon) + "</span>" +
-        (o.moDuoc
-          ? '<button class="pd-row-body mo-duoc" type="button" title="' +
-              esc(pdT("proj.open_file")) + '">'
-          : '<span class="pd-row-body">') +
-          '<span class="pd-row-name">' + (o.tenHtml || esc(o.ten)) + "</span>" +
-          '<span class="pd-row-sub">' + (o.subHtml || esc(o.sub || "")) + "</span>" +
-        (o.moDuoc ? "</button>" : "</span>") +
-        nutSao(o) +
-      "</div>";
-    }
-    return '<div class="pd-row' + (o.mat ? " mat" : "") + '" data-id="' + esc(o.id) + '" data-kind="' +
-        (o.kind === "link" ? "link" : "file") + '">' +
-        '<span class="pd-row-ico">' + ic(o.icon) + "</span>" +
-        // File: cả khối tên+đường dẫn là NÚT mở. Bấm vào tên một tài liệu mà không mở được nó
-        // ra đọc là phản xạ bị phụ - danh sách này chính là chỗ người ta đi tìm tài liệu.
-        // Link thì phải là <span>: phần mô tả của nó đã là một thẻ <a>, mà <a> lồng trong
-        // <button> là HTML sai và trình duyệt nuốt mất cú bấm vào link.
-        (o.moDuoc
-          ? '<button class="pd-row-body mo-duoc" type="button" title="' +
-              esc(o.moTitle || pdT("proj.open_file")) + '">'
-          : '<span class="pd-row-body">') +
-          '<span class="pd-row-name">' + esc(o.ten) + "</span>" +
-          '<span class="pd-row-sub">' + (o.subHtml || esc(o.sub || "")) + "</span>" +
-          (o.desc ? '<span class="pd-row-desc">' + esc(o.desc) + "</span>" : "") +
-        (o.moDuoc ? "</button>" : "</span>") +
-        nutSao(o) +
-        (o.descEditable
-          ? '<button class="pd-row-act pd-desc' + (o.desc ? " on" : "") + '" type="button" title="' +
-              esc(pdT("proj.desc_edit")) + '">' + ic("pencil") + "</button>"
-          : "") +
-        '<button class="pd-row-act pd-ghim' + (o.pinned ? " on" : "") + '" type="button" title="' +
-          esc(o.pinned ? pdT("proj.pin_off") : o.ghimTitle) + '">' + ic("pin") + "</button>" +
-        '<button class="pd-row-act pd-go" type="button" title="' + esc(pdT(pdK("remove"))) + '">' +
-          ic("x") + "</button>" +
-        // Xoá HẲN chỉ có ở file. Link thì gỡ khỏi project đã là xoá, không có bản thứ hai
-        // nào ở đâu để mà xoá tiếp.
-        (o.xoaDuoc
-          ? '<button class="pd-row-act pd-xoa" type="button" title="' +
-              esc(pdT("proj.delete_file")) + '">' + ic("trash-2") + "</button>"
-          : "") +
-      "</div>";
-  }
-
-  /** Mở một file của project ra đọc. Đường dẫn lưu theo TRẦN duyệt, đúng thứ NaotaOpenNoteAt
-   *  nhận, nên gọi thẳng chứ không ghép tiền tố lần nữa. Ba nấc y như chip "file đang mở"
-   *  dưới khung chat (app.js reopenPinnedNote): trình sửa đính -> khung sửa bung giữa màn
-   *  (điện thoại) -> trang Tệp tin. */
-  function moFile(f) {
-    if (isFolderRow(f)) { openFolderRow(f); return; }
-    var ten = f.name || String(f.path || "").split("/").pop();
-    closeProjDrawer();          // trình sửa hiện ra SAU ngăn kéo, không đóng thì che mất
-    try {
-      if (typeof window.NaotaOpenNoteAt === "function" && window.NaotaOpenNoteAt(f.path, ten)) return;
-    } catch (e) {}
-    if (typeof window.NaotaEditFile === "function") { window.NaotaEditFile(f.path); return; }
-    if (typeof window.NaotaOpenFiles === "function") window.NaotaOpenFiles(f.path);
-  }
-
-  /** A folder row opens on the Files page. That page takes a path relative to the BRAIN root, while project and agent
-   *  rows are stored relative to the browse ceiling, which may sit above the brain (localhost): the brain's own
-   *  prefix (`home` of /files/list) is taken off first. Chat rows already carry `brain_path`. */
-  async function openFolderRow(f) {
-    var duong = String(f.brain_path || f.path || "");
-    closeProjDrawer();
-    if (!f.brain_path) {
-      try {
-        var d = await (await fetch("/files/list?brain=" + encodeURIComponent(brain()))).json();
-        var home = d && d.home ? String(d.home).replace(/\/+$/, "") + "/" : "";
-        if (home && duong.indexOf(home) === 0) duong = duong.slice(home.length);
-      } catch (e) {}
-    }
-    if (typeof window.NaotaOpenFiles === "function") window.NaotaOpenFiles(folderPath(duong));
-  }
-
-  function linkAnchor(l) {
-    return '<a href="' + esc(l.url) + '" target="_blank" rel="noopener noreferrer">' + esc(l.url) + "</a>";
-  }
-
-  /** Files, folders and links in ONE list (owner 13/11/2026: "gom File & Link vào 1 chỗ để tiết kiệm diện tích ... chỉ
-   *  cần có biểu tượng riêng để phân biệt file, link, folder"). Pinned rows first, then the rest, files before links
-   *  inside each group; in a chat, what Naota spotted in the messages comes last. */
-  function dsFileHtml(p) {
-    var fs = p.files || [], ls = p.links || [];
-    var laCuoc = pdLaCuoc();
-    // A one-line description (what the document holds) reaches the prompt of a project and of an assistant, so only
-    // there can it be written. A plain chat keeps none.
-    var descOk = pdCheDo === "project" || pdCheDo === "agent";
-    // Chế độ cuộc: thứ người dùng GẮN TAY (có id) đứng trên, thứ Naota tự dò ra đứng dưới.
-    var tay = function (x) { return !laCuoc || x.manual; };
-    var veFile = function (f) {
-      // Ở chế độ cuộc, file đã dời/đổi tên vẫn ở lại danh sách - chỉ mờ đi và nói rõ. Im lặng
-      // bỏ đi thì người dùng tưởng thao tác gắn của mình bị nuốt.
-      var con = !laCuoc || f.exists !== false;
-      var dir = isFolderRow(f);
-      return hangMuc({ id: f.id, kind: "file", ten: f.label || f.name || f.path,
-                       sub: con ? (laCuoc ? (f.brain_path || f.path) : f.path) : pdT("cts.file_gone"),
-                       // Chép đường dẫn TRONG BRAIN (brain_path), không phải đường dẫn tuyệt
-                       // đối trên máy chủ: đó mới là chuỗi mọi nơi khác của Naota nhận vào.
-                       sao: f.brain_path || f.path,
-                       // A folder: its own icon, a pin that loads its file list, and NO "delete from the brain"
-                       // button: one tap here must never remove a whole folder from disk.
-                       icon: dir ? "folder" : f.image ? "image" : icoFile(f.name || f.path), pinned: !!f.pinned,
-                       ghimTitle: pdT(dir ? "proj.pin_on_dir" : "proj.pin_on"),
-                       moTitle: dir ? pdT("proj.open_dir") : "",
-                       desc: f.description || "", descEditable: descOk,
-                       moDuoc: con, xoaDuoc: con && !dir, mat: !con });
-    };
-    var veLink = function (l) {
-      return hangMuc({ id: l.id, kind: "link", ten: l.label || l.url, icon: "link", pinned: !!l.pinned,
-                       ghimTitle: pdT("proj.pin_link_on"), subHtml: linkAnchor(l),
-                       desc: l.description || "", descEditable: descOk,
-                       sao: l.url, saoTitle: pdT("common.copy_link") });
-    };
-    var veTuDongFile = function (f) {
-      return hangMuc({ tuDong: true, duong: f.path, ten: f.label || f.name,
-                       sub: f.exists ? f.brain_path : pdT("cts.file_gone"),
-                       sao: f.brain_path || f.path,
-                       icon: f.image ? "image" : icoFile(f.name),
-                       moDuoc: !!f.exists, mat: !f.exists });
-    };
-    var veTuDongLink = function (l) {
-      return hangMuc({ tuDong: true, icon: "link", tenHtml: linkAnchor(l),
-                       sub: l.vai === "user" ? pdT("cts.from_you") : pdT("cts.from_naota"),
-                       sao: l.url, saoTitle: pdT("common.copy_link") });
-    };
-    var v = listView("files");
-    var repoHtml = dsRepoHtml(p);
-    if (!fs.length && !ls.length) return repoHtml || '<div class="pd-empty">' + esc(pdT(pdK("files_empty"))) + "</div>";
-    // Every row in display order, each with the group it sits in. The search and the page cut this ONE list, and a
-    // group's title is drawn again at the top of a page that starts inside it, so page two still says what it shows.
-    var fileWords = function (f) { return [f.label, f.name, f.path, f.brain_path, f.description]; };
-    var linkWords = function (l) { return [l.label, l.url, l.description]; };
-    var hang = fs.filter(tay).map(function (f) {
-      return { id: f.id, pinned: !!f.pinned, words: fileWords(f), html: function () { return veFile(f); } };
-    }).concat(ls.filter(tay).map(function (l) {
-      return { id: l.id, pinned: !!l.pinned, words: linkWords(l), html: function () { return veLink(l); } };
-    }));
-    var ghim = hang.filter(function (h) { return h.pinned; });
-    var thuong = hang.filter(function (h) { return !h.pinned; });
-    var nhomThuong = ghim.length || laCuoc ? pdT(laCuoc ? "cts.added_group" : "proj.other_group") : "";
-    var all = ghim.map(function (h) { h.group = pdT("proj.pinned_group"); return h; })
-      .concat(thuong.map(function (h) { h.group = nhomThuong; return h; }))
-      .concat(fs.filter(function (f) { return !tay(f); }).map(function (f) {
-        return { group: pdT("cts.auto_group"), words: fileWords(f), html: function () { return veTuDongFile(f); } };
-      }))
-      .concat(ls.filter(function (l) { return !tay(l); }).map(function (l) {
-        return { group: pdT("cts.auto_group"), words: linkWords(l), html: function () { return veTuDongLink(l); } };
-      }));
-    var shown = all.filter(function (h) { return matchesQuery(v.q, h.words); });
-    fileOrder = shown.map(function (h) { return h.id || ""; });
-    var sl = pageSlice(shown.length, v.page);
-    v.page = sl.page;
-    if (!shown.length) return repoHtml || noMatchHtml();
-    var ds = "", nhom = null;
-    shown.slice(sl.from, sl.to).forEach(function (h) {
-      if (h.group !== nhom) { nhom = h.group; if (nhom) ds += nhomHtml(nhom); }
-      ds += h.html();
-    });
-    return (sl.page === 0 ? repoHtml : "") + ds + pagerHtml(sl);
-  }
-
-  /** Ids of the document rows the search lets through, in display order: nhayHang turns to the page of a row. */
-  var fileOrder = [];
-  function fileCount(p) {
-    p = p || {};
-    return (p.files || []).length + (p.links || []).length;
-  }
-
-  function nhomHtml(nhan) { return '<div class="pd-group">' + esc(nhan) + "</div>"; }
-
-  // ── GitHub repos of a project or an assistant (2026-11-15) ───────────────────
-  // Owner: "ở chức năng project cũng có khả năng thêm repo để dễ dàng tạo các dự án code, hoặc cả trong tài liệu của
-  // agent". The list sits on top of the documents; each chat of the project (or with the assistant) gets every repo
-  // on its next turn, on the chat's own branch (server: github_repos.seed_session). The picker is the Team chat's one
-  // (team-github.js), saving to `<pdApi()>/repos` instead of a chat.
-  function repoLogo() {
-    var G = window.NaotaGithubRepos;
-    return G && G.logo ? G.logo : ic("git-branch");
-  }
-  function repoNames(p) { return ((p || {}).repos || []).map(function (r) { return r.full_name; }).filter(Boolean); }
-
-  function dsRepoHtml(p) {
-    // The documents search also filters the repos, so a query never leaves an unrelated repo on top.
-    var q = listView("files").q;
-    var names = (pdCoRepo() ? repoNames(p) : []).filter(function (n) { return matchesQuery(q, [n]); });
-    if (!names.length) return "";
-    return nhomHtml(pdT("proj.repos_group")) + names.map(function (n) {
-      var parts = String(n).split("/");
-      return '<div class="pd-row pd-repo-row" data-kind="repo" data-repo="' + esc(n) + '">' +
-        '<span class="pd-row-ico">' + repoLogo() + "</span>" +
-        '<span class="pd-row-body"><span class="pd-row-name">' + esc(parts[1] || n) + "</span>" +
-          '<span class="pd-row-sub">' + esc(parts[0]) + "</span></span>" +
-        '<button class="pd-row-act pd-go pd-repo-x" type="button" title="' + esc(pdT(pdK("repo_remove"))) + '">' +
-          ic("x") + "</button></div>";
-    }).join("");
-  }
-
-  /** Save the repo list of the project or assistant on screen. Returns the server's answer. */
-  async function luuRepos(names) {
-    var r = await pdPost("/repos", { repos: (names || []).join(",") });
-    // post() answers {error} on a network failure and a 404 has no `ok`: both are failures for the picker, which
-    // only treats `ok === false` as one.
-    if (!r || !r.ok) return { ok: false, error: (r && r.error) || "" };
-    var p = pdDuLieu();
-    if (p) p.repos = r.repos || [];
-    return r;
-  }
-
-  function noiRepo(pane) {
-    pane.querySelectorAll(".pd-repo-x").forEach(function (b) {
-      b.onclick = async function () {
-        var row = b.closest(".pd-repo-row"), n = row && row.dataset.repo;
-        if (!n) return;
-        b.disabled = true;
-        var r = await luuRepos(repoNames(pdDuLieu()).filter(function (x) { return x !== n; }));
-        if (!r || !r.ok) { b.disabled = false; alert(pdT("proj.err_repo") + ((r && r.error) ? ": " + r.error : "")); return; }
-        // The picker, when open, keeps its own ticks: redraw it so the repo just removed is unticked there too.
-        veDrawer();
-      };
-    });
-  }
-
-  async function moRepoPicker(pane) {
-    var box = pane.querySelector(".pd-repo-box");
-    if (!box) return;
-    // team-github.js rides in the lazy "teams" group (nap-cham.js): the chat page may not have it yet.
-    if (!window.NaotaTeamGithub && window.NaotaNapCham) {
-      box.innerHTML = '<div class="pd-empty pg-loading">' + esc(pdT("proj.loading")) + "…</div>";
-      try { await window.NaotaNapCham.cho("teams"); } catch (e) {}
-    }
-    if (!box.isConnected) return;
-    if (!window.NaotaTeamGithub) { box.innerHTML = '<div class="pd-empty">' + esc(pdT("proj.err_repo")) + "</div>"; return; }
-    window.NaotaTeamGithub.panel(box, {
-      brain: brain,
-      current: function () { return repoNames(pdDuLieu()); },
-      save: luuRepos,
-      // Only the list above and the tab count: redrawing the whole drawer would rebuild the picker under the finger.
-      changed: function () { veLaiDanhSach(); },
-      close: function () { pdFormFile = false; veDrawer(); },
-      connections: function () { try { window.Alpine.store("nav").go("mcp"); } catch (e) { location.hash = "#p=mcp"; } },
-    });
-  }
-
-  /** Có hàng nào GHIM được không (tức là có nút ghim để mà giải thích)? Chế độ cuộc lúc chưa
-   *  gắn gì thì chưa có, và bày sẵn chú thích ghim ở đó là hai đoạn chữ nhỏ chồng nhau ngay
-   *  lần mở đầu tiên. Project thì luôn có, vì mọi file trong đó đều gắn tay. */
-  function coGhimDuoc(p) {
-    if (!pdLaCuoc()) return true;
-    return ((p || {}).files || []).some(function (f) { return f.manual; });
-  }
-
-  function paneFile(p) {
-    // Danh sách nằm trong hộp RIÊNG (.pd-list) để thêm xong chỉ vẽ lại nó. Vẽ lại cả khung là
-    // form tìm kiếm dựng lại từ đầu: mất chữ đã gõ, mất kết quả, muốn thêm file thứ hai phải
-    // gõ lại từ đầu - đúng lỗi đã gặp.
-    return '<div class="pd-pane" data-pane="files">' +
-      listToolsHtml(findHtml("files", fileCount(p), pdT("proj.find_docs")),
-        '<button class="pd-add" type="button">' + ic("plus") + " " + esc(pdT("proj.add_doc")) + "</button>") +
-      (pdFormFile ? formFile() : "") +
-      '<div class="pd-list">' + dsFileHtml(p) + "</div>" +
-      (coGhimDuoc(p)
-        ? '<div class="pd-note">' + ic("info") + "<span>" + esc(pdT(pdK("pin_note"))) + "</span></div>"
-        : "") +
-      ghiChuCuoi() +
-      "</div>";
-  }
-
-  /** Vẽ lại RIÊNG danh sách + số trên tab, giữ nguyên form tìm kiếm đang mở. */
-  function veLaiDanhSach() {
-    var p = pdDuLieu();
-    if (!pdEl || !p) return;
-    var pane = pdEl.querySelector('[data-pane="files"]');
-    var box = pane && pane.querySelector(".pd-list");
-    if (!box) { veDrawer(); return; }
-    box.innerHTML = dsFileHtml(p);
-    syncFind(pane, "files", fileCount(p));
-    noiHang(pane);
-    wireListTools(box, "files", veLaiDanhSach);
-    veSoTab();
-  }
-
-  function veSoTab() {
-    // The counts come from the tab list itself (tabsHienTai), so a new tab cannot shift them out of place.
-    var dem = tabsHienTai().map(function (t) { return t.n || ""; });
-    pdEl.querySelectorAll(".pd-tab").forEach(function (b, i) {
-      var n = b.querySelector(".pd-tab-n");
-      if (!dem[i]) { if (n) n.remove(); return; }
-      if (n) { n.textContent = String(dem[i]); return; }
-      b.insertAdjacentHTML("beforeend", ' <span class="pd-tab-n">' + dem[i] + "</span>");
-    });
-  }
-
-  /** Gắn hành vi cho từng hàng trong danh sách. Dùng chung cho lần vẽ đầu và mọi lần vẽ lại. */
-  function noiHang(pane) {
-    var p = pdDuLieu() || {};
-    noiRepo(pane);
-    pane.querySelectorAll(".pd-row").forEach(function (row) {
-      if (row.dataset.kind === "repo") return;       // wired by noiRepo
-      var laFile = row.dataset.kind !== "link";
-      // Nút chép nối TRƯỚC nhánh rẽ bên dưới: hàng tự dò cũng có nút này, mà nhánh đó thoát
-      // sớm nên nối sau là hàng tự dò có nút bấm không ăn.
-      var sao = row.querySelector(".pd-sao");
-      if (sao) sao.onclick = function (ev) {
-        ev.stopPropagation();
-        if (window.NaotaCopy) window.NaotaCopy(sao.dataset.sao, sao);
-      };
-      // Hàng TỰ DÒ chỉ mang đường dẫn, không có bản ghi nào phía sau để gỡ hay ghim.
-      if (!row.dataset.id) {
-        var mo = row.querySelector(".pd-row-body.mo-duoc");
-        if (mo) mo.onclick = function () { moFile({ path: row.dataset.path }); };
-        return;
-      }
-      var ds = laFile ? (p.files || []) : (p.links || []);
-      var m = ds.filter(function (x) { return x.id === row.dataset.id; })[0];
-      if (!m) return;
-      var moBtn = row.querySelector(".pd-row-body.mo-duoc");
-      if (moBtn) moBtn.onclick = function () { moFile(m); };
-      var descBtn = row.querySelector(".pd-desc");
-      if (descBtn) descBtn.onclick = function () { editAssetDescription(m, laFile); };
-      row.querySelector(".pd-ghim").onclick = function () { laFile ? ghimFile(m) : ghimLink(m); };
-      row.querySelector(".pd-go").onclick = function () { laFile ? goFile(m) : goLink(m); };
-      var xoa = row.querySelector(".pd-xoa");
-      if (xoa) xoa.onclick = function () { xoaHanFile(m); };
-    });
-  }
-
-  function formFile() {
-    return '<div class="pd-form">' +
-      '<div class="pd-modes' + (pdCoRepo() ? " four" : "") + '">' +
-        '<button class="pd-mode' + (pdFileMode === "search" ? " on" : "") + '" data-mode="search" type="button">' +
-          ic("search") + " " + esc(pdT("proj.mode_search")) + "</button>" +
-        '<button class="pd-mode' + (pdFileMode === "upload" ? " on" : "") + '" data-mode="upload" type="button">' +
-          ic("upload-cloud") + " " + esc(pdT("proj.mode_upload")) + "</button>" +
-        '<button class="pd-mode' + (pdFileMode === "link" ? " on" : "") + '" data-mode="link" type="button">' +
-          ic("link") + " " + esc(pdT("proj.mode_link")) + "</button>" +
-        (pdCoRepo()
-          ? '<button class="pd-mode' + (pdFileMode === "repo" ? " on" : "") + '" data-mode="repo" type="button">' +
-              repoLogo() + " " + esc(pdT("proj.mode_repo")) + "</button>"
-          : "") +
-      "</div>" +
-      (pdFileMode === "repo" && pdCoRepo()
-        ? '<div class="pd-repo-box"></div>' +
-          '<div class="pd-note pd-up-note">' + ic("info") + "<span>" + esc(pdT(pdK("repo_note"))) + "</span></div>"
-        : pdFileMode === "search"
-        ? '<input class="pd-in pd-fsearch" placeholder="' + esc(pdT("proj.search_ph")) + '">' +
-          '<div class="pd-results"><div class="pd-empty">' + esc(pdT("proj.search_hint")) + "</div></div>"
-        : pdFileMode === "link"
-        ? '<input class="pd-in pd-lurl" placeholder="' + esc(pdT("proj.link_url_ph")) + '">' +
-          '<input class="pd-in pd-llabel" placeholder="' + esc(pdT("proj.link_label_ph")) + '">' +
-          '<div class="pd-fmsg" role="status" hidden></div>' +
-          '<div class="pd-frow">' +
-            '<button class="pd-ok" type="button">' + esc(pdT("proj.add")) + "</button>" +
-            '<button class="pd-huy" type="button">' + esc(pdT("proj.cancel")) + "</button>" +
-          "</div>" +
-          '<div class="pd-note pd-up-note">' + ic("info") + "<span>" + esc(pdT("proj.link_note")) + "</span></div>"
-        : '<input type="file" class="pd-file" multiple hidden>' +
-          '<button class="pd-drop" type="button">' + ic("upload-cloud") + " " + esc(pdT("proj.dropzone")) + "</button>" +
-          '<div class="pd-note pd-up-note">' + ic("info") + "<span>" + esc(pdT("proj.upload_dest")) + "</span></div>") +
-      "</div>";
-  }
-
-  function noiFile() {
-    var pane = pdEl.querySelector('[data-pane="files"]');
-    if (!pane) return;
-    pane.querySelector(".pd-add").onclick = function () { pdFormFile = !pdFormFile; veDrawer(); };
-    noiHang(pane);
-    wireListTools(pane, "files", veLaiDanhSach);
-    pane.querySelectorAll(".pd-mode").forEach(function (b) {
-      b.onclick = function () { pdFileMode = b.dataset.mode; veDrawer(); };
-    });
-    if (pdFormFile && pdFileMode === "repo" && pdCoRepo()) moRepoPicker(pane);
-    noiFormLink(pane);
-    var o = pane.querySelector(".pd-fsearch");
-    if (o) {
-      o.focus();
-      var timer = null;
-      o.oninput = function () {
-        clearTimeout(timer);
-        var q = o.value.trim();
-        timer = setTimeout(function () { timFile(q, pane); }, 280);
-      };
-    }
-    var drop = pane.querySelector(".pd-drop");
-    var inp = pane.querySelector(".pd-file");
-    if (drop && inp) {
-      // Kéo-thả do CẢ tấm ngăn kéo lo (noiThaFile), nút này chỉ còn việc mở hộp chọn file.
-      // Để hai chỗ cùng bắt drop là thả trúng nút thì tải lên hai lần.
-      drop.onclick = function () { inp.click(); };
-      inp.onchange = function () {
-        if (inp.files && inp.files.length) taiLenNhieu(inp.files, drop);
-        inp.value = "";           // chọn lại đúng file vừa chọn vẫn phải nổ onchange
-      };
-    }
-  }
-
-  async function timFile(q, pane) {
-    var box = pane.querySelector(".pd-results");
-    if (!box) return;
-    if (!q) { box.innerHTML = '<div class="pd-empty">' + esc(pdT("proj.search_hint")) + "</div>"; return; }
-    box.innerHTML = '<div class="pd-empty">' + esc(pdT("proj.searching")) + "…</div>";
-    var items = [];
-    try {
-      // include_dirs (2026-11-12): folders whose name matches are offered too, so a whole folder can be added.
-      var d = await (await fetch("/files/search?brain=" + encodeURIComponent(brain()) +
-                                 "&mode=name&include_dirs=true&limit=20&q=" + encodeURIComponent(q))).json();
-      items = d.items || [];
-    } catch (e) {}
-    if (!items.length) { box.innerHTML = '<div class="pd-empty">' + esc(pdT("proj.search_none")) + "</div>"; return; }
-    box.innerHTML = items.map(function (it) {
-      // A folder goes by its path with a trailing "/": the same spelling the server stores, so the Add / Remove
-      // button below finds the row again.
-      var dir = it.type === "dir", duong = dir ? folderPath(it.path) : it.path;
-      return '<div class="pd-res" data-path="' + esc(duong) + '" data-name="' + esc(it.name) + '">' +
-        '<span class="pd-res-ico">' + ic(dir ? "folder" : icoFile(it.name)) + "</span>" +
-        '<span class="pd-res-n"><b>' + esc(it.name) + "</b><i>" + esc(duong) + "</i></span>" +
-        '<button class="pd-res-add" type="button"></button></div>';
-    }).join("");
-    veNutKetQua();
-  }
-
-  /** Nút bên phải mỗi kết quả tìm kiếm: chưa có thì "Thêm", có rồi thì "Gỡ".
-   *
-   *  Trước đây file đã thêm hiện chữ "Đã thêm" và tắt nút, nên muốn bỏ một file vừa thêm
-   *  nhầm là phải đóng form, tìm nó trong danh sách trên, rồi mới gỡ. Yêu cầu:
-   *  thêm và gỡ nên nằm ngay tại chỗ tìm. Trạng thái luôn ĐỌC LẠI từ dữ liệu đang mở nên gọi
-   *  hàm này sau mỗi lần thêm/gỡ/tải lên là đủ, không cần tìm lại từ server. */
-  function veNutKetQua() {
-    var p = pdDuLieu();
-    var box = pdEl && pdEl.querySelector(".pd-results");
-    if (!box || !p) return;
-    var theoDuong = {};
-    // Chỉ file GẮN TAY mới đối chiếu được: file Naota tự dò ra không có id nên không gỡ được,
-    // và người dùng vẫn có quyền gắn tay chính nó để ghim hoặc giữ lại.
-    (p.files || []).forEach(function (f) { if (f.id) theoDuong[f.path] = f; });
-    box.querySelectorAll(".pd-res").forEach(function (r) {
-      var b = r.querySelector(".pd-res-add");
-      if (!b) return;
-      var f = theoDuong[r.dataset.path];
-      b.disabled = false;
-      b.classList.toggle("go", !!f);
-      b.textContent = f ? pdT("proj.remove_short") : pdT("proj.add");
-      b.title = f ? pdT("proj.remove") : "";
-      b.onclick = f
-        ? function () { goNhanhFile(f, b); }
-        : function () { themFile(r.dataset.path, r.dataset.name, b); };
-    });
-  }
-
-  async function themFile(duong, ten, nut) {
-    if (nut) nut.disabled = true;
-    var r = await pdPost("/files", { path: duong, name: ten || "" });
-    if (!r || !r.ok) {
-      alert(pdT("proj.err_add_file") + ": " + ((r && r.error) || ""));
-      if (nut) nut.disabled = false;
-      return;
-    }
-    await napLaiChiTiet();
-    napLaiChip();
-    veLaiDanhSach();          // KHÔNG veDrawer: form tìm kiếm phải sống để thêm file tiếp
-    veNutKetQua();
-  }
-
-  /** Gỡ khỏi project ngay tại danh sách tìm kiếm: KHÔNG hỏi lại như nút gỡ ở danh sách
-   *  trên, vì bấm nhầm thì cái nút vừa bấm đã quay về "Thêm" ngay dưới ngón tay. */
-  async function goNhanhFile(f, nut) {
-    if (nut) nut.disabled = true;
-    await pdPost("/files/" + encodeURIComponent(f.id) + "/delete", {});
-    await napLaiChiTiet();
-    napLaiChip();
-    veLaiDanhSach();
-    veNutKetQua();
-  }
-
-  /** Tải file của project vào SOURCES, không phải attachments.
-   *
-   *  attachments/ là VÙNG CACHE: media_gc dọn nó theo tuổi (mặc định 30 ngày) và theo trần
-   *  dung lượng. Tài liệu của một project thì ngược lại - nó là thứ người dùng gắn vào để
-   *  dùng lâu dài, mất đi là project trỏ vào hư không. Đã gặp đúng chuyện này.
-   *
-   *  Tên thư mục do SERVER tìm (`folder: "sources"`), không đoán bằng chuỗi cứng: brain có
-   *  thể đặt "01 - Sources", và trần duyệt có thể cao hơn gốc brain. Server trả về đúng
-   *  đường dẫn đã dùng nên ở đây khỏi ghép lại. */
-  async function taiLenNhieu(files, drop) {
-    var ds = [].slice.call(files);
-    if (!ds.length) return;
-    var cu = drop.innerHTML;
-    drop.disabled = true;
-    var loi = [];
-    for (var i = 0; i < ds.length; i++) {
-      // Đếm n/tổng chứ không chỉ "Đang tải lên…": thả 10 file thì im lặng một phút là
-      // người dùng tưởng treo.
-      drop.innerHTML = ic("loader") + " " + esc(pdT("proj.uploading")) + "… " +
-                       (i + 1) + "/" + ds.length;
-      var e = await taiLenMot(ds[i]);
-      if (e) loi.push(ds[i].name + ": " + e);
-    }
-    drop.disabled = false; drop.innerHTML = cu;
-    // Một file hỏng không được làm hỏng cả mẻ: những file kia đã lên rồi, chỉ báo phần trượt.
-    if (loi.length) alert(pdT("proj.err_upload") + ":\n" + loi.join("\n"));
-  }
-
-  /** Tải một file, trả về chuỗi lỗi ("" là xong). */
-  async function taiLenMot(file) {
-    var up = null;
-    try {
-      var fd = new FormData();
-      fd.append("file", file); fd.append("brain", brain()); fd.append("folder", "sources");
-      up = await (await fetch("/files/upload", { method: "POST", body: fd })).json();
-    } catch (e) {}
-    if (!up || !up.ok) return (up && up.error) || "?";
-    await themFile(up.path, up.name, null);
-    return "";
-  }
-
-  async function ghimFile(f) {
-    await pdPost("/files/" + encodeURIComponent(f.id) + "/pin",
-                 { pinned: f.pinned ? "0" : "1" });
-    await napLaiChiTiet();
-    veLaiDanhSach();
-  }
-
-  /** Xoá HẲN file khỏi brain, rồi gỡ luôn khỏi project.
-   *
-   *  Để lại hàng trong project sau khi file đã biến mất là để lại một dòng trỏ vào hư không:
-   *  ghim nó thì prompt nạp rỗng, bấm mở thì báo không thấy file. Hai bước, một cú bấm.
-   */
-  async function xoaHanFile(f) {
-    var ten = f.name || f.path;
-    if (!confirm(pdT("proj.confirm_delete_file", { ten: ten }))) return;
-    var r = await post("/files/delete", { brain: brain(), path: f.path });
-    if (!r || !r.ok) { alert(pdT("proj.err_delete_file") + ": " + ((r && r.error) || "")); return; }
-    await pdPost("/files/" + encodeURIComponent(f.id) + "/delete", {});
-    await napLaiChiTiet();
-    napLaiChip();
-    veLaiDanhSach();
-  }
-
-  async function goFile(f) {
-    if (!confirm(pdT(pdK("confirm_remove_file"), { ten: f.label || f.name || f.path }))) return;
-    await pdPost("/files/" + encodeURIComponent(f.id) + "/delete", {});
-    await napLaiChiTiet();
-    napLaiChip();
-    veLaiDanhSach();
-  }
-
-  // ── Link: one of the three ways into the documents list (2026-11-13) ─────────────
-  function noiFormLink(pane) {
-    var u = pane.querySelector(".pd-lurl");
-    if (!u) return;
-    u.focus();
-    var lb = pane.querySelector(".pd-llabel");
-    var them = function () { themLink(u.value, lb.value); };
-    pane.querySelector(".pd-ok").onclick = them;
-    pane.querySelector(".pd-huy").onclick = function () { pdFormFile = false; veDrawer(); };
-    [u, lb].forEach(function (o) {
-      o.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); them(); } };
-      o.oninput = function () { baoFormLink(""); };
-    });
-  }
-
-  /** Dòng báo ngay trong form link. Trước đây ba đường (ô trống, link đã có, server từ chối)
-   *  đều không hiện gì hoặc chỉ một hộp alert: bấm "Thêm" thấy ô URL trống trơn, danh sách
-   *  y nguyên, người dùng tưởng nút hỏng. */
-  function baoFormLink(chu, loi) {
-    var m = pdEl && pdEl.querySelector('[data-pane="files"] .pd-fmsg');
-    if (!m) return;
-    m.textContent = chu || "";
-    m.hidden = !chu;
-    m.classList.toggle("loi", !!loi);
-  }
-
-  /** Dán "docs.google.com/..." (thiếu https://) là thói quen thường gặp; server chỉ nhận
-   *  http/https nên tự thêm thay vì bắt dán lại. Scheme khác (javascript:, file:) giữ nguyên
-   *  để server từ chối như cũ. */
-  function chuanHoaUrl(u) {
-    if (/^[a-z][a-z0-9+.-]*:/i.test(u) && !/^[^\/:]+\.[^\/:]+:\d/.test(u)) return u;
-    return /^[^\s\/]+\.[^\s\/]+/.test(u) ? "https://" + u.replace(/^\/+/, "") : u;
-  }
-
-  function nhayHang(id) {
-    var row = pdEl && pdEl.querySelector('[data-pane="files"] .pd-row[data-id="' + id + '"]');
-    if (!row && id) {
-      // The row sits on another page, or the search hides it: clear the search, turn to its page, then light it up.
-      var v = listView("files");
-      if (fileOrder.indexOf(id) < 0 && v.q) {
-        v.q = "";
-        var inp = pdEl.querySelector('[data-pane="files"] .pd-find-in');
-        if (inp) inp.value = "";
-        veLaiDanhSach();
-      }
-      var at = fileOrder.indexOf(id);
-      if (at < 0) return;
-      v.page = Math.floor(at / LIST_PAGE);
-      veLaiDanhSach();
-      row = pdEl.querySelector('[data-pane="files"] .pd-row[data-id="' + id + '"]');
-    }
-    if (!row) return;
-    row.classList.remove("nhay");
-    void row.offsetWidth;          // khởi động lại animation khi bấm lần nữa
-    row.classList.add("nhay");
-    if (row.scrollIntoView) row.scrollIntoView({ block: "nearest" });
-  }
-
-  async function themLink(url, nhan) {
-    var u = chuanHoaUrl((url || "").trim());
-    var pane = pdEl && pdEl.querySelector('[data-pane="files"]');
-    var o = pane && pane.querySelector(".pd-lurl");
-    if (!u) { baoFormLink(pdT("proj.link_need_url"), true); if (o) o.focus(); return; }
-    var co = ((pdDuLieu() || {}).links || []).filter(function (l) { return l.manual !== false && l.url === u; })[0];
-    if (co) {
-      baoFormLink(pdT("proj.link_dup", { ten: co.label || co.url }), false);
-      nhayHang(co.id);
-      return;
-    }
-    var r = await pdPost("/links", { url: u, label: (nhan || "").trim() });
-    if (!r || !r.ok) { baoFormLink(pdT("proj.err_add_link") + ": " + ((r && r.error) || ""), true); return; }
-    await napLaiChiTiet();
-    napLaiChip();
-    // Giữ form và dọn ô trống thay vì đóng lại: dán link thứ hai là chuyện thường, cùng lý do
-    // với ô tìm file. Con trỏ về ô URL để dán tiếp là xong.
-    veLaiDanhSach();
-    var pane = pdEl.querySelector('[data-pane="files"]');
-    var u = pane && pane.querySelector(".pd-lurl");
-    var lb = pane && pane.querySelector(".pd-llabel");
-    if (u) { u.value = ""; u.focus(); }
-    if (lb) lb.value = "";
-    baoFormLink(pdT("proj.link_added"), false);
-    if (r.id) nhayHang(r.id);
-  }
-
-  async function ghimLink(l) {
-    await pdPost("/links/" + encodeURIComponent(l.id) + "/pin",
-                 { pinned: l.pinned ? "0" : "1" });
-    await napLaiChiTiet();
-    veLaiDanhSach();
-  }
-
-  async function goLink(l) {
-    if (!confirm(pdT(pdK("confirm_remove_link"), { ten: l.label || l.url }))) return;
-    await pdPost("/links/" + encodeURIComponent(l.id) + "/delete", {});
-    await napLaiChiTiet();
-    napLaiChip();
-    veLaiDanhSach();
-  }
-
-  // ===== Popover dùng chung cho menu project và bộ chọn icon =====
-  var menuEl = null;
-  function closeMenu() {
-    if (menuEl && menuEl.parentNode) menuEl.parentNode.removeChild(menuEl);
-    menuEl = null;
-  }
-  function placeMenu(anchor) {
-    document.body.appendChild(menuEl);
-    var rc = anchor.getBoundingClientRect();
-    var w = menuEl.offsetWidth, h = menuEl.offsetHeight;
-    menuEl.style.left = Math.max(8, Math.min(rc.left, window.innerWidth - w - 8)) + "px";
-    var top = rc.bottom + 4;
-    if (top + h > window.innerHeight - 8) top = Math.max(8, rc.top - h - 4);
-    menuEl.style.top = top + "px";
-  }
-  function openMenu(anchor, rows) {
-    closeMenu();
-    menuEl = document.createElement("div");
-    menuEl.className = "cs-menu";
-    rows.forEach(function (r) {
-      if (r.sep) { menuEl.appendChild(el('<div class="cs-menu-sep"></div>')); return; }
-      // r.icon là TÊN icon Lucide, đi qua iconHtml (thẻ <svg>); r.label là chữ nên phải escape.
-      var iHtml = r.icon ? iconHtml(r.icon) : "";
-      var row = el('<div class="cs-menu-row' + (r.on ? " on" : "") + '"' +
-        (r.projectId ? ' data-unread-project="' + esc(r.projectId) + '"' : '') + '>' +
-        '<button class="cs-menu-main" type="button">' +
-        (iHtml ? '<span class="cs-menu-ico">' + iHtml + '</span>' : '') +
-        '<span class="cs-menu-lbl' + (r.wrap ? " nhieu-dong" : "") + '">' + esc(r.label) + '</span>' +
-        // Dấu ghim đứng ở phần luôn hiện, KHÔNG nằm trong hàng nút (hàng đó chỉ hiện khi rê
-        // chuột). Ghim mà chỉ thấy được lúc rê chuột thì nhìn danh sách không biết vì sao
-        // thứ tự lại như vậy.
-        (r.pinIcon ? '<span class="cs-menu-pin">' + ic(r.pinIcon) + '</span>' : '') +
-        (r.projectId ? projectUnreadHtml(r.unread) : '') +
-        (r.right ? '<span class="cs-menu-right">' + esc(r.right) + '</span>' : '') + '</button>' +
-        '<span class="cs-menu-acts"></span></div>');
-      row.querySelector(".cs-menu-main").onclick = function () { closeMenu(); r.run(); };
-      var acts = row.querySelector(".cs-menu-acts");
-      (r.acts || []).forEach(function (a) {
-        var b = el('<button class="cs-menu-act" type="button" title="' + esc(a.title) + '">' + ic(a.icon) + '</button>');
-        b.onclick = function (ev) { ev.stopPropagation(); if (!a.giuMo) closeMenu(); a.run(); };
-        acts.appendChild(b);
-      });
-      menuEl.appendChild(row);
-    });
-    placeMenu(anchor);
-  }
-
-  // Bộ chọn icon dùng CHÍNH bộ icon Lucide app đã vendor, không phải emoji. Vì sao:
-  // icon Lucide vẽ bằng stroke="currentColor" nên tự đổi màu theo tông SÁNG/TỐI và theo màu
-  // chữ chỗ nó đứng, lại giống hệt nhau trên mọi máy - hai thứ emoji không bao giờ làm được
-  // (mỗi hệ điều hành vẽ một kiểu, và emoji màu cứng nên tông tối nhìn chói). Cả dashboard
-  // đã bỏ emoji vì đúng lý do đó; để riêng chỗ này dùng emoji là lệch khỏi phần còn lại.
-  // Giá trị lưu vào DB là TÊN icon (vd "star"), không phải ký tự.
-  function tenIcon() {
-    try { return (window.Icons && window.Icons.names && window.Icons.names()) || []; }
-    catch (e) { return []; }
-  }
-  // Icon người dùng chọn -> HTML. Tên lạ (bộ icon đổi giữa hai phiên bản, hay ai đó sửa tay
-  // DB) thì trả rỗng chứ không để ic() vẽ dấu hỏi kèm cảnh báo console mỗi lần render.
-  function iconHtml(name) {
-    var n = String(name || "").trim();
-    if (!n) return "";
-    try { if (!(window.Icons && window.Icons.has(n))) return ""; } catch (e) { return ""; }
-    return ic(n, { title: n });
-  }
-  function pickIcon(anchor, cur, onPick) {
-    closeMenu();
-    menuEl = document.createElement("div");
-    menuEl.className = "cs-menu cs-ico";
-    var head = el('<div class="cs-ico-head">' +
-      '<input class="cs-ico-in" placeholder="' + esc(window.t("sess.icon_ph")) + '">' +
-      '<button class="cs-ico-clear" type="button">' + esc(window.t("sess.icon_clear")) + '</button></div>');
-    var grid = el('<div class="cs-ico-grid"></div>');
-    var tenAll = tenIcon();
-
-    function ve(loc) {
-      var q = String(loc || "").trim().toLowerCase();
-      var ds = q ? tenAll.filter(function (n) { return n.indexOf(q) !== -1; }) : tenAll;
-      grid.innerHTML = "";
-      if (!ds.length) {
-        grid.appendChild(el('<div class="cs-ico-empty">' + esc(window.t("sess.icon_none", { q: q })) + '</div>'));
-        return;
-      }
-      ds.forEach(function (n) {
-        var b = el('<button class="cs-ico-b' + (n === cur ? " on" : "") + '" type="button" title="' +
-                   esc(n) + '">' + ic(n) + "</button>");
-        b.onclick = function () { closeMenu(); onPick(n); };
-        grid.appendChild(b);
-      });
-    }
-
-    head.querySelector(".cs-ico-in").oninput = function (ev) { ve(ev.currentTarget.value); };
-    head.querySelector(".cs-ico-clear").onclick = function () { closeMenu(); onPick(""); };
-    menuEl.appendChild(head);
-    menuEl.appendChild(grid);
-    ve("");
-    placeMenu(anchor);
-    try { head.querySelector(".cs-ico-in").focus(); } catch (e) {}
-  }
-
-  // Bấm ra ngoài thì đóng. Dùng pha CAPTURE để chạy trước handler của chính hàng hội thoại
-  // (nếu không, bấm ra ngoài vừa đóng menu vừa mở nhầm một hội thoại).
-  document.addEventListener("mousedown", function (e) {
-    if (menuEl && !menuEl.contains(e.target)) closeMenu();
-  }, true);
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeMenu(); });
-
-  // Danh sách chỉ hiện PAGE mục đầu, bấm "Xem thêm" mở thêm PAGE nữa.
-  // shown = số mục đang hiện; giữ nguyên qua các lần refresh, chỉ reset khi đổi brain.
-  var PAGE = 20, shown = PAGE, lastBrain = null;
-  // Kết quả /sessions gần nhất. Prefetch lúc app load để bấm Lịch sử là danh sách hiện
-  // NGAY từ cache (fetch mới vẫn chạy nền đè lên sau) - trước đây mở panel mới bắt đầu
-  // debounce 150ms + fetch nên user thấy "Đang tải…" delay rõ.
-  var cached = null;   // {brain, items}
-  // the column shows the archived chats instead of the list (the "Archived" row at its bottom), and how many
-  // there are (every /sessions answer carries `archived_count`).
-  var archView = false, archCount = 0;
-
-  async function fetchList() {
-    var b = brain(), p = listProject(), arch = archView;
-    var r = await fetch("/sessions?brain=" + encodeURIComponent(b) + "&limit=" + (shown + 1) +
-                        (p ? "&project=" + encodeURIComponent(p) : "") + chanQuery() +
-                        (arch ? "&archived=1" : "") + "&unread_first=1");
-    var data = await r.json();
-    archCount = Number(data.archived_count) || 0;
-    // `kenh` nằm trong khoá cache: thiếu nó thì lần mở trang Cộng sự kế tiếp vẽ tạm bằng danh
-    // sách hội thoại thường của trang Trò chuyện, rồi mới thay - một nhịp nháy nội dung sai.
-    cached = { brain: b, project: p, kenh: kenhLoc, arch: arch, items: data.sessions || [] };
-    return cached;
-  }
-
-  /** Gắn cột lịch sử vào một khung.
-   *
-   * `opts.kenh`      - chỉ hiện hội thoại của kênh này (trang Cộng sự: "agent:<slug>").
-   * `opts.chiHoiThoai` - bỏ hàng tab Hội thoại|Thư mục. Cột phải trang Cộng sự đã có tab riêng
-   *                    bao ngoài rồi, lồng thêm một tầng tab nữa là rối. The project bar stays
-   *: an assistant's chats group into the same projects, so one
-   *                    assistant works on several of them (a workflow's history has none, see
-   *                    projectsOnFor).
-   * `opts.onNew`     - thay hành vi nút "Hội thoại mới" (kênh cộng sự phải mở đúng kênh).
-   * `opts.trangTri`  - hàm (s) -> {dau, meta}: HTML chèn thêm vào một hàng (xem hamTrangTri).
-   */
-  function mount(container, opts) {
-    if (!container) return;
-    var o = opts || {};
-    side = container;
-    shown = PAGE;
-    archView = false;
-    lastBrain = brain();
-    kenhLoc = o.kenh || "";
-    hamTaoMoi = typeof o.onNew === "function" ? o.onNew : null;
-    hamTrangTri = typeof o.trangTri === "function" ? o.trangTri : null;
-    var gonNhe = !!o.chiHoiThoai;
-    // The counts in `projects` belong to the column that loaded them. Mounting another column (another assistant,
-    // or back to the Chat page) must not show its red dots until /projects answers for this one.
-    if (projectsChannel !== kenhLoc) {
-      ungroupedUnread = 0;
-      projects.forEach(function (p) { p.unread_count = 0; p.session_count = null; });
-    }
-    if (gonNhe) {
-      side.classList.add("cside-gon");
-      side.innerHTML =
-        '<div class="cside-pane on" data-pane="chat">' +
-          '<button class="cside-new" type="button" data-i18n="sess.new_chat">' + esc(window.t("sess.new_chat")) + '</button>' +
-          // the project bar of the Chat page, in an assistant's history too, so one assistant
-          // works on several projects. Same bar, same picker, same menus; only the list it filters differs.
-          (projectsOn() ? '<div class="cside-proj"></div>' : '') +
-          // Câu mời khác của trang Trò chuyện: ở đây ô tìm CHỈ soi hội thoại của cộng sự đang
-          // mở, hứa "mọi hội thoại" là hứa sai.
-          '<input class="cside-search"' + chatSearchAttrs() + ' data-i18n-ph="sess.search_ph_kenh" placeholder="' + esc(window.t("sess.search_ph_kenh")) + '">' +
-          '<div class="cside-list"></div>' +
-        '</div>';
-      listEl = side.querySelector(".cside-list");
-      ganTaiTruoc(listEl);
-      ganChanLuuTru();
-      searchEl = side.querySelector(".cside-search");
-      projBar = side.querySelector(".cside-proj");
-      cayEl = null;
-      noiODoTimVaNutMoi();
-      if (projBar) { renderProjBar(); loadProjects(); }
-      loadList();
-      return;
-    }
-    side.classList.remove("cside-gon");
-    side.innerHTML =
-      '<div class="cside-tabs">' +
-        // Icon ở đầu mỗi tab: hai tab đứng cạnh nhau và chỉ khác nhau bằng chữ, nên liếc qua
-        // phải đọc mới biết đang ở đâu. Dùng đúng icon rail đang dùng cho hai thứ đó
-        // (message-circle cho Trò chuyện, folder-tree cho Tệp tin) để cả app nói cùng một
-        // ngôn ngữ hình, chứ không đặt icon mới chỉ riêng chỗ này.
-        '<button class="cside-tab" data-tab="chat" type="button">' + ic("message-circle") + ' <span data-i18n="sess.tab_chat">' + esc(window.t("sess.tab_chat")) + '</span></button>' +
-        '<button class="cside-tab" data-tab="files" type="button">' + ic("folder-tree") + ' <span data-i18n="sess.tab_files">' + esc(window.t("sess.tab_files")) + '</span></button>' +
-      '</div>' +
-      '<div class="cside-pane" data-pane="chat">' +
-        '<button class="cside-new" type="button" data-i18n="sess.new_chat">' + esc(window.t("sess.new_chat")) + '</button>' +
-        (projectsOn() ? '<div class="cside-proj"></div>' : '') +
-        '<input class="cside-search"' + chatSearchAttrs() + ' data-i18n-ph="sess.search_ph" placeholder="' + esc(window.t("sess.search_ph")) + '">' +
-        '<div class="cside-list"></div>' +
-      '</div>' +
-      '<div class="cside-pane" data-pane="files"></div>';
-    listEl = side.querySelector(".cside-list");
-    ganTaiTruoc(listEl);
-    ganChanLuuTru();
-    searchEl = side.querySelector(".cside-search");
-    projBar = side.querySelector(".cside-proj");
-    cayEl = side.querySelector('[data-pane="files"]');
-    noiODoTimVaNutMoi();
-    side.querySelectorAll(".cside-tab").forEach(function (b) {
-      b.onclick = function () { chonTab(b.dataset.tab); };
-    });
-    if (projBar) {
-      renderProjBar();   // vẽ ngay từ localStorage, khỏi nháy thanh trống trong lúc chờ /projects
-      loadProjects();
-    }
-    loadList();   // lần đầu mở panel: nạp THẲNG, không qua debounce 150ms của refresh()
-    chonTab(tabDaLuu());
-  }
-
-  // Ô tìm hội thoại không có type nên Chrome coi là ô tên đăng nhập và tự điền
-  // (chủ máy từng lưu mật khẩu cho trang Naota). Lọc theo chữ tự điền làm danh sách hiện đoạn
-  // trích thay cho tên hội thoại. autocomplete="off" một mình không đủ: trình quản lý mật khẩu
-  // của Chrome bỏ qua nó, nên thêm type="search", tên riêng, cờ bỏ qua của các trình quản lý mật
-  // khẩu phổ biến, và isAutofilled() làm lưới cuối.
-  function chatSearchAttrs() {
-    return ' type="search" name="naota-chat-q" autocomplete="off" spellcheck="false"' +
-      ' data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other"';
-  }
-
-  function isAutofilled(el) {
-    try { if (el.matches(":autofill")) return true; } catch (e) {}
-    try { if (el.matches(":-webkit-autofill")) return true; } catch (e) {}
-    return false;
-  }
-
-  // Hai dây nối giống nhau ở cả hai chế độ gắn, tách ra cho khỏi chép đôi.
-  function noiODoTimVaNutMoi() {
-    var nut = side.querySelector(".cside-new");
-    if (nut) nut.onclick = function () {
-      if (hamTaoMoi) { hamTaoMoi(); return; }
-      if (window.NaotaSessions) window.NaotaSessions.new();
-      closeDrawerIfNarrow();
-    };
-    if (!searchEl) return;
-    searchEl.oninput = searchEl.onchange = function () {
-      // Trình duyệt vẫn tự điền thì xoá ngay: chữ đó không phải người dùng gõ, để nguyên là
-      // danh sách bị lọc theo tên đăng nhập và mỗi dòng hiện đoạn trích thay cho tên hội thoại.
-      if (searchEl.value && isAutofilled(searchEl)) searchEl.value = "";
-      clearTimeout(searchTimer);
-      var q = searchEl.value.trim();
-      searchTimer = setTimeout(function () { q ? doSearch(q) : loadList(); }, 280);
-    };
-  }
-
-  /**
-   * Đổi tab. Tab "Thư mục" MƯỢN chính panel Vault ở cột trái màn chính chứ không dựng cây
-   * riêng - cùng một cây, chỉ đổi chỗ đứng. Nhờ vậy mọi thứ cây đó đã có (tìm theo tên và
-   * theo nội dung, tạo file, tạo thư mục, làm mới, tô sáng file đang mở) đi theo luôn, và
-   * không có bản thứ hai để trôi lệch.
-   *
-   * Trả về ngay khi bấm sang tab Hội thoại: node chỉ có một, để nó nằm trong pane đang ẩn thì
-   * màn chính mất panel Vault.
-   */
-  function chonTab(tab) {
-    if (!side || !side.querySelector(".cside-tab")) return;   // chế độ gọn: không có hàng tab
-    tabHienTai = tab === "files" ? "files" : "chat";
-    try { localStorage.setItem(TAB_KEY, tabHienTai); } catch (e) {}
-    side.querySelectorAll(".cside-tab").forEach(function (b) {
-      b.classList.toggle("active", b.dataset.tab === tabHienTai);
-    });
-    side.querySelectorAll(".cside-pane").forEach(function (p) {
-      p.classList.toggle("on", p.dataset.pane === tabHienTai);
-    });
-    if (!window.NaotaVaultPanel) return;
-    if (tabHienTai === "files" && cayEl) window.NaotaVaultPanel.borrow(cayEl);
-    else window.NaotaVaultPanel.giveBack();
-  }
-
-  function refresh() {
-    if (!side) return;
-    var b = brain();
-    var changedBrain = b !== lastBrain;
-    if (b !== lastBrain) {
-      lastBrain = b; shown = PAGE; archView = false;
-      // Project gắn theo brain, nên đổi brain là danh sách project đổi theo. Không nạp lại thì
-      // thanh trên đầu còn treo tên project của brain cũ mà bộ lọc lại đang trỏ vào id lạ.
-      if (projBar) { projects = []; renderProjBar(); loadProjects(); }
-      // Cây Vault tự dựng lại khi đổi brain (console.js theo dõi #graphSource), nên ở đây
-      // không phải làm gì thêm - đó chính là cái lợi của việc mượn node thay vì nuôi bản hai.
-    }
-    // debounce nhẹ: response + notifySessions có thể bắn sát nhau
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(function () {
-      if (projBar && !changedBrain) loadProjects();
-      var q = searchEl && searchEl.value.trim();
-      q ? doSearch(q) : loadList();
-    }, 150);
-  }
-
-  // Màn hẹp: cột lịch sử là drawer trượt đè lên khung chat, nên chọn xong phải tự đóng.
-  // Mốc 860px khớp @media của trang Trò chuyện (console.js _injectChatCss); lớp nổi
-  // .chat-stage cũ dùng mốc 900 đã bỏ cùng lớp đó.
-  function closeDrawerIfNarrow() {
-    if (window.innerWidth >= 860) return;
-    var page = document.getElementById("chatPage");
-    if (page) page.classList.remove("side-open");
-  }
-
-  // start fetching a chat the moment the pointer rests on it (or a finger touches it), so the click that
-  // follows usually finds it ready (app.js prefetchSession keeps it). One listener on the list, not one per row:
-  // the list is redrawn often.
-  function ganTaiTruoc(el) {
-    if (!el || el._taiTruoc) return;
-    el._taiTruoc = true;
-    var hen = null;
-    var sidCua = function (e) {
-      var it = e.target && e.target.closest ? e.target.closest("[data-sid]") : null;
-      return it ? it.getAttribute("data-sid") : "";
-    };
-    var tai = function (sid) {
-      try { if (sid && window.NaotaSessions && window.NaotaSessions.prefetch) window.NaotaSessions.prefetch(sid); } catch (e) {}
-    };
-    el.addEventListener("pointerover", function (e) {
-      var sid = sidCua(e);
-      clearTimeout(hen);
-      if (sid) hen = setTimeout(function () { tai(sid); }, 80);   // a pass over the list on the way elsewhere fetches nothing
-    }, { passive: true });
-    el.addEventListener("pointerdown", function (e) { clearTimeout(hen); tai(sidCua(e)); }, { passive: true });
-  }
-
-  // Light the row of the chat on screen without asking the server. False (the caller then reloads the list) when the
-  // list is not up, is showing search results, belongs to another brain, or does not hold that chat yet.
-  function chiToDongDangMo() {
-    if (!side || !listEl || brain() !== lastBrain) return false;
-    if (searchEl && searchEl.value.trim()) return false;
-    var cur = currentId();
-    if (!cur) return false;
-    var rows = listEl.querySelectorAll(".cside-item[data-sid]"), found = false;
-    for (var i = 0; i < rows.length; i++) { if (rows[i].getAttribute("data-sid") === cur) { found = true; break; } }
-    if (!found) return false;
-    for (var j = 0; j < rows.length; j++) rows[j].classList.toggle("active", rows[j].getAttribute("data-sid") === cur);
-    return true;
-  }
-
-  function openSession(id) {
-    if (window.NaotaSessions) window.NaotaSessions.open(id);
-    closeDrawerIfNarrow();
-  }
-
-  async function loadList() {
-    if (!listEl) return;
-    // Khung đang trống: vẽ ngay từ cache prefetch (nếu đúng brain) cho hết cảm giác delay;
-    // không có cache mới hiện "Đang tải…". Các lần sau giữ danh sách cũ cho khỏi nháy.
-    if (!listEl.querySelector(".cside-item")) {
-      if (cached && cached.brain === brain() && cached.kenh === kenhLoc && cached.arch === archView &&
-          cached.project === listProject() && cached.items.length) {
-        renderList(cached.items.slice(0, shown), cached.items.length > shown);
-      } else {
-        listEl.innerHTML = '<div class="cside-empty pg-loading">' + esc(window.t("sess.loading")) + '</div>';
-      }
-    }
-    try {
-      // Lấy dư 1 mục để biết còn hội thoại phía sau hay không.
-      var c = await fetchList();
-      renderList(c.items.slice(0, shown), c.items.length > shown);
-    } catch (e) {
-      // Lỗi mạng thoáng qua: còn danh sách (từ cache) thì giữ nguyên, đừng đập đi
-      if (!listEl.querySelector(".cside-item")) listEl.innerHTML = '<div class="cside-empty">' + esc(window.t("sess.load_err")) + '</div>';
-    }
-  }
-
-  // the engine badge on each chat row names the brain the owner picked, not the internal id ("cli" read
-  // as nothing to the owner; it is Claude Code). Brand names, so no i18n. An id not listed here (a provider added
-  // later) still shows, cut to 10 characters as before.
-  var ENGINE_BADGE = {
-    "cli": "Claude", "claude-code": "Claude", "anthropic-api": "Anthropic",
-    "codex": "Codex", "openai-oauth": "Codex", "openai": "OpenAI",
-    "grok-cli": "Grok", "antigravity-cli": "Antigravity",
-    "openrouter": "OpenRouter", "gemini": "Gemini", "groq": "Groq", "deepseek": "DeepSeek", "ollama": "Ollama",
-  };
-  function engineBadge(engine) {
-    var id = String(engine || "").trim();
-    return ENGINE_BADGE[id.toLowerCase()] || id.slice(0, 10);
-  }
-
-  function renderList(items, hasMore) {
-    veChanLuuTru();
-    if (!items.length) {
-      listEl.innerHTML = archView
-        ? '<div class="cside-empty">' + esc(window.t("sess.arch_empty")) + '</div>'
-        : '<div class="cside-empty">' + esc(window.t("sess.empty1")) + '<br>' + esc(window.t("sess.empty2")) + '</div>';
-      if (archView) listEl.insertBefore(dauLuuTru(), listEl.firstChild);
-      return;
-    }
-    // Tải thêm khi cuộn tới cuối vẽ lại từ đầu → giữ chỗ cuộn để không bị nhảy lên trên.
-    var keepScroll = listEl.scrollTop;
-    listEl.innerHTML = "";
-    if (archView) listEl.appendChild(dauLuuTru());
-    var cur = currentId(), lastGroup = null;
-    var pins = items.filter(function (s) { return s.pinned; });
-    // 2026-11-19 (owner: "những tin chấm đỏ mà chưa đọc em sắp xếp kéo lên trên đầu"): unread chats form their own
-    // group right under the pinned ones. The server already puts them on the first page (unread_first=1); this pass
-    // only keeps the open chat, which counts as read, in its date group instead of under "Unread".
-    function laChuaDoc(s) { return !!s.unread && !isRunning(s.id) && !(s.id === cur && chatOnScreen() && !isHeldUnread(s.id)); }
-    items = pins.concat(items.filter(function (s) { return !s.pinned && laChuaDoc(s); }),
-                        items.filter(function (s) { return !s.pinned && !laChuaDoc(s); }));
-    items.forEach(function (s) {
-      // Mục ghim gom thành MỘT nhóm trên đầu, không xếp theo thời gian nữa - ghim chính là để
-      // thoát khỏi thứ tự thời gian. Server đã sắp pinned trước nên chỉ cần đổi nhãn nhóm.
-      var g = s.pinned ? window.t("sess.grp_pinned")
-        : laChuaDoc(s) ? window.t("sess.unread") : groupOf(s.updated_at || 0);
-      if (g !== lastGroup) {
-        var head = el('<div class="cside-group">' + g + '</div>');
-        // The pinned group gets a Reorder button (two or more pinned chats).
-        if (s.pinned && pins.length > 1 && window.NaotaReorder) {
-          var rb = el('<button type="button" class="cside-reorder" title="' + esc(window.t("reorder.title_pins")) +
-            '" aria-label="' + esc(window.t("reorder.title_pins")) + '">' + ic("arrow-up-down") + '</button>');
-          rb.onclick = function (ev) { ev.stopPropagation(); reorderPins(pins); };
-          head.appendChild(rb);
-        }
-        listEl.appendChild(head);
-        lastGroup = g;
-      }
-      var eng = engineBadge(s.engine);
-      // Kênh sinh ra hội thoại: web là mặc định nên khỏi ghi, Telegram thì gắn nhãn để
-      // khỏi lẫn với cuộc tự mở trên dashboard.
-      // Đang LỌC theo kênh thì nhãn kênh là thừa: mọi hàng đều cùng một kênh, in ra chỉ tổ
-      // chiếm chỗ của giờ và số tin trong một cột hẹp ("agent:ng" trên từng dòng).
-      // Lịch sử của một Agent gồm cả hội thoại của bot chuyên trách với khách (kênh `bot:<tên>`):
-      // ở đó nhãn kênh KHÔNG thừa, vì nó phân biệt cuộc khách nhắn với cuộc chủ tự chat với Agent.
-      // the owner's admin-channel chats join the histories too (Naota Core's: `zalo`, `telegram`...; an
-      // agent's: `zalo@<slug>`), labelled by the app they came from. The `@<slug>` part never shows.
-      var rawCh = (s.channel || "").toString();
-      var laBot = rawCh.indexOf("bot:") === 0;
-      var ch = (kenhLoc && rawCh === kenhLoc) ? "" : rawCh.split("@")[0];
-      var chLabel = (kenhLoc && laBot) ? window.t("sess.bot_badge")
-        : (ch === "telegram" ? "TG" : (ch && ch !== "web" ? ch.slice(0, 8) : ""));
-      var isRun = !!(window.NaotaRunning && window.NaotaRunning.has(s.id));
-      // KHÔNG có icon riêng cho từng hội thoại. Hàng nào cũng là một cuộc trò chuyện nên icon
-      // ở đây không phân loại được gì, chỉ thêm một nút phải bấm và một hàng nút chật thêm.
-      // Icon để PHÂN LOẠI thì nằm ở Project - xem openProjMenu.
-      // Trang trí do nơi gắn cột cấp (trang Cộng sự: avatar các trợ lý + trạng thái lần chạy).
-      // Bọc try: một hàm của bên ngoài ném lỗi thì chỉ mất phần trang trí, không được phép
-      // làm cụt cả danh sách hội thoại.
-      var tt = {};
-      if (hamTrangTri) { try { tt = hamTrangTri(s) || {}; } catch (e) { tt = {}; } }
-      // Lớp `ghim` cho hàng ĐÃ GHIM: nhóm "Đã ghim" trên đầu nói được thứ tự, nhưng cuộn
-      // xuống giữa danh sách thì không còn thấy cái nhãn ấy nữa. Vạch màu bên trái và dấu ghim
-      // luôn hiện đi theo từng hàng, đúng khuôn danh sách trợ lý / quy trình của trang Cộng sự.
-      // Red dot for a chat Naota answered after the owner last looked. The chat open on screen is being read right now.
-      // Project tag: in every column that groups into projects (the Chat page, an assistant's history), and
-      // only when the list is not already filtered to that very project, where every row would
-      // repeat the same name.
-      var pid = (projectsOn() && s.project_id && s.project_id !== curProject()) ? String(s.project_id) : "";
-      var pTag = projById(pid);
-      var chuaDoc = !!s.unread && !isRun;   // still working: the spinner says so, the dot waits for the end
-      if (chuaDoc && s.id === cur && chatOnScreen() && !isHeldUnread(s.id)) { chuaDoc = false; s.unread = false; markRead(s.id); }
-      // a pinned row shows a small pin before its title (no bar on the left any more); every other action
-      // is in the row's "..." menu (moMenuDong).
-      var item = el('<div class="cside-item' + (s.id === cur ? " active" : "") + (isRun ? " running" : "") + (s.pinned ? " ghim" : "") + (chuaDoc ? " has-unread" : "") + (s.archived ? " archived" : "") + '">' +
-        '<div class="ci-title">' + (chuaDoc ? '<span class="ci-unread" role="img" title="' + esc(window.t("sess.unread")) + '" aria-label="' + esc(window.t("sess.unread")) + '"></span>' : '') +
-        (isRun ? '<span class="ci-run" title="' + esc(window.t("sess.running")) + '">' + ic("loader", { cls: "ic-spin" }) + '</span> ' : '') +
-        (s.pinned ? '<span class="ci-pin" title="' + esc(window.t("sess.grp_pinned")) + '">' + ic("pin") + '</span>' : '') +
-        (tt.dau || "") +
-        esc(s.title || s.preview || window.t("sess.untitled")) + '</div>' +
-        '<div class="ci-meta"><span>' + fmtT(s.updated_at) + '</span>' +
-        (pid ? '<span class="ci-proj" data-pid="' + esc(pid) + '"' +
-          (pTag ? ' title="' + esc(window.t("sess.proj_tag_title", { ten: pTag.name || "" })) + '"' : '') + '>' +
-          projTagHtml(pid) + '</span>' : '') +
-        (tt.meta || "") +
-        (chLabel ? '<span class="ci-badge">' + esc(chLabel) + '</span>' : '') +
-        (eng ? '<span class="ci-badge">' + esc(eng) + '</span>' : '') +
-        '<span>' + esc(window.t("sess.msgs", { count: s.msg_count || 0 })) + '</span>' +
-        nutBaCham() +
-        '</div></div>');
-      // The "..." opens the row's menu; anywhere else on the row opens the chat. Matched by ANCESTOR: the button's
-      // content is an <svg>, so a tap on the icon has the svg as e.target (the 0.12.3 bug, test_chat_side_actions.js).
-      // A long press already opened the menu: the tap that ends it must not open the chat as well.
-      item.onclick = function (e) {
-        var hit = e.target && e.target.closest ? e.target.closest(".ci-more") : null;
-        if (hit) { e.stopPropagation(); toggleMenuDong(item, s, false); return; }
-        if (item._nhanGiu) { item._nhanGiu = false; return; }
-        openSession(s.id);
-      };
-      ganMenuDong(item, s);
-      item.setAttribute("data-sid", s.id);
-      listEl.appendChild(item);
-    });
-    // GitHub status icon per conversation (0.365.0, github-connect.js). Only chats with GitHub work get one.
-    try { if (window.NaotaGithubRepos && window.NaotaGithubRepos.decorate) window.NaotaGithubRepos.decorate(listEl); } catch (e) {}
-    // Endless list (replaces "Xem thêm"): a loading line at the end; when it scrolls into view the next
-    // PAGE loads by itself.
-    if (hasMore) {
-      var cuoi = el('<div class="cside-more pg-loading" data-boot-skip>' + esc(window.t("sess.loading_more")) + '</div>');
-      listEl.appendChild(cuoi);
-      theoDoiCuoiDanhSach(cuoi);
-    }
-    listEl.scrollTop = keepScroll;
-    if (_sm && _sm.list) danhDauDongMo();
-    // warm the first chats of the list once the page is idle (app.js prefetchMany), so the first tap on a
-    // phone, which has no hover, finds them ready too.
-    try {
-      if (window.NaotaSessions && window.NaotaSessions.prefetchMany) {
-        window.NaotaSessions.prefetchMany(items.slice(0, 8).map(function (s) { return s.id; }));
-      }
-    } catch (e) {}
-  }
-
-  async function doSearch(q) {
-    if (!listEl) return;
-    listEl.innerHTML = '<div class="cside-empty">' + esc(window.t("sess.searching")) + '</div>';
-    try {
-      var r = await fetch("/sessions/search?q=" + encodeURIComponent(q) + "&brain=" + encodeURIComponent(brain()) +
-                          chanQuery() + "&limit=40");
-      var data = await r.json();
-      var hits = data.results || [];
-      if (!hits.length) { listEl.innerHTML = '<div class="cside-empty">' + esc(window.t("sess.no_result")) + '</div>'; return; }
-      listEl.innerHTML = "";
-      hits.forEach(function (h) {
-        var snip = esc(h.snippet || "").replace(/&gt;&gt;&gt;/g, "<b>").replace(/&lt;&lt;&lt;/g, "</b>");
-        // A hit carries what its "..." menu needs: pinned, archived and project, like a list row.
-        var s = { id: h.session_id, title: h.title, pinned: !!h.pinned, archived: !!h.archived,
-                  project_id: h.project_id || "", channel: h.channel || "", unread: false, timKiem: q };
-        var item = el('<div class="cside-item' + (h.pinned ? " ghim" : "") + (h.archived ? " archived" : "") + '">' +
-          '<div class="ci-title">' + (h.pinned ? '<span class="ci-pin" title="' + esc(window.t("sess.grp_pinned")) + '">' + ic("pin") + '</span>' : '') +
-            esc(h.title || window.t("sess.untitled")) + '</div>' +
-          '<div class="ci-snip">' + snip + '</div>' +
-          '<div class="ci-meta"><span>' + fmtT(h.ts) + '</span>' +
-          (h.archived ? '<span class="ci-arch-tag">' + ic("archive") + esc(window.t("sess.arch_title")) + '</span>' : '') +
-          nutBaCham() +
-          '</div></div>');
-        item.onclick = function (e) {
-          var hit = e.target && e.target.closest ? e.target.closest(".ci-more") : null;
-          if (hit) { e.stopPropagation(); toggleMenuDong(item, s, false); return; }
-          if (item._nhanGiu) { item._nhanGiu = false; return; }
-          // Open the chat at the message that matched (chat-search-jump.js, loaded on demand).
-          var N = window.NaotaNapCham;
-          if (!N || !h.ts) return openSession(s.id);
-          N.goi("chatjump", function () { return window.NaotaChatJump ? window.NaotaChatJump.openAt(s.id, h, q) : openSession(s.id); });
-          closeDrawerIfNarrow();
-        };
-        ganMenuDong(item, s);
-        item.setAttribute("data-sid", h.session_id);
-        listEl.appendChild(item);
-      });
-    } catch (e) { listEl.innerHTML = '<div class="cside-empty">' + esc(window.t("sess.search_err")) + '</div>'; }
-  }
-
-  // Delete for good (the menu asked first, in its own "delete" view: no confirm() any more).
-  async function xoaHan(s) {
-    var r = {};
-    try { r = await (await fetch("/sessions/" + encodeURIComponent(s.id) + "/delete", { method: "POST" })).json(); }
-    catch (e) { r = { error: String(e) }; }
-    if (r && r.error) return r;
-    if (s.id === currentId() && window.NaotaSessions) window.NaotaSessions.new();
-    cached = null;
-    taiLaiSau(s);
-    return { ok: true };
-  }
-
-  async function renSession(s) {
-    var t = prompt(window.t("sess.rename_q"), s.title || s.preview || "");
-    if (t == null) return;
-    try {
-      var fd = new FormData(); fd.append("title", t);
-      await fetch("/sessions/" + encodeURIComponent(s.id) + "/rename", { method: "POST", body: fd });
-    } catch (e) {}
-    quenPhienProj();      // the title in the chat header reads this cache
-    renderProjChip();
-    refresh();
-  }
-
-  // `q`: ghim từ kết quả tìm thì tìm lại đúng câu đó, để danh sách đang xem không bị thay bằng danh sách thường.
-  async function togglePin(s, q) {
-    await post("/sessions/" + encodeURIComponent(s.id) + "/pin", { pinned: s.pinned ? "0" : "1" });
-    cached = null;   // thứ tự vừa đổi → cache cũ vẽ ra danh sách sai thứ tự
-    if (q) doSearch(q); else loadList();
-  }
-  function taiLaiSau(s) {
-    var q = (s && s.timKiem) || (searchEl && searchEl.value.trim());
-    if (q) doSearch(q); else loadList();
-  }
-
-  // Archive (on=true) or bring back (on=false). The chat on screen stays open; its title bar says it is archived.
-  async function luuTru(s, on) {
-    var r = await post("/sessions/" + encodeURIComponent(s.id) + "/archive", { archived: on ? "1" : "0" });
-    if (r && r.error) return r;
-    cached = null;
-    if (s.id === currentId()) { quenPhienProj(); renderProjChip(); }
-    taiLaiSau(s);
-    return { ok: true };
-  }
-
-  // ── The "..." menu of a history row ──────────────────────────────
-  // Same look and behaviour as the bot inbox row menu (conversations.js): one element on <body> so the list's scrolling
-  // never clips it; a bottom sheet on a phone; Escape, arrows, Home/End inside it. Views: "main", "proj" (move to a
-  // project), "del" (delete for good, asked in place).
-  var _sm = null;            // {s, view, err, kb, list}
-  var SM_PHONE = "(max-width: 640px)";
-  function smPhone() { try { return window.matchMedia(SM_PHONE).matches; } catch (e) { return false; } }
-  function smEl() { return document.getElementById("csRowMenu"); }
-  function nutBaCham() {
-    return '<button class="ci-more" type="button" aria-haspopup="menu" aria-expanded="false" title="' +
-      esc(window.t("sess.more_acts")) + '" aria-label="' + esc(window.t("sess.more_acts")) + '">' + ic("ellipsis") + '</button>';
-  }
-  function dongCuaMenu() {
-    if (!_sm || !listEl) return null;
-    var rows = listEl.querySelectorAll(".cside-item[data-sid]");
-    for (var i = 0; i < rows.length; i++) if (rows[i].getAttribute("data-sid") === _sm.s.id) return rows[i];
-    return null;
-  }
-  function danhDauDongMo() {
-    if (!listEl) return;
-    listEl.querySelectorAll(".cside-item").forEach(function (x) {
-      var on = !!(_sm && x.getAttribute("data-sid") === _sm.s.id);
-      x.classList.toggle("menu-on", on);
-      var b = x.querySelector(".ci-more");
-      if (b) b.setAttribute("aria-expanded", String(on));
-    });
-  }
-  function toggleMenuDong(row, s, kb) {
-    if (_sm && _sm.s.id === s.id) return dongMenuDong(true);
-    moMenuDong(row, s, kb);
-  }
-  function moMenuDong(row, s, kb) {
-    dongMenuDong(false);
-    closeMenu();
-    _sm = { s: s, view: "main", err: "", kb: !!kb, list: true };
-    danhDauDongMo();
-    veMenuDong(true);
-    theoDoiNgoaiMenu();
-  }
-  function dongMenuDong(refocus) {
-    var m = smEl(), bg = document.getElementById("csRowMenuBg");
-    if (m) m.parentNode.removeChild(m);
-    if (bg) bg.parentNode.removeChild(bg);
-    if (!_sm) return;
-    var row = refocus ? dongCuaMenu() : null;
-    _sm = null;
-    danhDauDongMo();
-    var b = row && row.querySelector(".ci-more");
-    if (b && b.focus) b.focus();
-  }
-  function ganMenuDong(item, s) {
-    // Right click, and a long press where the phone reports it as a context menu (Android), open the same menu.
-    item.oncontextmenu = function (e) { e.preventDefault(); moMenuDong(item, s, false); };
-    // iPhone has no context menu for a long press: time it here (moving the finger cancels it, that is a scroll).
-    var hen = null;
-    item.addEventListener("touchstart", function () {
-      clearTimeout(hen);
-      // A new touch starts clean: a long press that no click followed (Android after its context menu) must not
-      // leave the flag set and swallow this tap.
-      item._nhanGiu = false;
-      hen = setTimeout(function () { item._nhanGiu = true; moMenuDong(item, s, false); }, 550);
-    }, { passive: true });
-    ["touchmove", "touchend", "touchcancel"].forEach(function (ev) {
-      item.addEventListener(ev, function () { clearTimeout(hen); }, { passive: true });
-    });
-    var b = item.querySelector(".ci-more");
-    if (b) b.onkeydown = function (e) {
-      if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown") { e.preventDefault(); e.stopPropagation(); toggleMenuDong(item, s, true); }
-    };
-  }
-  function smItem(act, icon, key, o) {
-    o = o || {};
-    return '<button type="button" class="ht-rm-it' + (o.on ? " on" : "") + (o.danger ? " danger" : "") + '" role="menuitem" data-act="' + esc(act) + '"' +
-      (o.more ? ' aria-haspopup="menu"' : "") + '>' +
-      '<span class="ht-rm-ic">' + ic(icon) + '</span>' +
-      '<span class="ht-rm-t"><span>' + esc(o.label || window.t(key)) + '</span></span>' +
-      (o.more ? '<span class="ht-rm-end">' + ic("chevron-right") + '</span>' : o.on ? '<span class="ht-rm-end">' + ic("check") + '</span>' : "") +
-      '</button>';
-  }
-  function smSep() { return '<div class="ht-rm-sep" role="separator"></div>'; }
-  function noiDungMenu(s) {
-    var v = _sm.view;
-    if (v === "proj") {
-      var h = smItem("back", "chevron-left", "sess.move_to");
-      if (s.project_id) h += smItem("move:", "x", "sess.move_none");
-      h += smSep();
-      projects.forEach(function (p) {
-        h += smItem("move:" + p.id, p.icon && window.Icons && window.Icons.has && window.Icons.has(p.icon) ? p.icon : "folder", "",
-                    { label: p.name || "", on: s.project_id === p.id });
-      });
-      if (!projects.length) h += smItem("newproj", "plus", "sess.proj_new");
-      return h;
-    }
-    if (v === "del") {
-      return '<div class="cs-rm-del"><p>' + esc(window.t("sess.del_ask", { ten: s.title || s.preview || window.t("sess.untitled") })) + '</p>' +
-        '<div class="cs-rm-btns">' +
-        '<button type="button" class="ht-rm-it cs-rm-b" data-act="del_no">' + esc(window.t("common.cancel")) + '</button>' +
-        (s.archived ? "" : '<button type="button" class="ht-rm-it cs-rm-b" data-act="archive">' + esc(window.t("sess.archive")) + '</button>') +
-        '<button type="button" class="ht-rm-it cs-rm-b cs-rm-red" data-act="del_yes">' + esc(window.t("sess.del_forever")) + '</button>' +
-        '</div></div>';
-    }
-    if (s.archived) {
-      return smItem("restore", "archive-restore", "sess.arch_back") +
-        smItem("export", "download", "sess.export_md") + smSep() +
-        smItem("delete", "trash-2", "sess.del_forever", { danger: true });
-    }
-    var h2 = smItem("pin", s.pinned ? "pin-off" : "pin", s.pinned ? "proj.pin_off" : "sess.pin_top");
-    if (projectsOn()) h2 += smItem("proj", "folder", "sess.move_to", { more: true });
-    h2 += smItem("rename", "pencil", "sess.rename") + smSep() +
-      smItem("share", "share-2", "sess.share_link") +
-      smItem("export", "download", "sess.export_md");
-    if (s.unread) h2 += smItem("read", "mail-open", "sess.mark_read");
-    else if (!isRunning(s.id)) h2 += smItem("unread", "mail", "sess.mark_unread");
-    h2 += smSep() + smItem("archive", "archive", "sess.archive") +
-      smItem("delete", "trash-2", "common.delete", { danger: true });
-    return h2;
-  }
-  function veMenuDong(focusFirst) {
-    if (!_sm) return;
-    var phone = smPhone(), m = smEl(), s = _sm.s;
-    if (!m) {
-      m = document.createElement("div");
-      m.id = "csRowMenu";
-      m.addEventListener("click", onMenuDongClick);
-      m.addEventListener("keydown", onMenuDongKey);
-      document.body.appendChild(m);
-    }
-    if (phone && !document.getElementById("csRowMenuBg")) {
-      var bg = document.createElement("div");
-      bg.id = "csRowMenuBg";
-      bg.className = "ht-rsheet-bg";
-      bg.onclick = function () { dongMenuDong(false); };
-      document.body.insertBefore(bg, m);
-    }
-    var ten = s.title || s.preview || window.t("sess.untitled");
-    m.className = "ht-rmenu cs-rmenu" + (phone ? " ht-rsheet" : "");
-    m.setAttribute("role", "menu");
-    m.setAttribute("aria-label", ten);
-    m.innerHTML = (phone ? '<div class="ht-rsheet-h"><span class="ht-rsheet-grip" aria-hidden="true"></span><b>' + esc(ten) + '</b></div>' : "") +
-      noiDungMenu(s) + (_sm.err ? '<div class="ht-rm-err" role="alert">' + ic("triangle-alert") + ' <span>' + esc(_sm.err) + '</span></div>' : "");
-    datMenuDong();
-    if (focusFirst) {
-      var first = m.querySelector(".ht-rm-it");
-      if (first && (_sm.kb || phone)) first.focus();
-      else { m.tabIndex = -1; m.focus(); }
-    }
-  }
-  // Desktop: under the row's "...", right edges aligned; above it when there is no room below; inside the window.
-  function datMenuDong() {
-    var m = smEl();
-    if (!m || !_sm) return;
-    if (m.classList.contains("ht-rsheet")) { m.style.left = m.style.top = ""; return; }
-    var row = dongCuaMenu(), a = row ? (row.querySelector(".ci-more") || row) : null;
-    if (!a) return;
-    var r = a.getBoundingClientRect(), vw = window.innerWidth, vh = window.innerHeight;
-    var w = m.offsetWidth, h = m.offsetHeight;
-    var left = Math.max(8, Math.min(r.right - w, vw - w - 8));
-    var top = r.bottom + 4;
-    if (top + h > vh - 8 && r.top - h - 4 >= 8) top = r.top - h - 4;
-    top = Math.max(8, Math.min(top, vh - h - 8));
-    m.style.left = left + "px";
-    m.style.top = top + "px";
-  }
-  var _smNgoai = false;
-  function theoDoiNgoaiMenu() {
-    if (_smNgoai) return;
-    _smNgoai = true;
-    document.addEventListener("mousedown", function (ev) {
-      if (!_sm) return;
-      var m = smEl();
-      if (m && m.contains(ev.target)) return;
-      var more = ev.target.closest && ev.target.closest(".ci-more");
-      var row = more && more.closest(".cside-item");
-      if (row && row.getAttribute("data-sid") === _sm.s.id) return;   // its own "..." closes it through the click
-      if (ev.target.id === "csRowMenuBg") return;
-      dongMenuDong(false);
-    }, true);
-    document.addEventListener("scroll", function () { if (_sm) datMenuDong(); }, true);
-    window.addEventListener("resize", function () { if (_sm) veMenuDong(false); });
-  }
-  function onMenuDongKey(e) {
-    var m = smEl();
-    if (!m) return;
-    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return dongMenuDong(true); }
-    if (e.key === "Tab") { dongMenuDong(false); return; }
-    var its = [].slice.call(m.querySelectorAll(".ht-rm-it"));
-    if (!its.length) return;
-    var i = its.indexOf(document.activeElement);
-    if (e.key === "ArrowDown") { e.preventDefault(); its[(i + 1) % its.length].focus(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); its[(i - 1 + its.length) % its.length].focus(); }
-    else if (e.key === "Home") { e.preventDefault(); its[0].focus(); }
-    else if (e.key === "End") { e.preventDefault(); its[its.length - 1].focus(); }
-    else if (e.key === "ArrowRight" && document.activeElement && document.activeElement.dataset.act === "proj") { e.preventDefault(); document.activeElement.click(); }
-    else if (e.key === "ArrowLeft" && _sm && _sm.view !== "main") { e.preventDefault(); _sm.view = "main"; _sm.kb = true; veMenuDong(true); }
-  }
-  async function onMenuDongClick(e) {
-    var b = e.target.closest && e.target.closest(".ht-rm-it");
-    if (!b || !_sm) return;
-    e.stopPropagation();
-    var act = b.dataset.act, s = _sm.s, mine = _sm;
-    _sm.err = "";
-    var ketQua = function (r) {
-      if (r && r.error) { if (_sm === mine) { _sm.err = window.t("sess.act_err", { err: r.error }); veMenuDong(false); } return; }
-      if (_sm === mine) dongMenuDong(false);
-    };
-    if (act === "proj") { _sm.view = "proj"; _sm.kb = true; return veMenuDong(true); }
-    if (act === "back" || act === "del_no") { _sm.view = "main"; _sm.kb = true; return veMenuDong(true); }
-    if (act === "delete") { _sm.view = "del"; return veMenuDong(true); }
-    if (act === "newproj") { dongMenuDong(false); return newProject(); }
-    if (act.indexOf("move:") === 0) { dongMenuDong(false); return moveTo(s, act.slice(5)); }
-    if (act === "rename") { dongMenuDong(false); return doiTenTaiDong(s); }
-    if (act === "share") {
-      var row = dongCuaMenu(), nut = row && row.querySelector(".ci-more");
-      dongMenuDong(false);
-      return moChiaSeHoiThoai(nut || document.body, s.id);
-    }
-    if (act === "export") {
-      dongMenuDong(false);
-      if (window.NaotaLenh && window.NaotaLenh.xuatHoiThoai) window.NaotaLenh.xuatHoiThoai(s.id);
-      return;
-    }
-    if (act === "pin") { dongMenuDong(false); return togglePin(s, s.timKiem); }
-    if (act === "read") {
-      dongMenuDong(false);
-      if (heldUnread === s.id) heldUnread = null;
-      markRead(s.id); clearDot(s.id); return;
-    }
-    if (act === "unread") {
-      if (s.id === currentId()) heldUnread = s.id;
-      // A read still waiting in its timer would undo this the moment it lands.
-      if (readTimers[s.id]) { clearTimeout(readTimers[s.id]); delete readTimers[s.id]; }
-      return ketQua(await post("/sessions/" + encodeURIComponent(s.id) + "/unread", {}).then(function (r) {
-        cached = null; taiLaiSau(s); refreshProjects();
-        try { if (window.NaotaRailUnread) window.NaotaRailUnread.refresh(); } catch (e) {}
-        return r;
-      }));
-    }
-    if (act === "archive") return ketQua(await luuTru(s, true));
-    if (act === "restore") return ketQua(await luuTru(s, false));
-    if (act === "del_yes") return ketQua(await xoaHan(s));
-  }
-
-  // Rename right on the row: the row turns into a box; Enter saves, Escape puts it back.
-  function doiTenTaiDong(s) {
-    var row = null;
-    if (listEl) listEl.querySelectorAll(".cside-item[data-sid]").forEach(function (x) { if (x.getAttribute("data-sid") === s.id) row = x; });
-    if (!row) return renSession(s);
-    var cu = s.title || s.preview || "";
-    row.classList.add("renaming");
-    row.innerHTML = '<div class="ci-ren"><input class="ci-ren-in" maxlength="120" value="' + esc(cu) + '" aria-label="' + esc(window.t("sess.rename")) + '">' +
-      '<button type="button" class="ci-ren-b" data-ren="x">' + esc(window.t("common.cancel")) + '</button>' +
-      '<button type="button" class="ci-ren-b ci-ren-ok" data-ren="ok">' + esc(window.t("sess.save")) + '</button></div>';
-    row.onclick = function (e) { e.stopPropagation(); };
-    row.oncontextmenu = null;
-    var o = row.querySelector(".ci-ren-in");
-    var xong = false;
-    var huy = function () { if (xong) return; xong = true; taiLaiSau(s); };
-    var luu = async function () {
-      if (xong) return;
-      var t = o.value.trim();
-      if (!t || t === cu) return huy();
-      xong = true;
-      try {
-        var fd = new FormData(); fd.append("title", t);
-        await fetch("/sessions/" + encodeURIComponent(s.id) + "/rename", { method: "POST", body: fd });
-      } catch (e) {}
-      quenPhienProj();      // the title in the chat header reads this cache
-      renderProjChip();
-      cached = null;
-      taiLaiSau(s);
-    };
-    row.querySelector('[data-ren="ok"]').onclick = luu;
-    row.querySelector('[data-ren="x"]').onclick = huy;
-    o.onkeydown = function (e) {
-      if (e.key === "Enter") { e.preventDefault(); luu(); }
-      else if (e.key === "Escape") { e.preventDefault(); huy(); }
-    };
-    o.focus();
-    o.select();
-  }
-
-  // ── Archived chats: the row at the bottom of the column, and the header of their view ──
-  var chanEl = null;
-  function ganChanLuuTru() {
-    var pane = listEl && listEl.parentNode;
-    if (!pane) return;
-    chanEl = el('<button class="cside-arch" type="button" hidden>' + ic("archive") + '<span class="t">' +
-      esc(window.t("sess.arch_title")) + '</span><span class="n"></span>' + ic("chevron-right") + '</button>');
-    chanEl.onclick = function () { moLuuTru(true); };
-    pane.insertBefore(chanEl, listEl.nextSibling);
-  }
-  function veChanLuuTru() {
-    if (!chanEl) return;
-    chanEl.hidden = archView || !archCount;
-    chanEl.querySelector(".t").textContent = window.t("sess.arch_title");
-    chanEl.querySelector(".n").textContent = archCount ? String(archCount) : "";
-  }
-  function dauLuuTru() {
-    var h = el('<div class="cside-arch-top"><button class="cside-arch-back" type="button" title="' + esc(window.t("sess.arch_leave")) +
-      '" aria-label="' + esc(window.t("sess.arch_leave")) + '">' + ic("chevron-left") + '</button><b>' +
-      esc(window.t("sess.arch_title")) + '</b><span class="n">' + (archCount || "") + '</span></div>');
-    h.querySelector(".cside-arch-back").onclick = function () { moLuuTru(false); };
-    return h;
-  }
-  function moLuuTru(on) {
-    archView = !!on;
-    shown = PAGE;
-    cached = null;
-    if (searchEl && searchEl.value) searchEl.value = "";
-    if (listEl) { listEl.innerHTML = ""; listEl.scrollTop = 0; }
-    loadList();
-  }
-
-  // The loading line at the end of the list: when it scrolls into view, the next PAGE loads.
-  var _cuoiObs = null, _dangTaiThem = false;
-  function theoDoiCuoiDanhSach(node) {
-    if (!("IntersectionObserver" in window)) {
-      node.onclick = function () { shown += PAGE; loadList(); };
-      return;
-    }
-    if (_cuoiObs && _cuoiObs.root !== listEl) { _cuoiObs.disconnect(); _cuoiObs = null; }   // the column was mounted again
-    if (!_cuoiObs) {
-      _cuoiObs = new IntersectionObserver(function (ents) {
-        if (_dangTaiThem || !ents.some(function (x) { return x.isIntersecting; })) return;
-        _dangTaiThem = true;
-        shown += PAGE;
-        Promise.resolve(loadList()).then(function () { _dangTaiThem = false; }, function () { _dangTaiThem = false; });
-      }, { root: listEl, rootMargin: "120px" });
-    }
-    _cuoiObs.disconnect();
-    _cuoiObs.observe(node);
-  }
-
-  function moveMenu(anchor, s) {
-    var rows = [{
-      label: window.t("sess.move_none"), on: !s.project_id,
-      run: function () { moveTo(s, ""); },
-    }];
-    if (projects.length) rows.push({ sep: true });
-    projects.forEach(function (p) {
-      rows.push({
-        label: p.name,
-        icon: p.icon || "folder",
-        on: s.project_id === p.id,
-        run: function () { moveTo(s, p.id); },
-      });
-    });
-    if (!projects.length) {
-      rows.push({ sep: true });
-      rows.push({ label: window.t("sess.proj_new"), run: function () { newProject(); } });
-    }
-    openMenu(anchor, rows);
-  }
-
-  async function moveTo(s, pid) {
-    await post("/sessions/" + encodeURIComponent(s.id) + "/project",
-               { project_id: pid, brain: brain() });
-    await loadProjects();      // số hội thoại của project vừa đổi
-    quenPhienProj();
-    renderProjChip();
-    cached = null;
-    loadList();
-  }
-
-  window.NaotaChatSide = { mount: mount, refresh: refresh, tab: chonTab, unreadSkipQuery: unreadSkipQuery,
-                           chip: renderProjChip, moKhung: openProjDrawer,
-                           moKhungCuoc: openCuocDrawer,
-                           // Trang Cộng sự mở đúng ngăn kéo này cho MỘT trợ lý (nút "File &
-                           // link" trong Cài đặt trợ lý).
-                           moKhungAgent: openAgentDrawer,
-                           // Trang Cộng sự: một ngăn kéo, công tắc "của trợ lý / chỉ
-                           // cuộc này" ở đầu. Cả nút trên thanh đầu lẫn nút trong Cài đặt đi đây.
-                           moTaiLieu: openTaiLieuCongSu,
-                           // Bảng nổi (menu project) cho trang khác mượn - trang Cộng sự dùng
-                           // đúng khuôn này cho bộ chọn nhóm, để hai chỗ nhìn và bấm y nhau.
-                           menu: openMenu, dongMenu: closeMenu };
-  // Cầu nối cho app.js: hội thoại VỪA được mint id trong lúc đang mở một project thì tự rơi
-  // vào project đó. Phải gắn nhãn ngay tại lúc bấm gửi vì id sinh ở phía client, còn hàng
-  // trong DB thì tới lượt server xử lý mới có - endpoint tự tạo hàng khi nhận kèm brain.
-  window.NaotaProjects = {
-    current: curProject,
-    // The project a new chat of `channel` is born in: that history column's pick, "" for none. The
-    // Partners page sends it with POST /sessions/new, because an assistant's chat is made on the server before its
-    // first message, so claim() below never sees it.
-    forChannel: function (channel) {
-      if (!projectsOnFor(channel)) return "";
-      var p = "";
-      try { p = localStorage.getItem(projKeyFor(String(channel || ""))) || ""; } catch (e) {}
-      return p === "none" ? "" : p;
-    },
-    // Returns the request (2026-11-15), so the first message of the chat waits for it: the server reads the chat's
-    // project at the start of the turn to bring the project's GitHub repos in (main._seed_chat_repos).
-    claim: function (sid) {
-      var p = mainProject();
-      if (!sid || !p || p === "none") return;
-      return post("/sessions/" + encodeURIComponent(sid) + "/project",
-                  { project_id: p, brain: brain() });
-    },
-  };
-
-  // Cập nhật khi có lượt chat mới / đổi phiên / đổi brain
-  window.addEventListener("naota:sessions-changed", function (e) {
-    // Every change of chat, every finished turn and every background message that lands: the chat on
-    // screen is read, so its red dot goes out here and on the server.
-    markCurrentRead();
-    // Performance: a plain switch to a chat already in the list changes nothing in the list but which row
-    // is lit. Re-fetching it (and its GitHub icons) on every click cost two round trips and redrew every row.
-    if (e && e.detail && e.detail.reason === "open" && chiToDongDangMo()) return;
-    refresh();
-  });
-  document.addEventListener("visibilitychange", markCurrentRead);
-  // Read in this tab or another one: the dot goes away here too.
-  window.addEventListener("naota:session-read", function (e) {
-    var sid = e && e.detail && e.detail.session_id;
-    if (sid) clearDot(sid);
-    refreshProjects();
-  });
-  // Chip phải tự sống KHÔNG phụ thuộc cột trái: refresh() thoát sớm khi chưa mount sidebar,
-  // mà chip còn đứng ở màn Naota nơi cột đó chưa bao giờ mount. Đổi phiên là đổi project có
-  // hiệu lực, nên bỏ cache rồi vẽ lại.
-  window.addEventListener("naota:sessions-changed", function () {
-    quenPhienProj();
-    renderProjChip();
-  });
-  document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && pdEl && pdEl.classList.contains("on")) closeProjDrawer();
-  });
-  // Đổi ngôn ngữ giao diện: phần khung dựng MỘT lần (nút đóng, nút đổi tên) không tự vẽ lại
-  // như thân khung, nên bỏ hẳn node đi để lần mở sau dựng lại bằng từ điển mới.
-  window.addEventListener("naota:i18n", function () {
-    // Sidebar có thể đã dựng trước khi từ điển tải xong. Các nhãn cố định mang data-i18n
-    // được applyDom cập nhật; project và danh sách là dữ liệu động nên vẽ lại tại đây.
-    if (side) {
-      renderProjBar();
-      var q = searchEl && searchEl.value.trim();
-      if (q) doSearch(q);
-      else loadList();
-    }
-    var dangMo = !!(pdEl && pdEl.classList.contains("on"));
-    var laCuoc = pdLaCuoc();
-    var ag = pdLaAgent() ? { slug: (agentTS || {}).slug, name: (agentTS || {}).name } : null;
-    var id = projChiTiet && projChiTiet.id;
-    if (pdEl && pdEl.parentNode) pdEl.parentNode.removeChild(pdEl);
-    pdEl = null;
-    document.body.classList.remove("pd-open");
-    // Mở lại ĐÚNG chế độ đang xem. Trước đây chỉ mở lại project, nên đổi ngôn ngữ trong lúc
-    // đang xem file của cuộc là khung biến mất không lý do.
-    if (dangMo && laCuoc) openCuocDrawer();
-    else if (dangMo && ag && ag.slug) openAgentDrawer(ag.slug, ag.name);
-    else if (dangMo && id) openProjDrawer(id);
-    renderProjChip();
-  });
-
-  function bindGlobal() {
-    var gs = document.getElementById("graphSource");
-    if (gs) gs.addEventListener("change", refresh);
-    // Nút "Lịch sử" → mở thẳng workspace với sidebar. Đặt INLINE trong hàng nút header
-    // (.hud-actions) để không đè lên nút Cài đặt/Reset; fallback về body nếu chưa có header.
-    var btn = el('<div id="nt-sess-btn">' + ic("history") + ' <span class="nt-sess-lbl"></span></div>');
-    // Nút này dựng NGAY lúc tải trang, có thể trước khi từ điển về, mà t() lúc đó trả về
-    // chính cái khoá. Nên vẽ nhãn qua một hàm và vẽ lại khi từ điển sẵn sàng/đổi ngôn ngữ.
-    function drawLabelBtn() {
-      btn.title = window.t("sess.hist_title");
-      var lbl = btn.querySelector(".nt-sess-lbl");
-      if (lbl) lbl.textContent = window.t("sess.hist");
-    }
-    drawLabelBtn();
-    window.addEventListener("naota:i18n", drawLabelBtn);
-    btn.onclick = function () { if (window.NaotaChatStage) window.NaotaChatStage.showSide(); };
-    var host = document.querySelector(".hud-actions");
-    (host || document.body).appendChild(btn);
-    // Prefetch danh sách sau khi cockpit đã yên: bấm Lịch sử lần đầu là có sẵn dữ liệu.
-    // Kèm danh sách project vì chip ở thanh tiêu đề khung chat cần tên + số file/link ngay,
-    // trong khi cột trái (nơi vẫn gọi loadProjects) chỉ mount khi mở trang Trò chuyện.
-    setTimeout(function () {
-      fetchList().catch(function () {});
-      loadProjects();
-    }, 1500);
-  }
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bindGlobal);
-  else bindGlobal();
+// NAOTA chat history column. chat-zoom.js and the Partners page give it a container through
+// window.NaotaChatSide.attach; it draws the "new chat" button, the search box, the project picker and the
+// chats grouped by day. Each row has one "..." menu (pin, move, rename, share, export, read state, archive,
+// delete), shown as a dropdown on a desktop and as a bottom sheet on a phone. The same file owns the
+// project / chat / assistant documents drawer and the chip in the chat title bar.
+(() => {
+	'use strict';
+
+	// Dates follow the interface language, not a fixed Vietnamese locale.
+	const uiLocale = () => (window.NaotaI18n && NaotaI18n.locale()) || 'vi-VN';
+	function htmlToNode(markup) {
+		const holder = document.createElement('div');
+		holder.innerHTML = markup.trim();
+		return holder.firstChild;
+	}
+	function escapeHtml(raw) {
+		return (raw || '')
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;')
+			.replace(/'/g, '&#39;');
+	}
+	// Value of `read()`, or `fallback` when it throws (blocked storage, a module that is not loaded yet).
+	function attempt(read, fallback) {
+		try {
+			return read();
+		} catch (failure) {
+			return fallback;
+		}
+	}
+	const sessionsApi = () => window.NaotaSessions;
+	const activeBrain = () => attempt(() => sessionsApi() && sessionsApi().brain(), '') || 'brain';
+	const openChatId = () => attempt(() => sessionsApi() && sessionsApi().current(), null) || null;
+
+	// Unread state. The server flags a chat once Naota answers after the owner last looked; the chat visible on
+	// screen counts as read.
+	function chatVisible() {
+		if (document.visibilityState && document.visibilityState !== 'visible') return false;
+		const chatArea = document.getElementById('chatArea');
+		return !!(chatArea && chatArea.getClientRects().length);
+	}
+	// A chat that is still running shows a spinner instead of a dot, so it is left out of the server's unread
+	// counts.
+	function chatBusy(sid) {
+		return !!(sid && window.NaotaRunning && window.NaotaRunning.has(sid));
+	}
+	// "Mark as unread" on the open chat: keep it unread until the owner leaves it or a new turn starts there.
+	let keptUnreadId = null;
+	function isKeptUnread(sid) {
+		if (keptUnreadId && (keptUnreadId !== openChatId() || chatBusy(keptUnreadId)))
+			keptUnreadId = null;
+		return !!keptUnreadId && sid === keptUnreadId;
+	}
+	function skipIdsForUnread() {
+		const skipIds = [];
+		if (window.NaotaRunning)
+			for (const id of window.NaotaRunning) {
+				if (id && skipIds.length < 50) skipIds.push(String(id));
+			}
+		const current = openChatId();
+		if (current && chatVisible() && !isKeptUnread(current) && skipIds.indexOf(current) < 0)
+			skipIds.push(current);
+		return skipIds;
+	}
+	function skipParam() {
+		const skipIds = skipIdsForUnread();
+		return skipIds.length ? `&skip=${encodeURIComponent(skipIds.join(','))}` : '';
+	}
+	// One pending timer per chat, so switching quickly still reports every chat as read.
+	const readDebounce = {};
+	const READ_REPORT_DELAY_MS = 400;
+	function reportRead(sid) {
+		if (!sid || readDebounce[sid]) return;
+		// Many events fire per turn; send a single request.
+		const send = () => {
+			delete readDebounce[sid];
+			attempt(() =>
+				fetch(`/sessions/${encodeURIComponent(sid)}/read`, { method: 'POST' }).catch(() => {}),
+			);
+		};
+		readDebounce[sid] = setTimeout(send, READ_REPORT_DELAY_MS);
+	}
+	function readOpenChat() {
+		const sid = openChatId();
+		if (sid && chatVisible() && !isKeptUnread(sid)) {
+			reportRead(sid);
+			dropUnreadDot(sid);
+		}
+	}
+	// Remove one chat's dot from the visible rows and the cache without a reload.
+	function dropUnreadDot(sid) {
+		for (const item of (listCache && listCache.items) || []) {
+			if (item.id === sid) item.unread = false;
+		}
+		for (const rowEl of chatRows()) {
+			if (rowEl.getAttribute('data-sid') !== sid) continue;
+			rowEl.classList.remove('has-unread');
+			const dotEl = rowEl.querySelector('.ci-unread');
+			if (dotEl) dotEl.remove();
+		}
+	}
+	// Chat rows currently drawn in the history list (none before the column is mounted).
+	function chatRows() {
+		return historyList ? Array.from(historyList.querySelectorAll('.cside-item[data-sid]')) : [];
+	}
+
+	const twoDigits = (n) => String(n).padStart(2, '0');
+	// Time for today's chats, day/month for this year, day/month/yy before that.
+	function shortStamp(ts) {
+		return attempt(() => {
+			const when = new Date(ts * 1000);
+			const today = new Date();
+			if (when.toDateString() === today.toDateString()) {
+				return when.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' });
+			}
+			const dayMonth = `${twoDigits(when.getDate())}/${twoDigits(when.getMonth() + 1)}`;
+			const sameYear = when.getFullYear() === today.getFullYear();
+			return sameYear ? dayMonth : `${dayMonth}/${String(when.getFullYear()).slice(2)}`;
+		}, '');
+	}
+
+	function dayBucket(ts) {
+		const midnight = new Date();
+		midnight.setHours(0, 0, 0, 0);
+		const dayStart = midnight.getTime() / 1000;
+		// Day group labels have their own keys, independent from the usage page wording.
+		if (ts >= dayStart) return window.t('sess.grp_hom_nay');
+		if (ts >= dayStart - 86400) return window.t('sess.grp_hom_qua');
+		if (ts >= dayStart - 6 * 86400) return window.t('sess.grp_7days');
+		return window.t('cs.cl_older');
+	}
+
+	// The mounted column and the nodes inside it.
+	let columnEl = null;
+	let historyList = null;
+	let searchBox = null;
+	let searchDelay = null;
+	let refreshDelay = null;
+	// Channel filter, used by the Partners page: the same column, showing only one assistant's or workflow's
+	// chats. State lives at file level because only one page mounts the column at a time.
+	let channelFilter = '';
+	let newChatHandler = null; // Partners page override for the "new chat" button.
+	// Optional row decorator from the host page: returns {dau, meta} HTML for a row. The column never fetches
+	// that data itself.
+	let rowDecorator = null;
+	// Which side tab (chats or brain folders) was last used.
+	const SIDE_TAB_KEY = 'naota.chatside.tab';
+	let sideTab = 'chat';
+	let treePane = null;
+	const storedSideTab = () =>
+		attempt(() => localStorage.getItem(SIDE_TAB_KEY), '') === 'files' ? 'files' : 'chat';
+
+	// The picked project is a per-device view choice, kept in localStorage per brain: "" means all, "none"
+	// means chats without a project, anything else is a project id.
+	const PROJECT_PICK_KEY = 'naota.chatside.project';
+	let projectList = [];
+	let projectBar = null;
+	let looseUnread = 0;
+	let autoFileChats = false;
+	let projectsTimer = null;
+	let projectsSeq = 0;
+	let projectsFor = ''; // Channel whose counts projectList currently holds.
+
+	// Each history column remembers its own project pick; the Chat page keeps the original key.
+	function pickKeyFor(channel) {
+		return `${PROJECT_PICK_KEY}.${activeBrain()}${channel ? `|${channel}` : ''}`;
+	}
+	const pickKey = () => pickKeyFor(channelFilter);
+	const storedPick = (key) => attempt(() => localStorage.getItem(key), '') || '';
+	const pickedProject = () => storedPick(pickKey());
+	// The Chat page pick, whichever column is mounted. Chats minted in the browser are always Naota's own, so
+	// claim() reads this one.
+	const chatPageProject = () => storedPick(pickKeyFor(''));
+	// Workflow histories have no projects; the Chat page, assistants and coding chats do.
+	function channelUsesProjects(channel) {
+		return !channel || /^(agent|coding):/.test(String(channel));
+	}
+	const usesProjects = () => channelUsesProjects(channelFilter);
+	const filterProject = () => (usesProjects() ? pickedProject() : '');
+	// Channel query for /sessions, /sessions/search and /projects. An assistant's history includes its bots
+	// (bots=1).
+	function channelParams() {
+		if (!channelFilter) return '';
+		const bots = channelFilter.startsWith('agent:') ? '&bots=1' : '';
+		return `&channel=${encodeURIComponent(channelFilter)}${bots}`;
+	}
+	function storePickedProject(id) {
+		attempt(() => (id ? localStorage.setItem(pickKey(), id) : localStorage.removeItem(pickKey())));
+	}
+	const findProject = (id) => projectList.find((proj) => proj.id === id) || null;
+	// The picked project's unread chats already show dots in the list; only the others need a folder dot.
+	function projectHasNews(proj) {
+		return proj.id !== pickedProject() && Number(proj.unread_count) > 0;
+	}
+	function looseChatsHaveNews() {
+		return pickedProject() !== 'none' && looseUnread > 0;
+	}
+	function someFolderUnread() {
+		return looseChatsHaveNews() || projectList.some(projectHasNews);
+	}
+	function pickerRowHasNews(id) {
+		if (id === 'none') return looseChatsHaveNews();
+		const proj = findProject(id);
+		return !!(proj && projectHasNews(proj));
+	}
+	function unreadDotHtml(unread) {
+		const caption = escapeHtml(window.t('sess.proj_unread'));
+		const hidden = unread ? '' : ' hidden';
+		return `<span class="cs-proj-unread" role="img" title="${caption}" aria-label="${caption}"${hidden}></span>`;
+	}
+	function syncUnreadDots() {
+		if (projectBar) {
+			const dotEl = projectBar.querySelector('.cs-proj-unread');
+			if (dotEl) dotEl.hidden = !someFolderUnread();
+		}
+		// Update an open picker in place so it keeps focus.
+		if (popoverEl)
+			for (const rowEl of popoverEl.querySelectorAll('[data-unread-project]')) {
+				let dotEl = rowEl.querySelector('.cs-proj-unread');
+				if (dotEl) dotEl.hidden = !pickerRowHasNews(rowEl.getAttribute('data-unread-project'));
+			}
+	}
+	function queueProjectsReload() {
+		if (!projectBar) return;
+		clearTimeout(projectsTimer);
+		projectsTimer = setTimeout(() => fetchProjects(), 150);
+	}
+	// Returns HTML (the icon is an svg); the typed name is escaped here.
+	function pickerLabelHtml() {
+		const current = pickedProject();
+		if (!current) return `${ic('layers')} ${window.t('sess.proj_all')}`;
+		if (current === 'none') return `${ic('circle')} ${window.t('sess.proj_none')}`;
+		const proj = findProject(current);
+		if (!proj) return `${ic('layers')} ${window.t('sess.proj_all')}`;
+		return `${projectIcon(proj)} ${escapeHtml(proj.name)}`;
+	}
+
+	// Folder icon when the project has none.
+	function projectIcon(proj) {
+		return projectIconSvg((proj || {}).icon) || ic('folder');
+	}
+
+	// Parsed JSON of a GET; rejects on a network or parse error.
+	const getJson = (url) => fetch(url).then((res) => res.json());
+
+	async function postForm(endpoint, payload) {
+		const form = new FormData();
+		for (const field of Object.keys(payload || {})) {
+			form.append(field, payload[field]);
+		}
+		return fetch(endpoint, { method: 'POST', body: form })
+			.then((res) => res.json())
+			.catch((failure) => ({ error: String(failure) }));
+	}
+
+	async function fetchProjects() {
+		const askedBrain = activeBrain(),
+			askedChannel = channelFilter,
+			ticket = ++projectsSeq;
+		const labelBefore = pickerLabelHtml();
+		try {
+			// Counts are for the column on screen.
+			const reply = await (
+				await fetch(
+					`/projects?brain=${encodeURIComponent(askedBrain)}${channelParams()}${skipParam()}`,
+				)
+			).json();
+			if (ticket !== projectsSeq || askedBrain !== activeBrain() || askedChannel !== channelFilter)
+				return;
+			projectList = reply.projects || [];
+			projectsFor = askedChannel;
+			looseUnread = Number(reply.ungrouped_unread) || 0;
+			autoFileChats = reply.auto_project === true;
+		} catch (failure) {
+			return;
+		}
+		// The picked project was deleted elsewhere: fall back to all chats.
+		const current = pickedProject();
+		if (current && current !== 'none' && !findProject(current)) storePickedProject('');
+		// Usually only counts changed: keep the picker button (and its focus) unless the label moved.
+		if (
+			labelBefore !== pickerLabelHtml() ||
+			(projectBar && !projectBar.querySelector('.cs-proj-cur'))
+		)
+			drawProjectBar();
+		drawChatChips();
+		paintProjectTags();
+		syncUnreadDots();
+	}
+
+	// Project tag on a chat row. Rows can be drawn before /projects answers, so the tag is a placeholder filled
+	// in later.
+	function projectTagHtml(pid) {
+		const proj = findProject(pid);
+		return proj
+			? `${projectIcon(proj)}<span class="ci-proj-name">${escapeHtml(proj.name || '')}</span>`
+			: '';
+	}
+	function paintProjectTags() {
+		if (!historyList) return;
+		for (const tagEl of historyList.querySelectorAll('.ci-proj[data-pid]')) {
+			let proj = findProject(tagEl.getAttribute('data-pid'));
+			tagEl.innerHTML = projectTagHtml(tagEl.getAttribute('data-pid'));
+			tagEl.title = proj ? window.t('sess.proj_tag_title', { ten: proj.name || '' }) : '';
+		}
+	}
+
+	function drawProjectBar() {
+		if (!projectBar) return;
+		const current = pickedProject();
+		projectBar.innerHTML = [
+			`<button class="cs-proj-cur" type="button" title="`,
+			`${escapeHtml(window.t('sess.proj_pick_title'))}"><span class="cs-proj-name">`,
+			`${pickerLabelHtml()}</span>${unreadDotHtml(someFolderUnread())}`,
+			`<span class="cs-proj-caret">${ic('chevron-down')}</span></button>`,
+			`${current ? `<button class="cs-proj-x" type="button" title="${escapeHtml(window.t('sess.proj_clear_title'))}">${ic('x')}</button>` : ''}`,
+			`<button class="cs-proj-add" type="button" title="`,
+			`${escapeHtml(window.t('sess.proj_add_title'))}">${ic('folder-plus')}</button>`,
+		].join('');
+		projectBar.querySelector('.cs-proj-cur').onclick = (evt) => {
+			showProjectPicker(evt.currentTarget);
+		};
+		projectBar.querySelector('.cs-proj-add').onclick = () => {
+			createProject();
+		};
+		const clearBtn = projectBar.querySelector('.cs-proj-x');
+		if (clearBtn)
+			clearBtn.onclick = () => {
+				selectProject('');
+			};
+	}
+
+	function selectProject(id) {
+		storePickedProject(id);
+		shownCount = HISTORY_STEP;
+		listCache = null; // the cache belongs to the old filter
+		drawProjectBar();
+		drawChatChips();
+		reloadHistory();
+	}
+
+	function showProjectPicker(anchorEl) {
+		const current = pickedProject();
+		const entries = [
+			{
+				label: window.t('sess.proj_all'),
+				icon: 'layers',
+				on: !current,
+				run: () => selectProject(''),
+			},
+			// "none" never collides with a real id (ids are hex uuids).
+			{
+				label: window.t('sess.proj_none'),
+				icon: 'circle',
+				on: current === 'none',
+				projectId: 'none',
+				unread: looseChatsHaveNews(),
+				run: () => selectProject('none'),
+			},
+		];
+		if (projectList.length) entries.push(SEPARATOR);
+		for (const proj of projectList) {
+			entries.push({
+				label: proj.name,
+				icon: proj.icon || 'folder',
+				right: proj.session_count == null ? '' : String(proj.session_count), // null while this column's counts load
+				on: current === proj.id,
+				projectId: proj.id,
+				unread: projectHasNews(proj),
+				run: () => selectProject(proj.id),
+				pinIcon: proj.pinned ? 'pin' : '',
+				// One "..." button per project instead of hover icons: room for long names, and it works on touch screens.
+				acts: [
+					{
+						icon: 'ellipsis-vertical',
+						title: window.t('sess.proj_acts'),
+						run: () => showProjectActions(anchorEl, proj),
+					},
+				],
+			});
+		}
+		entries.push(SEPARATOR);
+		entries.push({ label: window.t('sess.proj_new'), run: () => createProject() });
+		// Automatic filing of chats into a matching project; off unless ticked.
+		if (projectList.length) {
+			entries.push({
+				label: window.t('sess.auto_project'),
+				icon: autoFileChats ? 'circle-check' : 'circle',
+				on: autoFileChats,
+				run: () => flipAutoFiling(),
+			});
+		}
+		if (projectList.length > 1 && window.NaotaReorder) {
+			entries.push({
+				label: window.t('reorder.menu_projects'),
+				icon: 'arrow-up-down',
+				run: () => sortProjects(),
+			});
+		}
+		showPopover(anchorEl, entries);
+	}
+
+	function flipAutoFiling() {
+		const enable = !autoFileChats,
+			form = new FormData();
+		form.append('section', 'chat');
+		form.append('data', JSON.stringify({ auto_project: enable }));
+		fetch('/settings', { method: 'POST', body: form, credentials: 'same-origin' })
+			.then((res) => res.json())
+			.then((reply) => {
+				if (!reply || reply.ok === false) throw new Error('save');
+				autoFileChats = enable;
+				if (window.NaotaToast)
+					window.NaotaToast(window.t(enable ? 'sess.auto_project_on' : 'sess.auto_project_off'));
+			})
+			.catch(() => {
+				if (window.NaotaToast) window.NaotaToast(window.t('sess.auto_project_fail'), true);
+			});
+	}
+
+	function sortProjects() {
+		const reorder = window.NaotaReorder,
+			brainId = activeBrain();
+		reorder.open({
+			title: window.t('reorder.title_projects'),
+			items: projectList.map((proj) => ({
+				id: proj.id,
+				label: proj.name,
+				icon: proj.icon || 'folder',
+			})),
+			save: (orderedIds) =>
+				reorder
+					.post('/projects/order', { brain: brainId, order: JSON.stringify(orderedIds) })
+					.then((res) => {
+						if (!res.ok) return (res.d && res.d.error) || window.t('reorder.save_err');
+						return Promise.resolve(fetchProjects()).then(() => '');
+					}),
+		});
+	}
+
+	// Reorder pinned chats; receives the pinned rows currently listed.
+	function sortPinnedChats(pinnedList) {
+		const reorder = window.NaotaReorder;
+		reorder.open({
+			title: window.t('reorder.title_pins'),
+			items: pinnedList.map((chat) => ({
+				id: chat.id,
+				label: chat.title || chat.preview || window.t('sess.untitled'),
+				icon: 'pin',
+			})),
+			save: (orderedIds) =>
+				reorder.post('/sessions/pin-order', { order: JSON.stringify(orderedIds) }).then((res) => {
+					if (!res.ok) return (res.d && res.d.error) || window.t('reorder.save_err');
+					listCache = null;
+					return Promise.resolve(reloadHistory()).then(() => '');
+				}),
+		});
+	}
+
+	// Actions of one project, shown inside the same popover with a way back, so there is never a second layer
+	// to close.
+	function showProjectActions(anchorEl, proj) {
+		showPopover(anchorEl, [
+			// The full project name, wrapped, so the owner can confirm which project is being changed.
+			{
+				label: proj.name,
+				icon: proj.icon || 'folder',
+				wrap: true,
+				run: () => selectProject(proj.id),
+			},
+			SEPARATOR,
+			{
+				label: proj.pinned ? window.t('sess.proj_unpin') : window.t('sess.proj_pin'),
+				icon: 'pin',
+				run: () => toggleProjectPin(proj),
+			},
+			{
+				label: window.t('sess.proj_drawer'),
+				icon: 'sliders-horizontal',
+				run: () => showProjectDrawer(proj.id),
+			},
+			{
+				label: window.t('sess.proj_icon'),
+				icon: 'palette',
+				run: () =>
+					showIconPicker(anchorEl, proj.icon || '', (picked) => {
+						postForm(`/projects/${encodeURIComponent(proj.id)}/update`, { icon: picked }).then(
+							fetchProjects,
+						);
+					}),
+			},
+			{ label: window.t('proj.rename'), icon: 'pencil', run: () => retitleProject(proj) },
+			SEPARATOR,
+			{ label: window.t('sess.proj_delete'), icon: 'trash-2', run: () => deleteProject(proj) },
+			SEPARATOR,
+			{
+				label: window.t('sess.proj_back'),
+				icon: 'chevron-left',
+				run: () => showProjectPicker(anchorEl),
+			},
+		]);
+	}
+
+	// Form flag for a boolean field.
+	const flag = (on) => (on ? '1' : '0');
+	const pinUrl = (kind, id) => `/${kind}/${encodeURIComponent(id)}/pin`;
+
+	async function toggleProjectPin(proj) {
+		await postForm(pinUrl('projects', proj.id), { pinned: flag(!proj.pinned) });
+		await fetchProjects();
+		// drawProjectBar() replaced the old anchor, so look it up again.
+		const anchorBtn = projectBar && projectBar.querySelector('.cs-proj-cur');
+		// Pinning changes the order, so show the reordered list next.
+		if (anchorBtn) showProjectPicker(anchorBtn);
+	}
+
+	// Trimmed answer of a prompt, or '' when cancelled or blank.
+	const askName = (key, current) => (prompt(window.t(key), current) || '').trim();
+
+	async function createProject() {
+		const name = askName('sess.proj_new_q', '');
+		if (!name) return;
+		const created = await postForm('/projects', { name, brain: activeBrain() });
+		await fetchProjects();
+		if (!created || !created.id) return;
+		selectProject(created.id);
+		// Start an empty chat that will be claimed into the new project, then open the drawer with the welcome
+		// banner. On the Partners page the host makes a chat with that assistant instead.
+		attempt(() => (newChatHandler ? newChatHandler() : sessionsApi() && sessionsApi().new()));
+		forgetChatMeta();
+		showWelcome = true;
+		showProjectDrawer(created.id);
+	}
+
+	async function retitleProject(proj) {
+		const name = askName('sess.proj_rename_q', proj.name || '');
+		if (name) await postForm(`/projects/${encodeURIComponent(proj.id)}/update`, { name });
+		else return;
+		await fetchProjects();
+		drawProjectBar();
+	}
+
+	async function deleteProject(proj) {
+		// total_count covers every page and archived chats; session_count only this column.
+		const chatTotal =
+			proj.total_count != null ? Number(proj.total_count) || 0 : proj.session_count || 0;
+		const countLine = chatTotal
+			? window.t('sess.proj_del_n', { count: chatTotal })
+			: window.t('sess.proj_del_empty');
+		if (!confirm(`${window.t('sess.proj_del_q', { ten: proj.name || '' })}\n\n${countLine}`))
+			return;
+		await postForm(`/projects/${encodeURIComponent(proj.id)}/delete`, {});
+		if (projectDetail && projectDetail.id === proj.id) {
+			projectDetail = null;
+			closeDrawer();
+		}
+		forgetChatMeta();
+		if (pickedProject() === proj.id) storePickedProject('');
+		await fetchProjects();
+		reloadHistory();
+	}
+
+	// Project drawer (instructions, learned notes, documents). The chip describes the project of the open chat
+	// (sessions.project_id), which can differ from the list filter.
+
+	const INSTRUCTIONS_CHAR_LIMIT = 4000; // PROJECT_INSTRUCTIONS_MAX in server/sessions.py
+	let projectDetail = null;
+	let drawerTab = 'instr';
+	let drawerEl = null; // built once, attached to body
+	let instructionsTimer = null;
+	let showWelcome = false; // welcome banner right after creating a project
+	// Add form mode: "search" (brain file), "upload", "link" or "repo".
+	let addFormOpen = false,
+		addMode = 'search';
+	// "project", "cuoc" (the open chat) or "agent" (one assistant)
+	let drawerMode = 'project';
+	let chatMeta = { sid: '', pid: '', title: '', archived: false }; // cached /meta answer for the open chat
+
+	function phrase(key, vars) {
+		return window.t ? window.t(key, vars) : key;
+	}
+
+	// The project that applies to the current chat.
+	async function projectOfChat() {
+		const sid = openChatId();
+		// Before the server knows the chat, use the pick that will claim it: the assistant column on the Partners
+		// page, the Chat page otherwise.
+		const picked = onPartnersPage() ? pickedProject() : chatPageProject();
+		const pickedReal = picked && picked !== 'none' ? picked : '';
+		if (!sid) return pickedReal;
+		if (chatMeta.sid === sid) return chatMeta.pid;
+		let pid = '',
+			heading = '',
+			archived = false;
+		try {
+			const res = await fetch(`/sessions/${encodeURIComponent(sid)}/meta`);
+			if (res.ok) {
+				const reply = await res.json();
+				pid = (reply && reply.project_id) || '';
+				heading = (reply && reply.title) || '';
+				archived = !!(reply && reply.archived);
+			} else pid = pickedReal; // 404: the id exists only in the browser so far
+		} catch (failure) {
+			return pickedReal;
+		} // network error: do not cache a guess
+		chatMeta = { sid: sid, pid: pid, title: heading, archived: archived };
+		return pid;
+	}
+
+	function forgetChatMeta() {
+		chatMeta = { sid: '', pid: '', title: '', archived: false };
+	}
+	// Partners page visible with an assistant column mounted.
+	function projectChipHtml(proj) {
+		const counts = [
+			proj.file_count ? `<span class="pc-n">${ic('file-text')}${proj.file_count}</span>` : '',
+			proj.link_count ? `<span class="pc-n">${ic('link')}${proj.link_count}</span>` : '',
+		].join('');
+		// A dot marks a project that already feeds the chat something.
+		const feeds = proj.has_instructions || proj.file_count || proj.link_count;
+		const name = `<span class="pc-name">${escapeHtml(proj.name)}</span>`;
+		const meta = counts ? `<span class="pc-meta">${counts}</span>` : '';
+		const title = escapeHtml(phrase('proj.chip_title'));
+		return `<button class="proj-chip${feeds ? ' co-gi' : ''}" type="button" title="${title}"><span class="pc-ico">${projectIcon(proj)}</span>${name}${meta}<span class="pc-dot"></span></button>`;
+	}
+	function onPartnersPage() {
+		const chipHost = document.querySelector('.proj-chip-host[data-proj-only]');
+		return !!(channelFilter && chipHost && chipHost.getClientRects().length);
+	}
+
+	// Title of the open chat beside the collapse button; it reuses the /meta answer, and clicking it renames a
+	// saved chat.
+	function drawChatTitle() {
+		const hostEls = document.querySelectorAll('.cp-conv-host');
+		if (!hostEls.length) return;
+		const sid = openChatId();
+		const done = !!(sid && chatMeta.sid === sid && chatMeta.title);
+		const text = done ? chatMeta.title : phrase('top.new_chat');
+		for (const host of hostEls) {
+			let existing = host.querySelector('.cp-conv');
+			if (existing && existing.dataset.sid === (sid || '') && existing.dataset.text === text)
+				continue; // unchanged, skip the redraw
+			const hint = escapeHtml(done ? phrase('cs.cp_title_rename', { ten: text }) : text);
+			const label = `<span class="cp-conv-t">${escapeHtml(text)}</span>${done ? ic('pencil') : ''}`;
+			host.innerHTML = `<button class="cp-conv${done ? '' : ' is-new'}" type="button" title="${hint}" aria-label="${hint}">${label}</button>`;
+			const btn = host.querySelector('.cp-conv');
+			btn.dataset.sid = sid || '';
+			btn.dataset.text = text;
+			if (done) btn.onclick = () => promptRename({ id: sid, title: text });
+		}
+	}
+
+	async function drawChatChips() {
+		const hostEls = document.querySelectorAll('.proj-chip-host');
+		if (!hostEls.length) return;
+		const pid = await projectOfChat();
+		drawChatTitle();
+		let proj = pid ? findProject(pid) : null;
+		// After a reload the project list may not be there yet. Load it here directly: fetchProjects() calls back
+		// into this function.
+		if (pid && !proj && !projectList.length) {
+			// Ask for the mounted column's counts, and keep the answer only if that column is still mounted.
+			const askedChannel = channelFilter;
+			const url = `/projects?brain=${encodeURIComponent(activeBrain())}${channelParams()}`;
+			const reply = await getJson(url).catch(() => null);
+			if (reply && !projectList.length && askedChannel === channelFilter) {
+				projectList = reply.projects || [];
+				projectsFor = askedChannel;
+			}
+			proj = findProject(pid);
+		}
+		// Paperclip (documents of this chat) and share buttons, whenever the chat is saved.
+		let markup = openChatId()
+			? [
+					`<button class="cts-btn" type="button" title="${escapeHtml(phrase('cts.open'))}">`,
+					`${ic('paperclip')}</button><button class="cts-btn cts-share" type="button" title="`,
+					`${escapeHtml(phrase('cts.share'))}" aria-label="${escapeHtml(phrase('cts.share'))}">`,
+					`${ic('share-2')}</button>`,
+				].join('')
+			: '';
+		// The chip is built alone (the Partners bar shows only the chip) and appended to the buttons.
+		const chipHtml = proj ? projectChipHtml(proj) : '';
+		markup += chipHtml;
+		// Archived chat: say so in the bar, with a way back.
+		const sidOpen = openChatId();
+		if (sidOpen && chatMeta.sid === sidOpen && chatMeta.archived) {
+			markup = [
+				`<button class="cs-arch-chip" type="button" title="`,
+				`${escapeHtml(phrase('sess.arch_back'))}">${ic('archive')}<span>`,
+				`${escapeHtml(phrase('sess.arch_chip'))}</span><b>`,
+				`${escapeHtml(phrase('sess.arch_back'))}</b></button>${markup}`,
+			].join('');
+		}
+		// The Partners page bar has its own paperclip, so hosts marked data-proj-only get the project chip alone.
+		for (const host of hostEls) {
+			host.innerHTML = host.hasAttribute('data-proj-only') ? chipHtml : markup;
+			let archBtn = host.querySelector('.cs-arch-chip');
+			if (archBtn)
+				archBtn.onclick = () => {
+					setArchived({ id: sidOpen }, false);
+				};
+			let btn = host.querySelector('.proj-chip');
+			if (btn)
+				btn.onclick = () => {
+					showProjectDrawer(pid);
+				};
+			let clipBtn = host.querySelector('.cts-btn:not(.cts-share)');
+			if (clipBtn)
+				clipBtn.onclick = () => {
+					showChatDrawer();
+				};
+			let shareBtn = host.querySelector('.cts-share');
+			if (shareBtn)
+				shareBtn.onclick = () => {
+					openSharePopup(shareBtn);
+				};
+		}
+	}
+
+	// Share popup. The click creates the link right away; the popup can copy, open, refresh the snapshot to the
+	// latest message (same token) or revoke it.
+	let sharePopup = null;
+	function closeSharePopup() {
+		if (sharePopup) {
+			sharePopup.remove();
+			sharePopup = null;
+		}
+		document.removeEventListener('keydown', onSharePopupKey, true);
+	}
+	function onSharePopupKey(evt) {
+		if (evt.key === 'Escape') closeSharePopup();
+	}
+	function copyText(text) {
+		if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+		return new Promise((resolve) => {
+			const area = document.createElement('textarea');
+			area.value = text;
+			area.style.cssText = 'position:fixed;opacity:0';
+			document.body.appendChild(area);
+			area.select();
+			attempt(() => document.execCommand('copy'));
+			area.remove();
+			resolve();
+		});
+	}
+	async function createShareLink(sid) {
+		const res = await fetch('/share/chat', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ session_id: sid }),
+		});
+		const reply = await res.json().catch(() => ({}));
+		if (!res.ok || !reply.ok) throw new Error((reply && reply.error) || phrase('cts.share_fail'));
+		return reply;
+	}
+	async function openSharePopup(trigger, targetSid) {
+		const sid = targetSid || openChatId();
+		if (!sid) return undefined;
+		closeSharePopup();
+		const popup = htmlToNode(
+			[
+				`<div class="cts-share-pop" role="dialog" aria-label="`,
+				`${escapeHtml(phrase('cts.share_head'))}"><div class="csp-head"><b>`,
+				`${escapeHtml(phrase('cts.share_head'))}</b>`,
+				`<button class="csp-x" type="button" aria-label="`,
+				`${escapeHtml(phrase('common.close'))}">${ic('x')}</button></div>`,
+				`<div class="csp-body">${ic('loader', { cls: 'ic-spin' })}</div></div>`,
+			].join(''),
+		);
+		document.body.appendChild(popup);
+		sharePopup = popup;
+		// Below the button on desktop; CSS turns it into a bottom sheet on phones.
+		try {
+			const rect = trigger.getBoundingClientRect();
+			popup.style.top = `${Math.round(rect.bottom + 8)}px`;
+			popup.style.left = `${Math.round(Math.max(12, Math.min(window.innerWidth - 372, rect.right - 360)))}px`;
+		} catch (failure) {}
+		popup.querySelector('.csp-x').onclick = closeSharePopup;
+		document.addEventListener('keydown', onSharePopupKey, true);
+		const bodyEl = popup.querySelector('.csp-body');
+		let share;
+		try {
+			share = await createShareLink(sid);
+		} catch (failure) {
+			bodyEl.textContent = String(failure.message || failure);
+			return;
+		}
+		if (sharePopup !== popup) return;
+		const address = location.origin + share.path;
+		bodyEl.innerHTML = [
+			`<p class="csp-note">${escapeHtml(phrase('cts.share_note'))}</p>`,
+			`<input class="csp-url" type="text" readonly value="${escapeHtml(address)}">`,
+			`<div class="csp-acts"><button class="gcard-btn" type="button" data-csp="copy">`,
+			`${ic('copy')} ${escapeHtml(phrase('cts.share_copy'))}</button>`,
+			`<a class="gcard-btn ghost" href="${escapeHtml(address)}`,
+			`" target="_blank" rel="noopener">${ic('external-link')} `,
+			`${escapeHtml(phrase('cts.share_open'))}</a></div><div class="csp-acts">`,
+			`<button class="gcard-btn ghost" type="button" data-csp="update">${ic('rotate-cw')} `,
+			`${escapeHtml(phrase('cts.share_update'))}</button>`,
+			`<button class="gcard-btn ghost csp-danger" type="button" data-csp="revoke">`,
+			`${escapeHtml(phrase('cts.share_revoke'))}</button></div>`,
+			`<a class="csp-manage" href="#" data-csp="manage">`,
+			`${escapeHtml(phrase('cts.share_manage'))} →</a>`,
+		].join('');
+		const urlBox = bodyEl.querySelector('.csp-url');
+		urlBox.onclick = () => {
+			urlBox.select();
+		};
+		const copyBtn = bodyEl.querySelector('[data-csp="copy"]');
+		function copyNow() {
+			copyText(address).then(
+				() => {
+					copyBtn.innerHTML = `${ic('check')} ${escapeHtml(phrase('cts.share_copied'))}`;
+					setTimeout(() => {
+						copyBtn.innerHTML = `${ic('copy')} ${escapeHtml(phrase('cts.share_copy'))}`;
+					}, 1400);
+				},
+				() => {},
+			);
+		}
+		copyBtn.onclick = copyNow;
+		copyNow(); // copy straight away
+		const refreshBtn = bodyEl.querySelector('[data-csp="update"]');
+		refreshBtn.onclick = async () => {
+			refreshBtn.disabled = true;
+			try {
+				await createShareLink(sid);
+				refreshBtn.innerHTML = `${ic('check')} ${escapeHtml(phrase('cts.share_updated'))}`;
+			} catch (failure) {
+				refreshBtn.textContent = String(failure.message || failure);
+			}
+			setTimeout(() => {
+				refreshBtn.disabled = false;
+				refreshBtn.innerHTML = `${ic('rotate-cw')} ${escapeHtml(phrase('cts.share_update'))}`;
+			}, 1600);
+		};
+		bodyEl.querySelector('[data-csp="revoke"]').onclick = async () => {
+			try {
+				await fetch('/share/revoke', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ token: share.token }),
+				});
+			} catch (failure) {}
+			closeSharePopup();
+		};
+		bodyEl.querySelector('[data-csp="manage"]').onclick = (evt) => {
+			evt.preventDefault();
+			closeSharePopup();
+			attempt(() => window.NaotaNav.go('share'));
+		};
+	}
+
+	// Header buttons of the drawer: class suffix, icon, tooltip key. The pin button is filled in by paintDrawer.
+	const DRAWER_HEAD_BUTTONS = [
+		['pd-pin', '', ''],
+		['pd-ren', 'pencil', 'proj.rename'],
+		['pd-x', 'x', 'proj.close'],
+	];
+	function drawerShellHtml() {
+		const headButtons = DRAWER_HEAD_BUTTONS.map(
+			([cls]) => `<button class="pd-hbtn ${cls}" type="button"></button>`,
+		).join('');
+		// Order inside the panel: grip, header, tabs, scope switch (hidden on the Learned tab), body.
+		const panelInner = [
+			'<div class="pd-grip"></div>',
+			`<div class="pd-head"><span class="pd-ico"></span><span class="pd-name"></span>${headButtons}</div>`,
+			'<div class="pd-tabs"></div><div class="pd-scope" hidden></div><div class="pd-body"></div>',
+		].join('');
+		return `<div class="pd-wrap" id="projDrawer"><div class="pd-scrim"></div><div class="pd-panel" role="dialog" aria-modal="true">${panelInner}</div></div>`;
+	}
+	// Built on first use and kept attached to <body> afterwards.
+	function ensureDrawer() {
+		if (drawerEl) return drawerEl;
+		drawerEl = htmlToNode(drawerShellHtml());
+		document.body.appendChild(drawerEl);
+		enableDropZone(drawerEl.querySelector('.pd-panel'));
+		for (const [cls, icon, tip] of DRAWER_HEAD_BUTTONS) {
+			if (!icon) continue;
+			const btn = drawerEl.querySelector(`.${cls}`);
+			btn.innerHTML = ic(icon);
+			btn.title = phrase(tip);
+		}
+		drawerEl.querySelector('.pd-scrim').onclick = closeDrawer;
+		drawerEl.querySelector('.pd-x').onclick = closeDrawer;
+		drawerEl.querySelector('.pd-ren').onclick = renameFromDrawer;
+		return drawerEl;
+	}
+	function renameFromDrawer() {
+		if (!projectDetail) return;
+		retitleProject(projectDetail).then(() => {
+			const fresh = findProject(projectDetail.id);
+			if (fresh) projectDetail.name = fresh.name;
+			paintDrawer();
+		});
+	}
+
+	// The whole drawer panel accepts dropped files and stops the event, so app.js does not push them into the
+	// chat box (data-localdrop marks it too).
+	function enableDropZone(panel) {
+		if (!panel) return;
+		const carriesFiles = (evt) => {
+			const types = evt.dataTransfer && evt.dataTransfer.types;
+			return !!types && [].indexOf.call(types, 'Files') >= 0;
+		};
+		panel.addEventListener('dragover', (evt) => {
+			if (!carriesFiles(evt)) return;
+			evt.preventDefault();
+			evt.dataTransfer.dropEffect = 'copy';
+			panel.classList.add('tha-file');
+		});
+		panel.addEventListener('dragleave', (evt) => {
+			if (!panel.contains(evt.relatedTarget)) panel.classList.remove('tha-file');
+		});
+		panel.addEventListener('drop', (evt) => {
+			panel.classList.remove('tha-file');
+			if (!carriesFiles(evt)) return;
+			evt.preventDefault();
+			evt.stopPropagation();
+			const fileList = evt.dataTransfer.files;
+			if (fileList && fileList.length) acceptDroppedFiles(fileList);
+		});
+	}
+
+	// A drop anywhere on the drawer attaches the files to whatever is open: switch to the upload form and reuse
+	// the upload path.
+	async function acceptDroppedFiles(incoming) {
+		const target = drawerData();
+		if (!target || target.dangTai || target.loi) return;
+		drawerTab = 'files';
+		addFormOpen = true;
+		addMode = 'upload';
+		paintDrawer();
+		const paneEl = drawerEl.querySelector('[data-pane="files"]');
+		const dropBtn = paneEl && paneEl.querySelector('.pd-drop');
+		if (dropBtn) await uploadAll(incoming, dropBtn);
+	}
+
+	// Chat mode: the same drawer shell, listing the files and links of the open chat. Rows the owner attached
+	// (manual) have ids; rows Naota spotted in messages do not.
+	let chatDocs = null;
+
+	function inChatMode() {
+		return drawerMode === 'cuoc';
+	}
+	function inAssistantMode() {
+		return drawerMode === 'agent';
+	}
+	// Projects and assistants keep GitHub repos; plain chats pick repos in the composer.
+	function drawerHasRepos() {
+		return drawerMode === 'project' || drawerMode === 'agent';
+	}
+	function drawerData() {
+		return inChatMode() ? chatDocs : inAssistantMode() ? assistantDocs : projectDetail;
+	}
+
+	// The three modes expose the same route shapes under different roots.
+	function assetBase() {
+		if (inAssistantMode())
+			return `/agents/${encodeURIComponent((assistantDocs || {}).slug || '')}/assets`;
+		return inChatMode()
+			? `/sessions/${encodeURIComponent(openChatId() || '')}/assets`
+			: `/projects/${encodeURIComponent((projectDetail || {}).id || '')}`;
+	}
+
+	// Assistants live in brain files, so writes must say which brain.
+	function extraFields() {
+		return inAssistantMode() ? { brain: activeBrain() } : {};
+	}
+
+	function postAsset(suffix, additions) {
+		const payload = extraFields();
+		for (const field of Object.keys(additions || {})) {
+			payload[field] = additions[field];
+		}
+		return postForm(assetBase() + suffix, payload);
+	}
+
+	// Dictionary key for the current mode; every suffix must exist under cts., ags. and proj.
+	function modeKey(suffix) {
+		return (inChatMode() ? 'cts.' : inAssistantMode() ? 'ags.' : 'proj.') + suffix;
+	}
+
+	async function reloadDrawerData() {
+		if (inChatMode()) await loadChatDocs();
+		else if (inAssistantMode())
+			await loadAssistantDocs((assistantDocs || {}).slug || '', (assistantDocs || {}).name || '');
+		else await loadProjectDetail((projectDetail || {}).id || '');
+	}
+
+	// Only a project chip shows document counts.
+	function refreshChipCounts() {
+		if (drawerMode === 'project') fetchProjects();
+	}
+
+	// Tabs of the open drawer, each with its count. Files, folders and links share the documents tab. A project
+	// has Instructions, Learned (what Naota learnt about it) and Documents; an assistant has Documents and its
+	// own Learned (its prompt lives in its editor); a plain chat only Documents.
+	function drawerTabs() {
+		const data = drawerData() || {};
+		const tab = (k, ico, labelKey, n) => ({ k, ico, nhan: phrase(labelKey), n });
+		const repoCount = drawerHasRepos() ? (data.repos || []).length : 0;
+		const docCount = (data.files || []).length + (data.links || []).length + repoCount;
+		const tabDocs = tab('files', 'files', 'proj.tab_docs', docCount);
+		if (showsAssistantLessons())
+			return [tabDocs, tab('learned', 'brain', 'proj.tab_learned', lessonCount())];
+		if (inChatMode() || inAssistantMode()) return [tabDocs];
+		const tabLearned = tab('learned', 'brain', 'proj.tab_learned', (data.notes || []).length);
+		return [tab('instr', 'scroll-text', 'proj.tab_instr', 0), tabLearned, tabDocs];
+	}
+
+	function paintTabBar() {
+		const tabs = drawerTabs();
+		if (tabs.map((tab) => tab.k).indexOf(drawerTab) < 0) drawerTab = tabs[0].k;
+		const hostEl = drawerEl.querySelector('.pd-tabs');
+		// Hide a bar with a single tab.
+		hostEl.style.display = tabs.length > 1 ? '' : 'none';
+		hostEl.innerHTML = tabs
+			.map((tab) =>
+				[
+					`<button class="pd-tab${tab.k === drawerTab ? ' on' : ''}" data-tab="${tab.k}`,
+					`" type="button">${ic(tab.ico)} ${escapeHtml(tab.nhan)}`,
+					`${tab.n ? ` <span class="pd-tab-n">${tab.n}</span>` : ''}</button>`,
+				].join(''),
+			)
+			.join('');
+		for (const btn of hostEl.querySelectorAll('.pd-tab')) {
+			btn.onclick = () => {
+				selectDrawerTab(btn.dataset.tab);
+			};
+		}
+	}
+
+	async function showChatDrawer(keepPartner) {
+		if (!openChatId()) return;
+		ensureDrawer();
+		if (!keepPartner) partnerContext = null;
+		drawerMode = 'cuoc';
+		clearPagers(); // fresh pager and search
+		showWelcome = false;
+		// Close any add form left open last time.
+		addFormOpen = false;
+		addMode = 'search';
+		drawerEl.classList.add('on');
+		document.body.classList.add('pd-open');
+		chatDocs = { files: [], links: [], dangTai: true };
+		paintDrawer();
+		await loadChatDocs();
+		paintDrawer();
+	}
+
+	// Documents attached to the open chat; `loi` marks a failed load so the pane can say so.
+	async function loadChatDocs() {
+		const sid = openChatId();
+		const failed = { files: [], links: [], loi: true };
+		const url = `/sessions/${encodeURIComponent(sid)}/assets?brain=${encodeURIComponent(activeBrain())}`;
+		const reply = sid ? await getJson(url).catch(() => null) : null;
+		chatDocs = reply && reply.ok ? { files: reply.files || [], links: reply.links || [] } : failed;
+	}
+
+	function chatFootnote() {
+		return `<div class="pd-note">${ic('info')}<span>${escapeHtml(phrase('cts.note'))}</span></div>`;
+	}
+
+	// Assistant mode: documents stored in the assistant's own file (server/agent_assets.py), seen in every run
+	// of that assistant.
+	let assistantDocs = null;
+
+	async function showAssistantDrawer(slug, name, keepPartner) {
+		if (!slug || !ensureDrawer()) return;
+		if (!keepPartner) partnerContext = null;
+		drawerMode = 'agent';
+		clearPagers(); // fresh pager and search
+		showWelcome = false;
+		addFormOpen = false;
+		addMode = 'search';
+		// No Instructions tab here; start on documents.
+		drawerTab = 'files';
+		drawerEl.classList.add('on');
+		document.body.classList.add('pd-open');
+		assistantDocs = { slug: slug, name: name || slug, files: [], links: [], dangTai: true };
+		refreshLessonsLater(slug);
+		paintDrawer();
+		await loadAssistantDocs(slug, name);
+		paintDrawer();
+	}
+
+	// Documents of one assistant; a failed load keeps the name and marks `loi` so the pane can say so.
+	async function loadAssistantDocs(slug, name) {
+		const knownName = name || (assistantDocs && assistantDocs.name) || slug;
+		const failed = { slug, name: slug ? knownName : name || '', files: [], links: [], loi: true };
+		const url = `/agents/${encodeURIComponent(slug)}/assets?brain=${encodeURIComponent(activeBrain())}`;
+		const reply = slug ? await getJson(url).catch(() => null) : null;
+		assistantDocs =
+			reply && reply.ok
+				? {
+						slug,
+						name: reply.name || knownName,
+						files: reply.files || [],
+						links: reply.links || [],
+						repos: reply.repos || [],
+					}
+				: failed;
+	}
+
+	// Footnote saying where the listed documents belong, for chats and assistants.
+	function drawerFootnote() {
+		// The scope switch already says it.
+		if (partnerContext) return '';
+		return inChatMode() ? chatFootnote() : inAssistantMode() ? assistantFootnote() : '';
+	}
+
+	function assistantFootnote() {
+		return `<div class="pd-note">${ic('info')}<span>${escapeHtml(phrase('ags.note'))}</span></div>`;
+	}
+
+	// Partners page: one drawer with a switch between the assistant's documents and this chat's.
+	let partnerContext = null; // {slug, name} when opened from the Partners page
+	const SCOPE_STORAGE_KEY = 'naota_pd_pham_vi';
+
+	const rememberedScope = () =>
+		attempt(() => localStorage.getItem(SCOPE_STORAGE_KEY), '') === 'cuoc' ? 'cuoc' : 'agent';
+
+	// Open documents for an assistant on the Partners page. `requested` is "agent", "cuoc" or empty for the
+	// last scope used (default: the assistant).
+	async function showPartnerDocuments(slug, name, requested) {
+		if (!slug) return undefined;
+		partnerContext = { slug: slug, name: name || slug };
+		drawerTab = 'files'; // start on documents
+		if (!assistantLessons || assistantLessons.slug !== slug) assistantLessons = null;
+		refreshLessonsLater(slug);
+		let scope = requested || rememberedScope();
+		if (scope === 'cuoc' && !openChatId()) scope = 'agent'; // no chat yet, nothing to attach to
+		// Load the other scope too so the switch shows both counts.
+		const repaintSwitch = () => partnerContext && paintScopeSwitch();
+		if (scope === 'agent') {
+			if (openChatId()) loadChatDocs().then(repaintSwitch);
+			else chatDocs = null;
+			await showAssistantDrawer(slug, name, true);
+		} else {
+			loadAssistantDocs(slug, name).then(repaintSwitch);
+			await showChatDrawer(true);
+		}
+	}
+
+	function switchScope(scope) {
+		if (!partnerContext || (scope === 'cuoc' ? inChatMode() : inAssistantMode())) return;
+		if (scope === 'cuoc' && !openChatId()) return;
+		attempt(() => localStorage.setItem(SCOPE_STORAGE_KEY, scope));
+		if (scope === 'agent') showAssistantDrawer(partnerContext.slug, partnerContext.name, true);
+		else showChatDrawer(true);
+	}
+
+	function docCountOf(docs) {
+		return docs && !docs.dangTai && !docs.loi
+			? (docs.files || []).length + (docs.links || []).length
+			: null;
+	}
+
+	function paintScopeSwitch() {
+		if (!drawerEl) return;
+		const hostEl = drawerEl.querySelector('.pd-scope');
+		if (!hostEl) return;
+		if (!partnerContext || !(inAssistantMode() || inChatMode()) || drawerTab === 'learned') {
+			hostEl.hidden = true;
+			hostEl.innerHTML = '';
+			return;
+		}
+		hostEl.hidden = false;
+		const hasChat = !!openChatId();
+		const ownDocs =
+			assistantDocs && assistantDocs.slug === partnerContext.slug ? assistantDocs : null;
+		const agentHalf = scopeButtonHtml(
+			'agent',
+			'bot',
+			phrase('pds.agent'),
+			phrase('pds.agent_sub'),
+			docCountOf(ownDocs),
+			false,
+		);
+		const chatSub = hasChat ? phrase('pds.chat_sub') : phrase('pds.chat_none_short');
+		const chatCount = hasChat ? docCountOf(chatDocs) : null;
+		// With no chat yet the chat half is locked instead of failing on click.
+		const chatHalf = scopeButtonHtml(
+			'cuoc',
+			'message-circle',
+			phrase('pds.chat'),
+			chatSub,
+			chatCount,
+			!hasChat,
+		);
+		const hint = escapeHtml(phrase(inAssistantMode() ? 'pds.hint_agent' : 'pds.hint_chat'));
+		hostEl.innerHTML = `<div class="pd-sc-row" role="group">${agentHalf}${chatHalf}</div><div class="pd-sc-hint">${hint}</div>`;
+		for (const btn of hostEl.querySelectorAll('.pd-sc'))
+			btn.onclick = () => switchScope(btn.dataset.pv);
+	}
+	// One half of the scope switch: icon, caption with the document count, and a one-line explanation.
+	function scopeButtonHtml(scope, iconName, caption, sub, count, disabled) {
+		const on = scope === 'agent' ? inAssistantMode() : inChatMode();
+		const lock = disabled ? ` disabled title="${escapeHtml(phrase('pds.chat_none'))}"` : '';
+		const badge = count != null ? ` <span class="pd-sc-n">${count}</span>` : '';
+		const text = `<span class="pd-sc-txt"><b>${escapeHtml(caption)}${badge}</b><small>${escapeHtml(sub)}</small></span>`;
+		return `<button type="button" class="pd-sc${on ? ' on' : ''}" data-pv="${scope}"${lock} aria-pressed="${on}"><span class="pd-sc-ico">${ic(iconName)}</span>${text}</button>`;
+	}
+
+	async function showProjectDrawer(pid) {
+		const id = pid || (projectDetail && projectDetail.id) || '';
+		if (!id || !ensureDrawer()) return;
+		drawerMode = 'project';
+		partnerContext = null; // no scope switch for projects
+		clearPagers(); // fresh pager and search
+		addFormOpen = false;
+		addMode = 'search';
+		drawerEl.classList.add('on');
+		document.body.classList.add('pd-open');
+		projectDetail = {
+			id: id,
+			name: (findProject(id) || {}).name || '',
+			icon: (findProject(id) || {}).icon || '',
+			files: [],
+			links: [],
+			instructions: '',
+			dangTai: true,
+		};
+		paintDrawer();
+		await loadProjectDetail(id);
+		paintDrawer();
+	}
+
+	function closeDrawer() {
+		// Save pending typing first.
+		flushInstructions();
+		if (drawerEl) drawerEl.classList.remove('on');
+		document.body.classList.remove('pd-open');
+		showWelcome = false;
+		partnerContext = null;
+	}
+
+	async function loadProjectDetail(id) {
+		try {
+			const res = await fetch(`/projects/${encodeURIComponent(id)}`);
+			const reply = await res.json();
+			if (reply && reply.project) {
+				projectDetail = reply.project;
+				return;
+			}
+		} catch (failure) {}
+		projectDetail = {
+			id: id,
+			name: (findProject(id) || {}).name || '',
+			loi: true,
+			files: [],
+			links: [],
+		};
+	}
+
+	// "links" is the old name of the documents tab; a chat drawer has no Instructions tab to fall back on.
+	const TAB_ALIASES = { files: 'files', links: 'files', learned: 'learned' };
+	function selectDrawerTab(tab) {
+		flushInstructions();
+		drawerTab = TAB_ALIASES[tab] || (inChatMode() ? 'files' : 'instr');
+		addFormOpen = false;
+		paintDrawer();
+	}
+
+	function paintDrawer() {
+		if (!drawerEl) return;
+		const chatMode = inChatMode();
+		const data = drawerData();
+		if (!data) return;
+		// Every mode accepts drops.
+		drawerEl.querySelector('.pd-panel').setAttribute('data-localdrop', '1');
+		drawerEl.querySelector('.pd-ico').innerHTML = chatMode
+			? ic('files')
+			: inAssistantMode()
+				? ic('bot')
+				: projectIcon(findProject(data.id) || data);
+		// From the Partners page the header always shows the assistant.
+		if (partnerContext) drawerEl.querySelector('.pd-ico').innerHTML = ic('bot');
+		drawerEl.querySelector('.pd-name').textContent = partnerContext
+			? partnerContext.name
+			: chatMode
+				? phrase('cts.title')
+				: data.name || '';
+		// Only projects are renamed here.
+		drawerEl.querySelector('.pd-ren').style.display = chatMode || inAssistantMode() ? 'none' : '';
+		paintTabBar();
+		paintScopeSwitch(); // after the tabs: may change drawerTab
+		paintChatPinButton();
+		const bodyEl = drawerEl.querySelector('.pd-body');
+		if (drawerTab === 'learned' && showsAssistantLessons()) {
+			bodyEl.innerHTML = lessonsPaneHtml();
+			wireLessonsPane();
+			return;
+		}
+		if (data.dangTai) {
+			bodyEl.innerHTML = `<div class="pd-empty pg-loading">${escapeHtml(phrase('proj.loading'))}…</div>`;
+			return;
+		}
+		if (data.loi) {
+			bodyEl.innerHTML = `<div class="pd-empty">${escapeHtml(phrase(modeKey('err_load')))}</div>`;
+			return;
+		}
+		bodyEl.innerHTML =
+			(showWelcome
+				? [
+						`<div class="pd-onboard">${ic('sparkles')}<span>${escapeHtml(phrase('proj.onboard'))}`,
+						`</span><button class="pd-ob-x" type="button">`,
+						`${escapeHtml(phrase('proj.onboard_close'))}</button></div>`,
+					].join('')
+				: '') +
+			(drawerTab === 'learned'
+				? notesPaneHtml(data)
+				: drawerTab === 'instr'
+					? instructionsPaneHtml(data)
+					: documentsPaneHtml(data));
+		const dismissBtn = bodyEl.querySelector('.pd-ob-x');
+		if (dismissBtn)
+			dismissBtn.onclick = () => {
+				showWelcome = false;
+				paintDrawer();
+			};
+		if (drawerTab === 'instr') wireInstructions();
+		else if (drawerTab === 'learned') wireNotesPane();
+		else wireDocumentsPane();
+	}
+
+	// Pin button for the open chat; hidden when there is no saved chat or in assistant mode.
+	function paintChatPinButton() {
+		const btn = drawerEl.querySelector('.pd-pin');
+		const sid = openChatId();
+		if (inAssistantMode()) {
+			btn.style.display = 'none';
+			return;
+		}
+		const listed = (sid && listCache && listCache.items) || [];
+		const chat = listed.find((item) => item.id === sid);
+		if (!chat) {
+			btn.style.display = 'none';
+			return;
+		}
+		btn.style.display = '';
+		btn.innerHTML = ic('pin');
+		btn.classList.toggle('on', !!chat.pinned);
+		btn.title = phrase('proj.pin_session');
+		btn.onclick = () => {
+			flipChatPin(chat);
+			btn.classList.toggle('on');
+		};
+	}
+
+	function instructionsPaneHtml(data) {
+		const text = data.instructions || '';
+		return [
+			`<div class="pd-pane"><textarea class="pd-instr" maxlength="`,
+			`${INSTRUCTIONS_CHAR_LIMIT}" placeholder="${escapeHtml(phrase('proj.instr_ph'))}">`,
+			`${escapeHtml(text)}</textarea><div class="pd-instr-foot"><span class="pd-hint">`,
+			`${escapeHtml(phrase('proj.instr_hint'))}</span><span class="pd-save"></span></div>`,
+			`<div class="pd-count"></div></div>`,
+		].join('');
+	}
+
+	function wireInstructions() {
+		const ta = drawerEl.querySelector('.pd-instr');
+		if (ta === null) return;
+		updateCharCount();
+		ta.oninput = () => {
+			updateCharCount();
+			setSaveState('saving');
+			clearTimeout(instructionsTimer);
+			instructionsTimer = setTimeout(() => saveInstructions(ta.value), 800);
+		};
+		ta.onblur = flushInstructions;
+	}
+
+	function updateCharCount() {
+		const ta = drawerEl && drawerEl.querySelector('.pd-instr');
+		const boxEl = drawerEl && drawerEl.querySelector('.pd-count');
+		if (!ta || !boxEl) return;
+		const length = ta.value.length;
+		const full = length >= INSTRUCTIONS_CHAR_LIMIT;
+		boxEl.className = `pd-count${full ? ' day' : ''}`;
+		boxEl.textContent = full ? phrase('proj.instr_full') : `${length}/${INSTRUCTIONS_CHAR_LIMIT}`;
+	}
+
+	// Send a pending debounced save now.
+	function flushInstructions() {
+		if (!instructionsTimer) return;
+		clearTimeout(instructionsTimer);
+		instructionsTimer = null;
+		const ta = drawerEl && drawerEl.querySelector('.pd-instr');
+		if (ta) saveInstructions(ta.value);
+	}
+
+	function setSaveState(deco) {
+		const badge = drawerEl && drawerEl.querySelector('.pd-save');
+		if (!badge) return;
+		badge.className = `pd-save ${deco}`;
+		badge.textContent =
+			deco === 'saved'
+				? phrase('proj.instr_saved')
+				: deco === 'err'
+					? phrase('proj.instr_err')
+					: `${phrase('proj.instr_saving')}…`;
+	}
+
+	async function saveInstructions(text) {
+		instructionsTimer = null;
+		if (!projectDetail) return;
+		const res = await postForm(`/projects/${encodeURIComponent(projectDetail.id)}/update`, {
+			instructions: text,
+		});
+		if (res && res.ok) {
+			projectDetail.instructions = text;
+			setSaveState('saved');
+			// The chip reads has_instructions from the project list.
+			fetchProjects();
+		} else setSaveState('err');
+	}
+
+	// Long drawer lists: 20 rows a page, a search box from SEARCH_BOX_THRESHOLD rows, accent-insensitive
+	// matching.
+	const ROWS_PER_PAGE = 20;
+	const SEARCH_BOX_THRESHOLD = 10;
+	let pagerState = {};
+	function pagerFor(key) {
+		return pagerState[key] || (pagerState[key] = { page: 0, q: '', kind: '' });
+	}
+	function clearPagers() {
+		pagerState = {};
+	}
+
+	// Clamp a page index and return its row range.
+	function pageWindow(count, page, perPage) {
+		perPage = perPage || ROWS_PER_PAGE;
+		const pageCount = Math.max(1, Math.ceil(count / perPage));
+		const idx = Math.min(Math.max(0, page || 0), pageCount - 1);
+		return {
+			page: idx,
+			pages: pageCount,
+			from: idx * perPage,
+			to: Math.min(count, (idx + 1) * perPage),
+		};
+	}
+	function plainText(raw) {
+		const lower = String(raw == null ? '' : raw).toLowerCase();
+		// Strip combining accents where normalize() exists.
+		const folded = attempt(() => lower.normalize('NFD').replace(/[̀-ͯ]/g, ''), lower);
+		return folded.replace(/\u0111/g, 'd');
+	}
+	// True when every word of the query is found.
+	function textMatches(query, pieces) {
+		const terms = plainText(query).trim().split(/\s+/).filter(Boolean);
+		if (!terms.length) return true;
+		const haystack = plainText((pieces || []).join(' '));
+		return terms.every((word) => haystack.indexOf(word) >= 0);
+	}
+
+	function pagerButtonsHtml(span) {
+		if (span.pages <= 1) return '';
+		return [
+			`<div class="pd-pager"><button class="pd-pg" type="button" data-step="-1" title="`,
+			`${escapeHtml(phrase('proj.page_prev'))}" aria-label="`,
+			`${escapeHtml(phrase('proj.page_prev'))}"${span.page > 0 ? '' : ' disabled'}>`,
+			`${ic('chevron-left')}</button><span class="pd-pg-n">`,
+			`${escapeHtml(phrase('proj.page_of', { page: span.page + 1, pages: span.pages }))}`,
+			`</span><button class="pd-pg" type="button" data-step="1" title="`,
+			`${escapeHtml(phrase('proj.page_next'))}" aria-label="`,
+			`${escapeHtml(phrase('proj.page_next'))}"`,
+			`${span.page < span.pages - 1 ? '' : ' disabled'}>${ic('chevron-right')}</button></div>`,
+		].join('');
+	}
+	function searchBoxVisible(key, count) {
+		return count >= SEARCH_BOX_THRESHOLD || !!pagerFor(key).q;
+	}
+	function searchBoxHtml(key, count, hint) {
+		return [
+			`<label class="pd-find"${searchBoxVisible(key, count) ? '' : ' hidden'}>`,
+			`${ic('search')}<input class="pd-find-in" type="search" enterkeyhint="search" value="`,
+			`${escapeHtml(pagerFor(key).q)}" placeholder="${escapeHtml(hint)}" aria-label="`,
+			`${escapeHtml(hint)}"></label>`,
+		].join('');
+	}
+	// Search box and add button above a list.
+	function toolbarHtml(search, addBtn) {
+		return `<div class="pd-ltools">${search}${addBtn}</div>`;
+	}
+	function toggleSearchBox(paneEl, key, count) {
+		const boxEl = paneEl && paneEl.querySelector('.pd-find');
+		if (boxEl) boxEl.hidden = !searchBoxVisible(key, count);
+	}
+	function wirePager(paneEl, key, repaint) {
+		const searchInput = paneEl.querySelector('.pd-find-in');
+		if (searchInput)
+			searchInput.oninput = () => {
+				const view = pagerFor(key);
+				view.q = searchInput.value;
+				view.page = 0;
+				repaint();
+			};
+		for (const btn of paneEl.querySelectorAll('.pd-pg')) {
+			btn.onclick = () => {
+				pagerFor(key).page += Number(btn.dataset.step) || 0;
+				repaint();
+				const bodyEl = drawerEl && drawerEl.querySelector('.pd-body');
+				if (bodyEl) bodyEl.scrollTop = 0;
+			};
+		}
+	}
+	function emptySearchHtml() {
+		return `<div class="pd-empty">${escapeHtml(phrase('proj.find_none'))}</div>`;
+	}
+
+	// Text edit dialog (text-edit-dialog.js), falling back to prompt().
+	function openTextEditor(opts) {
+		const textEditor = window.NaotaTextEdit;
+		if (textEditor && textEditor.open) return textEditor.open(opts);
+		const text = prompt(opts.title, opts.value || '');
+		if (text === null || text === undefined) return Promise.resolve(false);
+		return Promise.resolve(opts.save(text.trim(), opts.kind || '')).then((message) => {
+			if (message) alert(message);
+			return !message;
+		});
+	}
+	function failureText(keyBase, res) {
+		return phrase(keyBase) + (res && res.error ? `: ${res.error}` : '');
+	}
+
+	// Learned notes of a project: kind, text and source. Owner notes come first.
+	const LEARNED_KINDS = ['fact', 'decision', 'term'];
+	// Full keys so the i18n test can find them.
+	const LEARNED_KIND_LABELS = {
+		fact: 'proj.kind_fact',
+		decision: 'proj.kind_decision',
+		term: 'proj.kind_term',
+	};
+	const NOTE_CHAR_LIMIT = 300;
+	const DESCRIPTION_CHAR_LIMIT = 200; // PROJECT_ASSET_NOTE_MAX and DESCRIPTION_MAX on the server
+
+	function kindOptions() {
+		return LEARNED_KINDS.map((kind) => ({ value: kind, label: phrase(LEARNED_KIND_LABELS[kind]) }));
+	}
+	function kindOfNote(note) {
+		return LEARNED_KINDS.indexOf(note.kind) >= 0 ? note.kind : 'fact';
+	}
+	function notesInOrder(data) {
+		return ((data || {}).notes || []).slice().sort((left, right) => {
+			if ((left.source === 'owner') !== (right.source === 'owner'))
+				return left.source === 'owner' ? -1 : 1;
+			return (right.created_at || 0) - (left.created_at || 0);
+		});
+	}
+
+	// One learned row (project note or assistant lesson).
+	function learnedItemHtml(id, textMarkup, metaMarkup, editLabel, removeLabel) {
+		return [
+			`<div class="pd-nrow" data-id="${escapeHtml(id)}"><span class="pd-nbody" title="`,
+			`${escapeHtml(editLabel)}"><span class="pd-ntext">${textMarkup}</span>`,
+			`<span class="pd-nmeta">${metaMarkup}</span></span>`,
+			`<button class="pd-row-act pd-nedit" type="button" title="${escapeHtml(editLabel)}`,
+			`" aria-label="${escapeHtml(editLabel)}">${ic('pencil')}</button>`,
+			`<button class="pd-row-act pd-go pd-ndel" type="button" title="`,
+			`${escapeHtml(removeLabel)}" aria-label="${escapeHtml(removeLabel)}">${ic('x')}</button></div>`,
+		].join('');
+	}
+
+	// Kind filter chips, only when at least two kinds are present.
+	function kindFilterHtml(list) {
+		const view = pagerFor('learned');
+		const tally = {};
+		for (const note of list) {
+			let kind = kindOfNote(note);
+			tally[kind] = (tally[kind] || 0) + 1;
+		}
+		const present = LEARNED_KINDS.filter((kind) => tally[kind]);
+		if (present.length < 2 && !view.kind) return '';
+		const chipFor = (kind, caption, count) => {
+			const on = (view.kind || '') === kind;
+			return [
+				`<button class="pd-chip${on ? ' on' : ''}${kind ? ` k-${kind}` : ''}`,
+				`" type="button" data-kind="${kind}" aria-pressed="${on}">${escapeHtml(caption)} `,
+				`<span class="pd-chip-n">${count}</span></button>`,
+			].join('');
+		};
+		return [
+			`<div class="pd-chips" role="group">`,
+			`${chipFor('', phrase('proj.kind_all'), list.length)}`,
+			`${present.map((kind) => chipFor(kind, phrase(LEARNED_KIND_LABELS[kind]), tally[kind])).join('')}</div>`,
+		].join('');
+	}
+
+	function projectNotesHtml(data) {
+		const list = notesInOrder(data);
+		if (!list.length)
+			return `<div class="pd-empty">${escapeHtml(phrase('proj.learned_empty'))}</div>`;
+		const view = pagerFor('learned');
+		if (view.kind && !list.some((note) => kindOfNote(note) === view.kind)) view.kind = '';
+		const visible = list.filter(
+			(note) => (!view.kind || kindOfNote(note) === view.kind) && textMatches(view.q, [note.text]),
+		);
+		const span = pageWindow(visible.length, view.page);
+		view.page = span.page;
+		return (
+			kindFilterHtml(list) +
+			(visible.length
+				? visible
+						.slice(span.from, span.to)
+						.map((note) => {
+							const kind = kindOfNote(note);
+							return learnedItemHtml(
+								note.id,
+								escapeHtml(note.text),
+								[
+									`<span class="pd-ntag k-${kind}">${escapeHtml(phrase(LEARNED_KIND_LABELS[kind]))}`,
+									`</span><span class="pd-nsrc${note.source === 'owner' ? ' own' : ''}">`,
+									`${escapeHtml(phrase(note.source === 'owner' ? 'proj.src_owner' : 'proj.src_naota'))}</span>`,
+								].join(''),
+								phrase('proj.note_edit'),
+								phrase('proj.note_remove'),
+							);
+						})
+						.join('')
+				: emptySearchHtml()) +
+			pagerButtonsHtml(span)
+		);
+	}
+
+	function notesPaneHtml(data) {
+		const infoKit = window.NaotaInfo;
+		const about = escapeHtml(phrase('proj.learned_info'));
+		return [
+			`<div class="pd-pane" data-pane="learned"><div class="pd-learn-head">`,
+			`<span class="pd-hint">${escapeHtml(phrase('proj.learned_hint'))}</span>`,
+			`${infoKit ? infoKit.btn(phrase('info.more')) : ''}</div>`,
+			`${infoKit ? infoKit.body(about) : `<div class="pd-note">${ic('info')}<span>${about}</span></div>`}`,
+			`${toolbarHtml(
+				searchBoxHtml('learned', (data.notes || []).length, phrase('proj.find_notes')),
+				`<button class="pd-add pd-nadd" type="button">${ic('plus')} ${escapeHtml(phrase('proj.note_add'))}</button>`,
+			)}`,
+			`<div class="pd-list">${projectNotesHtml(data)}</div>`,
+			`<div class="pd-fmsg pd-nmsg" role="status" hidden></div></div>`,
+		].join('');
+	}
+
+	function showLearnedMessage(text) {
+		const boxEl = drawerEl && drawerEl.querySelector('.pd-nmsg');
+		if (!boxEl) return;
+		boxEl.hidden = !text;
+		boxEl.className = `pd-fmsg pd-nmsg${text ? ' loi' : ''}`;
+		boxEl.textContent = text || '';
+	}
+
+	// Redraw the list, its tools and tab counts without touching the search box.
+	function repaintLearned() {
+		const paneEl = drawerEl && drawerEl.querySelector('[data-pane="learned"]');
+		const boxEl = paneEl && paneEl.querySelector('.pd-list');
+		if (!boxEl) {
+			paintDrawer();
+			return;
+		}
+		if (showsAssistantLessons()) {
+			const lessons = lessonsOnScreen();
+			if (!lessons || lessons.loi) {
+				paintDrawer();
+				return;
+			}
+			boxEl.innerHTML = lessonRowsHtml(lessons);
+			toggleSearchBox(paneEl, 'learned', lessons.lessons.length);
+			wireLessonRows(paneEl);
+		} else {
+			if (!projectDetail) {
+				paintDrawer();
+				return;
+			}
+			boxEl.innerHTML = projectNotesHtml(projectDetail);
+			toggleSearchBox(paneEl, 'learned', (projectDetail.notes || []).length);
+			bindNoteRows(paneEl);
+		}
+		wirePager(boxEl, 'learned', repaintLearned);
+		paintTabCounts();
+	}
+
+	async function reloadProjectNotes() {
+		await loadProjectDetail((projectDetail || {}).id || '');
+		repaintLearned();
+	}
+
+	function bindNoteRows(paneEl) {
+		const list = (projectDetail || {}).notes || [];
+		for (const rowEl of paneEl.querySelectorAll('.pd-nrow')) {
+			let note = list.filter((other) => other.id === rowEl.dataset.id)[0];
+			if (!note) continue;
+			rowEl.querySelector('.pd-nbody').onclick = () => {
+				reviseProjectNote(note);
+			};
+			rowEl.querySelector('.pd-nedit').onclick = () => {
+				reviseProjectNote(note);
+			};
+			rowEl.querySelector('.pd-ndel').onclick = () => {
+				deleteProjectNote(note);
+			};
+		}
+		for (const btn of paneEl.querySelectorAll('.pd-chip')) {
+			btn.onclick = () => {
+				const view = pagerFor('learned');
+				view.kind = btn.dataset.kind || '';
+				view.page = 0;
+				repaintLearned();
+			};
+		}
+	}
+
+	function wireNotesPane() {
+		const paneEl = drawerEl.querySelector('[data-pane="learned"]');
+		if (!paneEl) return;
+		bindNoteRows(paneEl);
+		wirePager(paneEl, 'learned', repaintLearned);
+		paneEl.querySelector('.pd-nadd').onclick = () => {
+			createProjectNote();
+		};
+	}
+
+	function notesEndpoint(tail) {
+		return `/projects/${encodeURIComponent((projectDetail || {}).id || '')}/notes${tail || ''}`;
+	}
+
+	// After adding a note or a lesson: back to page one with the search cleared, so the new row is in view.
+	function showFirstLearnedPage() {
+		const view = pagerFor('learned');
+		view.page = 0;
+		view.q = '';
+		const input = drawerEl && drawerEl.querySelector('[data-pane="learned"] .pd-find-in');
+		if (input) input.value = '';
+		showLearnedMessage('');
+	}
+
+	async function createProjectNote() {
+		const view = pagerFor('learned');
+		const done = await openTextEditor({
+			title: phrase('proj.note_add'),
+			value: '',
+			max: NOTE_CHAR_LIMIT,
+			placeholder: phrase('proj.note_ph'),
+			kinds: kindOptions(),
+			kind: view.kind || 'fact',
+			kindLabel: phrase('proj.note_kind'),
+			saveLabel: phrase('proj.add'),
+			save: async (text, kind) => {
+				const res = await postForm(notesEndpoint(''), { text: text, kind: kind || 'fact' });
+				return res && res.ok ? '' : failureText('proj.err_note', res);
+			},
+		});
+		if (!done) return;
+		showFirstLearnedPage();
+		await reloadProjectNotes();
+	}
+
+	async function reviseProjectNote(note) {
+		const done = await openTextEditor({
+			title: phrase('proj.note_edit'),
+			value: note.text || '',
+			max: NOTE_CHAR_LIMIT,
+			placeholder: phrase('proj.note_ph'),
+			kinds: kindOptions(),
+			kind: kindOfNote(note),
+			kindLabel: phrase('proj.note_kind'),
+			save: async (text, kind) => {
+				const payload = { text: text };
+				if (kind && kind !== kindOfNote(note)) payload.kind = kind;
+				const res = await postForm(
+					notesEndpoint(`/${encodeURIComponent(note.id)}/update`),
+					payload,
+				);
+				return res && res.ok ? '' : failureText('proj.err_note', res);
+			},
+		});
+		if (!done) return;
+		showLearnedMessage('');
+		await reloadProjectNotes();
+	}
+
+	async function deleteProjectNote(note) {
+		if (!confirm(phrase('proj.confirm_remove_note'))) return;
+		await postForm(notesEndpoint(`/${encodeURIComponent(note.id)}/delete`), {});
+		await reloadProjectNotes();
+	}
+
+	// Lessons an assistant learnt (server/agent_learned.py), editable like project notes.
+	let assistantLessons = null;
+	let lessonsLoading = null; // one request per assistant at a time
+	const LESSON_CHAR_LIMIT = 300;
+	// "customers": lessons taught from the inbox
+	const LESSON_SCOPE_KEYS = {
+		all: 'ags.where_all',
+		dm: 'ags.where_dm',
+		team: 'ags.where_team',
+		customers: 'ags.where_customers',
+	};
+	const LESSON_SOURCE_KEYS = {
+		owner: 'ags.src_owner',
+		learnt: 'ags.src_learnt',
+		legacy: 'ags.src_legacy',
+	};
+
+	// Assistant drawer, or a chat opened from the Partners page.
+	function showsAssistantLessons() {
+		return inAssistantMode() || (inChatMode() && !!partnerContext);
+	}
+	function lessonsSlug() {
+		return inAssistantMode()
+			? (assistantDocs || {}).slug || ''
+			: partnerContext
+				? partnerContext.slug
+				: '';
+	}
+	function lessonsOnScreen() {
+		return assistantLessons && assistantLessons.slug === lessonsSlug() ? assistantLessons : null;
+	}
+	function lessonCount() {
+		const lessons = lessonsOnScreen();
+		return lessons && !lessons.loi ? lessons.lessons.length : 0;
+	}
+
+	function fetchLessons(slug) {
+		if (lessonsLoading && lessonsLoading.slug === slug) return lessonsLoading.p;
+		const url = `/agents/${encodeURIComponent(slug)}/learned?brain=${encodeURIComponent(activeBrain())}`;
+		const pending = getJson(url)
+			.catch(() => null)
+			.then((reply) => {
+				assistantLessons =
+					reply && reply.ok
+						? { slug, lessons: reply.lessons || [], memory: reply.memory || null }
+						: { slug, lessons: [], loi: true };
+				if (lessonsLoading && lessonsLoading.p === pending) lessonsLoading = null;
+			});
+		lessonsLoading = { slug: slug, p: pending };
+		return pending;
+	}
+
+	// Load lessons, then refresh the tab count or the open list.
+	function refreshLessonsLater(slug) {
+		if (slug)
+			fetchLessons(slug).then(() => {
+				if (!drawerEl || lessonsSlug() !== slug || !showsAssistantLessons()) return;
+				if (drawerTab === 'learned') paintDrawer();
+				else paintTabCounts();
+			});
+	}
+
+	// One lesson: its text, who taught it, and where it applies (old file lines have no scope).
+	function lessonRowHtml(lesson) {
+		const source = phrase(LESSON_SOURCE_KEYS[lesson.source] || 'ags.src_learnt');
+		const scope = phrase(LESSON_SCOPE_KEYS[lesson.where] || 'ags.where_all');
+		const tags = [
+			`<span class="pd-nsrc${lesson.source === 'owner' ? ' own' : ''}">${escapeHtml(source)}</span>`,
+			lesson.source === 'legacy' ? '' : `<span class="pd-nsrc">${escapeHtml(scope)}</span>`,
+		].join('');
+		const editLabel = phrase('ags.lesson_edit');
+		return learnedItemHtml(
+			lesson.id,
+			escapeHtml(lesson.text),
+			tags,
+			editLabel,
+			phrase('ags.lesson_remove'),
+		);
+	}
+	function lessonRowsHtml(lessons) {
+		if (!lessons.lessons.length)
+			return `<div class="pd-empty">${escapeHtml(phrase('ags.learned_empty'))}</div>`;
+		const view = pagerFor('learned');
+		const visible = lessons.lessons.filter((lesson) => textMatches(view.q, [lesson.text]));
+		const span = pageWindow(visible.length, view.page);
+		view.page = span.page;
+		if (!visible.length) return emptySearchHtml();
+		return visible.slice(span.from, span.to).map(lessonRowHtml).join('') + pagerButtonsHtml(span);
+	}
+
+	function lessonsPaneHtml() {
+		const lessons = lessonsOnScreen();
+		if (!lessons)
+			return `<div class="pd-empty pg-loading">${escapeHtml(phrase('proj.loading'))}…</div>`;
+		if (lessons.loi) return `<div class="pd-empty">${escapeHtml(phrase('ags.err_learned'))}</div>`;
+		const infoKit = window.NaotaInfo;
+		const about = escapeHtml(phrase('ags.learned_info'));
+		return [
+			`<div class="pd-pane" data-pane="learned"><div class="pd-learn-head">`,
+			`<span class="pd-hint">${escapeHtml(phrase('ags.learned_hint'))}</span>`,
+			`${infoKit ? infoKit.btn(phrase('info.more')) : ''}</div>`,
+			`${infoKit ? infoKit.body(about) : `<div class="pd-note">${ic('info')}<span>${about}</span></div>`}`,
+			`${window.NaotaMemStrip ? window.NaotaMemStrip(lessons.memory) : ''}`,
+			`${toolbarHtml(
+				searchBoxHtml('learned', lessons.lessons.length, phrase('proj.find_notes')),
+				`<button class="pd-add pd-nadd" type="button">${ic('plus')} ${escapeHtml(phrase('ags.lesson_add'))}</button>`,
+			)}`,
+			`<div class="pd-list">${lessonRowsHtml(lessons)}</div>`,
+			`<div class="pd-fmsg pd-nmsg" role="status" hidden></div></div>`,
+		].join('');
+	}
+
+	function wireLessonRows(paneEl) {
+		const lessons = lessonsOnScreen();
+		if (!lessons) return;
+		for (const rowEl of paneEl.querySelectorAll('.pd-nrow')) {
+			const lesson = lessons.lessons.find((other) => other.id === rowEl.dataset.id);
+			if (!lesson) continue;
+			// The text itself opens the editor too.
+			const edit = () => reviseLesson(lesson);
+			rowEl.querySelector('.pd-nbody').onclick = edit;
+			rowEl.querySelector('.pd-nedit').onclick = edit;
+			rowEl.querySelector('.pd-ndel').onclick = () => deleteLesson(lesson);
+		}
+	}
+
+	function wireLessonsPane() {
+		const paneEl = drawerEl.querySelector('[data-pane="learned"]');
+		if (!paneEl) return;
+		wireLessonRows(paneEl);
+		wirePager(paneEl, 'learned', repaintLearned);
+		paneEl.querySelector('.pd-nadd').onclick = () => {
+			createLesson();
+		};
+	}
+
+	function lessonsEndpoint(tail) {
+		return `/agents/${encodeURIComponent(lessonsSlug())}/learned${tail || ''}`;
+	}
+	// Every lesson write names the brain: an assistant is a file in one brain, not a database row.
+	const lessonPost = (tail, fields) =>
+		postForm(lessonsEndpoint(tail), Object.assign({}, fields, { brain: activeBrain() }));
+	const lessonPath = (lesson, verb) => `/${encodeURIComponent(lesson.id)}/${verb}`;
+	function showLessonError(res) {
+		showLearnedMessage(failureText('ags.err_lesson', res));
+	}
+
+	async function reloadLessons() {
+		await fetchLessons(lessonsSlug());
+		repaintLearned();
+	}
+
+	async function createLesson() {
+		const done = await openTextEditor({
+			title: phrase('ags.lesson_add'),
+			value: '',
+			max: LESSON_CHAR_LIMIT,
+			placeholder: phrase('ags.lesson_ph'),
+			saveLabel: phrase('proj.add'),
+			save: async (text) => {
+				const res = await lessonPost('', { text });
+				return res && res.ok ? '' : failureText('ags.err_lesson', res);
+			},
+		});
+		if (!done) return;
+		showFirstLearnedPage();
+		await reloadLessons();
+	}
+
+	async function reviseLesson(lesson) {
+		const done = await openTextEditor({
+			title: phrase('ags.lesson_edit'),
+			value: lesson.text || '',
+			max: LESSON_CHAR_LIMIT,
+			placeholder: phrase('ags.lesson_ph'),
+			save: async (text) => {
+				const res = await lessonPost(lessonPath(lesson, 'update'), { text });
+				return res && res.ok ? '' : failureText('ags.err_lesson', res);
+			},
+		});
+		if (!done) return;
+		showLearnedMessage('');
+		await reloadLessons();
+	}
+
+	async function deleteLesson(lesson) {
+		if (!confirm(phrase('ags.confirm_remove_lesson'))) return;
+		const res = await lessonPost(lessonPath(lesson, 'delete'), {});
+		if (!res || !res.ok) {
+			showLessonError(res);
+			return;
+		}
+		await reloadLessons();
+	}
+
+	// Edit the one-line description of a file or link (projects and assistants only).
+	async function describeAsset(asset, isFile) {
+		const done = await openTextEditor({
+			title: phrase('proj.desc_edit'),
+			value: asset.description || '',
+			max: DESCRIPTION_CHAR_LIMIT,
+			placeholder: phrase('proj.desc_ph'),
+			hint: asset.label || asset.name || asset.url || asset.path || '',
+			allowEmpty: true,
+			save: async (text) => {
+				const res = await postAsset('/describe', {
+					kind: isFile ? 'file' : 'link',
+					ref: isFile ? asset.path : asset.url,
+					description: text,
+				});
+				return res && res.ok ? '' : failureText('proj.err_desc', res);
+			},
+		});
+		if (!done) return;
+		await reloadDrawerData();
+		repaintDocuments();
+	}
+
+	// Documents tab. Returns an icon name.
+	function fileIconName(fileName) {
+		const ext = (String(fileName).split('.').pop() || '').toLowerCase();
+		if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].indexOf(ext) >= 0) return 'image';
+		if (['md', 'txt', 'csv', 'json', 'yaml', 'yml', 'log'].indexOf(ext) >= 0) return 'file-text';
+		return 'file';
+	}
+
+	// A stored path ending in "/" (or a chat row with dir) is a folder.
+	function isFolderEntry(file) {
+		return !!(file && (file.dir || /\/$/.test(String(file.path || ''))));
+	}
+	function asFolderPath(raw) {
+		return `${String(raw == null ? '' : raw).replace(/\/+$/, '')}/`;
+	}
+
+	// Copy button with the brain path (or the URL for a link).
+	function copyButtonHtml(spec) {
+		if (!spec.sao) return '';
+		const label = spec.saoTitle || phrase('common.copy_path');
+		return [
+			`<button class="pd-row-act pd-sao" type="button" data-sao="${escapeHtml(spec.sao)}`,
+			`" title="${escapeHtml(`${label}: ${spec.sao}`)}">${ic('copy')}</button>`,
+		].join('');
+	}
+
+	// Opening part of a row body: files open on click (a button); links stay a span because their subtitle is
+	// already an anchor.
+	function rowBodyOpen(spec, title) {
+		return spec.moDuoc
+			? `<button class="pd-row-body mo-duoc" type="button" title="${escapeHtml(title)}">`
+			: '<span class="pd-row-body">';
+	}
+	const rowBodyClose = (spec) => (spec.moDuoc ? '</button>' : '</span>');
+	const rowSubHtml = (spec) =>
+		`<span class="pd-row-sub">${spec.subHtml || escapeHtml(spec.sub || '')}</span>`;
+	const rowIconHtml = (spec) => `<span class="pd-row-ico">${ic(spec.icon)}</span>`;
+	const rowActButton = (cls, title, icon) =>
+		`<button class="pd-row-act ${cls}" type="button" title="${escapeHtml(title)}">${ic(icon)}</button>`;
+
+	// A file or link row of the drawer.
+	function assetRowHtml(spec) {
+		if (spec.tuDong) return autoRowHtml(spec);
+		const kind = spec.kind === 'link' ? 'link' : 'file';
+		const body = [
+			rowBodyOpen(spec, spec.moTitle || phrase('proj.open_file')),
+			`<span class="pd-row-name">${escapeHtml(spec.ten)}</span>`,
+			rowSubHtml(spec),
+			spec.desc ? `<span class="pd-row-desc">${escapeHtml(spec.desc)}</span>` : '',
+			rowBodyClose(spec),
+		].join('');
+		const actions = [
+			copyButtonHtml(spec),
+			spec.descEditable
+				? rowActButton(`pd-desc${spec.desc ? ' on' : ''}`, phrase('proj.desc_edit'), 'pencil')
+				: '',
+			rowActButton(
+				`pd-ghim${spec.pinned ? ' on' : ''}`,
+				spec.pinned ? phrase('proj.pin_off') : spec.ghimTitle,
+				'pin',
+			),
+			rowActButton('pd-go', phrase(modeKey('remove')), 'x'),
+			// Delete-from-brain exists for files only.
+			spec.xoaDuoc ? rowActButton('pd-xoa', phrase('proj.delete_file'), 'trash-2') : '',
+		].join('');
+		const head = `<div class="pd-row${spec.mat ? ' mat' : ''}" data-id="${escapeHtml(spec.id)}" data-kind="${kind}">`;
+		return `${head}${rowIconHtml(spec)}${body}${actions}</div>`;
+	}
+	// A row Naota spotted by itself: it has no id, so there is no pin or remove button, only open and copy.
+	function autoRowHtml(spec) {
+		const body = [
+			rowBodyOpen(spec, phrase('proj.open_file')),
+			`<span class="pd-row-name">${spec.tenHtml || escapeHtml(spec.ten)}</span>`,
+			rowSubHtml(spec),
+			rowBodyClose(spec),
+		].join('');
+		const head = `<div class="pd-row${spec.mat ? ' mat' : ''}" data-path="${escapeHtml(spec.duong || '')}">`;
+		return `${head}${rowIconHtml(spec)}${body}${copyButtonHtml(spec)}</div>`;
+	}
+
+	// Open a file: pinned editor, then the popup editor, then the Files page.
+	function openDocument(file) {
+		if (isFolderEntry(file)) {
+			openFolderEntry(file);
+			return;
+		}
+		const title =
+			file.name ||
+			String(file.path || '')
+				.split('/')
+				.pop();
+		closeDrawer(); // the editor opens behind the drawer
+		const hasNoteEditor = typeof window.NaotaOpenNoteAt === 'function';
+		if (hasNoteEditor && attempt(() => window.NaotaOpenNoteAt(file.path, title), false)) return;
+		if (typeof window.NaotaEditFile === 'function') {
+			window.NaotaEditFile(file.path);
+			return;
+		}
+		if (typeof window.NaotaOpenFiles === 'function') window.NaotaOpenFiles(file.path);
+	}
+
+	// Folders open on the Files page, which wants a path relative to the brain root.
+	async function openFolderEntry(file) {
+		let pathText = String(file.brain_path || file.path || '');
+		closeDrawer();
+		if (!file.brain_path) {
+			try {
+				const reply = await (
+					await fetch(`/files/list?brain=${encodeURIComponent(activeBrain())}`)
+				).json();
+				const home = reply && reply.home ? `${String(reply.home).replace(/\/+$/, '')}/` : '';
+				if (home && pathText.indexOf(home) === 0) pathText = pathText.slice(home.length);
+			} catch (failure) {}
+		}
+		if (typeof window.NaotaOpenFiles === 'function') window.NaotaOpenFiles(asFolderPath(pathText));
+	}
+
+	function linkTagHtml(link) {
+		return [
+			`<a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">`,
+			`${escapeHtml(link.url)}</a>`,
+		].join('');
+	}
+
+	// One list for files, folders and links: pinned first, then the rest, then what Naota spotted (chats only).
+	function documentListHtml(data) {
+		const fileList = data.files || [],
+			linkList = data.links || [];
+		const chatMode = inChatMode();
+		// Descriptions only matter where they reach the prompt.
+		const descOk = !chatMode; // a project or an assistant
+		const manual = (entry) => !chatMode || entry.manual;
+		const fileRow = (file) => {
+			// A moved file stays listed in chat mode, dimmed.
+			const present = !chatMode || file.exists !== false;
+			const isDir = isFolderEntry(file);
+			return assetRowHtml({
+				id: file.id,
+				kind: 'file',
+				ten: file.label || file.name || file.path,
+				sub: present
+					? chatMode
+						? file.brain_path || file.path
+						: file.path
+					: phrase('cts.file_gone'),
+				sao: file.brain_path || file.path,
+				// Folders get no delete button.
+				icon: isDir ? 'folder' : file.image ? 'image' : fileIconName(file.name || file.path),
+				pinned: !!file.pinned,
+				ghimTitle: phrase(isDir ? 'proj.pin_on_dir' : 'proj.pin_on'),
+				moTitle: isDir ? phrase('proj.open_dir') : '',
+				desc: file.description || '',
+				descEditable: descOk,
+				moDuoc: present,
+				xoaDuoc: present && !isDir,
+				mat: !present,
+			});
+		};
+		const linkRow = (link) =>
+			assetRowHtml({
+				id: link.id,
+				kind: 'link',
+				ten: link.label || link.url,
+				icon: 'link',
+				pinned: !!link.pinned,
+				ghimTitle: phrase('proj.pin_link_on'),
+				subHtml: linkTagHtml(link),
+				desc: link.description || '',
+				descEditable: descOk,
+				sao: link.url,
+				saoTitle: phrase('common.copy_link'),
+			});
+		const autoFileRow = (file) =>
+			assetRowHtml({
+				tuDong: true,
+				duong: file.path,
+				ten: file.label || file.name,
+				sub: file.exists ? file.brain_path : phrase('cts.file_gone'),
+				sao: file.brain_path || file.path,
+				icon: file.image ? 'image' : fileIconName(file.name),
+				moDuoc: !!file.exists,
+				mat: !file.exists,
+			});
+		const autoLinkRow = (link) =>
+			assetRowHtml({
+				tuDong: true,
+				icon: 'link',
+				tenHtml: linkTagHtml(link),
+				sub: link.vai === 'user' ? phrase('cts.from_you') : phrase('cts.from_naota'),
+				sao: link.url,
+				saoTitle: phrase('common.copy_link'),
+			});
+		const view = pagerFor('files');
+		const repoHtml = repoListHtml(data);
+		if (!fileList.length && !linkList.length)
+			return (
+				repoHtml || `<div class="pd-empty">${escapeHtml(phrase(modeKey('files_empty')))}</div>`
+			);
+		// Flatten every row with its group, so search and paging cut one list and a page repeats its group title.
+		const fileWords = (file) => [
+			file.label,
+			file.name,
+			file.path,
+			file.brain_path,
+			file.description,
+		];
+		const linkWords = (link) => [link.label, link.url, link.description];
+		const rows = fileList
+			.filter(manual)
+			.map((file) => ({
+				id: file.id,
+				pinned: !!file.pinned,
+				words: fileWords(file),
+				html: () => fileRow(file),
+			}))
+			.concat(
+				linkList.filter(manual).map((link) => ({
+					id: link.id,
+					pinned: !!link.pinned,
+					words: linkWords(link),
+					html: () => linkRow(link),
+				})),
+			);
+		const pinnedRows = rows.filter((entry) => entry.pinned);
+		const regular = rows.filter((entry) => !entry.pinned);
+		const otherGroup =
+			pinnedRows.length || chatMode
+				? phrase(chatMode ? 'cts.added_group' : 'proj.other_group')
+				: '';
+		const all = pinnedRows
+			.map((entry) => {
+				entry.group = phrase('proj.pinned_group');
+				return entry;
+			})
+			.concat(
+				regular.map((entry) => {
+					entry.group = otherGroup;
+					return entry;
+				}),
+			)
+			.concat(
+				fileList
+					.filter((file) => !manual(file))
+					.map((file) => ({
+						group: phrase('cts.auto_group'),
+						words: fileWords(file),
+						html: () => autoFileRow(file),
+					})),
+			)
+			.concat(
+				linkList
+					.filter((link) => !manual(link))
+					.map((link) => ({
+						group: phrase('cts.auto_group'),
+						words: linkWords(link),
+						html: () => autoLinkRow(link),
+					})),
+			);
+		const visible = all.filter((entry) => textMatches(view.q, entry.words));
+		visibleDocIds = visible.map((entry) => entry.id || '');
+		const span = pageWindow(visible.length, view.page);
+		view.page = span.page;
+		if (!visible.length) return repoHtml || emptySearchHtml();
+		let markup = '',
+			currentGroup = null;
+		for (const entry of visible.slice(span.from, span.to)) {
+			if (entry.group !== currentGroup) {
+				currentGroup = entry.group;
+				if (currentGroup) markup += groupTitleHtml(currentGroup);
+			}
+			markup += entry.html();
+		}
+		return (span.page === 0 ? repoHtml : '') + markup + pagerButtonsHtml(span);
+	}
+
+	// Ids of the visible document rows in order, used by flashRow.
+	let visibleDocIds = [];
+	function documentTotal(data) {
+		data = data || {};
+		return (data.files || []).length + (data.links || []).length;
+	}
+
+	function groupTitleHtml(caption) {
+		return `<div class="pd-group">${escapeHtml(caption)}</div>`;
+	}
+
+	// GitHub repos of a project or an assistant (team-github.js picker, saved to assetBase() + "/repos").
+	function githubMark() {
+		const gh = window.NaotaGithubRepos;
+		return gh && gh.logo ? gh.logo : ic('git-branch');
+	}
+	function repoIds(data) {
+		return ((data || {}).repos || []).map((repo) => repo.full_name).filter(Boolean);
+	}
+
+	function repoListHtml(data) {
+		// Search filters repos too.
+		const query = pagerFor('files').q;
+		const matching = (drawerHasRepos() ? repoIds(data) : []).filter((repo) =>
+			textMatches(query, [repo]),
+		);
+		if (!matching.length) return '';
+		return (
+			groupTitleHtml(phrase('proj.repos_group')) +
+			matching
+				.map((repo) => {
+					const pieces = String(repo).split('/');
+					return [
+						`<div class="pd-row pd-repo-row" data-kind="repo" data-repo="${escapeHtml(repo)}">`,
+						`<span class="pd-row-ico">${githubMark()}</span><span class="pd-row-body">`,
+						`<span class="pd-row-name">${escapeHtml(pieces[1] || repo)}</span>`,
+						`<span class="pd-row-sub">${escapeHtml(pieces[0])}</span></span>`,
+						`<button class="pd-row-act pd-go pd-repo-x" type="button" title="`,
+						`${escapeHtml(phrase(modeKey('repo_remove')))}">${ic('x')}</button></div>`,
+					].join('');
+				})
+				.join('')
+		);
+	}
+
+	// Save the repo list; returns the server answer.
+	async function storeRepos(repoList) {
+		const res = await postAsset('/repos', { repos: (repoList || []).join(',') });
+		// Treat both a network error and a missing ok as a failure.
+		if (!res || !res.ok) return { ok: false, error: (res && res.error) || '' };
+		const data = drawerData();
+		if (data) data.repos = res.repos || [];
+		return res;
+	}
+
+	function wireRepoRows(paneEl) {
+		for (const btn of paneEl.querySelectorAll('.pd-repo-x')) {
+			btn.onclick = async () => {
+				const rowEl = btn.closest('.pd-repo-row');
+				const repo = rowEl && rowEl.dataset.repo;
+				if (!repo) return;
+				btn.disabled = true;
+				const res = await storeRepos(repoIds(drawerData()).filter((other) => other !== repo));
+				if (!res || !res.ok) {
+					btn.disabled = false;
+					alert(phrase('proj.err_repo') + (res && res.error ? `: ${res.error}` : ''));
+					return;
+				}
+				// redraw so the picker unticks the repo
+				paintDrawer();
+			};
+		}
+	}
+
+	async function mountRepoPicker(paneEl) {
+		const boxEl = paneEl.querySelector('.pd-repo-box');
+		if (!boxEl) return;
+		// team-github.js is loaded lazily with the "teams" group.
+		if (!window.NaotaTeamGithub && window.NaotaNapCham) {
+			boxEl.innerHTML = `<div class="pd-empty pg-loading">${escapeHtml(phrase('proj.loading'))}…</div>`;
+			await Promise.resolve()
+				.then(() => window.NaotaNapCham.cho('teams'))
+				.catch(() => {});
+		}
+		if (!boxEl.isConnected) return;
+		if (!window.NaotaTeamGithub) {
+			boxEl.innerHTML = `<div class="pd-empty">${escapeHtml(phrase('proj.err_repo'))}</div>`;
+			return;
+		}
+		window.NaotaTeamGithub.panel(boxEl, {
+			brain: activeBrain,
+			current: () => repoIds(drawerData()),
+			save: storeRepos,
+			// only the list, keep the picker
+			changed: () => {
+				repaintDocuments();
+			},
+			close: () => {
+				addFormOpen = false;
+				paintDrawer();
+			},
+			connections: () => {
+				const viaNav = () => (window.Alpine.store('nav').go('mcp'), true);
+				if (!attempt(viaNav, false)) location.hash = '#p=mcp';
+			},
+		});
+	}
+
+	// Chat mode with nothing attached has no pin buttons to explain.
+	function hasPinnableRows(data) {
+		if (!inChatMode()) return true;
+		return ((data || {}).files || []).some((file) => file.manual);
+	}
+
+	function documentsPaneHtml(data) {
+		// The list has its own box so adding redraws only the list, not the add form.
+		return [
+			`<div class="pd-pane" data-pane="files">`,
+			`${toolbarHtml(
+				searchBoxHtml('files', documentTotal(data), phrase('proj.find_docs')),
+				`<button class="pd-add" type="button">${ic('plus')} ${escapeHtml(phrase('proj.add_doc'))}</button>`,
+			)}`,
+			`${addFormOpen ? addFormHtml() : ''}<div class="pd-list">${documentListHtml(data)}`,
+			`</div>`,
+			`${
+				hasPinnableRows(data)
+					? `<div class="pd-note">${ic('info')}<span>${escapeHtml(phrase(modeKey('pin_note')))}</span></div>`
+					: ''
+			}`,
+			`${drawerFootnote()}</div>`,
+		].join('');
+	}
+
+	// Redraw the list and tab counts, keeping the add form.
+	function repaintDocuments() {
+		const data = drawerData();
+		if (!drawerEl || !data) return;
+		const paneEl = drawerEl.querySelector('[data-pane="files"]');
+		const boxEl = paneEl && paneEl.querySelector('.pd-list');
+		if (!boxEl) {
+			paintDrawer();
+			return;
+		}
+		boxEl.innerHTML = documentListHtml(data);
+		toggleSearchBox(paneEl, 'files', documentTotal(data));
+		wireDocumentRows(paneEl);
+		wirePager(boxEl, 'files', repaintDocuments);
+		paintTabCounts();
+	}
+
+	function paintTabCounts() {
+		const counts = drawerTabs().map((tab) => tab.n || '');
+		drawerEl.querySelectorAll('.pd-tab').forEach((btn, pos) => {
+			const badge = btn.querySelector('.pd-tab-n');
+			if (!counts[pos]) {
+				if (badge) badge.remove();
+				return;
+			}
+			if (badge) {
+				badge.textContent = String(counts[pos]);
+				return;
+			}
+			btn.insertAdjacentHTML('beforeend', ` <span class="pd-tab-n">${counts[pos]}</span>`);
+		});
+	}
+
+	// Hook up every row; used after each redraw.
+	function wireDocumentRows(paneEl) {
+		const data = drawerData() || {};
+		wireRepoRows(paneEl);
+		paneEl.querySelectorAll('.pd-row').forEach((rowEl) => {
+			if (rowEl.dataset.kind === 'repo') return; // handled by wireRepoRows
+			const isFile = rowEl.dataset.kind !== 'link';
+			// Copy button first: auto rows return early below.
+			const copyBtn = rowEl.querySelector('.pd-sao');
+			if (copyBtn) {
+				copyBtn.onclick = (evt) => {
+					evt.stopPropagation();
+					if (window.NaotaCopy) window.NaotaCopy(copyBtn.dataset.sao, copyBtn);
+				};
+			}
+			// Auto rows only open.
+			if (!rowEl.dataset.id) {
+				const autoOpen = rowEl.querySelector('.pd-row-body.mo-duoc');
+				if (autoOpen)
+					autoOpen.onclick = () => {
+						openDocument({ path: rowEl.dataset.path });
+					};
+				return;
+			}
+			const pool = isFile ? data.files || [] : data.links || [];
+			const asset = pool.filter((asset) => asset.id === rowEl.dataset.id)[0];
+			if (!asset) return;
+			const openBtn = rowEl.querySelector('.pd-row-body.mo-duoc');
+			if (openBtn)
+				openBtn.onclick = () => {
+					openDocument(asset);
+				};
+			const descBtn = rowEl.querySelector('.pd-desc');
+			if (descBtn)
+				descBtn.onclick = () => {
+					describeAsset(asset, isFile);
+				};
+			rowEl.querySelector('.pd-ghim').onclick = () => {
+				isFile ? toggleFilePin(asset) : toggleLinkPin(asset);
+			};
+			rowEl.querySelector('.pd-go').onclick = () => {
+				isFile ? detachFile(asset) : detachLink(asset);
+			};
+			const wipeBtn = rowEl.querySelector('.pd-xoa');
+			if (wipeBtn)
+				wipeBtn.onclick = () => {
+					deleteFileForever(asset);
+				};
+		});
+	}
+
+	const upNoteHtml = (text) =>
+		`<div class="pd-note pd-up-note">${ic('info')}<span>${escapeHtml(text)}</span></div>`;
+	const inputHtml = (cls, placeholderKey) =>
+		`<input class="pd-in ${cls}" placeholder="${escapeHtml(phrase(placeholderKey))}">`;
+	// Body of each add mode: brain search, upload, link, GitHub repo.
+	const ADD_MODE_BODIES = {
+		search: () =>
+			inputHtml('pd-fsearch', 'proj.search_ph') +
+			`<div class="pd-results"><div class="pd-empty">${escapeHtml(phrase('proj.search_hint'))}</div></div>`,
+		link: () => {
+			const buttons = `<button class="pd-ok" type="button">${escapeHtml(phrase('proj.add'))}</button><button class="pd-huy" type="button">${escapeHtml(phrase('proj.cancel'))}</button>`;
+			return [
+				inputHtml('pd-lurl', 'proj.link_url_ph'),
+				inputHtml('pd-llabel', 'proj.link_label_ph'),
+				'<div class="pd-fmsg" role="status" hidden></div>',
+				`<div class="pd-frow">${buttons}</div>`,
+				upNoteHtml(phrase('proj.link_note')),
+			].join('');
+		},
+		upload: () =>
+			`<input type="file" class="pd-file" multiple hidden><button class="pd-drop" type="button">${ic('upload-cloud')} ${escapeHtml(phrase('proj.dropzone'))}</button>${upNoteHtml(phrase('proj.upload_dest'))}`,
+		repo: () => `<div class="pd-repo-box"></div>${upNoteHtml(phrase(modeKey('repo_note')))}`,
+	};
+	// The add form: a row of mode buttons (a fourth, GitHub, where the drawer keeps repos) and the body of the
+	// picked mode. An unknown mode, or repo where repos do not apply, shows the upload body.
+	function addFormHtml() {
+		const withRepos = drawerHasRepos();
+		const modeButton = (mode, iconHtml, labelKey) =>
+			`<button class="pd-mode${addMode === mode ? ' on' : ''}" data-mode="${mode}" type="button">${iconHtml} ${escapeHtml(phrase(labelKey))}</button>`;
+		const buttons = [
+			modeButton('search', ic('search'), 'proj.mode_search'),
+			modeButton('upload', ic('upload-cloud'), 'proj.mode_upload'),
+			modeButton('link', ic('link'), 'proj.mode_link'),
+			withRepos ? modeButton('repo', githubMark(), 'proj.mode_repo') : '',
+		].join('');
+		const usable = (addMode !== 'repo' || withRepos) && ADD_MODE_BODIES[addMode];
+		const body = (usable || ADD_MODE_BODIES.upload)();
+		return `<div class="pd-form"><div class="pd-modes${withRepos ? ' four' : ''}">${buttons}</div>${body}</div>`;
+	}
+
+	function wireDocumentsPane() {
+		const paneEl = drawerEl.querySelector('[data-pane="files"]');
+		if (!paneEl) return;
+		paneEl.querySelector('.pd-add').onclick = () => {
+			addFormOpen = !addFormOpen;
+			paintDrawer();
+		};
+		wireDocumentRows(paneEl);
+		wirePager(paneEl, 'files', repaintDocuments);
+		for (const btn of paneEl.querySelectorAll('.pd-mode')) {
+			btn.onclick = () => {
+				addMode = btn.dataset.mode;
+				paintDrawer();
+			};
+		}
+		if (addFormOpen && addMode === 'repo' && drawerHasRepos()) mountRepoPicker(paneEl);
+		wireLinkForm(paneEl);
+		const searchInput = paneEl.querySelector('.pd-fsearch');
+		if (searchInput) {
+			searchInput.focus();
+			let delay = null;
+			searchInput.oninput = () => {
+				clearTimeout(delay);
+				const query = searchInput.value.trim();
+				delay = setTimeout(() => findFiles(query, paneEl), 280);
+			};
+		}
+		const dropBtn = paneEl.querySelector('.pd-drop');
+		const input = paneEl.querySelector('.pd-file');
+		if (dropBtn && input) {
+			// Drops are handled by the panel; this button only opens the picker.
+			dropBtn.onclick = () => {
+				input.click();
+			};
+			input.onchange = () => {
+				if (input.files && input.files.length) uploadAll(input.files, dropBtn);
+				input.value = ''; // allow picking the same file again
+			};
+		}
+	}
+
+	// One brain search result; its Add / Remove button is filled in by paintResultButtons.
+	function searchResultHtml(item) {
+		// Folders use the trailing slash spelling the server stores.
+		const isDir = item.type === 'dir';
+		const pathText = isDir ? asFolderPath(item.path) : item.path;
+		const icon = ic(isDir ? 'folder' : fileIconName(item.name));
+		const name = escapeHtml(item.name);
+		const text = `<span class="pd-res-n"><b>${name}</b><i>${escapeHtml(pathText)}</i></span>`;
+		return `<div class="pd-res" data-path="${escapeHtml(pathText)}" data-name="${name}"><span class="pd-res-ico">${icon}</span>${text}<button class="pd-res-add" type="button"></button></div>`;
+	}
+	async function findFiles(query, paneEl) {
+		const boxEl = paneEl.querySelector('.pd-results');
+		if (!boxEl) return;
+		if (!query) {
+			boxEl.innerHTML = `<div class="pd-empty">${escapeHtml(phrase('proj.search_hint'))}</div>`;
+			return;
+		}
+		boxEl.innerHTML = `<div class="pd-empty">${escapeHtml(phrase('proj.searching'))}…</div>`;
+		// Search by name; folders can be attached too, so they come back as well.
+		const brainArg = encodeURIComponent(activeBrain());
+		const url = `/files/search?brain=${brainArg}&mode=name&include_dirs=true&limit=20&q=${encodeURIComponent(query)}`;
+		const reply = await getJson(url).catch(() => null);
+		const rows = (reply && reply.items) || [];
+		if (!rows.length) {
+			boxEl.innerHTML = `<div class="pd-empty">${escapeHtml(phrase('proj.search_none'))}</div>`;
+			return;
+		}
+		boxEl.innerHTML = rows.map(searchResultHtml).join('');
+		paintResultButtons();
+	}
+
+	// Each search result offers Add or Remove, read from the loaded data.
+	function paintResultButtons() {
+		const data = drawerData();
+		const boxEl = drawerEl && drawerEl.querySelector('.pd-results');
+		if (!boxEl || !data) return;
+		const byPath = {};
+		// Only attached files can be matched.
+		for (const file of data.files || []) {
+			if (file.id) byPath[file.path] = file;
+		}
+		for (const resultRow of boxEl.querySelectorAll('.pd-res')) {
+			let btn = resultRow.querySelector('.pd-res-add');
+			if (!btn) continue;
+			let file = byPath[resultRow.dataset.path];
+			btn.disabled = false;
+			btn.classList.toggle('go', !!file);
+			btn.textContent = file ? phrase('proj.remove_short') : phrase('proj.add');
+			btn.title = file ? phrase('proj.remove') : '';
+			const { path: rowPath, name: rowName } = resultRow.dataset;
+			btn.onclick = () => (file ? detachFromResults(file, btn) : attachFile(rowPath, rowName, btn));
+		}
+	}
+
+	async function attachFile(pathText, name, button) {
+		if (button) button.disabled = true;
+		const res = await postAsset('/files', { path: pathText, name: name || '' });
+		if (!res || !res.ok) {
+			alert(`${phrase('proj.err_add_file')}: ${(res && res.error) || ''}`);
+			if (button) button.disabled = false;
+			return;
+		}
+		await afterDocumentChange(true);
+	}
+	// After a file or link change: reload the data, update chip counts and redraw only the list (a full redraw
+	// would rebuild the search form and lose what was typed), then the result buttons when asked.
+	async function afterDocumentChange(withResults) {
+		await reloadDrawerData();
+		refreshChipCounts();
+		repaintDocuments();
+		if (withResults) paintResultButtons();
+	}
+
+	// Remove from the results list without asking; the button flips back right away.
+	async function detachFromResults(file, button) {
+		if (button) button.disabled = true;
+		await postAsset(detachPath(file), {});
+		await afterDocumentChange(true);
+	}
+	const detachPath = (file) => `/files/${encodeURIComponent(file.id)}/delete`;
+
+	// Upload into the brain's sources folder (the server resolves it), not attachments, which are cleaned up
+	// over time.
+	async function uploadAll(incoming, dropBtn) {
+		const list = [].slice.call(incoming);
+		if (!list.length) return;
+		const before = dropBtn.innerHTML;
+		dropBtn.disabled = true;
+		const failures = [];
+		for (let pos = 0; pos < list.length; pos++) {
+			// show progress as n/total
+			dropBtn.innerHTML = `${ic('loader')} ${escapeHtml(phrase('proj.uploading'))}… ${pos + 1}/${list.length}`;
+			const problem = await uploadOne(list[pos]);
+			if (problem) failures.push(`${list[pos].name}: ${problem}`);
+		}
+		dropBtn.disabled = false;
+		dropBtn.innerHTML = before;
+		// Report only the files that failed.
+		if (failures.length) alert(`${phrase('proj.err_upload')}:\n${failures.join('\n')}`);
+	}
+
+	// Upload one file; returns an error string or "".
+	async function uploadOne(upload) {
+		let uploaded = null;
+		try {
+			const form = new FormData();
+			form.append('file', upload);
+			form.append('brain', activeBrain());
+			form.append('folder', 'sources');
+			uploaded = await (await fetch('/files/upload', { method: 'POST', body: form })).json();
+		} catch (failure) {}
+		if (!uploaded || !uploaded.ok) return (uploaded && uploaded.error) || '?';
+		await attachFile(uploaded.path, uploaded.name, null);
+		return '';
+	}
+
+	async function toggleFilePin(file) {
+		await postAsset(pinUrl('files', file.id), { pinned: flag(!file.pinned) });
+		await reloadDrawerData();
+		repaintDocuments();
+	}
+
+	// Delete the file from the brain, then detach it.
+	async function deleteFileForever(file) {
+		const label = file.name || file.path;
+		if (!confirm(phrase('proj.confirm_delete_file', { ten: label }))) return;
+		const res = await postForm('/files/delete', { brain: activeBrain(), path: file.path });
+		if (!res || !res.ok) {
+			alert(`${phrase('proj.err_delete_file')}: ${(res && res.error) || ''}`);
+			return;
+		}
+		// Then drop the row that would point at nothing.
+		await postAsset(detachPath(file), {});
+		await afterDocumentChange(false);
+	}
+
+	// Detach from this project, chat or assistant; the file stays in the brain, and the question says so.
+	async function detachFile(file) {
+		const question = phrase(modeKey('confirm_remove_file'), {
+			ten: file.label || file.name || file.path,
+		});
+		if (!confirm(question)) return;
+		await postAsset(detachPath(file), {});
+		await afterDocumentChange(false);
+	}
+
+	function wireLinkForm(paneEl) {
+		const urlBox = paneEl.querySelector('.pd-lurl');
+		if (!urlBox) return;
+		urlBox.focus();
+		const labelInput = paneEl.querySelector('.pd-llabel');
+		const submit = () => {
+			attachLink(urlBox.value, labelInput.value);
+		};
+		paneEl.querySelector('.pd-ok').onclick = submit;
+		paneEl.querySelector('.pd-huy').onclick = () => {
+			addFormOpen = false;
+			paintDrawer();
+		};
+		for (const field of [urlBox, labelInput]) {
+			field.onkeydown = (evt) => {
+				if (evt.key === 'Enter') {
+					evt.preventDefault();
+					submit();
+				}
+			};
+			field.oninput = () => showLinkFormMessage('');
+		}
+	}
+
+	// Status line inside the link form.
+	function showLinkFormMessage(text, isError) {
+		const line = drawerEl && drawerEl.querySelector('[data-pane="files"] .pd-fmsg');
+		if (!line) return;
+		line.textContent = text || '';
+		line.hidden = !text;
+		line.classList.toggle('loi', !!isError);
+	}
+
+	// Add https:// to a bare domain; leave other schemes for the server to reject.
+	function withScheme(raw) {
+		if (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^[^\/:]+\.[^\/:]+:\d/.test(raw)) return raw;
+		return /^[^\s\/]+\.[^\s\/]+/.test(raw) ? `https://${raw.replace(/^\/+/, '')}` : raw;
+	}
+
+	function flashRow(id) {
+		let rowEl = drawerEl && drawerEl.querySelector(`[data-pane="files"] .pd-row[data-id="${id}"]`);
+		if (!rowEl && id) {
+			// Clear the search and turn to the row's page if needed.
+			const view = pagerFor('files');
+			if (visibleDocIds.indexOf(id) < 0 && view.q) {
+				view.q = '';
+				const input = drawerEl.querySelector('[data-pane="files"] .pd-find-in');
+				if (input) input.value = '';
+				repaintDocuments();
+			}
+			const index = visibleDocIds.indexOf(id);
+			if (index < 0) return;
+			view.page = Math.floor(index / ROWS_PER_PAGE);
+			repaintDocuments();
+			rowEl = drawerEl.querySelector(`[data-pane="files"] .pd-row[data-id="${id}"]`);
+		}
+		if (!rowEl) return;
+		rowEl.classList.remove('nhay');
+		void rowEl.offsetWidth; // restart the animation
+		rowEl.classList.add('nhay');
+		if (rowEl.scrollIntoView) rowEl.scrollIntoView({ block: 'nearest' });
+	}
+
+	// A field of the add-link form in the documents pane (null while the pane is not drawn).
+	function linkFormField(selector) {
+		const paneEl = drawerEl && drawerEl.querySelector('[data-pane="files"]');
+		return paneEl && paneEl.querySelector(selector);
+	}
+	async function attachLink(rawUrl, caption) {
+		const address = withScheme((rawUrl || '').trim());
+		const urlInput = linkFormField('.pd-lurl');
+		if (!address) {
+			showLinkFormMessage(phrase('proj.link_need_url'), true);
+			if (urlInput) urlInput.focus();
+			return;
+		}
+		// A link already in the list: say so and light its row instead of asking the server again.
+		const listed = (drawerData() || {}).links || [];
+		const existing = listed.find((link) => link.manual !== false && link.url === address);
+		if (existing) {
+			showLinkFormMessage(phrase('proj.link_dup', { ten: existing.label || existing.url }), false);
+			flashRow(existing.id);
+			return;
+		}
+		const res = await postAsset('/links', { url: address, label: (caption || '').trim() });
+		if (!res || !res.ok) {
+			showLinkFormMessage(`${phrase('proj.err_add_link')}: ${(res && res.error) || ''}`, true);
+			return;
+		}
+		await reloadDrawerData();
+		refreshChipCounts();
+		// Keep the form open for the next link.
+		repaintDocuments();
+		const freshUrl = linkFormField('.pd-lurl');
+		const labelInput = linkFormField('.pd-llabel');
+		if (freshUrl) {
+			freshUrl.value = '';
+			freshUrl.focus();
+		}
+		if (labelInput) labelInput.value = '';
+		showLinkFormMessage(phrase('proj.link_added'), false);
+		if (res.id) flashRow(res.id);
+	}
+
+	async function toggleLinkPin(link) {
+		await postAsset(pinUrl('links', link.id), { pinned: flag(!link.pinned) });
+		await reloadDrawerData();
+		repaintDocuments();
+	}
+
+	async function detachLink(link) {
+		if (!confirm(phrase(modeKey('confirm_remove_link'), { ten: link.label || link.url }))) return;
+		await postAsset(`/links/${encodeURIComponent(link.id)}/delete`, {});
+		await reloadDrawerData();
+		refreshChipCounts();
+		repaintDocuments();
+	}
+
+	// Shared popover for the project picker and the icon grid.
+	let popoverEl = null;
+	function dismissPopover() {
+		if (popoverEl && popoverEl.parentNode) popoverEl.parentNode.removeChild(popoverEl);
+		popoverEl = null;
+	}
+	function placePopover(anchorEl) {
+		document.body.appendChild(popoverEl);
+		const rect = anchorEl.getBoundingClientRect();
+		const width = popoverEl.offsetWidth,
+			height = popoverEl.offsetHeight;
+		popoverEl.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
+		let y = rect.bottom + 4;
+		if (y + height > window.innerHeight - 8) y = Math.max(8, rect.top - height - 4);
+		popoverEl.style.top = `${y}px`;
+	}
+	// One popover row: icon, label, pin marker (kept visible, outside the actions), unread dot for project
+	// rows, right-hand count, then the slot for the action buttons.
+	function popoverRowHtml(item) {
+		const iconSvg = item.icon ? projectIconSvg(item.icon) : '';
+		const projectAttr = item.projectId
+			? ` data-unread-project="${escapeHtml(item.projectId)}"`
+			: '';
+		const parts = [
+			iconSvg && `<span class="cs-menu-ico">${iconSvg}</span>`,
+			`<span class="cs-menu-lbl${item.wrap ? ' nhieu-dong' : ''}">${escapeHtml(item.label)}</span>`,
+			item.pinIcon && `<span class="cs-menu-pin">${ic(item.pinIcon)}</span>`,
+			item.projectId && unreadDotHtml(item.unread),
+			item.right && `<span class="cs-menu-right">${escapeHtml(item.right)}</span>`,
+		];
+		return `<div class="cs-menu-row${item.on ? ' on' : ''}"${projectAttr}><button class="cs-menu-main" type="button">${parts.filter(Boolean).join('')}</button><span class="cs-menu-acts"></span></div>`;
+	}
+	// A small action button on a row; it closes the popover unless the action asks to keep it open (giuMo).
+	function popoverActionButton(action) {
+		const btn = htmlToNode(
+			`<button class="cs-menu-act" type="button" title="${escapeHtml(action.title)}">${ic(action.icon)}</button>`,
+		);
+		btn.onclick = (ev) => {
+			ev.stopPropagation();
+			if (!action.giuMo) dismissPopover();
+			action.run();
+		};
+		return btn;
+	}
+	const SEPARATOR = { sep: true };
+	function showPopover(anchorEl, entries) {
+		dismissPopover();
+		popoverEl = document.createElement('div');
+		popoverEl.className = 'cs-menu';
+		for (const item of entries) {
+			if (item.sep) {
+				popoverEl.appendChild(htmlToNode('<div class="cs-menu-sep"></div>'));
+				continue;
+			}
+			const rowEl = htmlToNode(popoverRowHtml(item));
+			rowEl.querySelector('.cs-menu-main').onclick = () => {
+				dismissPopover();
+				item.run();
+			};
+			const actsEl = rowEl.querySelector('.cs-menu-acts');
+			for (const action of item.acts || []) actsEl.appendChild(popoverActionButton(action));
+			popoverEl.appendChild(rowEl);
+		}
+		placePopover(anchorEl);
+	}
+
+	// Icons come from the bundled Lucide set; the database stores the icon name.
+	const allIconNames = () =>
+		attempt(() => window.Icons && window.Icons.names && window.Icons.names(), null) || [];
+	// Inline svg for a stored icon name; empty for an unknown name so callers can fall back.
+	function projectIconSvg(stored) {
+		const iconName = String(stored || '').trim();
+		if (!iconName || !attempt(() => window.Icons && window.Icons.has(iconName), false)) return '';
+		return ic(iconName, { title: iconName });
+	}
+	function showIconPicker(anchorEl, selected, choose) {
+		dismissPopover();
+		popoverEl = document.createElement('div');
+		popoverEl.className = 'cs-menu cs-ico';
+		const headEl = htmlToNode(
+			[
+				`<div class="cs-ico-head"><input class="cs-ico-in" placeholder="`,
+				`${escapeHtml(window.t('sess.icon_ph'))}"><button class="cs-ico-clear" type="button">`,
+				`${escapeHtml(window.t('sess.icon_clear'))}</button></div>`,
+			].join(''),
+		);
+		const gridEl = htmlToNode('<div class="cs-ico-grid"></div>');
+		const every = allIconNames();
+
+		function paintGrid(filter) {
+			const query = String(filter || '')
+				.trim()
+				.toLowerCase();
+			const names = query ? every.filter((iconName) => iconName.indexOf(query) !== -1) : every;
+			gridEl.innerHTML = '';
+			if (!names.length) {
+				gridEl.appendChild(
+					htmlToNode(
+						`<div class="cs-ico-empty">${escapeHtml(window.t('sess.icon_none', { q: query }))}</div>`,
+					),
+				);
+				return;
+			}
+			for (const iconName of names) {
+				let btn = htmlToNode(
+					[
+						`<button class="cs-ico-b${iconName === selected ? ' on' : ''}" type="button" title="`,
+						`${escapeHtml(iconName)}">${ic(iconName)}</button>`,
+					].join(''),
+				);
+				btn.onclick = () => {
+					dismissPopover();
+					choose(iconName);
+				};
+				gridEl.appendChild(btn);
+			}
+		}
+
+		headEl.querySelector('.cs-ico-in').oninput = (ev) => {
+			paintGrid(ev.currentTarget.value);
+		};
+		headEl.querySelector('.cs-ico-clear').onclick = () => {
+			dismissPopover();
+			choose('');
+		};
+		popoverEl.appendChild(headEl);
+		popoverEl.appendChild(gridEl);
+		paintGrid('');
+		placePopover(anchorEl);
+		attempt(() => headEl.querySelector('.cs-ico-in').focus());
+	}
+
+	// Close on outside press, in the capture phase so the row underneath does not open.
+	document.addEventListener(
+		'mousedown',
+		(evt) => {
+			if (popoverEl && !popoverEl.contains(evt.target)) dismissPopover();
+		},
+		true,
+	);
+	document.addEventListener('keydown', (evt) => {
+		if (evt.key === 'Escape') dismissPopover();
+	});
+
+	// The list grows by HISTORY_STEP rows as the end scrolls into view; reset when the brain changes.
+	const HISTORY_STEP = 20;
+	let shownCount = HISTORY_STEP;
+	let listedBrain = null;
+	// Last /sessions answer, prefetched at startup so the list paints immediately.
+	let listCache = null;
+	// Archived view toggle and the archived total from /sessions.
+	let showingArchived = false,
+		archivedTotal = 0;
+
+	async function requestHistory() {
+		const brainId = activeBrain(),
+			projectId = filterProject(),
+			archived = showingArchived;
+		// One row more than shown tells whether the list goes on.
+		const params = [`brain=${encodeURIComponent(brainId)}`, `limit=${shownCount + 1}`];
+		if (projectId) params.push(`project=${encodeURIComponent(projectId)}`);
+		const tail = `${channelParams()}${archived ? '&archived=1' : ''}&unread_first=1`;
+		const res = await fetch(`/sessions?${params.join('&')}${tail}`);
+		const payload = await res.json();
+		archivedTotal = Number(payload.archived_count) || 0;
+		// The channel is part of the cache key.
+		listCache = {
+			brain: brainId,
+			project: projectId,
+			kenh: channelFilter,
+			arch: archived,
+			items: payload.sessions || [],
+		};
+		return listCache;
+	}
+
+	// Mount the history column. options.kenh: only that channel; options.chiHoiThoai: no tab row (Partners
+	// page); options.onNew: custom "new chat"; options.trangTri: row decorator.
+	function attachColumn(target, options) {
+		if (!target) return;
+		const settings = options || {};
+		columnEl = target;
+		shownCount = HISTORY_STEP;
+		showingArchived = false;
+		listedBrain = activeBrain();
+		channelFilter = settings.kenh || '';
+		newChatHandler = typeof settings.onNew === 'function' ? settings.onNew : null;
+		rowDecorator = typeof settings.trangTri === 'function' ? settings.trangTri : null;
+		const compact = !!settings.chiHoiThoai;
+		// Counts belong to the column that loaded them; clear them until this one answers.
+		if (projectsFor !== channelFilter) {
+			looseUnread = 0;
+			for (const proj of projectList) {
+				proj.unread_count = 0;
+				proj.session_count = null;
+			}
+		}
+		columnEl.classList.toggle('cside-gon', compact);
+		columnEl.innerHTML = compact
+			? chatPaneHtml(true, 'on')
+			: sideTabsHtml() + chatPaneHtml(false, '');
+		historyList = columnEl.querySelector('.cside-list');
+		enableHoverPrefetch(historyList);
+		attachArchivedFooter();
+		searchBox = columnEl.querySelector('.cside-search');
+		projectBar = columnEl.querySelector('.cside-proj');
+		treePane = compact ? null : columnEl.querySelector('[data-pane="files"]');
+		wireSearchAndNew();
+		if (compact) {
+			if (projectBar) {
+				drawProjectBar();
+				fetchProjects();
+			}
+			reloadHistory();
+			return;
+		}
+		for (const btn of columnEl.querySelectorAll('.cside-tab')) {
+			btn.onclick = () => {
+				switchSideTab(btn.dataset.tab);
+			};
+		}
+		if (projectBar) {
+			drawProjectBar(); // paint from localStorage right away
+			fetchProjects();
+		}
+		reloadHistory(); // first load skips the refresh delay
+		switchSideTab(storedSideTab());
+	}
+
+	// Chat pane: "new chat" button, optional project bar, search box, list. The compact (one channel) column
+	// searches only that channel, so it has its own placeholder.
+	function chatPaneHtml(compact, extraClass) {
+		const phKey = compact ? 'sess.search_ph_kenh' : 'sess.search_ph';
+		const projectSlot = usesProjects() ? '<div class="cside-proj"></div>' : '';
+		const newLabel = escapeHtml(window.t('sess.new_chat'));
+		const search = `<input class="cside-search"${searchInputAttributes()} data-i18n-ph="${phKey}" placeholder="${escapeHtml(window.t(phKey))}">`;
+		return `<div class="cside-pane${extraClass ? ` ${extraClass}` : ''}" data-pane="chat"><button class="cside-new" type="button" data-i18n="sess.new_chat">${newLabel}</button>${projectSlot}${search}<div class="cside-list"></div></div>${compact ? '' : '<div class="cside-pane" data-pane="files"></div>'}`;
+	}
+	// Tab row of the full column; the icons match the rail.
+	function sideTabsHtml() {
+		const tab = (key, icon, labelKey) =>
+			`<button class="cside-tab" data-tab="${key}" type="button">${ic(icon)} <span data-i18n="${labelKey}">${escapeHtml(window.t(labelKey))}</span></button>`;
+		return `<div class="cside-tabs">${tab('chat', 'message-circle', 'sess.tab_chat')}${tab('files', 'folder-tree', 'sess.tab_files')}</div>`;
+	}
+
+	// Keep password managers from autofilling the chat search box.
+	function searchInputAttributes() {
+		return ` type="search" name="naota-chat-q" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other"`;
+	}
+
+	// True when the browser filled the field itself. Either pseudo-class may be unknown (and throw) in a
+	// given browser, so each is tried on its own.
+	function wasAutofilled(field) {
+		return [':autofill', ':-webkit-autofill'].some((selector) =>
+			attempt(() => field.matches(selector), false),
+		);
+	}
+
+	function wireSearchAndNew() {
+		const newBtn = columnEl.querySelector('.cside-new');
+		if (newBtn)
+			newBtn.onclick = () => {
+				if (newChatHandler) {
+					newChatHandler();
+					return;
+				}
+				if (window.NaotaSessions) window.NaotaSessions.new();
+				hideDrawerOnPhone();
+			};
+		if (!searchBox) return;
+		searchBox.oninput = searchBox.onchange = () => {
+			// Clear text the browser autofilled.
+			if (searchBox.value && wasAutofilled(searchBox)) searchBox.value = '';
+			clearTimeout(searchDelay);
+			const query = searchBox.value.trim();
+			searchDelay = setTimeout(() => (query ? searchChats(query) : reloadHistory()), 280);
+		};
+	}
+
+	// Switch side tab. The Folders tab borrows the main Vault panel node and gives it back when leaving.
+	function switchSideTab(tab) {
+		if (!columnEl || !columnEl.querySelector('.cside-tab')) return; // compact mode has no tabs
+		sideTab = tab === 'files' ? 'files' : 'chat';
+		attempt(() => localStorage.setItem(SIDE_TAB_KEY, sideTab));
+		for (const btn of columnEl.querySelectorAll('.cside-tab')) {
+			btn.classList.toggle('active', btn.dataset.tab === sideTab);
+		}
+		for (const paneEl of columnEl.querySelectorAll('.cside-pane')) {
+			paneEl.classList.toggle('on', paneEl.dataset.pane === sideTab);
+		}
+		if (!window.NaotaVaultPanel) return;
+		if (sideTab === 'files' && treePane) window.NaotaVaultPanel.borrow(treePane);
+		else window.NaotaVaultPanel.giveBack();
+	}
+
+	function scheduleRefresh() {
+		if (!columnEl) return;
+		const brainId = activeBrain();
+		const brainSwitched = brainId !== listedBrain;
+		if (brainSwitched) {
+			listedBrain = brainId;
+			shownCount = HISTORY_STEP;
+			showingArchived = false;
+			// Projects belong to a brain.
+			if (projectBar) {
+				projectList = [];
+				drawProjectBar();
+				fetchProjects();
+			}
+		}
+		// short debounce
+		const redraw = () => {
+			if (projectBar && !brainSwitched) fetchProjects();
+			const query = searchBox && searchBox.value.trim();
+			query ? searchChats(query) : reloadHistory();
+		};
+		clearTimeout(refreshDelay);
+		refreshDelay = setTimeout(redraw, REFRESH_DEBOUNCE_MS);
+	}
+
+	// On narrow screens the column covers the chat, so close it after a pick (860px, same as the chat page
+	// CSS).
+	const NARROW_SCREEN_PX = 860;
+	function hideDrawerOnPhone() {
+		const page = window.innerWidth < NARROW_SCREEN_PX && document.getElementById('chatPage');
+		if (page) page.classList.remove('side-open');
+	}
+
+	// Prefetch a chat when the pointer rests on its row; one listener for the whole list.
+	function enableHoverPrefetch(listEl) {
+		if (!listEl || listEl._taiTruoc) return;
+		listEl._taiTruoc = true;
+		let pending = null;
+		const sidAt = (evt) => {
+			const rowEl = evt.target && evt.target.closest ? evt.target.closest('[data-sid]') : null;
+			return rowEl ? rowEl.getAttribute('data-sid') : '';
+		};
+		const warm = (sid) => {
+			const api = window.NaotaSessions;
+			if (sid && api && api.prefetch) attempt(() => api.prefetch(sid));
+		};
+		const passive = { passive: true };
+		listEl.addEventListener(
+			'pointerover',
+			(evt) => {
+				const sid = sidAt(evt);
+				clearTimeout(pending);
+				if (sid) pending = setTimeout(() => warm(sid), 80); // ignore quick passes
+			},
+			passive,
+		);
+		listEl.addEventListener(
+			'pointerdown',
+			(evt) => (clearTimeout(pending), warm(sidAt(evt))),
+			passive,
+		);
+	}
+
+	// Highlight the open chat's row without a fetch; false when a reload is needed.
+	function highlightOpenRow() {
+		if (!columnEl || !historyList || activeBrain() !== listedBrain) return false;
+		if (searchBox && searchBox.value.trim()) return false;
+		const current = openChatId();
+		if (!current) return false;
+		const rows = chatRows();
+		if (!rows.some((rowEl) => rowEl.getAttribute('data-sid') === current)) return false;
+		for (const rowEl of rows)
+			rowEl.classList.toggle('active', rowEl.getAttribute('data-sid') === current);
+		return !!rows.length;
+	}
+
+	function openChat(id) {
+		if (window.NaotaSessions) window.NaotaSessions.open(id);
+		hideDrawerOnPhone();
+	}
+
+	const REFRESH_DEBOUNCE_MS = 150;
+	// The prefetched list still describes what the column would show now.
+	const cacheMatchesView = () =>
+		!!listCache &&
+		listCache.brain === activeBrain() &&
+		listCache.kenh === channelFilter &&
+		listCache.arch === showingArchived &&
+		listCache.project === filterProject() &&
+		listCache.items.length > 0;
+
+	async function reloadHistory() {
+		if (!historyList) return;
+		// Empty list: paint from the prefetched cache if it matches, otherwise a loading line.
+		if (!historyList.querySelector('.cside-item')) {
+			if (cacheMatchesView()) {
+				drawHistory(listCache.items.slice(0, shownCount), listCache.items.length > shownCount);
+			} else
+				historyList.innerHTML = `<div class="cside-empty pg-loading">${escapeHtml(window.t('sess.loading'))}</div>`;
+		}
+		try {
+			// one extra row tells whether more exist
+			const fresh = await requestHistory();
+			drawHistory(fresh.items.slice(0, shownCount), fresh.items.length > shownCount);
+		} catch (failure) {
+			// keep the old rows on a network error
+			if (!historyList.querySelector('.cside-item'))
+				historyList.innerHTML = `<div class="cside-empty">${escapeHtml(window.t('sess.load_err'))}</div>`;
+		}
+	}
+
+	// Engine id to brand name; unknown ids are cut to 10 characters.
+	const ENGINE_LABELS = {
+		'cli': 'Claude',
+		'claude-code': 'Claude',
+		'anthropic-api': 'Anthropic',
+		'codex': 'Codex',
+		'openai-oauth': 'Codex',
+		'openai': 'OpenAI',
+		'grok-cli': 'Grok',
+		'antigravity-cli': 'Antigravity',
+		'openrouter': 'OpenRouter',
+		'gemini': 'Gemini',
+		'groq': 'Groq',
+		'deepseek': 'DeepSeek',
+		'ollama': 'Ollama',
+	};
+	function engineLabel(engineId) {
+		const id = String(engineId || '').trim();
+		return ENGINE_LABELS[id.toLowerCase()] || id.slice(0, 10);
+	}
+
+	// Channel badge: nothing for web or the filtered channel, "TG" for Telegram, the bot label in an
+	// assistant's history. Admin channels such as zalo@slug show without the slug.
+	function channelBadge(chat) {
+		const channelId = String(chat.channel || '');
+		if (channelFilter && channelId.startsWith('bot:')) return window.t('sess.bot_badge');
+		const shortChannel =
+			channelFilter && channelId === channelFilter ? '' : channelId.split('@')[0];
+		if (shortChannel === 'telegram') return 'TG';
+		return shortChannel && shortChannel !== 'web' ? shortChannel.slice(0, 8) : '';
+	}
+	// Project of a row worth tagging: none when the list is already filtered to that project.
+	function rowProjectId(chat) {
+		const pid = chat.project_id;
+		return usesProjects() && pid && pid !== pickedProject() ? String(pid) : '';
+	}
+	function projectTagSpan(pid) {
+		const proj = findProject(pid);
+		const tip = proj
+			? ` title="${escapeHtml(window.t('sess.proj_tag_title', { ten: proj.name || '' }))}"`
+			: '';
+		return `<span class="ci-proj" data-pid="${escapeHtml(pid)}"${tip}>${projectTagHtml(pid)}</span>`;
+	}
+	const badgeHtml = (text) => (text ? `<span class="ci-badge">${escapeHtml(text)}</span>` : '');
+	const joinParts = (parts) => parts.filter(Boolean).join('');
+
+	// Markup of one history row. state: active, busy (spinner), showDot (unread), deco ({dau, meta} HTML from
+	// the host page).
+	function chatRowHtml(chat, state) {
+		const classes = [
+			'cside-item',
+			state.active && 'active',
+			state.busy && 'running',
+			chat.pinned && 'ghim',
+			state.showDot && 'has-unread',
+			chat.archived && 'archived',
+		];
+		const unreadLabel = escapeHtml(window.t('sess.unread'));
+		const spinner = ic('loader', { cls: 'ic-spin' });
+		const title = [
+			state.showDot &&
+				`<span class="ci-unread" role="img" title="${unreadLabel}" aria-label="${unreadLabel}"></span>`,
+			state.busy &&
+				`<span class="ci-run" title="${escapeHtml(window.t('sess.running'))}">${spinner}</span> `,
+			chat.pinned &&
+				`<span class="ci-pin" title="${escapeHtml(window.t('sess.grp_pinned'))}">${ic('pin')}</span>`,
+			state.deco.dau,
+			escapeHtml(chat.title || chat.preview || window.t('sess.untitled')),
+		];
+		const pid = rowProjectId(chat);
+		const meta = [
+			`<span>${shortStamp(chat.updated_at)}</span>`,
+			pid && projectTagSpan(pid),
+			state.deco.meta,
+			badgeHtml(channelBadge(chat)),
+			badgeHtml(engineLabel(chat.engine)),
+			`<span>${escapeHtml(window.t('sess.msgs', { count: chat.msg_count || 0 }))}</span>`,
+			moreButtonHtml(),
+		];
+		return `<div class="${classes.filter(Boolean).join(' ')}"><div class="ci-title">${joinParts(title)}</div><div class="ci-meta">${joinParts(meta)}</div></div>`;
+	}
+
+	function drawHistory(rows, moreLeft) {
+		paintArchivedFooter();
+		if (!rows.length) {
+			historyList.innerHTML = showingArchived
+				? `<div class="cside-empty">${escapeHtml(window.t('sess.arch_empty'))}</div>`
+				: [
+						`<div class="cside-empty">${escapeHtml(window.t('sess.empty1'))}<br>`,
+						`${escapeHtml(window.t('sess.empty2'))}</div>`,
+					].join('');
+			if (showingArchived) historyList.insertBefore(archivedHeader(), historyList.firstChild);
+			return;
+		}
+		// keep the scroll position across the redraw
+		const scrollPos = historyList.scrollTop;
+		historyList.innerHTML = '';
+		if (showingArchived) historyList.appendChild(archivedHeader());
+		let current = openChatId(),
+			prevGroup = null;
+		const pinnedList = rows.filter((chat) => chat.pinned);
+		// Unread chats get their own group under the pinned ones (except the open chat).
+		function isUnreadRow(chat) {
+			return (
+				!!chat.unread &&
+				!chatBusy(chat.id) &&
+				!(chat.id === current && chatVisible() && !isKeptUnread(chat.id))
+			);
+		}
+		rows = pinnedList.concat(
+			rows.filter((chat) => !chat.pinned && isUnreadRow(chat)),
+			rows.filter((chat) => !chat.pinned && !isUnreadRow(chat)),
+		);
+		rows.forEach((chat) => {
+			const groupName = chat.pinned
+				? window.t('sess.grp_pinned')
+				: isUnreadRow(chat)
+					? window.t('sess.unread')
+					: dayBucket(chat.updated_at || 0);
+			if (groupName !== prevGroup) {
+				const headEl = htmlToNode(`<div class="cside-group">${groupName}</div>`);
+				if (chat.pinned && pinnedList.length > 1 && window.NaotaReorder) {
+					const sortBtn = htmlToNode(
+						[
+							`<button type="button" class="cside-reorder" title="`,
+							`${escapeHtml(window.t('reorder.title_pins'))}" aria-label="`,
+							`${escapeHtml(window.t('reorder.title_pins'))}">${ic('arrow-up-down')}</button>`,
+						].join(''),
+					);
+					sortBtn.onclick = (ev) => {
+						ev.stopPropagation();
+						sortPinnedChats(pinnedList);
+					};
+					headEl.appendChild(sortBtn);
+				}
+				historyList.appendChild(headEl);
+				prevGroup = groupName;
+			}
+			const busy = chatBusy(chat.id);
+			// A failing host decorator only loses the decoration.
+			const deco = (rowDecorator && attempt(() => rowDecorator(chat), null)) || {};
+			let showDot = !!chat.unread && !busy; // running chats show the spinner, not the dot
+			if (showDot && chat.id === current && chatVisible() && !isKeptUnread(chat.id)) {
+				showDot = false;
+				chat.unread = false;
+				reportRead(chat.id);
+			}
+			const rowEl = htmlToNode(
+				chatRowHtml(chat, { active: chat.id === current, busy, showDot, deco }),
+			);
+			// "..." (matched via closest, since the target may be the svg) opens the menu; anything else opens the
+			// chat, unless a long press just opened the menu.
+			mountRow(rowEl, chat, () => openChat(chat.id));
+		});
+		// GitHub status icons (github-connect.js).
+		const repos = window.NaotaGithubRepos;
+		if (repos && repos.decorate) attempt(() => repos.decorate(historyList));
+		// Endless list: a loading line that pulls the next rows when seen.
+		if (moreLeft) {
+			const tail = htmlToNode(
+				`<div class="cside-more pg-loading" data-boot-skip>${escapeHtml(window.t('sess.loading_more'))}</div>`,
+			);
+			historyList.appendChild(tail);
+			watchListEnd(tail);
+		}
+		historyList.scrollTop = scrollPos;
+		if (rowMenu && rowMenu.list) markMenuRow();
+		// Prefetch the first chats for touch devices.
+		const api = sessionsApi();
+		if (api && api.prefetchMany)
+			attempt(() => api.prefetchMany(rows.slice(0, 8).map((chat) => chat.id)));
+	}
+
+	// A search result row: title, the snippet with the match in bold (the server marks it with >>> and <<<),
+	// time and the archived tag.
+	function searchRowHtml(hit) {
+		const snippet = escapeHtml(hit.snippet || '')
+			.replace(/&gt;&gt;&gt;/g, '<b>')
+			.replace(/&lt;&lt;&lt;/g, '</b>');
+		const classes = ['cside-item', hit.pinned && 'ghim', hit.archived && 'archived'];
+		const title = [
+			hit.pinned &&
+				`<span class="ci-pin" title="${escapeHtml(window.t('sess.grp_pinned'))}">${ic('pin')}</span>`,
+			escapeHtml(hit.title || window.t('sess.untitled')),
+		];
+		const meta = [
+			`<span>${shortStamp(hit.ts)}</span>`,
+			hit.archived &&
+				`<span class="ci-arch-tag">${ic('archive')}${escapeHtml(window.t('sess.arch_title'))}</span>`,
+			moreButtonHtml(),
+		];
+		return `<div class="${classes.filter(Boolean).join(' ')}"><div class="ci-title">${joinParts(title)}</div><div class="ci-snip">${snippet}</div><div class="ci-meta">${joinParts(meta)}</div></div>`;
+	}
+	// Opens a search hit at the matching message (chat-search-jump.js, loaded on demand). A hit without a time,
+	// or a page without the loader, just opens the chat.
+	function openSearchHit(chat, hit, query) {
+		const lazy = window.NaotaNapCham;
+		if (!lazy || !hit.ts) return openChat(chat.id);
+		lazy.goi('chatjump', () =>
+			window.NaotaChatJump ? window.NaotaChatJump.openAt(chat.id, hit, query) : openChat(chat.id),
+		);
+		hideDrawerOnPhone();
+	}
+	// Click on a row. The "..." button is found with closest(), because the target is often its svg, and
+	// toggles the row menu; the touch that ends a long press is swallowed; anything else runs open().
+	function onRowClick(evt, rowEl, chat, open) {
+		const menuHit = evt.target && evt.target.closest ? evt.target.closest('.ci-more') : null;
+		if (menuHit) {
+			evt.stopPropagation();
+			toggleRowMenu(rowEl, chat, false);
+		} else if (rowEl._nhanGiu) rowEl._nhanGiu = false;
+		else open();
+	}
+	// Wires a drawn row (click, right click and long press) and appends it to the list.
+	function mountRow(rowEl, chat, open) {
+		rowEl.onclick = (evt) => onRowClick(evt, rowEl, chat, open);
+		bindRowMenu(rowEl, chat);
+		rowEl.setAttribute('data-sid', chat.id);
+		historyList.appendChild(rowEl);
+	}
+
+	// A search hit shaped like a listed chat, so the row menu works the same; `timKiem` remembers the query so
+	// an action from the menu can search again instead of reloading the plain list.
+	function hitAsChat(hit, query) {
+		return {
+			id: hit.session_id,
+			title: hit.title,
+			pinned: !!hit.pinned,
+			archived: !!hit.archived,
+			project_id: hit.project_id || '',
+			channel: hit.channel || '',
+			unread: false,
+			timKiem: query,
+		};
+	}
+	function listNotice(key) {
+		historyList.innerHTML = `<div class="cside-empty">${escapeHtml(window.t(key))}</div>`;
+	}
+	async function searchChats(query) {
+		if (!historyList) return;
+		listNotice('sess.searching');
+		const brainArg = encodeURIComponent(activeBrain());
+		const url = `/sessions/search?q=${encodeURIComponent(query)}&brain=${brainArg}${channelParams()}&limit=40`;
+		let results;
+		try {
+			results = (await getJson(url)).results || [];
+		} catch (failure) {
+			listNotice('sess.search_err');
+			return;
+		}
+		if (!results.length) {
+			listNotice('sess.no_result');
+			return;
+		}
+		historyList.innerHTML = '';
+		for (const hit of results) {
+			const chat = hitAsChat(hit, query);
+			mountRow(htmlToNode(searchRowHtml(hit)), chat, () => openSearchHit(chat, hit, query));
+		}
+	}
+
+	// Permanent delete; the menu has already asked.
+	async function deleteChat(chat) {
+		const res = await fetch(`/sessions/${encodeURIComponent(chat.id)}/delete`, { method: 'POST' })
+			.then((reply) => reply.json())
+			.catch((failure) => ({ error: String(failure) }));
+		if (res && res.error) return res;
+		if (chat.id === openChatId() && window.NaotaSessions) window.NaotaSessions.new();
+		listCache = null;
+		reloadAfter(chat);
+		return DONE;
+	}
+
+	// Result of a row action that worked (an error result carries `error`).
+	const DONE = Object.freeze({ ok: true });
+
+	// Stores a new chat title (a failure leaves the old one) and refreshes the title bar, which reads the
+	// cached /meta answer.
+	async function saveChatTitle(chat, title) {
+		await postForm(`/sessions/${encodeURIComponent(chat.id)}/rename`, { title });
+		forgetChatMeta();
+		drawChatChips();
+	}
+	async function promptRename(chat) {
+		const title = prompt(window.t('sess.rename_q'), chat.title || chat.preview || '');
+		if (title == null) return;
+		await saveChatTitle(chat, title);
+		scheduleRefresh();
+	}
+
+	// Searching again keeps the search results in view.
+	async function flipChatPin(chat, query) {
+		await postForm(pinUrl('sessions', chat.id), { pinned: flag(!chat.pinned) });
+		listCache = null; // order changed
+		if (query) searchChats(query);
+		else reloadHistory();
+	}
+	function reloadAfter(chat) {
+		const query = (chat && chat.timKiem) || (searchBox && searchBox.value.trim());
+		if (query) searchChats(query);
+		else reloadHistory();
+	}
+
+	// Archive or restore; the open chat stays open.
+	async function setArchived(chat, on) {
+		const archiveUrl = `/sessions/${encodeURIComponent(chat.id)}/archive`;
+		const res = await postForm(archiveUrl, { archived: flag(on) });
+		if (res && res.error) return res;
+		listCache = null;
+		if (chat.id === openChatId()) {
+			forgetChatMeta();
+			drawChatChips();
+		}
+		reloadAfter(chat);
+		return DONE;
+	}
+
+	// Row "..." menu, styled like the inbox row menu (conversations.js). Views: main, proj (move), del (confirm
+	// delete).
+	let rowMenu = null;
+	const PHONE_QUERY = '(max-width: 640px)';
+	const isPhoneLayout = () => attempt(() => window.matchMedia(PHONE_QUERY).matches, false);
+	function rowMenuNode() {
+		return document.getElementById('csRowMenu');
+	}
+	function moreButtonHtml() {
+		return [
+			`<button class="ci-more" type="button" aria-haspopup="menu" aria-expanded="false" title="`,
+			`${escapeHtml(window.t('sess.more_acts'))}" aria-label="`,
+			`${escapeHtml(window.t('sess.more_acts'))}">${ic('ellipsis')}</button>`,
+		].join('');
+	}
+	function rowOfMenu() {
+		const sid = rowMenu && rowMenu.s.id;
+		return (sid && chatRows().find((rowEl) => rowEl.getAttribute('data-sid') === sid)) || null;
+	}
+	function markMenuRow() {
+		if (!historyList) return;
+		for (const entryEl of historyList.querySelectorAll('.cside-item')) {
+			let on = !!(rowMenu && entryEl.getAttribute('data-sid') === rowMenu.s.id);
+			entryEl.classList.toggle('menu-on', on);
+			let btn = entryEl.querySelector('.ci-more');
+			if (btn) btn.setAttribute('aria-expanded', String(on));
+		}
+	}
+	function toggleRowMenu(rowEl, chat, viaKeyboard) {
+		if (rowMenu && rowMenu.s.id === chat.id) return closeRowMenu(true);
+		showRowMenu(rowEl, chat, viaKeyboard);
+	}
+	function showRowMenu(rowEl, chat, viaKeyboard) {
+		closeRowMenu(false);
+		dismissPopover();
+		rowMenu = { s: chat, view: 'main', err: '', kb: !!viaKeyboard, list: true };
+		markMenuRow();
+		paintRowMenu(true);
+		watchOutsideRowMenu();
+	}
+	function closeRowMenu(restoreFocus) {
+		const menu = rowMenuNode(),
+			bg = document.getElementById('csRowMenuBg');
+		for (const node of [menu, bg]) if (node) node.remove();
+		if (!rowMenu) return;
+		const rowEl = restoreFocus ? rowOfMenu() : null;
+		rowMenu = null;
+		markMenuRow();
+		const btn = rowEl && rowEl.querySelector('.ci-more');
+		if (btn && btn.focus) btn.focus();
+	}
+	function bindRowMenu(rowEl, chat) {
+		// Right click or Android long press.
+		rowEl.oncontextmenu = (evt) => {
+			evt.preventDefault();
+			showRowMenu(rowEl, chat, false);
+		};
+		// iOS long press timer; moving cancels it.
+		let pending = null;
+		rowEl.addEventListener(
+			'touchstart',
+			() => {
+				clearTimeout(pending);
+				// reset on every new touch
+				rowEl._nhanGiu = false;
+				pending = setTimeout(() => {
+					rowEl._nhanGiu = true;
+					showRowMenu(rowEl, chat, false);
+				}, 550);
+			},
+			{ passive: true },
+		);
+		for (const type of ['touchmove', 'touchend', 'touchcancel']) {
+			rowEl.addEventListener(type, () => clearTimeout(pending), { passive: true });
+		}
+		const btn = rowEl.querySelector('.ci-more');
+		if (btn)
+			btn.onkeydown = (evt) => {
+				if (evt.key === 'Enter' || evt.key === ' ' || evt.key === 'ArrowDown') {
+					evt.preventDefault();
+					evt.stopPropagation();
+					toggleRowMenu(rowEl, chat, true);
+				}
+			};
+	}
+	function rowMenuItem(action, iconName, key, extra) {
+		extra = extra || {};
+		return [
+			`<button type="button" class="ht-rm-it${extra.on ? ' on' : ''}`,
+			`${extra.danger ? ' danger' : ''}" role="menuitem" data-act="${escapeHtml(action)}"`,
+			`${extra.more ? ' aria-haspopup="menu"' : ''}><span class="ht-rm-ic">${ic(iconName)}`,
+			`</span><span class="ht-rm-t"><span>${escapeHtml(extra.label || window.t(key))}`,
+			`</span></span>`,
+			`${extra.more ? `<span class="ht-rm-end">${ic('chevron-right')}</span>` : extra.on ? `<span class="ht-rm-end">${ic('check')}</span>` : ''}</button>`,
+		].join('');
+	}
+	function rowMenuDivider() {
+		return '<div class="ht-rm-sep" role="separator"></div>';
+	}
+	function rowMenuBody(chat) {
+		const screen = rowMenu.view;
+		if (screen === 'proj') {
+			let html = rowMenuItem('back', 'chevron-left', 'sess.move_to');
+			if (chat.project_id) html += rowMenuItem('move:', 'x', 'sess.move_none');
+			html += rowMenuDivider();
+			for (const proj of projectList) {
+				html += rowMenuItem(
+					`move:${proj.id}`,
+					proj.icon && window.Icons && window.Icons.has && window.Icons.has(proj.icon)
+						? proj.icon
+						: 'folder',
+					'',
+					{ label: proj.name || '', on: chat.project_id === proj.id },
+				);
+			}
+			if (!projectList.length) html += rowMenuItem('newproj', 'plus', 'sess.proj_new');
+			return html;
+		}
+		if (screen === 'del') {
+			return [
+				`<div class="cs-rm-del"><p>`,
+				`${escapeHtml(window.t('sess.del_ask', { ten: chat.title || chat.preview || window.t('sess.untitled') }))}`,
+				`</p><div class="cs-rm-btns">`,
+				`<button type="button" class="ht-rm-it cs-rm-b" data-act="del_no">`,
+				`${escapeHtml(window.t('common.cancel'))}</button>`,
+				`${chat.archived ? '' : `<button type="button" class="ht-rm-it cs-rm-b" data-act="archive">${escapeHtml(window.t('sess.archive'))}</button>`}`,
+				`<button type="button" class="ht-rm-it cs-rm-b cs-rm-red" data-act="del_yes">`,
+				`${escapeHtml(window.t('sess.del_forever'))}</button></div></div>`,
+			].join('');
+		}
+		if (chat.archived) {
+			return (
+				rowMenuItem('restore', 'archive-restore', 'sess.arch_back') +
+				rowMenuItem('export', 'download', 'sess.export_md') +
+				rowMenuDivider() +
+				rowMenuItem('delete', 'trash-2', 'sess.del_forever', { danger: true })
+			);
+		}
+		let markup = rowMenuItem(
+			'pin',
+			chat.pinned ? 'pin-off' : 'pin',
+			chat.pinned ? 'proj.pin_off' : 'sess.pin_top',
+		);
+		if (usesProjects()) markup += rowMenuItem('proj', 'folder', 'sess.move_to', { more: true });
+		markup +=
+			rowMenuItem('rename', 'pencil', 'sess.rename') +
+			rowMenuDivider() +
+			rowMenuItem('share', 'share-2', 'sess.share_link') +
+			rowMenuItem('export', 'download', 'sess.export_md');
+		if (chat.unread) markup += rowMenuItem('read', 'mail-open', 'sess.mark_read');
+		else if (!chatBusy(chat.id)) markup += rowMenuItem('unread', 'mail', 'sess.mark_unread');
+		markup +=
+			rowMenuDivider() +
+			rowMenuItem('archive', 'archive', 'sess.archive') +
+			rowMenuItem('delete', 'trash-2', 'common.delete', { danger: true });
+		return markup;
+	}
+	function paintRowMenu(focusTop) {
+		if (!rowMenu) return;
+		let narrow = isPhoneLayout(),
+			menu = rowMenuNode(),
+			chat = rowMenu.s;
+		if (!menu) {
+			menu = document.createElement('div');
+			menu.id = 'csRowMenu';
+			menu.addEventListener('click', handleRowMenuClick);
+			menu.addEventListener('keydown', handleRowMenuKeys);
+			document.body.appendChild(menu);
+		}
+		if (narrow && !document.getElementById('csRowMenuBg')) {
+			const bg = document.createElement('div');
+			bg.id = 'csRowMenuBg';
+			bg.className = 'ht-rsheet-bg';
+			bg.onclick = () => {
+				closeRowMenu(false);
+			};
+			document.body.insertBefore(bg, menu);
+		}
+		const heading = chat.title || chat.preview || window.t('sess.untitled');
+		menu.className = `ht-rmenu cs-rmenu${narrow ? ' ht-rsheet' : ''}`;
+		menu.setAttribute('role', 'menu');
+		menu.setAttribute('aria-label', heading);
+		menu.innerHTML =
+			(narrow
+				? [
+						`<div class="ht-rsheet-h"><span class="ht-rsheet-grip" aria-hidden="true"></span><b>`,
+						`${escapeHtml(heading)}</b></div>`,
+					].join('')
+				: '') +
+			rowMenuBody(chat) +
+			(rowMenu.err
+				? [
+						`<div class="ht-rm-err" role="alert">${ic('triangle-alert')} <span>`,
+						`${escapeHtml(rowMenu.err)}</span></div>`,
+					].join('')
+				: '');
+		positionRowMenu();
+		if (focusTop) {
+			const firstItem = menu.querySelector('.ht-rm-it');
+			if (firstItem && (rowMenu.kb || narrow)) firstItem.focus();
+			else {
+				menu.tabIndex = -1;
+				menu.focus();
+			}
+		}
+	}
+	// Under the "..." button, flipped above when there is no room, kept inside the window.
+	function positionRowMenu() {
+		const menu = rowMenuNode();
+		if (!menu || !rowMenu) return;
+		if (menu.classList.contains('ht-rsheet')) {
+			menu.style.left = menu.style.top = '';
+			return;
+		}
+		const menuRowEl = rowOfMenu();
+		const anchorEl = menuRowEl ? menuRowEl.querySelector('.ci-more') || menuRowEl : null;
+		if (!anchorEl) return;
+		const rect = anchorEl.getBoundingClientRect(),
+			viewW = window.innerWidth,
+			viewH = window.innerHeight;
+		const width = menu.offsetWidth,
+			height = menu.offsetHeight;
+		const x = Math.max(8, Math.min(rect.right - width, viewW - width - 8));
+		let y = rect.bottom + 4;
+		if (y + height > viewH - 8 && rect.top - height - 4 >= 8) y = rect.top - height - 4;
+		y = Math.max(8, Math.min(y, viewH - height - 8));
+		menu.style.left = `${x}px`;
+		menu.style.top = `${y}px`;
+	}
+	let rowMenuWatching = false;
+	function watchOutsideRowMenu() {
+		if (rowMenuWatching) return;
+		rowMenuWatching = true;
+		document.addEventListener(
+			'mousedown',
+			(ev) => {
+				if (!rowMenu) return;
+				const menu = rowMenuNode();
+				if (menu && menu.contains(ev.target)) return;
+				const moreBtn = ev.target.closest && ev.target.closest('.ci-more');
+				const rowEl = moreBtn && moreBtn.closest('.cside-item');
+				if (rowEl && rowEl.getAttribute('data-sid') === rowMenu.s.id) return; // its own button toggles it
+				if (ev.target.id === 'csRowMenuBg') return;
+				closeRowMenu(false);
+			},
+			true,
+		);
+		document.addEventListener(
+			'scroll',
+			() => {
+				if (rowMenu) positionRowMenu();
+			},
+			true,
+		);
+		window.addEventListener('resize', () => {
+			if (rowMenu) paintRowMenu(false);
+		});
+	}
+	function handleRowMenuKeys(evt) {
+		const menu = rowMenuNode();
+		if (!menu) return;
+		if (evt.key === 'Escape') {
+			evt.preventDefault();
+			evt.stopPropagation();
+			return closeRowMenu(true);
+		}
+		if (evt.key === 'Tab') {
+			closeRowMenu(false);
+			return;
+		}
+		const entries = [].slice.call(menu.querySelectorAll('.ht-rm-it'));
+		if (!entries.length) return;
+		const idx = entries.indexOf(document.activeElement);
+		if (evt.key === 'ArrowDown') {
+			evt.preventDefault();
+			entries[(idx + 1) % entries.length].focus();
+		} else if (evt.key === 'ArrowUp') {
+			evt.preventDefault();
+			entries[(idx - 1 + entries.length) % entries.length].focus();
+		} else if (evt.key === 'Home') {
+			evt.preventDefault();
+			entries[0].focus();
+		} else if (evt.key === 'End') {
+			evt.preventDefault();
+			entries[entries.length - 1].focus();
+		} else if (
+			evt.key === 'ArrowRight' &&
+			document.activeElement &&
+			document.activeElement.dataset.act === 'proj'
+		) {
+			evt.preventDefault();
+			document.activeElement.click();
+		} else if (evt.key === 'ArrowLeft' && rowMenu && rowMenu.view !== 'main') {
+			evt.preventDefault();
+			rowMenu.view = 'main';
+			rowMenu.kb = true;
+			paintRowMenu(true);
+		}
+	}
+	async function handleRowMenuClick(evt) {
+		const btn = evt.target.closest && evt.target.closest('.ht-rm-it');
+		if (!btn || !rowMenu) return;
+		evt.stopPropagation();
+		const action = btn.dataset.act,
+			chat = rowMenu.s,
+			snapshot = rowMenu;
+		rowMenu.err = '';
+		const settle = (res) => {
+			if (res && res.error) {
+				if (rowMenu === snapshot) {
+					rowMenu.err = window.t('sess.act_err', { err: res.error });
+					paintRowMenu(false);
+				}
+				return;
+			}
+			if (rowMenu === snapshot) closeRowMenu(false);
+		};
+		const view = ROW_MENU_VIEWS[action];
+		if (view) {
+			// Stays in the menu: the project list, the delete question (asked here, not with confirm()), or back.
+			rowMenu.view = view[0];
+			if (view[1]) rowMenu.kb = true;
+			return paintRowMenu(true);
+		}
+		const lasting = ROW_MENU_REQUESTS[action];
+		if (lasting) return settle(await lasting(chat));
+		// The rest close the menu first; the share popup still needs the row's button as its anchor.
+		const menuRowEl = rowOfMenu();
+		const trigger = (menuRowEl && menuRowEl.querySelector('.ci-more')) || document.body;
+		const quick = action.indexOf('move:') === 0 ? () => assignProject(chat, action.slice(5)) : null;
+		const run = quick || ROW_MENU_QUICK[action];
+		if (!run) return;
+		closeRowMenu(false);
+		return run(chat, trigger);
+	}
+	// Menu actions that switch the menu's view: [view, move keyboard focus].
+	const ROW_MENU_VIEWS = {
+		proj: ['proj', true],
+		back: ['main', true],
+		del_no: ['main', true],
+		delete: ['del', false],
+	};
+	// Actions that wait for the server; an error stays in the menu, success closes it.
+	const ROW_MENU_REQUESTS = {
+		archive: (chat) => setArchived(chat, true),
+		restore: (chat) => setArchived(chat, false),
+		del_yes: (chat) => deleteChat(chat),
+		unread: (chat) => markChatUnread(chat),
+	};
+	// Actions run after the menu closes.
+	const ROW_MENU_QUICK = {
+		newproj: () => createProject(),
+		rename: (chat) => renameInline(chat),
+		share: (chat, trigger) => openSharePopup(trigger, chat.id),
+		export: (chat) => {
+			if (window.NaotaLenh && window.NaotaLenh.xuatHoiThoai) window.NaotaLenh.xuatHoiThoai(chat.id);
+		},
+		// Pinning a search hit searches again for the same words.
+		pin: (chat) => flipChatPin(chat, chat.timKiem),
+		read: (chat) => {
+			if (keptUnreadId === chat.id) keptUnreadId = null;
+			reportRead(chat.id);
+			dropUnreadDot(chat.id);
+		},
+	};
+	// Mark as unread. On the open chat it is held unread until the owner leaves it.
+	async function markChatUnread(chat) {
+		if (chat.id === openChatId()) keptUnreadId = chat.id;
+		// a pending read would undo this
+		if (readDebounce[chat.id]) {
+			clearTimeout(readDebounce[chat.id]);
+			delete readDebounce[chat.id];
+		}
+		const res = await postForm(`/sessions/${encodeURIComponent(chat.id)}/unread`, {});
+		listCache = null;
+		reloadAfter(chat);
+		queueProjectsReload();
+		if (window.NaotaRailUnread) attempt(() => window.NaotaRailUnread.refresh());
+		return res;
+	}
+
+	// Inline rename: Enter saves, Escape cancels.
+	function renameInline(chat) {
+		let rowEl = null;
+		if (historyList)
+			for (const candidate of historyList.querySelectorAll('.cside-item[data-sid]')) {
+				if (candidate.getAttribute('data-sid') === chat.id) rowEl = candidate;
+			}
+		if (!rowEl) return promptRename(chat);
+		const oldTitle = chat.title || chat.preview || '';
+		rowEl.classList.add('renaming');
+		rowEl.innerHTML = [
+			`<div class="ci-ren"><input class="ci-ren-in" maxlength="120" value="`,
+			`${escapeHtml(oldTitle)}" aria-label="${escapeHtml(window.t('sess.rename'))}">`,
+			`<button type="button" class="ci-ren-b" data-ren="x">`,
+			`${escapeHtml(window.t('common.cancel'))}</button>`,
+			`<button type="button" class="ci-ren-b ci-ren-ok" data-ren="ok">`,
+			`${escapeHtml(window.t('sess.save'))}</button></div>`,
+		].join('');
+		rowEl.onclick = (evt) => evt.stopPropagation();
+		rowEl.oncontextmenu = null;
+		const input = rowEl.querySelector('.ci-ren-in');
+		let done = false;
+		const cancel = () => {
+			if (done) return;
+			done = true;
+			reloadAfter(chat);
+		};
+		const save = async () => {
+			if (done) return;
+			const title = input.value.trim();
+			if (!title || title === oldTitle) return cancel();
+			done = true;
+			await saveChatTitle(chat, title);
+			listCache = null;
+			reloadAfter(chat);
+		};
+		rowEl.querySelector('[data-ren="ok"]').onclick = save;
+		rowEl.querySelector('[data-ren="x"]').onclick = cancel;
+		input.onkeydown = (evt) => {
+			if (evt.key === 'Enter') {
+				evt.preventDefault();
+				save();
+			} else if (evt.key === 'Escape') {
+				evt.preventDefault();
+				cancel();
+			}
+		};
+		input.focus();
+		input.select();
+	}
+
+	// Archived chats footer and header.
+	let archivedFooter = null;
+	function attachArchivedFooter() {
+		const paneEl = historyList && historyList.parentNode;
+		if (!paneEl) return;
+		archivedFooter = htmlToNode(
+			[
+				`<button class="cside-arch" type="button" hidden>${ic('archive')}<span class="t">`,
+				`${escapeHtml(window.t('sess.arch_title'))}</span><span class="n"></span>`,
+				`${ic('chevron-right')}</button>`,
+			].join(''),
+		);
+		archivedFooter.onclick = () => {
+			toggleArchivedView(true);
+		};
+		paneEl.insertBefore(archivedFooter, historyList.nextSibling);
+	}
+	function paintArchivedFooter() {
+		if (!archivedFooter) return;
+		archivedFooter.hidden = showingArchived || !archivedTotal;
+		archivedFooter.querySelector('.t').textContent = window.t('sess.arch_title');
+		archivedFooter.querySelector('.n').textContent = archivedTotal ? String(archivedTotal) : '';
+	}
+	function archivedHeader() {
+		const header = htmlToNode(
+			[
+				`<div class="cside-arch-top"><button class="cside-arch-back" type="button" title="`,
+				`${escapeHtml(window.t('sess.arch_leave'))}" aria-label="`,
+				`${escapeHtml(window.t('sess.arch_leave'))}">${ic('chevron-left')}</button><b>`,
+				`${escapeHtml(window.t('sess.arch_title'))}</b><span class="n">${archivedTotal || ''}</span></div>`,
+			].join(''),
+		);
+		header.querySelector('.cside-arch-back').onclick = () => {
+			toggleArchivedView(false);
+		};
+		return header;
+	}
+	function toggleArchivedView(on) {
+		showingArchived = !!on;
+		shownCount = HISTORY_STEP;
+		listCache = null;
+		if (searchBox && searchBox.value) searchBox.value = '';
+		if (historyList) {
+			historyList.innerHTML = '';
+			historyList.scrollTop = 0;
+		}
+		reloadHistory();
+	}
+
+	// Infinite scroll sentinel.
+	let tailObserver = null,
+		loadingMore = false;
+	function watchListEnd(node) {
+		if (!('IntersectionObserver' in window)) {
+			node.onclick = () => {
+				shownCount += HISTORY_STEP;
+				reloadHistory();
+			};
+			return;
+		}
+		if (tailObserver && tailObserver.root !== historyList) {
+			tailObserver.disconnect();
+			tailObserver = null;
+		} // remounted column
+		if (!tailObserver) {
+			tailObserver = new IntersectionObserver(
+				(entries) => {
+					if (loadingMore || !entries.some((entry) => entry.isIntersecting)) return;
+					loadingMore = true;
+					shownCount += HISTORY_STEP;
+					Promise.resolve(reloadHistory()).then(
+						() => {
+							loadingMore = false;
+						},
+						() => {
+							loadingMore = false;
+						},
+					);
+				},
+				{ root: historyList, rootMargin: '120px' },
+			);
+		}
+		tailObserver.disconnect();
+		tailObserver.observe(node);
+	}
+
+	function projectMoveMenu(anchorEl, chat) {
+		const entries = [
+			{
+				label: window.t('sess.move_none'),
+				on: !chat.project_id,
+				run: () => assignProject(chat, ''),
+			},
+		];
+		if (projectList.length) entries.push(SEPARATOR);
+		for (const proj of projectList) {
+			entries.push({
+				label: proj.name,
+				icon: proj.icon || 'folder',
+				on: chat.project_id === proj.id,
+				run: () => assignProject(chat, proj.id),
+			});
+		}
+		if (!projectList.length) {
+			entries.push(SEPARATOR);
+			entries.push({ label: window.t('sess.proj_new'), run: () => createProject() });
+		}
+		showPopover(anchorEl, entries);
+	}
+
+	// Files one chat under a project ('' takes it out); the server answers when the move is stored.
+	const setChatProject = (sid, pid) =>
+		postForm(`/sessions/${encodeURIComponent(sid)}/project`, {
+			project_id: pid,
+			brain: activeBrain(),
+		});
+
+	async function assignProject(chat, pid) {
+		await setChatProject(chat.id, pid);
+		await fetchProjects(); // project counts changed
+		forgetChatMeta();
+		drawChatChips();
+		listCache = null;
+		reloadHistory();
+	}
+
+	window.NaotaChatSide = {
+		mount: attachColumn,
+		refresh: scheduleRefresh,
+		tab: switchSideTab,
+		unreadSkipQuery: skipParam,
+		chip: drawChatChips,
+		moKhung: showProjectDrawer,
+		moKhungCuoc: showChatDrawer,
+		// Assistant documents (Partners page settings).
+		moKhungAgent: showAssistantDrawer,
+		// Partners page documents with the scope switch.
+		moTaiLieu: showPartnerDocuments,
+		// The popover, reused by the Partners page group picker.
+		menu: showPopover,
+		dongMenu: dismissPopover,
+	};
+	// Used by app.js to put a freshly minted chat into the picked project when its first message is sent.
+	window.NaotaProjects = {
+		current: pickedProject,
+		// Project for a new chat of `channel`, sent with POST /sessions/new by the Partners page.
+		forChannel: (channel) => {
+			if (!channelUsesProjects(channel)) return '';
+			const picked = storedPick(pickKeyFor(String(channel || '')));
+			return picked === 'none' ? '' : picked;
+		},
+		// Returns the request so the first turn waits for the project (the server seeds its repos).
+		claim: (sid) => {
+			const proj = chatPageProject();
+			if (!sid || !proj || proj === 'none') return;
+			return setChatProject(sid, proj);
+		},
+	};
+
+	// The list changed somewhere: the chat on screen counts as read, the title chip is re-read, and the list
+	// reloads unless the change only opened a chat that is already listed (then the highlight just moves).
+	function onSessionsChanged(evt) {
+		readOpenChat();
+		const justOpened = !!(evt && evt.detail && evt.detail.reason === 'open');
+		if (!justOpened || !highlightOpenRow()) scheduleRefresh();
+		forgetChatMeta();
+		drawChatChips();
+	}
+	// Read in another tab or view: drop the dot here too.
+	function onSessionRead(evt) {
+		const sid = evt && evt.detail && evt.detail.session_id;
+		if (sid) dropUnreadDot(sid);
+		queueProjectsReload();
+	}
+	const drawerOpen = () => !!(drawerEl && drawerEl.classList.contains('on'));
+	// Language change: redraw the column, then rebuild the drawer and reopen it in the same mode.
+	function onLanguageChange() {
+		if (columnEl) {
+			drawProjectBar();
+			const query = searchBox && searchBox.value.trim();
+			if (query) searchChats(query);
+			else reloadHistory();
+		}
+		const reopen = drawerOpen() ? drawerReopener() : null;
+		if (drawerEl) drawerEl.remove();
+		drawerEl = null;
+		document.body.classList.remove('pd-open');
+		if (reopen) reopen();
+		drawChatChips();
+	}
+	// How to reopen the drawer as it is now, or null when there is nothing to reopen.
+	function drawerReopener() {
+		if (inChatMode()) return () => showChatDrawer();
+		const docs = assistantDocs || {};
+		if (inAssistantMode() && docs.slug) return () => showAssistantDrawer(docs.slug, docs.name);
+		const id = projectDetail && projectDetail.id;
+		return id ? () => showProjectDrawer(id) : null;
+	}
+	window.addEventListener('naota:sessions-changed', onSessionsChanged);
+	window.addEventListener('naota:session-read', onSessionRead);
+	window.addEventListener('naota:i18n', onLanguageChange);
+	document.addEventListener('visibilitychange', readOpenChat);
+	document.addEventListener(
+		'keydown',
+		(evt) => evt.key === 'Escape' && drawerOpen() && closeDrawer(),
+	);
+
+	function installHistoryButton() {
+		const sourceSelect = document.getElementById('graphSource');
+		if (sourceSelect) sourceSelect.addEventListener('change', scheduleRefresh);
+		// History button in the header actions (or body).
+		const historyBtn = htmlToNode(
+			`<div id="nt-sess-btn">${ic('history')} <span class="nt-sess-lbl"></span></div>`,
+		);
+		// The label may be drawn before the dictionary loads, so repaint on i18n.
+		function paintLabel() {
+			historyBtn.title = window.t('sess.hist_title');
+			const labelEl = historyBtn.querySelector('.nt-sess-lbl');
+			if (labelEl) labelEl.textContent = window.t('sess.hist');
+		}
+		paintLabel();
+		window.addEventListener('naota:i18n', paintLabel);
+		historyBtn.onclick = () => {
+			if (window.NaotaChatStage) window.NaotaChatStage.showSide();
+		};
+		const hostEl = document.querySelector('.hud-actions');
+		(hostEl || document.body).appendChild(historyBtn);
+		// Warm the list and projects once the page settles.
+		const warmUp = () => {
+			requestHistory().catch(() => {});
+			fetchProjects();
+		};
+		setTimeout(warmUp, 1500);
+	}
+	if (document.readyState === 'loading')
+		document.addEventListener('DOMContentLoaded', installHistoryButton);
+	else installHistoryButton();
 })();

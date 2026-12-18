@@ -40,14 +40,12 @@ check('có hàm thả lại chỗ đọc', /function _thaCuon\(neo\)/.test(CON))
 // ============================================================
 // Chỉ vá chiều đi là mở hội thoại thì đúng, nhưng quay về màn chính lại nhảy về đầu - nửa vời
 // mà rất dễ tưởng là xong.
-const diBorrow = CON.slice(
-  CON.indexOf('function _borrowChatNodes'),
-  CON.indexOf('// ===== Cho tab "Thư mục"'),
-);
+const iBorrow = CON.indexOf('function _borrowChatNodes');
+const diBorrow = iBorrow < 0 ? '' : CON.slice(iBorrow, CON.indexOf('\n\t}\n', iBorrow));
 check('bóc được _borrowChatNodes', diBorrow.length > 100);
 check(
   'CANARY: chiều ĐI (mượn node) có neo chỗ đọc',
-  /_neoCuon\(\)/.test(diBorrow) && /_thaCuon\(neo\)/.test(diBorrow),
+  /const (\w+) = _neoCuon\(\);[\s\S]*_thaCuon\(\1\)/.test(diBorrow),
 );
 
 // Cắt bằng ĐỘ DÀI cố định chứ không cắt tới "function renderChat": chuỗi đó còn khớp một hàm
@@ -58,7 +56,7 @@ const veReturn = CON.slice(iRet, iRet + 1200);
 check('bóc được _returnChatNodes', veReturn.length > 100);
 check(
   'CANARY: chiều VỀ (trả node) cũng có neo chỗ đọc',
-  /_neoCuon\(\)/.test(veReturn) && /_thaCuon\(neo\)/.test(veReturn),
+  /const (\w+) = _neoCuon\(\);[\s\S]*_thaCuon\(\1\)/.test(veReturn),
 );
 
 // ============================================================
@@ -73,7 +71,7 @@ check(
 check(
   "đang ở đáy thì neo là 'đáy', không phải một tin",
   /return \{ day: true \}/.test(CON) &&
-    /neo\.day[\s\S]{0,120}scrollTop = ca\.scrollHeight/.test(CON),
+    /neo\.day[\s\S]{0,120}(\w+)\.scrollTop = \1\.scrollHeight/.test(CON),
 );
 // Tin được neo có thể biến mất giữa chừng (đổi phiên, xoá chat) - rơi về đáy chứ đừng nổ.
 check('tin neo biến mất thì rơi về đáy, không nổ', /!neo\.node\.isConnected/.test(CON));

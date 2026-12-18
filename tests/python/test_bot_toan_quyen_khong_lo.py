@@ -89,7 +89,7 @@ check(
 )
 check(
     'chatbot_runtime puts canh_bao in the bot log',
-    '(out or {}).get("canh_bao")' in (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8'),
+    "(out or {}).get('canh_bao')" in (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8'),
 )
 
 # main.py keeps one em dash on purpose (a regex that parses memory lines), so it is not checked here.

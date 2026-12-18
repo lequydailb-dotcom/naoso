@@ -352,7 +352,7 @@ def t_precheck_hop_dong():
     cb = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
     check(
         "bot chuyên trách vẫn dùng {} để nói 'chặn mà không nói gì'",
-        'return {}       # không ai gọi tên' in cb,
+        'return {}  # nobody called the bot: silence' in cb,
     )
 
 
@@ -361,7 +361,7 @@ def t_precheck_hop_dong():
 # ============================================================
 def t_noi_day():
     src = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
-    check('chatbot_runtime bật giau_trang_thai cho bot khách', 'giau_trang_thai=True' in src)
+    check('chatbot_runtime bật giau_trang_thai cho bot khách', "'giau_trang_thai': True" in src)
     tg_src = (Path(SERVER) / 'telegram_bot.py').read_text(encoding='utf-8')
     check(
         'mặc định của lớp TelegramBot vẫn là KHÔNG giấu (bot của chủ)',

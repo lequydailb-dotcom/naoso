@@ -194,8 +194,10 @@ check(
 check(
   'trang Cộng sự: khối Cộng hưởng đứng đầu cột phải của trợ lý, gắn lại khi mở phiên',
   WS.includes('id="wsResonance"') &&
-    (WS.match(/ganCongHuong\(/g) || []).length >= 3 &&
-    /onNewSession: function \(\) \{ var x = dangChon\(\); return x \? moPhien\(x, true\)/.test(WS),
+    (WS.match(/mountAuto\(/g) || []).length >= 3 &&
+    /onNewSession: function \(\) \{\s*var member = selectedItem\(\);\s*return member \? openChat\(member, true\)/.test(
+      WS,
+    ),
 );
 check(
   'thẻ mục tiêu biết các lý do chặn mới của A1',

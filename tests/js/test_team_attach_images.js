@@ -28,11 +28,11 @@ check(
 );
 check(
   'picture chip: the lightbox opens what the selector in chat-render.js looks for',
-  /closest\("a\.nt-img-link"\)/.test(render) && /getAttribute\("data-img-ten"\)/.test(render),
+  /closest\('a\.nt-img-link'\)/.test(render) && /getAttribute\('data-img-ten'\)/.test(render),
 );
 check(
   "picture chip: a picture that fails becomes the main chat's box (ntImgGone)",
-  /onerror="ntImgGone\(this\)"/.test(h) && /window\.ntImgGone = imgGone;/.test(render),
+  /onerror="ntImgGone\(this\)"/.test(h) && /window\.ntImgGone = onImageError;/.test(render),
 );
 check(
   'picture chip: versioned by the message time',

@@ -92,7 +92,8 @@ else:
 _src_hub = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 check(
     'khoá cache của hub có mã phiên Coding',
-    '_sid_ctx' in _src_hub and 'str(_sid_ctx or "")' in _src_hub,
+    "coding_session = getattr(coding_ctx_cua_phien, 'session_id', '')" in _src_hub
+    and "str(coding_session or '')" in _src_hub,
 )
 check(
     'terminal có trong nhóm hạt nhân (không bị giấu sau tìm kiếm)',
@@ -116,7 +117,7 @@ check(
     not ({'naota_edit_file', 'naota_search_files'} & _ten(_v_th))
     and 'naota_search_tools' in _ten(_v_th),
 )
-check('terminal ghi nhật ký kiểm toán', '"conn_id": "naota-terminal"' in _src_hub)
+check('terminal ghi nhật ký kiểm toán', "'conn_id': 'naota-terminal'" in _src_hub)
 
 # main.py nối phiên Coding vào hub.
 _src_main = (SERVER / 'main.py').read_text(encoding='utf-8')

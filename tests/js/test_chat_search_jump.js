@@ -41,20 +41,21 @@ const HTML = read('dashboard/index.html');
 
 // ---- 1. The history list hands the hit over ----
 const click = UI.slice(
-  UI.indexOf('async function doSearch(q)'),
-  UI.indexOf('async function xoaHan('),
+  UI.indexOf('function searchRowHtml(hit)'),
+  UI.indexOf('async function deleteChat('),
 );
 check(
   'a search result opens the chat through chat-search-jump.js, with the hit and the query',
   /NaotaNapCham/.test(click) &&
-    /\.goi\("chatjump", function \(\) \{ return window\.NaotaChatJump \? window\.NaotaChatJump\.openAt\(s\.id, h, q\) : openSession\(s\.id\); \}\)/.test(
+    /lazy\.goi\('chatjump', \(\) =>\s*window\.NaotaChatJump \? window\.NaotaChatJump\.openAt\(chat\.id, hit, query\) : openChat\(chat\.id\),\s*\)/.test(
       click,
-    ),
+    ) &&
+    click.includes('() => openSearchHit(chat, hit, query)'),
   click.slice(-900),
 );
 check(
   '...and still opens the chat plainly when the hit has no time or the loader is missing',
-  /if \(!N \|\| !h\.ts\) return openSession\(s\.id\);/.test(click),
+  /if \(!lazy \|\| !hit\.ts\) return openChat\(chat\.id\);/.test(click),
 );
 const lazy = JSON.parse(
   (HTML.match(/<script id="naota-lazy" type="application\/json">([\s\S]*?)<\/script>/) || [])[1] ||
@@ -68,14 +69,14 @@ check(
 );
 
 // ---- 2. app.js: the stored time on each drawn message, the pin a jump can stop ----
-const draw = fnSource(APP, 'veTinDaLuu');
+const draw = fnSource(APP, 'drawStoredMsg');
 check(
   'each stored user and assistant message drawn carries its time',
-  /appendUserMessage\([^\n]*\);\n\s*stampTs\(el, m\);/.test(draw) &&
-    /appendNaotaMessage\([^\n]*\);\n\s*stampTs\(el, m\);/.test(draw),
+  /appendUserMessage\([^\n]*\);\n\s*addTimestamp\(elm, msg\);/.test(draw) &&
+    /addAssistantMessage\([^\n]*\);\n\s*addTimestamp\(elm, msg\);/.test(draw),
 );
 {
-  const stampTs = new Function(fnSource(APP, 'stampTs') + '; return stampTs;')();
+  const stampTs = new Function(fnSource(APP, 'addTimestamp') + '; return addTimestamp;')();
   const el = { dataset: {} };
   stampTs(el, { ts: 1765432100.123456 });
   check(
@@ -90,13 +91,13 @@ check(
 }
 check(
   'NaotaSessions exposes older() and hold() for the jump',
-  /older: loadOlderPage, hold: \(\) => \{ _pinStop = sessionOpenSeq; chatScroll\.setStuck\(false\); \}/.test(
+  /older: fetchOlderPage,\s*hold: \(\) => \{\s*pinStopAt = openCounter;\s*scrollCtl\.setStuck\(false\);\s*\}/.test(
     APP,
   ),
 );
 check(
   'a tapped quote loads older pages through the same function',
-  /loadOlder: loadOlderPage,/.test(APP),
+  /loadOlder: fetchOlderPage,/.test(APP),
 );
 
 // ghimDay run with a fake animation frame queue.
@@ -107,13 +108,13 @@ function pinRig(seq) {
   const ghimDay = new Function(
     'env',
     'chatArea',
-    'scrollBottom',
+    'stickToBottom',
     'requestAnimationFrame',
-    'let sessionOpenSeq = env.seq; ' +
-      (APP.match(/let _pinStop = [^;]+;/) || ['let _pinStop = 0;'])[0] +
-      ' env.stop = (t) => { _pinStop = t; };\n' +
-      fnSource(APP, 'ghimDay') +
-      '\nreturn ghimDay;',
+    'let openCounter = env.seq; ' +
+      (APP.match(/let pinStopAt = [^;]+;/) || ['let pinStopAt = 0;'])[0] +
+      ' env.stop = (t) => { pinStopAt = t; };\n' +
+      fnSource(APP, 'pinBottom') +
+      '\nreturn pinBottom;',
   )(
     env,
     { addEventListener() {}, removeEventListener() {} },

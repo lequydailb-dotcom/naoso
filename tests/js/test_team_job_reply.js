@@ -232,17 +232,17 @@ check(
 );
 check(
   'Ctrl+Enter sends and Escape closes the box',
-  /contains\("tm-jr-ta"\)\) \{\s*if \(e\.key === "Escape"\)/.test(src),
+  /contains\('tm-jr-ta'\)\) \{\s*if \(ev\.key === 'Escape'\)/.test(src),
 );
 check(
   'the draft is kept while typing and comes back after a redraw',
-  /contains\("tm-jr-ta"\)\) \{ JOB_REPLY\.draft = e\.target\.value;/.test(src) &&
-    /hydrate\(side\);\s*jrRestore\(false\);/.test(src),
+  /contains\('tm-jr-ta'\)\) \{\s*JOB_REPLY_DRAFT\.draft = ev\.target\.value;/.test(src) &&
+    /hydrate\(sidePanel\);\s*restoreJobReplyDraft\(false\);/.test(src),
 );
-check("Send posts to the payload's path", /call\("POST", teamUrl\(p\.path\), p\.body\)/.test(src));
+check("Send posts to the payload's path", /request\('POST', teamPath\(part\.path\), part\.body\)/.test(src));
 check(
   'a press on Reply in the pill closes the pill',
-  /t\.dataset\.openJobs \|\| t\.dataset\.viewTask \|\| t\.dataset\.jrOpen/.test(src),
+  /tm\.dataset\.openJobs \|\| tm\.dataset\.viewTask \|\| tm\.dataset\.jrOpen/.test(src),
 );
 
 if (fails) {

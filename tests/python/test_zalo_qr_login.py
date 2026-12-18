@@ -18,6 +18,7 @@ and closing the dialog left the CLI running until the 3 minute timeout. Checks:
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import base64
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -245,7 +246,12 @@ try:
     console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
     check(
         'closing the QR dialog cancels the Zalo sign-in too',
-        '\n      _qrCancel = () => postJson(base + "/cancel", { sid: r.sid });' in console_js,
+        re.search(
+            r"const (\w+) = await postJson\(\s*(\w+) \+ '/start'[\s\S]{0,600}?"
+            r"\n\t{3}_qrCancel = \(\) => postJson\(\2 \+ '/cancel', \{ sid: \1\.sid \}\);",
+            console_js,
+        )
+        is not None,
     )
 finally:
     for s in list(zalo_login._sessions):

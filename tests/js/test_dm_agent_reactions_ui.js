@@ -263,15 +263,15 @@ check(
 // ───────────── wiring ─────────────
 check(
   'app.js routes the frame to onAgentFrame with the kept copy',
-  /data\.type === "chat_agent_reaction"/.test(appJs) &&
-    /onAgentFrame\(data, \{ isOpen: isActive, entryFor: isActive \? userEntryFor : null \}\)/.test(
+  /pkt\.type === 'chat_agent_reaction'/.test(appJs) &&
+    /onAgentFrame\(pkt, \{\s*isOpen: isViewed,\s*entryFor: isViewed \? userEntryOf : null,?\s*\}\)/.test(
       appJs,
     ),
 );
 check(
   'app.js draws the chips from history and from the kept copy',
-  /markUser\(el, \{ sid: sidCua, mid: m\.id, list: _ar \}\)/.test(appJs) &&
-    /t\.agentReactions/.test(appJs),
+  /markUser\(elm, \{ sid: ownerSid, mid: msg\.id, list: agentReacts \}\)/.test(appJs) &&
+    /run\.agentReactions/.test(appJs),
 );
 check(
   "style.css: the Zalo-style pill on the owner's bubble edge, with its who-reacted card",
@@ -281,16 +281,16 @@ check(
 );
 check(
   'appendUserMessage returns its bubble (history and reload draw on it)',
-  /chatAppend\(div\); scrollBottom\(true\);\n  return div;/.test(appJs),
+  /appendToChat\(elem\);\s*stickToBottom\(true\);\s*return elem;/.test(appJs),
 );
 check(
   "a `replace` frame updates the turn's kept answer, and an empty one drops the bubble",
-  /if \(data\.replace && t && !\(data\.content \|\| ""\)\.trim\(\)\)/.test(appJs) &&
-    /if \(t && t\.rec && data\.replace\) \{ t\.rec\.text = _ghi;/.test(appJs),
+  /if \(pkt\.replace && run && !\(pkt\.content \|\| ''\)\.trim\(\)\)/.test(appJs) &&
+    /if \(run && run\.rec && pkt\.replace\) \{\s*run\.rec\.text = persistText;/.test(appJs),
 );
 check(
   "the cache fingerprint sees the assistant's emoji",
-  /m\.agent_reactions \? JSON\.stringify\(m\.agent_reactions\)/.test(appJs),
+  /msg\.agent_reactions \? JSON\.stringify\(msg\.agent_reactions\)/.test(appJs),
 );
 {
   // The speaker never reads Naota's hidden blocks or an assistant's marker lines.

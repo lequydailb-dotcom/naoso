@@ -125,53 +125,54 @@ check(
 );
 
 // ---- 2. conversations.js wiring ----
-const vt = CV.slice(
-  CV.indexOf('  function veThread() {'),
-  CV.indexOf('  // ---------------------------------------------------------------- Info panel'),
-);
+const vt = CV.slice(CV.indexOf('\tfunction drawThread() {'), CV.indexOf('\t// ---- Info panel'));
 check(
   'the bar comes right after the head, before the messages, in the colour of who handles the chat',
   vt.indexOf('class="ht-head"') < vt.indexOf('class="ib-aibar') &&
     vt.indexOf('class="ib-aibar') < vt.indexOf('class="ht-msgs"') &&
-    /'<div class="ib-aibar w-' \+ who \+ '"' \+ \(calm \? " hidden" : ""\) \+ '>'/.test(vt),
+    /'<div class="ib-aibar w-' \+\s*whoKey \+\s*'"' \+\s*\(quietMode \? ' hidden' : ''\) \+\s*'>'/.test(
+      vt,
+    ),
 );
 check(
   'the three modes sit in the head (a chip on a narrow column); the bar hides unless the chat needs the owner',
-  /var calm = threeModes && who !== "you";/.test(vt) &&
-    /\(threeModes \? '<span class="ib-hmode" title="' \+ esc\(say\) \+ '">' \+ bar/.test(vt) &&
-    /V\.modeChipHtml\(c, ic\)/.test(vt) &&
+  /var quietMode = hasThreeModes && whoKey !== 'you';/.test(vt) &&
+    /\(hasThreeModes\s*\? '<span class="ib-hmode" title="' \+\s*esc\(sentence\) \+\s*'">' \+\s*modeBar/.test(
+      vt,
+    ) &&
+    /view\.modeChipHtml\(conv, ic\)/.test(vt) &&
     vt.indexOf('class="ib-hmode"') < vt.indexOf('class="ht-msgs"'),
 );
 check(
   'Allow / Let the A.I. answer here / Create an A.I. stay in the bar, after the sentence',
-  /: bar\) \+/.test(vt),
+  /: modeBar\) \+/.test(vt),
 );
 check(
   "a mode button and the Allow buttons go through setWho; 'Hand back to the A.I.' when you reply yourself",
-  /setWho\(c, b\.dataset\.m\)/.test(vt) &&
-    /setWho\(c, b\.dataset\.on === "1" \? modeOf\(c\) : "off"/.test(vt) &&
+  /setWho\(conv, modeBtn\.dataset\.m\)/.test(vt) &&
+    /setWho\(\s*conv,\s*allowBtn\.dataset\.on === '1' \? modeOf\(conv\) : 'off'/.test(vt) &&
     /ib-back-ai/.test(vt),
 );
-const sw = CV.slice(CV.indexOf('  async function setWho('), CV.indexOf('  function refreshChat()'));
+const sw = CV.slice(CV.indexOf('\tasync function setWho('), CV.indexOf('\tfunction refreshChat()'));
 check(
   'setWho: switching the A.I. on first allows it in this chat, then sets the mode; off only switches it off',
-  /if \(v === "off"\) await api\("\/conversations\/" \+ c\.id \+ "\/ai", \{ method: "POST", body: fd\(\{ on: "0" \}\) \}\)/.test(
+  /if \(value === 'off'\)\s*await api\('\/conversations\/' \+ conv\.id \+ '\/ai', \{ method: 'POST', body: fd\(\{ on: '0' \}\) \}\)/.test(
     sw,
   ) &&
-    /if \(!wasOn\) await api\("\/conversations\/" \+ c\.id \+ "\/ai", \{ method: "POST", body: fd\(\{ on: "1" \}\) \}\)/.test(
+    /if \(!hadAi\)\s*await api\('\/conversations\/' \+ conv\.id \+ '\/ai', \{ method: 'POST', body: fd\(\{ on: '1' \}\) \}\)/.test(
       sw,
     ) &&
-    /if \(v !== wasMode\) await api\("\/conversations\/" \+ c\.id \+ "\/mode"/.test(sw),
+    /if \(value !== prevMode\)\s*await api\('\/conversations\/' \+ conv\.id \+ '\/mode'/.test(sw),
 );
 check(
   'setWho: pressing the mode already on does nothing',
-  /\(v !== "off" && wasOn && v === wasMode\)\) return;/.test(sw),
+  /\(value !== 'off' && hadAi && value === prevMode\)\s*\)\s*return;/.test(sw),
 );
 check(
   'setWho: a toast with Undo puts the old state back (not for Dismiss)',
-  /toast\(window\.t\(msg/.test(sw) &&
-    /noUndo \|\| dismiss \? null/.test(sw) &&
-    /setWho\(now, wasOn \? wasMode : "off", false, true\)/.test(sw),
+  /toast\(\s*window\.t\(notice/.test(sw) &&
+    /skipUndo \|\| closeSheet\s*\? null/.test(sw) &&
+    /setWho\(change, hadAi \? prevMode : 'off', false, true\)/.test(sw),
 );
 check(
   'the old two-state switch and status line are gone',
@@ -180,35 +181,37 @@ check(
 );
 check(
   "'Bot im: lý do' nằm TRONG vùng tin, ngay sau tin cuối",
-  /_msgs\.map\(renderMessage\)\.join\(""\) \+ renderSilenceLine\(c\)/.test(CV),
+  /_msgs\.map\(renderMessage\)\.join\(''\) \+\s*renderSilenceLine\(conv\)/.test(CV),
 );
 check(
   'lý do lấy nhãn từ bộ phán xử (codeLabel), kèm điểm/ngưỡng khi có; mã lạ thì hiện nguyên mã',
-  /RP\.codeLabel\(s\.code\)/.test(CV) &&
+  /policy\.codeLabel\(silence\.code\)/.test(CV) &&
     /toFixed\(2\)/.test(CV) &&
     /function codeLabel\(code\)/.test(RP) &&
     /CODE_LB\[code\] \? tt\(CODE_LB\[code\]\) : String\(code \|\| ""\)/.test(RP),
 );
 check(
   "the silence line offers 'Ask the A.I. to answer this' only when it can (allowed, auto mode, bot running, customer last)",
-  /var canAsk = c\.ai_allowed && modeOf\(c\) === "ai" && _running && last && last\.sender_type === "customer";/.test(
+  /var askable =\s*conv\.ai_allowed &&\s*modeOf\(conv\) === 'ai' &&\s*_running &&\s*lastMsg &&\s*lastMsg\.sender_type === 'customer';/.test(
     CV,
   ) && /ib-silent-ask/.test(CV),
 );
 check(
   "nút 'Vì sao' mở đúng bảng Bộ phán xử của bot đó",
-  /NaotaReplyPolicy\.openPanel\(\{ id: c\.bot_id, name: c\.bot_name \|\| "" \}\)/.test(CV),
+  /NaotaReplyPolicy\.openPanel\(\{ id: conv\.bot_id, name: conv\.bot_name \|\| '' \}\)/.test(CV),
 );
 check(
   'nhịp tự làm mới vẽ lại phần đầu khung khi who, mode, draft hay bot_silence đổi (chữ ký metaSig)',
   /function metaSig\(\)/.test(CV) &&
-    /c\.who, c\.who_code, c\.ai_allowed, c\.ai_pending, c\.draft \|\| null/.test(CV) &&
-    /_silence, _running, u\.sender_type/.test(CV) &&
-    /sig !== _vetMeta/.test(CV),
+    /conv\.who,\s*conv\.who_code,\s*conv\.ai_allowed,\s*conv\.ai_pending,\s*conv\.draft \|\| null/.test(
+      CV,
+    ) &&
+    /_silence,\s*_running,\s*lastMsg\.sender_type/.test(CV) &&
+    /metaNow !== _headSig/.test(CV),
 );
 check(
   'lý do do server trả được thoát HTML trước khi vẽ',
-  /esc\(window\.t\("ht\.silent", \{ why: lyDo \+ diem \}\)\)/.test(CV),
+  /esc\(window\.t\('ht\.silent', \{ why: reason \+ point \}\)\)/.test(CV),
 );
 
 const rp = {

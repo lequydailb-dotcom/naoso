@@ -90,32 +90,34 @@ check(
 // ---- 2. Dây nối ----
 check(
   'console.js: thẻ đọc /voice/options?brains=0 (không chờ agy models)',
-  /fetch\("\/voice\/options\?brains=0"/.test(cs),
+  /fetch\('\/voice\/options\?brains=0'/.test(cs),
 );
 check(
   'console.js: mở tab Giọng nói là vẽ lại thẻ',
-  /if \(tab === "voice"\) renderVoiceCard\(\);/.test(cs),
+  /if \(tabName === 'voice'\) renderVoiceCard\(\);/.test(cs),
 );
 check('console.js: không còn hàm thẻ V2 cũ', !/renderVoiceV2Card/.test(cs));
 check(
   'app.js: ngôn ngữ nghe theo ngôn ngữ giao diện',
-  /function recLangTheoGiaoDien\(\)/.test(app) &&
-    /const recNow = recLangTheoGiaoDien\(\);/.test(app),
+  /function speechLangForUi\(\)/.test(app) &&
+    /const speechLang = speechLangForUi\(\);/.test(app),
 );
 check(
   'app.js: đổi ngôn ngữ giao diện thì đổi ngôn ngữ nghe',
-  /addEventListener\("naota:i18n", \(\) => \{\s*\n\s*const lang = recLangTheoGiaoDien\(\);/.test(
+  /addEventListener\('naota:i18n', \(\) => \{\s*\n\s*const langCode = speechLangForUi\(\);/.test(
     app,
   ),
 );
 check(
   'app.js: ngắt lời bằng giọng luôn bật',
-  /voice\.bargeEnabled = true;/.test(app) && !/getItem\("naota\.bargeIn"\)/.test(app),
+  /voice\.bargeEnabled = true;/.test(app) &&
+    !/getItem\("naota\.bargeIn"\)/.test(app) &&
+    !/getItem\('naota\.bargeIn'\)/.test(app),
 );
 check(
   'app.js: im lặng rồi gửi mặc định 1,2 giây, giữ mức cũ hợp lệ',
-  /turn\.opts\.minDelay = \[500, 800, 1200\]\.includes\(ep\) \? ep : 1200;/.test(app) &&
-    /minDelay: parseInt\(localStorage\.getItem\("naota\.endpoint"\) \|\| "1200", 10\) \|\| 1200,/.test(
+  /turnTaker\.opts\.minDelay = \[500, 800, 1200\]\.includes\(endpointMs\) \? endpointMs : 1200;/.test(app) &&
+    /minDelay: parseInt\(localStorage\.getItem\('naota\.endpoint'\) \|\| '1200', 10\) \|\| 1200,/.test(
       app,
     ),
 );
@@ -183,8 +185,8 @@ check(
 );
 
 // ---- 3. Chạy renderVoiceCard() thật trên DOM giả ----
-const start = cs.indexOf('  const OPENAI_TTS_VOICES');
-const end = cs.indexOf('\n  }\n', cs.indexOf('async function renderVoiceCard()')) + 4;
+const start = cs.indexOf('\tconst OPENAI_TTS_VOICES');
+const end = cs.indexOf('\n\t}\n', cs.indexOf('async function renderVoiceCard()')) + 3;
 const src = cs.slice(start, end);
 
 class El {

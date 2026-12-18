@@ -372,9 +372,11 @@ def test_fast_executor_uses_exactly_one_direct_model_stream(monkeypatch):
 
 
 def test_phase5_defaults_remain_non_impacting():
-    config_source = (SERVER / 'config.py').read_text(encoding='utf-8')
-    assert '"mode": "shadow"' in config_source
-    assert '"allocation_basis_points": 0' in config_source
+    import config
+
+    runtime = config._DEFAULT['context_runtime']
+    assert runtime['mode'] == 'shadow'
+    assert runtime['canary']['allocation_basis_points'] == 0
 
 
 if __name__ == '__main__':

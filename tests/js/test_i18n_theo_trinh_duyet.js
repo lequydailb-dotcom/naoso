@@ -149,17 +149,17 @@ const cho = (ms = 30) => new Promise((r) => setTimeout(r, ms));
   const con = fs.readFileSync(path.join(ROOT, 'dashboard/console.js'), 'utf8');
   check(
     'console.js: máy chưa chọn thì áp ui_lang của server (giữ người dùng cũ)',
-    /!I\.daChon\(\)/.test(con) &&
-      /s\.locale && s\.locale\.ui_lang/.test(con) &&
-      /await I\.setLang\(srv\)/.test(con),
+    /!i18n\.daChon\(\)/.test(con) &&
+      /settings\.locale && settings\.locale\.ui_lang/.test(con) &&
+      /await i18n\.setLang\(serverLang\)/.test(con),
   );
   check(
     'console.js: giá trị server TỰ GHI theo trình duyệt không áp lên thiết bị khác',
-    /ui_lang_nguon\) !== "tu_dong"/.test(con) && /if \(srvChon && /.test(con),
+    /ui_lang_nguon\) !== ['"]tu_dong['"]/.test(con) && /if \(srvChon && /.test(con),
   );
   check(
     'console.js: server chưa có ui_lang thì ghi ngôn ngữ vừa đoán lên (qua uiLangForServer)',
-    /saveSetting\("locale", \{ ui_lang: uiLangForServer\(I\.lang\(\), s\), tu_dong: true \}\)/.test(
+    /saveSetting\(['"]locale['"], \{\s*ui_lang: uiLangForServer\(i18n\.lang\(\), settings\),\s*tu_dong: true,?\s*\}\)/.test(
       con,
     ),
   );
@@ -169,8 +169,8 @@ const cho = (ms = 30) => new Promise((r) => setTimeout(r, ms));
   // uiLangForServer (lưu tiếng Anh cho từ điển chỉ-dashboard), và hai ô chọn phải liệt kê được nó.
   const lay = (ten) => {
     const i = con.indexOf('function ' + ten + '(');
-    const j = con.indexOf('\n  }\n', i);
-    return con.slice(i, j + 4);
+    const j = con.indexOf('\n\t}\n', i);
+    return con.slice(i, j + 3);
   };
   const helpers = new Function(
     lay('uiLangChoices') +
@@ -198,17 +198,17 @@ const cho = (ms = 30) => new Promise((r) => setTimeout(r, ms));
   );
   check(
     'console.js: không còn chỗ nào ghi thẳng ui_lang chưa qua uiLangForServer',
-    !/ui_lang: (sel|selUi)\.value/.test(con) &&
-      !/ui_lang: I\.lang\(\)/.test(con) &&
+    !/ui_lang: (sel|selUi|picker|uiPicker)\.value/.test(con) &&
+      !/ui_lang: (I|IC)\.lang\(\)/.test(con) &&
       // 1.46.1: the sidebar language box is back next to Settings, so three writes (sidebar, Settings, auto-detect).
       (con.match(/ui_lang: uiLangForServer\(/g) || []).length === 3,
   );
   check(
     'console.js: ô chọn ngôn ngữ giao diện (trang Cài đặt) lấy danh sách từ uiLangChoices',
-    (con.match(/uiLangChoices\(s\)/g) || []).length >= 2,
+    (con.match(/uiLangChoices\(settings\)/g) || []).length >= 2,
   );
   const cfg = fs.readFileSync(path.join(ROOT, 'server/config.py'), 'utf8');
-  check('config.py: ui_lang mặc định rỗng cho bản cài mới', /"ui_lang": "",/.test(cfg));
+  check('config.py: ui_lang mặc định rỗng cho bản cài mới', /'ui_lang': '',/.test(cfg));
 
   console.log('');
   if (fails.length) {

@@ -514,10 +514,10 @@ check(
     [s for s in AP.signals(G, gk2) if s['source_ref'].startswith('obj:')] == [],
 )
 src = inspect.getsource(R._settle)
-i = src.index('"blocked", "budget"')
+i = src.index("payload={'code': 'budget'}")
 check(
     'đường hết hạn mức trong _settle chỉ ghi kiểm khách quan khi kết luận là not_met (không ghi cho unknown)',
-    'if a.verdict == "not_met"' in src[i : i + 900] and 'pulse_objective' in src[i : i + 900],
+    "if graded.verdict == 'not_met'" in src[i : i + 900] and 'pulse_objective' in src[i : i + 900],
 )
 check(
     'finish chỉ là nơi kết luận cuối đạt/không đạt; add_assessment không gọi kho nhịp',

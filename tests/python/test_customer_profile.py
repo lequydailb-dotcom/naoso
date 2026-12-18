@@ -715,7 +715,9 @@ src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 # The relay of a staff answer (staff_requests) is a fourth turn in the customer's chat.
 check(
     'every turn path attaches the profile (live, inbox draft, staff answer relay, Try bot)',
-    src.count('cfg["_customer_profile"] = customer_profile(cfg, meta)') == 4,
+    # Inbox draft, staff answer relay and Try bot assign it; the live turn sets it in one cfg.update.
+    src.count("cfg['_customer_profile'] = customer_profile(cfg, meta)") == 3
+    and '_customer_profile=customer_profile(cfg, meta),' in src,
 )
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(

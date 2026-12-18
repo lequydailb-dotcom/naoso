@@ -63,31 +63,31 @@ check(
 
 // ---- the finish handler: the two boxes must match before anything is sent ----
 const fin = (app.match(
-  /getElementById\("wzFinish"\)\.addEventListener\("click", async \(\) => \{[\s\S]*?\n  \}\);/,
+  /getElementById\('wzFinish'\)\.addEventListener\('click', async \(\) => \{[\s\S]*?\n\t\}\);/,
 ) || [''])[0];
 check('the finish handler is found', !!fin);
-const iMis = fin.indexOf('window.t("app.pw_mismatch")'),
-  iSend = fin.indexOf('fetch("/auth/setup"');
+const iMis = fin.indexOf("window.t('app.pw_mismatch')"),
+  iSend = fin.indexOf("fetch('/auth/setup'");
 check('a mismatch stops before /auth/setup is called', iMis !== -1 && iSend !== -1 && iMis < iSend);
 check(
   'compared whenever either box has text, so an empty first box with a filled second one is caught too',
-  /if \(pass2El && pass !== pass2El\.value\) \{/.test(fin),
+  /if \(confirmEl && passEl !== confirmEl\.value\) \{/.test(fin),
 );
 check(
   'the screen goes to the box to fix: the second one, or the first when it was left empty',
-  /_soiOTrong\(pass \? pass2El : document\.getElementById\("wzPass"\), window\.t\("app\.pw_mismatch"\)\)/.test(
+  /probeEmptyAnswer\(\s*passEl \? confirmEl : document\.getElementById\('wzPass'\),\s*window\.t\('app\.pw_mismatch'\),?\s*\)/.test(
     fin,
   ),
 );
 check(
   'a server that demands a password also demands the second box',
-  /const pass2 = document\.getElementById\("wzPass2"\);\s*if \(pass2\) pass2\.required = true;/.test(
+  /const passAgainEl = document\.getElementById\('wzPass2'\);\s*if \(passAgainEl\) passAgainEl\.required = true;/.test(
     app,
   ),
 );
 
 // ---- the eye: one state for both boxes, run on a fake DOM ----
-const eyeSrc = (app.match(/\/\/ Welcome wizard: one eye state[\s\S]*?\n\}\)\(\);/) || [''])[0];
+const eyeSrc = (app.match(/\/\/ Welcome wizard: a single eye toggle for both password fields[\s\S]*?\n\}\)\(\);/) || [''])[0];
 check('the eye block is found', !!eyeSrc);
 function fakeEl(id) {
   const ls = {};

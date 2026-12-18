@@ -28,6 +28,7 @@ Ba lỗi gốc, và ba thứ test này canh:
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import asyncio
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -300,7 +301,12 @@ for cid in ('zalo', 'notebooklm'):
     check(f'{cid}: cảnh báo nói rõ phải đăng nhập lại', 'lại' in canh)
 # Cảnh báo phải nằm trong CATALOG chứ không viết cứng trong JS.
 src_js = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
-check('giao diện đọc cảnh báo từ dữ liệu, không viết cứng', 'd.warning' in src_js)
+# the answer of /connect/purge-plan, whatever the code names it, is where the warning comes from
+_plan = re.search(r"""(\w+) = await \(await fetch\(['"]/connect/purge-plan""", src_js)
+check(
+    'giao diện đọc cảnh báo từ dữ liệu, không viết cứng',
+    _plan is not None and (_plan.group(1) + '.warning') in src_js,
+)
 check('hộp xác nhận vẽ từ /connect/purge-plan', '/connect/purge-plan' in src_js)
 
 

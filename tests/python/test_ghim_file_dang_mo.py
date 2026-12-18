@@ -41,125 +41,138 @@ check("/files/read trả thêm khoá 'abs'", '"abs": str(f)' in _read)
 # --- app.js: trạng thái ghim ------------------------------------------------
 check(
     'có state pinnedNote riêng, không nhét chung pendingAttachments',
-    re.search(r'^let pinnedNote = null;', APP, re.M) is not None,
+    re.search(r'^let pinnedDoc = null;', APP, re.M) is not None,
 )
 check(
     'mở API NaotaPin cho console.js gọi',
     'window.NaotaPin = NaotaPin;' in APP
-    and re.search(r'const NaotaPin = \{[\s\S]*?get\(\)[\s\S]*?set\(note\)[\s\S]*?clear\(\)', APP)
+    and re.search(r'const NaotaPin = \{[\s\S]*?get\(\)[\s\S]*?set\(noteEl\)[\s\S]*?clear\(\)', APP)
     is not None,
 )
 
 # Chỉ MỘT ghim: set() gán đè chứ không push vào mảng.
-_set = APP.split('set(note) {', 1)[1].split('clear()', 1)[0]
+_set = APP.split('set(noteEl) {', 1)[1].split('clear()', 1)[0]
 check(
     'set() gán đè (một ghim duy nhất), không push',
-    'pinnedNote = {' in _set and '.push(' not in _set,
+    'pinnedDoc = {' in _set and '.push(' not in _set,
 )
 
 # Thanh chip phải bung ra khi CHỈ có ghim (chưa đính kèm gì) - nếu quên vế này thì
 # ghim vô hình vì .attach-bar cao 0 khi không có .has-items.
 check(
     'thanh chip bung ra khi chỉ có ghim',
-    'attachBar.classList.toggle("has-items", pendingAttachments.length > 0 || !!pinnedNote' in APP,
+    "attachBar.classList.toggle(\n\t\t'has-items',\n\t\tqueuedFiles.length > 0 || !!pinnedDoc" in APP,
 )
-check('chip ghim render với class riêng .pinned', '"attach-chip pinned"' in APP)
+check('chip ghim render với class riêng .pinned', "'attach-chip pinned'" in APP)
 check(
     'chip ghim có nút bỏ ghim riêng',
-    'data-unpin="1"' in APP and 'if (b.dataset.unpin) NaotaPin.clear();' in APP,
+    'data-unpin="1"' in APP and 'if (node.dataset.unpin) NaotaPin.clear();' in APP,
 )
 
 # --- Bấm chip = quay lại sửa file đó ---------------------------------------
 # Chip là lối quay lại DUY NHẤT khi trình sửa đã đóng: không có nó thì phải đi tìm lại file
 # trong cây vault, đúng cái việc mà ghim sinh ra để khỏi phải làm.
-_chips = APP.split('function renderChips()', 1)[1].split('\n}', 1)[0]
+_chips = APP.split('function drawChips()', 1)[1].split('\n}', 1)[0]
 check(
     'chip ghim bấm được (role + tabIndex cho bàn phím)',
-    'chip.setAttribute("role", "button")' in _chips and 'chip.tabIndex = 0' in _chips,
+    "chipEl.setAttribute('role', 'button')" in _chips and 'chipEl.tabIndex = 0' in _chips,
 )
-check('bấm chip gọi mở lại file', 'reopenPinnedNote()' in _chips)
-check('bấm nút X KHÔNG mở lại file (chỉ bỏ ghim)', 'e.target.closest(".chip-x")) return;' in _chips)
-check('Enter/Space cũng mở lại được', 'e.key !== "Enter" && e.key !== " "' in _chips)
+check('bấm chip gọi mở lại file', 'reopenPinnedDoc()' in _chips)
+check('bấm nút X KHÔNG mở lại file (chỉ bỏ ghim)', "ev.target.closest('.chip-x')) return;" in _chips)
+check('Enter/Space cũng mở lại được', "ev.key !== 'Enter' && ev.key !== ' '" in _chips)
 check('chip có dấu hiệu nhìn thấy được là bấm được (cây bút)', 'chip-edit' in _chips)
 
-_reopen = APP.split('function reopenPinnedNote()', 1)[1].split('\n}', 1)[0]
+_reopen = APP.split('function reopenPinnedDoc()', 1)[1].split('\n}', 1)[0]
 check(
-    'mở lại đi qua trình sửa đính trước', 'window.NaotaOpenNoteAt(rel, pinnedNote.name)' in _reopen
+    'mở lại đi qua trình sửa đính trước', 'window.NaotaOpenNoteAt(relPath, pinnedDoc.name)' in _reopen
 )
 check(
     'màn hẹp / console chưa nạp thì rơi về khung sửa bung giữa màn',
-    'window.NaotaEditFile(rel)' in _reopen and 'window.NaotaOpenFiles(rel)' in _reopen,
+    'window.NaotaEditFile(relPath)' in _reopen and 'window.NaotaOpenFiles(relPath)' in _reopen,
 )
 check(
     'mở lại dùng rel (path theo trần) chứ không phải abs của máy',
-    'pinnedNote.rel' in _reopen and 'pinnedNote.abs' not in _reopen,
+    'pinnedDoc.rel' in _reopen and 'pinnedDoc.abs' not in _reopen,
 )
 
 # Gửi xong KHÔNG được mất ghim: clearAttachments chỉ đụng pendingAttachments.
-_clear = APP.split('function clearAttachments()', 1)[1].split('\n}', 1)[0]
-check('clearAttachments() KHÔNG đụng tới ghim', 'pinnedNote' not in _clear)
+_clear = APP.split('function dropAttachments()', 1)[1].split('\n}', 1)[0]
+check('clearAttachments() KHÔNG đụng tới ghim', 'pinnedDoc' not in _clear)
 
 # Khối ngữ cảnh phải nằm TRƯỚC câu của user và mang đường dẫn thật.
 _send = APP.split('function sendMessage(', 1)[1].split('\nfunction ', 1)[0]
-# the wrap lives in boiNguCanh, shared with a file pasted during a Live call.
-_wrap = APP.split('function boiNguCanh(', 1)[1].split('\nfunction ', 1)[0]
-check('sendMessage wraps the message with boiNguCanh', 'outMsg = boiNguCanh(outMsg,' in _send)
+# the wrap lives in wrapContext, shared with a file pasted during a Live call.
+_wrap = APP.split('function wrapContext(', 1)[1].split('\nfunction ', 1)[0]
+check('sendMessage wraps the message with wrapContext', 'outgoing = wrapContext(outgoing,' in _send)
 check(
     'gửi kèm khối FILE ĐANG MỞ',
-    '[FILE ĐANG MỞ trong trình sửa của Naota: ${pinnedNote.abs}' in _wrap,
+    '[FILE ĐANG MỞ trong trình sửa của Naota: ${pinnedDoc.abs}' in _wrap,
 )
 check(
     'khối ghim đứng TRƯỚC nội dung user gõ (câu của user nối vào cuối)',
-    re.search(r'outMsg = `\[FILE ĐANG MỞ[\s\S]{0,900}?\\n\\n\$\{outMsg\}`;', _wrap) is not None,
+    re.search(
+        r'const pinHeader = `\[FILE ĐANG MỞ[\s\S]{0,900}?'
+        r'outgoing = `\$\{pinHeader\}\$\{pinRule\}\\n\\n\$\{outgoing\}`;',
+        _wrap,
+    ) is not None,
 )
 check(
     'bong bóng chat vẫn hiện câu GỐC của user, không lẫn khối ghim',
-    'appendUserMessage(msg, atts)' in _send,
+    'appendUserMessage(note, files)' in _send,
 )
 
 # Sống qua F5 - cùng lý do với khôi phục hội thoại.
-check('ghim lưu xuống localStorage', 'const PIN_KEY = "naota.pinnedNote"' in APP)
-check('khôi phục ghim lúc khởi động', '_pinRestore();' in APP)
-check('ghim của brain khác bị bỏ khi khôi phục', 'p.brain === currentBrainPath()' in APP)
+check('ghim lưu xuống localStorage', "const PINNED_NOTE_KEY = 'naota.pinnedNote'" in APP)
+check('khôi phục ghim lúc khởi động', 'restorePinState();' in APP)
+check('ghim của brain khác bị bỏ khi khôi phục', 'prog.brain === currentBrainPath()' in APP)
 
 
 # --- console.js: trình sửa nối vào ghim -------------------------------------
-_open = CONSOLE.split('async function openNote(', 1)[1].split('\n  function ', 1)[0]
-check(
-    'openNote ghim file vừa mở',
-    'window.NaotaPin.set({ name: d.name || it.name || rel, rel, abs: d.abs })' in _open,
+_open = CONSOLE.split('async function openNote(', 1)[1].split('\n\tfunction ', 1)[0]
+# d = the server's answer, it = the tree entry (named by the code itself)
+_set = re.search(
+    r'window\.NaotaPin\.set\(\{ name: (\w+)\.name \|\| (\w+)\.name \|\| rel, rel, abs: \1\.abs \}\)',
+    _open,
 )
+check('openNote ghim file vừa mở', _set is not None)
 check(
     'ghim dùng abs từ server chứ không tự ghép đường dẫn',
-    'd.abs' in _open and '_vtHome +' not in _open,
+    _set is not None
+    and re.search(r'\b%s = await \w+\.json\(' % _set.group(1), _open) is not None
+    and '_vtHome +' not in _open,
 )
 
 # Cửa "mở lại" của console.js: nhận path THEO TRẦN DUYỆT (đúng dạng ghim đang giữ). Đi vòng
 # qua NaotaOpenNote sẽ ghép tiền tố trần lần hai → mở hụt file khi trần cao hơn gốc brain.
-check(
-    'console.js mở cửa NaotaOpenNoteAt cho chip ghim gọi',
-    'window.NaotaOpenNoteAt = function (ceilRel, name)' in CONSOLE,
-)
-_at = CONSOLE.split('window.NaotaOpenNoteAt = function (ceilRel, name) {', 1)[1].split('\n  };', 1)[
-    0
-]
+_head = re.search(r'window\.NaotaOpenNoteAt = function \((\w+), (\w+)\) \{', CONSOLE)
+check('console.js mở cửa NaotaOpenNoteAt cho chip ghim gọi', _head is not None)
+_at = CONSOLE[_head.end() :].split('\n\t\t};', 1)[0]
+ceilRel = _head.group(1)  # the path along the browse ceiling, whatever the code calls it
 check('màn hẹp thì trả false để người gọi tự lo đường lui', 'if (isNarrow()) return false;' in _at)
 check(
     'đúng file đang mở sẵn thì KHÔNG nạp lại (giữ chữ đang gõ dở)',
-    '_neOpenRel === ceilRel' in _at
-    and 'openNote(ceilRel' in _at.split('_neOpenRel === ceilRel', 1)[1],
+    '_neOpenRel === ' + ceilRel in _at
+    and 'openNote(' + ceilRel in _at.split('_neOpenRel === ' + ceilRel, 1)[1],
 )
 check('mở lại ở trang Trò chuyện thì trình sửa chiếm chỗ khung chat', '_borrowNoteEditor();' in _at)
 check('openNote nhớ file đang mở để so', '_neOpenRel = rel' in CONSOLE)
-check('đóng trình sửa thì quên file đang mở', '_neOpenRel = "";' in CONSOLE)
+check(
+    'đóng trình sửa thì quên file đang mở',
+    re.search(r"""_neOpenRel = (''|"");""", CONSOLE) is not None,
+)
 
 check(
     'đổi brain thì bỏ ghim (file thuộc brain cũ)',
     re.search(r'_vtCache\.clear\(\);[\s\S]{0,400}?window\.NaotaPin\.clear\(\)', CONSOLE)
     is not None,
 )
-_del = CONSOLE.split('async function _neDeleteCur(', 1)[1].split('\n  function ', 1)[0]
-check('xoá file đang ghim thì bỏ ghim', 'p.rel === rel' in _del and 'NaotaPin.clear()' in _del)
+_del = CONSOLE.split('async function _neDeleteCur(', 1)[1].split('\n\tfunction ', 1)[0]
+_delRel = re.match(r'(\w+)', _del).group(1)  # first parameter: the path being deleted
+check(
+    'xoá file đang ghim thì bỏ ghim',
+    re.search(r'if \((\w+) && \1\.rel === %s\) window\.NaotaPin\.clear\(\)' % _delRel, _del)
+    is not None,
+)
 
 
 # --- Giao diện + tài liệu ---------------------------------------------------

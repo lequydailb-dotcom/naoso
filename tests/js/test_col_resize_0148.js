@@ -139,7 +139,7 @@ check(
 check(
   'trang Trò chuyện: cột Hội thoại đọc biến, gắn tay kéo sau khi dựng cột',
   consoleJs.includes('.chatpage-side{ width:var(--cp-side-w, 280px);') &&
-    /window\.NaotaColResize\.attach\(sideEl, oSide\)/.test(consoleJs),
+    /window\.NaotaColResize\.attach\(sideNode, sideApi\)/.test(consoleJs),
 );
 check(
   'CSS: tay kéo chỉ ở màn rộng, nằm trọn trong cột, ẩn khi cột thu hay bị mượn',
@@ -160,12 +160,12 @@ check(
 // before the red unread count (two different numbers), at 16px like the rest of the v5 list.
 check(
   'dòng hội thoại: tổng số tin (xám) và số chưa đọc (đỏ) cùng nằm trên dòng',
-  /\(c\.message_count \? '<span class="ht-count" title="' \+ esc\(window\.t\("ht\.so_tin_title", \{ count: c\.message_count \}\)\)/.test(
+  /\(conv\.message_count\s*\? '<span class="ht-count" title="' \+\s*esc\(window\.t\('ht\.so_tin_title', \{ count: conv\.message_count \}\)\)/.test(
     conv,
   ) &&
-    /window\.t\("sess\.msgs", \{ count: c\.message_count \}\)/.test(conv) &&
+    /window\.t\('sess\.msgs', \{ count: conv\.message_count \}\)/.test(conv) &&
     conv.indexOf('class="ht-count"') <
-      conv.indexOf('class="ht-badge" title="\' + esc(window.t("ht.chua_doc_title"') &&
+      conv.search(/class="ht-badge" title="' \+\s*esc\(window\.t\('ht\.chua_doc_title'/) &&
     /\.ib-v5 \.ht-count \{ font-size: 16px;/.test(
       fs.readFileSync(path.join(ROOT, 'dashboard/inbox-v5.css'), 'utf8'),
     ),

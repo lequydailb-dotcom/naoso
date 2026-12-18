@@ -337,12 +337,12 @@ check('Account page has a Security tab', 'data-ac-tab="security"' in js and 'ren
 css = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
 check(
     'Account page hides the page header so its tabs sit at the top',
-    'cv.classList.toggle("cview-tk", id === "account" || id === "webhooks")' in js
+    "view.classList.toggle('cview-tk', key === 'account' || key === 'webhooks')" in js
     and '.cview.cview-tk .cview-head { display: none; }' in css,
 )
 check(
     'Security tab reads /auth/security and can sign out other devices',
-    'fetch("/auth/security")' in js and '/auth/sessions/revoke' in js,
+    "fetch('/auth/security')" in js and '/auth/sessions/revoke' in js,
 )
 vi = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 en = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))

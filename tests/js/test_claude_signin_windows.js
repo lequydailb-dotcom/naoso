@@ -28,19 +28,19 @@ function check(name, cond, extra) {
 function grab(head) {
   const i = SRC.indexOf(head);
   if (i === -1) return '';
-  return SRC.slice(i, SRC.indexOf('\n  }\n', i) + 4);
+  return SRC.slice(i, SRC.indexOf('\n\t}\n', i) + 4);
 }
 const fnCard = grab('async function refreshClaudeCard(');
 const fnUpd = grab('function veCapNhatClaude(');
 const fnBox = grab('function claudeTokenBox(');
 const fnBind = grab('function bindClaudeToken(');
-const iFlows = SRC.indexOf('  const CLAUDE_FLOWS');
+const iFlows = SRC.indexOf('\tconst CLAUDE_FLOWS');
 const fnFlows =
   iFlows < 0
     ? ''
     : SRC.slice(
         iFlows,
-        SRC.indexOf('\n  }\n', SRC.indexOf('async function startClaudeToken', iFlows)) + 4,
+        SRC.indexOf('\n\t}\n', SRC.indexOf('async function startClaudeToken', iFlows)) + 4,
       );
 check("the card's functions are in console.js", !!(fnCard && fnUpd && fnBox && fnBind && fnFlows));
 
@@ -402,10 +402,10 @@ const WIN = {
   // ---- 4. Adding an extra account waits for the update the same way (no 60 s request that times out) ----
   {
     const i = SRC.indexOf('async function planLogin(');
-    const body = i < 0 ? '' : SRC.slice(i, SRC.indexOf('\n    }\n', i));
+    const body = i < 0 ? '' : SRC.slice(i, SRC.indexOf('\n\t\t}\n', i));
     check(
       'the extra-account sheet asks again while Claude Code updates',
-      /for \(;;\) \{[\s\S]*\/plan-accounts\/login-start[\s\S]*r\.updating[\s\S]*setTimeout\(res, 4000\)/.test(
+      /for \(;;\) \{[\s\S]*\/plan-accounts\/login-start[\s\S]*r\.updating[\s\S]*setTimeout\(\w+, 4000\)/.test(
         body,
       ),
     );

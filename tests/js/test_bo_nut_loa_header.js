@@ -90,7 +90,7 @@ check(
   /var qs = \$\("qsTts"\); if \(!qs\) return;/.test(qs) &&
     /var qs = \$\("qsTts"\); if \(qs\)/.test(qs),
 );
-check('app.js bật loa theo mic', /window\.NaotaTts\.set\(handsFree\)/.test(app));
+check('app.js bật loa theo mic', /window\.NaotaTts\.set\(talkMode\)/.test(app));
 
 // ---- 4. cache-bust: sửa file nào thì bump file đó, không thì trình duyệt xài bản cũ ----
 const v = (f) =>

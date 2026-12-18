@@ -21,13 +21,13 @@ const menu = src.slice(
 );
 check(
   'the account menu offers Edit to every custom connection, OAuth included',
-  /\(c\.connector_id \|\| "custom"\) === "custom"\s*\n\s*\? '<button class="conn-menu-btn" data-m="edit">'/.test(
+  /\(\w+\.connector_id \|\| ['"]custom['"]\) === ['"]custom['"]\s*\n\s*\? '<button class="conn-menu-btn" data-m="edit">'/.test(
     menu,
   ),
 );
 check(
   'Reconnect on an OAuth connection is still a new sign-in, not the edit form',
-  /\(c\.connector_id \|\| "custom"\) === "custom" && c\.auth !== "oauth"\) \{ closeConnModal\(\); return openMcpForm\(el, c\); \}/.test(
+  /\((\w+)\.connector_id \|\| ['"]custom['"]\) === ['"]custom['"] && \1\.auth !== ['"]oauth['"]\) \{\s*closeConnModal\(\);\s*return openMcpForm\(\w+, \1\);\s*\}/.test(
     src,
   ),
 );
@@ -35,17 +35,21 @@ check(
 const form = src.slice(src.indexOf('function openMcpForm('));
 check(
   'an OAuth connection cannot be switched to a local command',
-  /if \(dangOauth && kieu !== "url"\)/.test(form),
+  /if \(inOauth && kieu !== ['"]url['"]\)/.test(form),
 );
 check(
   'the form compares the saved origin with the edited one',
-  /currentEndpoint\.origin === updatedEndpoint\.origin/.test(form) &&
-    /!updatedEndpoint\.username && !updatedEndpoint\.password/.test(form),
+  /currentEndpoint\.origin === newEndpoint\.origin/.test(form) &&
+    /!newEndpoint\.username &&\s*!newEndpoint\.password/.test(form),
 );
-check('a save keeps auth=oauth', /body\.auth = dangOauth \? "oauth" : "header"/.test(form));
+check(
+  'a save keeps auth=oauth',
+  /payload\.auth = inOauth \? ['"]oauth['"] : ['"]header['"]/.test(form),
+);
 check(
   'the saved URL moves only after a successful save',
-  form.indexOf('savedEndpointUrl = body.url || "";') > form.indexOf('if (!r || !r.ok) {'),
+  form.indexOf("savedEndpointUrl = payload.url || '';") >
+    form.indexOf('if (!resp || !resp.ok) {') && form.indexOf('if (!resp || !resp.ok) {') > 0,
 );
 
 // The same rule the form applies, run on real URLs.

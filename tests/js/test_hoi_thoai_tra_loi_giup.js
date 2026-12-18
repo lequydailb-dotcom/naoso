@@ -30,7 +30,7 @@ const check = (name, cond, extra) => {
 const fnBody = (sig) => {
   const i = CV.indexOf(sig);
   if (i < 0) return '';
-  const j = CV.indexOf('\n  }\n', i);
+  const j = CV.indexOf('\n\t}\n', i);
   return CV.slice(i, j);
 };
 
@@ -50,59 +50,64 @@ vm.runInContext(V5SRC, ctx);
 const V = win.NaotaInboxV5;
 
 // ---- 1. composer ----
-const COMP = fnBody('function veCompose(c) {');
+const COMP = fnBody('function composeHtml(conv) {');
 check(
   "composer: one box, 'A.I. reply' next to Send (only when a bot is on duty)",
   /class="ib-cin"/.test(COMP) &&
-    /\(laBot \? '<button type="button" class="s-btn-ghost ib-ask ib-icon-btn"/.test(COMP) &&
+    /\(hasBot\s*\? '<button type="button" class="s-btn-ghost ib-ask ib-icon-btn"/.test(COMP) &&
     /class="s-btn ht-send ib-icon-btn"/.test(COMP),
 );
 // The A.I. button had gone from the private composer.
 check(
   "'A.I. reply' also in the 'Message privately' composer, with its own hint, and the thread's draft hidden there",
-  !/laBot && !priv/.test(COMP) &&
-    /t\(priv \? "ht\.priv_ai_t" : "ib\.ai_reply_t"\)/.test(COMP) &&
-    /if \(priv\) draft = null;/.test(COMP),
+  !/hasBot && !privTarget/.test(COMP) &&
+    /t\(privTarget \? 'ht\.priv_ai_t' : 'ib\.ai_reply_t'\)/.test(COMP) &&
+    /if \(privTarget\) draftObj = null;/.test(COMP),
 );
 check(
   "no notes around the reply box; a personal account says 'Send as <name>' in the placeholder",
   !/ib\.send_takes_over|ib\.cmd_hint|ht-compose-note/.test(COMP) &&
-    /var ten = k\.kind === "account" \? accLabel\(c\) \|\| k\.nhan : "";/.test(COMP) &&
-    /t\(laBot \? "ib\.cin_ph_as_ai" : "ib\.cin_ph_as", \{ ten: ten \}\)/.test(COMP),
+    /var accountName = channel\.kind === 'account' \? accLabel\(conv\) \|\| channel\.nhan : '';/.test(
+      COMP,
+    ) &&
+    /t\(hasBot \? 'ib\.cin_ph_as_ai' : 'ib\.cin_ph_as', \{ ten: accountName \}\)/.test(COMP),
 );
-const AI = fnBody('async function aiReply(c, lenh, kind) {');
+const AI = fnBody('async function aiReply(conv, instruction, origin) {');
 check(
   "'A.I. reply' sends the typed text as the instruction, always as a draft, and asks for the streamed stages",
-  /var body = \{ mode: "draft", instruction: lenh \|\| "", stream: "1" \};/.test(AI) &&
-    /\/ai-reply", \{ method: "POST", body: fd\(body\) \}/.test(AI),
+  /var payload = \{ mode: 'draft', instruction: instruction \|\| '', stream: '1' \};/.test(AI) &&
+    /\/ai-reply', \{\s*method: 'POST',\s*body: fd\(payload\),?\s*\}/.test(AI),
 );
 check(
   "in the private composer it names the comment (private_to) and the answer fills the box, never the thread's draft",
-  /var priv = kind === "ask" \? privOn\(c\) : null;/.test(AI) &&
-    /if \(priv\) body\.private_to = priv\.cid;/.test(AI) &&
-    /if \(d\.private\) \{/.test(AI) &&
-    /ta\.value = String\(d\.text \|\| ""\)/.test(AI) &&
-    /privOn\(c\) && _conv && _conv\.id === c\.id/.test(AI),
+  /var privTarget = origin === 'ask' \? privOn\(conv\) : null;/.test(AI) &&
+    /if \(privTarget\) payload\.private_to = privTarget\.cid;/.test(AI) &&
+    /if \(result\.private\) \{/.test(AI) &&
+    /input\.value = String\(result\.text \|\| ''\)/.test(AI) &&
+    /privOn\(conv\) && _conv && _conv\.id === conv\.id/.test(AI),
 );
 check(
   "the A.I. button passes what is typed; Rewrite passes the draft's own order",
-  /aiReply\(c, ta\.value\.trim\(\), "ask"\)/.test(CV) &&
-    /aiReply\(c, dr\.instruction \|\| "", "redo"\)/.test(CV),
+  /aiReply\(conv, input\.value\.trim\(\), 'ask'\)/.test(CV) &&
+    /aiReply\(conv, draft\.instruction \|\| '', 'redo'\)/.test(CV),
 );
 check(
   'while the A.I. writes, its buttons are locked and say so (no double press)',
   /if \(_aiBusy\) return;/.test(AI) &&
-    /_aiBusy === "ask" \? spin\(\) : ic\("sparkles"\)/.test(COMP) &&
-    /_aiBusy \? " disabled" : ""/.test(COMP),
+    /_aiBusy === 'ask' \? spin\(\) : ic\('sparkles'\)/.test(COMP) &&
+    /_aiBusy \? ' disabled' : ''/.test(COMP),
 );
 check(
   'after a good answer the order leaves the box; an error or a silent A.I. says it in one line',
-  /var ta = kind === "ask" && /.test(AI) &&
-    /if \(same\) ta\.value = ""/.test(AI) &&
+  /var input = origin === 'ask' && /.test(AI) &&
+    /if \(sameBox\) input\.value = ''/.test(AI) &&
     /ht\.act_fail/.test(AI) &&
     /ib\.ai_silent/.test(AI),
 );
-check('lỗi mạng cũng được báo, không nuốt', /catch \(e\) \{ loi = e\.message; \}/.test(AI));
+check(
+  'lỗi mạng cũng được báo, không nuốt',
+  /catch \(err\) \{\s*failText = err\.message;\s*\}/.test(AI),
+);
 
 // ---- 2. draft box ----
 const d1 = V.draftHtml({ text: 'Dạ <b>', instruction: 'báo giá sỉ' }, '', null);
@@ -128,14 +133,14 @@ check(
 );
 check(
   'the draft box shows whenever the chat has a waiting draft, whatever the mode',
-  /var draft = c\.draft && String\(c\.draft\.text \|\| ""\)\.trim\(\) \? c\.draft : null;/.test(
+  /var draftObj = conv\.draft && String\(conv\.draft\.text \|\| ''\)\.trim\(\) \? conv\.draft : null;/.test(
     COMP,
-  ) && /draft && V \? V\.draftHtml\(draft/.test(COMP),
+  ) && /draftObj && view\s*\? view\.draftHtml\(draftObj/.test(COMP),
 );
 check(
   "the owner's edits to the draft survive the 5-second redraw (same draft only)",
-  /if \(_draftEdit && _draftEdit\.ts === dr\.ts\) dt\.value = _draftEdit\.text;/.test(CV) &&
-    /dt\.oninput = function \(\) \{ _draftEdit = \{ ts: dr\.ts, text: dt\.value \}; showLearn\(\); \};/.test(
+  /if \(_draftEdit && _draftEdit\.ts === draft\.ts\) draftEl\.value = _draftEdit\.text;/.test(CV) &&
+    /draftEl\.oninput = function \(\) \{\s*_draftEdit = \{ ts: draft\.ts, text: draftEl\.value \};\s*syncLearn\(\);\s*\};/.test(
       CV,
     ),
 );
@@ -149,24 +154,29 @@ check(
 check(
   'draft box: hidden on a plain A.I. draft until the owner rewrites it',
   /<label class="ib-dr-learn" hidden/.test(V.draftHtml({ text: 'x' })) &&
-    /ll\.hidden = !\(String\(dr\.instruction \|\| ""\)\.trim\(\) \|\| dt\.value\.trim\(\) !== String\(dr\.text \|\| ""\)\.trim\(\)\)/.test(
+    /learnRow\.hidden = !\(\s*String\(draft\.instruction \|\| ''\)\.trim\(\) \|\|\s*draftEl\.value\.trim\(\) !== String\(draft\.text \|\| ''\)\.trim\(\)\s*\)/.test(
       CV,
     ),
 );
 check(
   'the tick survives the 5-second redraw (same draft only)',
-  /if \(_draftLearn && _draftLearn\.ts === dr\.ts\) lc\.checked = _draftLearn\.on;/.test(CV),
+  /if \(_draftLearn && _draftLearn\.ts === draft\.ts\) learnBox\.checked = _draftLearn\.on;/.test(
+    CV,
+  ),
 );
-const SEND = fnBody('async function sendDraft(c) {');
+const SEND = fnBody('async function sendDraft(conv) {');
 check(
   'Send posts the edited text to /draft action=send, with learn only when the tick is shown and on',
-  /\/draft", \{ method: "POST", body: fd\(\{ action: "send", text: txt, learn: learn \}\) \}/.test(
+  /\/draft', \{\s*method: 'POST',\s*body: fd\(\{ action: 'send', text: draftText, learn: learnFlag \}\),?\s*\}/.test(
     SEND,
-  ) && /var learn = lc && ll && !ll\.hidden && lc\.checked \? "1" : "0";/.test(SEND),
+  ) &&
+    /var learnFlag = learnBox && learnRow && !learnRow\.hidden && learnBox\.checked \? '1' : '0';/.test(
+      SEND,
+    ),
 );
 check(
   'a learned reply says so in a toast',
-  /if \(r && r\.learned\) toast\(window\.t\("ib\.t_learned"\)\);/.test(SEND),
+  /if \(resp && resp\.learned\) toast\(window\.t\('ib\.t_learned'\)\);/.test(SEND),
 );
 check(
   'the learn keys are in vi and en, the label short',
@@ -177,53 +187,55 @@ check(
 );
 check(
   'Discard posts action=discard and says so in a toast',
-  /\/draft", \{ method: "POST", body: fd\(\{ action: "discard" \}\) \}/.test(
-    fnBody('async function dropDraft(c) {'),
-  ) && /toast\(window\.t\("ib\.t_dropped"\)\)/.test(CV),
+  /\/draft', \{\s*method: 'POST',\s*body: fd\(\{ action: 'discard' \}\),?\s*\}/.test(
+    fnBody('async function dropDraft(conv) {'),
+  ) && /toast\(window\.t\('ib\.t_dropped'\)\)/.test(CV),
 );
 
 // ---- 3. ask the A.I. now ----
-const NOW = fnBody('async function askNow(c) {');
+const NOW = fnBody('async function askNow(conv) {');
 check(
   "'Ask the A.I. to answer this' answers and sends now (mode send)",
-  /\/ai-reply", \{ method: "POST", body: fd\(\{ mode: "send" \}\) \}/.test(NOW),
+  /\/ai-reply', \{\s*method: 'POST',\s*body: fd\(\{ mode: 'send' \}\),?\s*\}/.test(NOW),
 );
 check(
   'gửi hỏng mà A.I. đã soạn: chữ đổ vào ô nhập để chủ gửi tay, kèm dòng báo lỗi',
-  /if \(loi && d\.text\)/.test(NOW) &&
-    /ta\.value = d\.text/.test(NOW) &&
+  /if \(failText && result\.text\)/.test(NOW) &&
+    /input\.value = result\.text/.test(NOW) &&
     /ht\.act_send_failed/.test(NOW),
 );
 check(
   'gửi xong nói có dạy bot hay không (taught)',
-  /d\.taught \? "ib\.t_sent_taught" : "ib\.t_sent"/.test(NOW),
+  /result\.taught \? 'ib\.t_sent_taught' : 'ib\.t_sent'/.test(NOW),
 );
-check('giao diện đọc bot_running từ server', /_running = !!d\.bot_running/.test(CV));
+check('giao diện đọc bot_running từ server', /_running = !!data\.bot_running/.test(CV));
 check(
   'đổi cuộc chat thì bỏ dòng ghi chú cũ và bản sửa nháp cũ',
-  /_chon = id;\s*_dauVetTin = "";\s*_actNote = null;/.test(CV) &&
-    /if \(id !== _chon\) \{[^}]*_draftEdit = null;/.test(CV),
+  /_chon = convId;\s*_threadSig = '';\s*_actNote = null;/.test(CV) &&
+    /if \(convId !== _chon\) \{[^}]*_draftEdit = null;/.test(CV),
 );
 
 // ---- 4. "A.I. is writing" box (owner 2026-11-18: a still button made people think it had broken) ----
 check(
   "the page's icon helper passes options, so a loader can spin",
-  /var ic = function \(n, o\) \{ return window\.ic \? window\.ic\(n, o\) : ""; \};/.test(CV) &&
-    /var spin = function \(\) \{ return ic\("loader", \{ cls: "ic-spin" \}\); \};/.test(CV) &&
-    !/ic\("loader"\)/.test(CV),
+  /var ic = function \(name, options\) \{\s*return window\.ic \? window\.ic\(name, options\) : '';\s*\};/.test(
+    CV,
+  ) &&
+    /var spin = function \(\) \{\s*return ic\('loader', \{ cls: 'ic-spin' \}\);\s*\};/.test(CV) &&
+    !/ic\(["']loader["']\)/.test(CV),
 );
 check(
   'while it writes for this chat, the live box stands where the draft lands',
-  /var writing = \(_aiBusy === "ask" \|\| _aiBusy === "redo"\) && _aiWork && _aiWork\.conv === c\.id;/.test(
+  /var aiWriting =\s*\(_aiBusy === 'ask' \|\| _aiBusy === 'redo'\) && _aiWork && _aiWork\.conv === conv\.id;/.test(
     COMP,
   ) &&
-    /\(writing && V \? V\.workingHtml\(aiWorkView\(\), ic\) : draft && V \? V\.draftHtml\(/.test(
+    /\(aiWriting && view\s*\? view\.workingHtml\(aiWorkView\(\), ic\)\s*: draftObj && view\s*\? view\.draftHtml\(/.test(
       COMP,
     ),
 );
 check(
   'stages from the stream repaint only the box, a one-second ticker moves the seconds, the ticker stops at the end',
-  /ev\.type === "stage"/.test(AI) &&
+  /evt\.type === 'stage'/.test(AI) &&
     /paintAiWork\(\)/.test(AI) &&
     /startAiTick\(\);/.test(AI) &&
     /stopAiTick\(\);/.test(AI) &&
@@ -231,12 +243,12 @@ check(
     !/function startAiTick\(\) \{[^}]*stopAiTick/.test(CV) &&
     CV.indexOf('_aiWork = { stage:') < CV.indexOf('startAiTick();'),
 );
-const RS = fnBody('async function readAiStream(r, onEvent) {');
+const RS = fnBody('async function readAiStream(resp, onChunk) {');
 check(
   'the stream reader keeps the final answer, falls back to plain JSON, and says when the stream was cut',
-  /ev\.type === "done"/.test(RS) &&
+  /parsed\.type === 'done'/.test(RS) &&
     /text\/event-stream/.test(RS) &&
-    /await r\.json\(\)/.test(RS) &&
+    /await resp\.json\(\)/.test(RS) &&
     /lost: true/.test(RS) &&
     /ib\.aiw_lost/.test(AI),
 );

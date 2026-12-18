@@ -75,7 +75,7 @@ check(
 check(
   'a saved pin reads the list again',
   CP.indexOf('addEventListener("nt-pins-saved"') !== -1 &&
-    APP.indexOf('chatArea.dispatchEvent(new CustomEvent("nt-pins-saved"))') !== -1,
+    APP.indexOf("chatArea.dispatchEvent(new CustomEvent('nt-pins-saved'))") !== -1,
 );
 check(
   'Move to top and Unpin go through the answer pin route',
@@ -83,11 +83,11 @@ check(
 );
 check(
   'unpinning from the bar clears the pin under the answer',
-  /H\.mark\(mid, false\)/.test(CP) && /mark\(mid, on\) \{/.test(APP),
+  /H\.mark\(mid, false\)/.test(CP) && /mark\(msgId, enabled\) \{/.test(APP),
 );
 check(
   'a pin not loaded yet pages back through older messages',
-  /H\.loadOlder\(\)/.test(CP) && /loadOlder: \(\) => taiTinCu\(\)/.test(APP),
+  /H\.loadOlder\(\)/.test(CP) && /loadOlder: \(\) => loadEarlierMsgs\(\)/.test(APP),
 );
 check(
   'a tap lights the answer up',
@@ -96,11 +96,11 @@ check(
 );
 check(
   'the host tells the open chat',
-  /window\.NaotaChatPinHost = \{\s*sid: \(\) => savedSessionId,/.test(APP),
+  /window\.NaotaChatPinHost = \{\s*sid: \(\) => activeSid,/.test(APP),
 );
 check(
   'Partners names the answers after the partner',
-  /currentName: function \(\) \{ var x = active \? dangChon\(\) : null;/.test(WS),
+  /currentName: function \(\) \{\s*var member = pageShown \? selectedItem\(\) : null;/.test(WS),
 );
 check(
   'the bar stays at the top while the chat scrolls',

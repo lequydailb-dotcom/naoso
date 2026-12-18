@@ -110,7 +110,7 @@ check(
 APP_JS = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 # Bubble removal and stale raw-text guards are exercised by test_voice_app_session.js.
 check(
-    'app.js để lại dòng ghi chú thoáng qua', 'ghiChuThoang(window.t("app.tap_am_bo_qua"))' in APP_JS
+    'app.js để lại dòng ghi chú thoáng qua', "flashNote(window.t('app.tap_am_bo_qua'))" in APP_JS
 )
 CONSOLE_JS = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 INDEX_HTML = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')

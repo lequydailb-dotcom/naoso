@@ -511,7 +511,7 @@ check(
 app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8', errors='replace')
 check(
     'dashboard: the composer sends a throttled typing hint',
-    'action: "typing"' in app and '20000' in app,
+    "action: 'typing'" in app and '20000' in app,
 )
 for f in ('warm_pool.py', 'claude_warm.py', 'codex_steer.py', 'turn_context.py'):
     check(

@@ -25,10 +25,10 @@ const check = (ten, ok) => {
 };
 
 // ---- 1. Một lối vào chung ----
-check('sessions-ui xuất moTaiLieu', /moTaiLieu: openTaiLieuCongSu/.test(SU));
+check('sessions-ui xuất moTaiLieu', /moTaiLieu: showPartnerDocuments/.test(SU));
 check(
   'nút trên thanh đầu trang Cộng sự mở ngăn có công tắc (tab Trợ lý)',
-  /S\.loai === "agent" && x && window\.NaotaChatSide\.moTaiLieu\) window\.NaotaChatSide\.moTaiLieu\(x\.slug, x\.name\)/.test(
+  /var side = window\.NaotaChatSide;[\s\S]{0,120}if \(view\.loai === 'agent' && member && side\.moTaiLieu\)\s*side\.moTaiLieu\(member\.slug, member\.name\);/.test(
     WS,
   ),
 );
@@ -44,49 +44,58 @@ check(
 );
 
 // ---- 2. Công tắc ----
-check('khung ngăn kéo có chỗ cho công tắc', /'<div class="pd-scope" hidden><\/div>'/.test(SU));
 check(
-  'veDrawer vẽ công tắc mỗi lần',
-  /veThanhPhamVi\(\);/.test(SU.split('function veDrawer()')[1] || ''),
+  'khung ngăn kéo có chỗ cho công tắc',
+  SU.includes('<div class="pd-scope" hidden></div>'),
+);
+check(
+  'paintDrawer vẽ công tắc mỗi lần',
+  /paintScopeSwitch\(\);/.test(SU.split('function paintDrawer()')[1] || ''),
 );
 check(
   'công tắc chỉ hiện khi mở từ trang Cộng sự',
-  /if \(!pdCongSu \|\| !\(pdLaAgent\(\) \|\| pdLaCuoc\(\)\)( \|\| projTab === "learned")?\) \{ host\.hidden = true;/.test(
+  /if \(!partnerContext \|\| !\(inAssistantMode\(\) \|\| inChatMode\(\)\)( \|\| drawerTab === 'learned')?\) \{\s*hostEl\.hidden = true;/.test(
     SU,
   ),
 );
-check('mở project thì tắt công tắc', /pdCheDo = "project";\s*\n\s*pdCongSu = null;/.test(SU));
+check(
+  'mở project thì tắt công tắc',
+  /drawerMode = 'project';\s*\n\s*partnerContext = null;/.test(SU),
+);
 check(
   'đóng ngăn thì tắt công tắc',
-  /pdOnboard = false;\s*\n\s*pdCongSu = null;\s*\n\s*\}/.test(
-    SU.split('function closeProjDrawer()')[1] || '',
+  /showWelcome = false;\s*\n\s*partnerContext = null;\s*\n\s*\}/.test(
+    SU.split('function closeDrawer()')[1] || '',
   ),
 );
 check(
   'mở cuộc/trợ lý kiểu cũ (không từ Cộng sự) cũng tắt công tắc',
-  /if \(!giuCongSu\) pdCongSu = null;[\s\S]*if \(!giuCongSu\) pdCongSu = null;/.test(SU),
+  /if \(!keepPartner\) partnerContext = null;[\s\S]*if \(!keepPartner\) partnerContext = null;/.test(SU),
 );
 check(
   'chưa có cuộc thì nút Chỉ cuộc này bị khoá, không bấm ra lỗi',
-  /if \(pv === "cuoc" && !currentId\(\)\) return;/.test(SU) &&
-    /coCuoc \? soTaiLieu\(cuocTS\) : null, !coCuoc\)/.test(SU),
+  /if \(scope === 'cuoc' && !openChatId\(\)\) return;/.test(SU) &&
+    /const chatCount = hasChat \? docCountOf\(chatDocs\) : null;/.test(SU) &&
+    /chatSub,\s*chatCount,\s*!hasChat,?\s*\)/.test(SU),
 );
-check('nhớ phạm vi lần trước', /localStorage\.setItem\(KHOA_PHAM_VI, pv\)/.test(SU));
-check('mặc định là của trợ lý', /=== "cuoc" \? "cuoc" : "agent"/.test(SU));
+check(
+  'nhớ phạm vi lần trước',
+  /localStorage\.setItem\(SCOPE_STORAGE_KEY, scope\)/.test(SU),
+);
+check('mặc định là của trợ lý', /=== 'cuoc' \? 'cuoc' : 'agent'/.test(SU));
 check(
   'nạp phạm vi kia song song để công tắc có số ngay',
-  /napCuocTS\(\)\.then\(function \(\) \{ if \(pdCongSu\) veThanhPhamVi\(\); \}\)/.test(SU) &&
-    /napAgentTS\(slug, ten\)\.then\(function \(\) \{ if \(pdCongSu\) veThanhPhamVi\(\); \}\)/.test(
-      SU,
-    ),
+  /const repaintSwitch = \(\) => partnerContext && paintScopeSwitch\(\);/.test(SU) &&
+    /loadChatDocs\(\)\.then\(repaintSwitch\)/.test(SU) &&
+    /loadAssistantDocs\(slug, name\)\.then\(repaintSwitch\)/.test(SU),
 );
 check(
   'không nhắc lại ghi chú phạm vi ở cuối khi đã có công tắc',
-  /if \(pdCongSu\) return "";/.test(SU),
+  /if \(partnerContext\) return '';/.test(SU),
 );
 check(
   'icon dùng tên có trong bộ icon',
-  /nut\("cuoc", "message-circle"/.test(SU) &&
+  /scopeButtonHtml\(\s*'cuoc',\s*'message-circle'/.test(SU) &&
     rd('dashboard/icons.manifest.json').includes('"message-circle"'),
 );
 
@@ -119,16 +128,15 @@ check(
   'tab Trợ lý: nút là Tài liệu & Đã học; tab Quy trình vẫn là Tài liệu',
   VI['ws.docs_learned'] === 'Tài liệu & Đã học' &&
     EN['ws.docs_learned'] &&
-    /S\.loai === "agent" \? "ws\.docs_learned" : "ws\.files_links"/.test(WS),
+    /view\.loai === 'agent' \? 'ws\.docs_learned' : 'ws\.files_links'/.test(WS),
 );
 check(
   'tab nằm TRÊN công tắc phạm vi: công tắc là lựa chọn bên trong tab Tài liệu',
-  SU.indexOf('\'<div class="pd-tabs"></div>\'') <
-    SU.indexOf('\'<div class="pd-scope" hidden></div>\''),
+  SU.indexOf('<div class="pd-tabs"></div><div class="pd-scope" hidden></div>') > 0,
 );
 check(
   'tab Đã học ẩn công tắc phạm vi',
-  /\|\| projTab === "learned"\) \{ host\.hidden = true;/.test(SU),
+  /\|\| drawerTab === 'learned'\) \{\s*hostEl\.hidden = true;/.test(SU),
 );
 check(
   'ghi chú của trợ lý không còn chỉ sang nút File & link cũ',

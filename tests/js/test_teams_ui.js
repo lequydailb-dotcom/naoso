@@ -295,7 +295,7 @@ check(
 );
 check(
   'đổi công tắc Giao việc thì gửi lại là tin MỚI (không trả nhầm tin cũ khác loại)',
-  /tm-asjob[\s\S]{0,260}S\.pending = null/.test(teamsJs),
+  /tm-asjob[\s\S]{0,260}state\.pending = null/.test(teamsJs),
 );
 check(
   'mọi lớp đặt display có luật [hidden] riêng',
@@ -490,8 +490,8 @@ check(
 // Tạo nhóm là hộp chọn kiểu Zalo (team-picker.js, test riêng ở test_team_chat_0142.js).
 check(
   'tạo nhóm và thêm người mở hộp chọn kiểu Zalo',
-  teamsJs.includes('openPicker("create"') &&
-    teamsJs.includes('openPicker("add"') &&
+  teamsJs.includes("showPicker('create'") &&
+    teamsJs.includes("showPicker('add'") &&
     !teamsJs.includes('createFormHtml'),
 );
 h = TM.bannersHtml(Object.assign({}, team, { leader_key: null }));
@@ -517,32 +517,36 @@ check(
 
 // ───────────── chỗ nối ─────────────
 const rail = (consoleJs.match(/const RAIL_ITEMS = \[\s*([\s\S]*?)\]\.map/) || [])[1] || '';
-check('thanh bên có mục teams ngay sau workspace', /"workspace", "teams"/.test(rail), rail);
-check('nhóm Năng lực chứa teams', /ids: \["workspace", "teams"/.test(consoleJs));
+check(
+  'thanh bên có mục teams ngay sau workspace',
+  /['"]workspace['"],\s*['"]teams['"]/.test(rail),
+  rail,
+);
+check('nhóm Năng lực chứa teams', /ids: \[['"]workspace['"], ['"]teams['"]/.test(consoleJs));
 check(
   'icon và tiêu đề trang teams',
-  /teams: "users"/.test(consoleJs) &&
-    consoleJs.includes('"teams"') &&
-    /id === "teams"/.test(consoleJs),
+  /teams: ['"]users['"]/.test(consoleJs) &&
+    /['"]teams['"]/.test(consoleJs) &&
+    /\b\w+ === ['"]teams['"]/.test(consoleJs),
 );
 // teams.js nạp chậm qua nap-cham.js (khối naota-lazy), không còn là thẻ <script>.
 check('index.html nạp teams.js', coNap('teams.js', indexHtml));
 check(
   'app.js chuyển gói team_message, team_state thành sự kiện trang',
-  appJs.includes('"team_message"') && appJs.includes('naota:team-event'),
+  appJs.includes("'team_message'") && appJs.includes('naota:team-event'),
 );
 // nhóm đang mở bị xoá (công cụ naota_team hay tab khác): khung chat đóng về trống, báo bằng chữ, không giữ nhóm ma.
 check(
   'nhóm đang mở bị xoá: gói team_state deleted và GET nhóm 404 đều đóng khung qua closeGone',
-  teamsJs.includes(
-    'd.type === "team_state" && d.deleted && d.team_id === S.activeId) closeGone(d.team_id)',
+  /data\.type === 'team_state' && data\.deleted && data\.team_id === state\.activeId\)\s*dropClosed\(data\.team_id\)/.test(
+    teamsJs,
   ) &&
-    teamsJs.includes('if (r.code === 404) return closeGone(forTeam);') &&
-    /function closeGone\(id\) \{\s*if \(!S \|\| S.activeId !== id\) return;/.test(teamsJs),
+    teamsJs.includes('if (resp.code === 404) return dropClosed(teamAtStart);') &&
+    /function dropClosed\(ident\) \{\s*if \(!state \|\| state.activeId !== ident\) return;/.test(teamsJs),
 );
 check(
   'câu báo nhóm vừa bị xoá có ở vi và en',
-  !!vi['teams.gone'] && !!en['teams.gone'] && teamsJs.includes('tw("teams.gone")'),
+  !!vi['teams.gone'] && !!en['teams.gone'] && teamsJs.includes("tr('teams.gone')"),
 );
 check(
   'lớp flex của trang có luật [hidden]',
@@ -557,7 +561,7 @@ check(
 check(
   'ngăn đóng: không chừa cột trống',
   /\.tm-page\[data-side="0"\]\s*\{\s*grid-template-columns/.test(css) &&
-    teamsJs.includes('setAttribute("data-side"'),
+    teamsJs.includes("setAttribute('data-side'"),
 );
 check(
   'T5 đầu khung chat một hàng; điện thoại bỏ ảnh nhóm và chữ của chip việc để tên còn chỗ',
@@ -603,7 +607,7 @@ check(
 // Chỉ khoá viết trọn (`tw("teams.x")` hay `tw("teams.x", {...})`); khoá ghép động kiểm riêng ở dưới.
 const used = Array.from(
   new Set(
-    (teamsJs.match(/tw\("(teams\.[a-z0-9_.]+)"[,)]/g) || []).map(function (m) {
+    (teamsJs.match(/tr\('(teams\.[a-z0-9_.]+)'[,)]/g) || []).map(function (m) {
       return m.slice(4, -2);
     }),
   ),
@@ -771,15 +775,17 @@ check(
 );
 check(
   'thả cảm xúc: nonce giữ theo thao tác (thử lại sau lỗi mạng dùng lại), kèm seen_sha, không mở lượt',
-  /var reactNonces = JR\.nonceKeeper\(newClientId\)/.test(teamsJs) &&
-    /body\.nonce = reactNonces\.take\(key, body\)/.test(teamsJs) &&
-    /reactNonces\.settle\(key, r\.code\)/.test(teamsJs) &&
-    /reactNonces\.settle\(key, 0\);\s*setNote\(tw\("teams\.err_network"\), retry\)/.test(teamsJs) &&
-    /JR\.payload\(value, reasons, axis, comment, m0 && m0\.content_sha\)/.test(teamsJs),
+  /var reactionNonces = jobReplies\.nonceKeeper\(newClientId\)/.test(teamsJs) &&
+    /bodyEl\.nonce = reactionNonces\.take\(keyName, bodyEl\)/.test(teamsJs) &&
+    /reactionNonces\.settle\(keyName, resp\.code\)/.test(teamsJs) &&
+    /reactionNonces\.settle\(keyName, 0\);\s*showNote\(tr\('teams\.err_network'\), retryFn\)/.test(teamsJs) &&
+    /jobReplies\.payload\(\s*valueText,\s*reasonList,\s*axisName,\s*commentText,\s*firstMsg && firstMsg\.content_sha,?\s*\)/.test(
+      teamsJs,
+    ),
 );
 check(
   'corner press: like, or remove the reaction already there',
-  /return sendReaction\(Number\(d\.rxToggle\), JR\.cornerToggle\(rm && rm\.reaction\)\)/.test(
+  /return postReaction\(\s*Number\(data\.rxToggle\),\s*jobReplies\.cornerToggle\(removeBtn && removeBtn\.reaction\),?\s*\)/.test(
     teamsJs,
   ) &&
     JR0.cornerToggle(null) === 'like' &&
@@ -788,34 +794,34 @@ check(
 );
 check(
   'điện thoại: nhấn giữ tin mở bảng, có ngưỡng rung tay',
-  teamsJs.includes('"pointerdown"') && /> 10/.test(teamsJs),
+  teamsJs.includes("'pointerdown'") && /> 10/.test(teamsJs),
 );
 check(
   'gói WS không mang phản hồi thì giữ phản hồi đang có',
-  teamsJs.includes('!("reaction" in nm)'),
+  teamsJs.includes("!('reaction' in nameStr)"),
 );
 check(
   'swipe left past the threshold replies; vertical moves stay scrolling (msg-swipe.js, shared with the main chat)',
-  /S\.unswipe = SW\.bind\(el, \{\s*selector: "\.tm-msg",\s*bubble: "\.tm-bubble",/.test(teamsJs) &&
-    /run: function \(m\) \{ startReply\(m\.getAttribute\("data-mid"\)\); \}/.test(teamsJs) &&
+  /state\.unswipe = SWIPE\.bind\(node, \{\s*selector: '\.tm-msg',\s*bubble: '\.tm-bubble',/.test(teamsJs) &&
+    /run: function \(msg\) \{\s*beginReply\(msg\.getAttribute\('data-mid'\)\);\s*\}/.test(teamsJs) &&
     /\.tm-msg \{ touch-action: pan-y;/.test(css),
 );
 check(
   'long press uses msg-press.js (Reply, Copy, Pin; emoji on assistant messages); unbound on leave',
-  /S\.unpress = MP\.bind\(el, \{\s*selector: "\.tm-msg"/.test(teamsJs) &&
-    /if \(S\.unpress\) \{ S\.unpress\(\);/.test(teamsJs) &&
-    /if \(S\.unswipe\) \{ S\.unswipe\(\);/.test(teamsJs),
+  /state\.unpress = MSG_PRESS\.bind\(node, \{\s*selector: '\.tm-msg'/.test(teamsJs) &&
+    /if \(state\.unpress\) \{\s*state\.unpress\(\);/.test(teamsJs) &&
+    /if \(state\.unswipe\) \{\s*state\.unswipe\(\);/.test(teamsJs),
 );
 check(
   'bảng (bàn phím) đưa focus vào emoji đầu; đóng trả focus về nút góc hay nút Trả lời',
-  /\.tm-sheet \.tm-rx-pick"\) \|\| box\.querySelector\("\.tm-sheet button"\);\s*if \(first\) first\.focus\(\)/.test(
+  /\.tm-sheet \.tm-rx-pick'\) \|\| boxEl\.querySelector\('\.tm-sheet button'\);\s*if \(firstEl\) firstEl\.focus\(\)/.test(
     teamsJs,
-  ) && /\.tm-rx-btn\[data-rx-toggle="' \+ S\.focusBack/.test(teamsJs),
+  ) && /\.tm-rx-btn\[data-rx-toggle="' \+ state\.focusBack/.test(teamsJs),
 );
 check(
   'nhấn giữ chỉ cho chạm và bút, không cho chuột; chặn menu ngữ cảnh của lần giữ đó',
-  teamsJs.includes('if (e.pointerType === "mouse") return;') &&
-    /"contextmenu"[\s\S]{0,80}if \(held\) \{ e\.preventDefault\(\)/.test(teamsJs),
+  teamsJs.includes("if (ev.pointerType === 'mouse') return;") &&
+    /'contextmenu'[\s\S]{0,80}if \(heldItems\) \{\s*ev\.preventDefault\(\)/.test(teamsJs),
 );
 check(
   'CSS 375px: six emoji of the sheet share the width',
@@ -893,13 +899,15 @@ check(
 );
 check(
   'khung lọc theo việc nhận gói team_message: vẽ lại tin đang hiện, không chèn tin mới',
-  !teamsJs.includes('d.message && !S.filterTask)') &&
-    teamsJs.includes('S.msgs[i] = S.filterTask ? Object.assign({}, S.msgs[i], nm) : nm;') &&
-    teamsJs.includes('if (i >= 0 || !S.filterTask) drawMsgs(false);'),
+  !teamsJs.includes('data.message && !state.filterTask)') &&
+    teamsJs.includes(
+      'state.msgs[idx] = state.filterTask ? Object.assign({}, state.msgs[idx], nameStr) : nameStr;',
+    ) &&
+    teamsJs.includes('if (idx >= 0 || !state.filterTask) renderMessages(false);'),
 );
 check(
   'gói WS không mang reaction của agent thì giữ cái đang có',
-  teamsJs.includes('!("agent_reactions" in nm)'),
+  teamsJs.includes("!('agent_reactions' in nameStr)"),
 );
 
 // ───────────── reply, markdown, assistant settings, rename and delete ─────────────
@@ -915,9 +923,11 @@ check(
 );
 check(
   'sending a reply puts the quote on top and calls the assistant replied to when nobody is @-mentioned',
-  /var text = S\.replyTo && Q \? Q\.ghep\(S\.replyTo\.quote, words\) : words;/.test(teamsJs) &&
-    /var words = call \? call\.rest : typed;/.test(teamsJs) &&
-    /if \(S\.replyTo && S\.replyTo\.key && !mentions\.length\) mentions = \[S\.replyTo\.key\];/.test(
+  /var textVal = state\.replyTo && quotes \? quotes\.ghep\(state\.replyTo\.quote, wordList\) : wordList;/.test(
+    teamsJs,
+  ) &&
+    /var wordList = skillUse \? skillUse\.rest : typedText;/.test(teamsJs) &&
+    /if \(state\.replyTo && state\.replyTo\.key && !mentionList\.length\)\s*mentionList = \[state\.replyTo\.key\];/.test(
       teamsJs,
     ),
 );
@@ -935,7 +945,7 @@ check(
 check(
   'assistant avatar opens its settings',
   TM.messageHtml(am, { members: members }).includes('class="tm-face-btn" data-agent-edit="lan"') &&
-    /St\.editAgent\(\{ slug: slug \}/.test(teamsJs),
+    /STUDIO\.editAgent\(\s*\{ slug: slugVal \}/.test(teamsJs),
 );
 h = TM.teamListHtml([team], 'tm_1', 0, 'tm_1');
 check(
@@ -955,12 +965,12 @@ check(
 check(
   'deleting archives first, then deletes, after one confirmation',
   /teams\.delete_confirm/.test(teamsJs) &&
-    /call\("PATCH", "\/teams\/" \+ q\(id\), \{ status: "archived" \}\)/.test(teamsJs) &&
-    /call\("DELETE", "\/teams\/" \+ q\(id\)\)/.test(teamsJs),
+    /request\('PATCH', '\/teams\/' \+ qv\(ident\), \{ status: 'archived' \}\)/.test(teamsJs) &&
+    /request\('DELETE', '\/teams\/' \+ qv\(ident\)\)/.test(teamsJs),
 );
 check(
   'header: gear icon for settings, name is a rename button',
-  /ic\("settings"\) \+ "<\/button>";\n    \}/.test(teamsJs) &&
+  /iconSvg\('settings'\) \+\s*'<\/button>';\n\t\t\}/.test(teamsJs) &&
     teamsJs.includes('data-rename-head="1"'),
 );
 check(
@@ -997,8 +1007,8 @@ check(
 });
 check(
   'lý do server_ceiling có nhãn ở lượt trả lời và ở việc bị chặn',
-  teamsJs.includes('server_ceiling: "teams.reply.why.server_ceiling"') &&
-    teamsJs.includes('server_ceiling: "teams.block.server_ceiling"'),
+  teamsJs.includes("server_ceiling: 'teams.reply.why.server_ceiling'") &&
+    teamsJs.includes("server_ceiling: 'teams.block.server_ceiling'"),
 );
 
 // ───────────── T3: hộp cấp Toàn quyền, công tắc Nhóm quản lý (spec mục 13) ─────────────
@@ -1137,14 +1147,14 @@ check(
 );
 check(
   'nhảy tới tin: tải trang kết thúc ở đúng tin đó, có nút về tin mới nhất',
-  /before_ts=" \+ q\(ts\) \+ "&before_id=" \+ q\(Number\(mid\) \+ 1\)/.test(teamsJs) &&
+  /before_ts=' \+ qv\(tsVal\) \+ '&before_id=' \+ qv\(Number\(msgId\) \+ 1\)/.test(teamsJs) &&
     teamsJs.includes('tm-jump-back'),
 );
 check(
   'đang xem tin cũ: tin mới tới không chèn vào giữa khúc cũ',
-  teamsJs.includes('else if (!S.filterTask && (S.jumped === null || S.jumped === undefined) &&') &&
-    teamsJs.includes(
-      '(!S.msgs.length || Number(nm.id) > Number(S.msgs[S.msgs.length - 1].id))) { S.msgs.push(nm); queueReveal(nm); }',
+  /else if \(\s*!state\.filterTask &&\s*\(state\.jumped === null \|\| state\.jumped === undefined\) &&/.test(teamsJs) &&
+    /\(!state\.msgs\.length \|\| Number\(nameStr\.id\) > Number\(state\.msgs\[state\.msgs\.length - 1\]\.id\)\)\s*\) \{\s*state\.msgs\.push\(nameStr\);\s*scheduleReveal\(nameStr\);\s*\}/.test(
+      teamsJs,
     ),
 );
 check(
@@ -1159,13 +1169,13 @@ check(
 // Review T4
 check(
   'review #1: tải lại trang tin mới nhất (gửi tin, lọc việc) thì thoát chế độ xem tin cũ',
-  /function loadMsgs\(older\) \{[\s\S]{0,200}if \(!older\) S\.jumped = null;/.test(teamsJs),
+  /function fetchMessages\(olderList\) \{[\s\S]{0,200}if \(!olderList\) state\.jumped = null;/.test(teamsJs),
 );
 // review #5 cũ (form tạo nhóm thay khung chat nên phải đóng ô tìm) hết hiệu lực từ khi đó: hộp tạo nhóm là lớp phủ,
 // không đụng nhóm đang mở hay ô tìm.
 check(
   'hộp tạo nhóm là lớp phủ, không đổi nhóm đang mở',
-  /function openPicker\(mode, opener\) \{(?:(?!S\.activeId =)[\s\S]){0,1400}\n  \}/.test(teamsJs),
+  /function showPicker\(modeVal, openerEl\) \{(?:(?!state\.activeId =)[\s\S]){0,2500}\n\t\}/.test(teamsJs),
 );
 check(
   'review #6: băng xem tin cũ dính ở đầu khung',
@@ -1177,8 +1187,8 @@ check(
 );
 check(
   'review #8: kết quả tìm, nhảy tới về muộn sau khi đổi nhóm thì bỏ',
-  /var forTeam = S\.activeId;[\s\S]{0,200}if \(S\.activeId !== forTeam\) return;/.test(teamsJs) &&
-    (teamsJs.match(/if \(S\.activeId !== forTeam\) return;/g) || []).length >= 2,
+  /var teamAtStart = state\.activeId;[\s\S]{0,200}if \(state\.activeId !== teamAtStart\) return;/.test(teamsJs) &&
+    (teamsJs.match(/if \(state\.activeId !== teamAtStart\) return;/g) || []).length >= 2,
 );
 const authKeys = [
   'teams.cap.help_depth',
@@ -1281,7 +1291,7 @@ check(
 // xoá token trong chữ. Hàng chip @ cũ của T5 (tm-chips, lặp lại chữ) vẫn không quay lại.
 check(
   'T5 gửi tin lấy người được gọi từ chữ, không còn hàng chip @ trùng chữ; có hàng token Gọi',
-  /var scan = mentionScan\(typed, S\.team\.members, S\.picked\);/.test(teamsJs) &&
+  /var scanVal = mentionScan\(typedText, state\.team\.members, state\.picked\);/.test(teamsJs) &&
     !teamsJs.includes('tm-chips') &&
     teamsJs.includes('data-unmention') &&
     teamsJs.includes('tm-calls'),
@@ -1351,7 +1361,7 @@ check(
 );
 check(
   'T5 Cho thêm lượt gọi route extend rồi báo đã cho thêm; nhóm tạm dừng thì nhắc Bật lại',
-  /"\/extend"\)\)\.then[\s\S]{0,300}"teams\.extended_paused" : "teams\.extended"/.test(teamsJs) &&
+  /'\/extend'\)\)\.then[\s\S]{0,500}\? 'teams\.extended_paused'\s*: 'teams\.extended'/.test(teamsJs) &&
     vi['teams.extended_paused'].includes(vi['teams.resume_team']),
 );
 
@@ -1432,9 +1442,9 @@ check(
 );
 check(
   'T5 mức 3 hỏi lại trước khi bật; mức 1 là thu hồi',
-  /n === 3 && typeof confirm === "function" && !confirm\(tw\("teams\.level_3_confirm"\)\)/.test(
+  /cnt === 3 && typeof confirm === 'function' && !confirm\(tr\('teams\.level_3_confirm'\)\)/.test(
     teamsJs,
-  ) && /n === 1 \? \{ mode: "limited"/.test(teamsJs),
+  ) && /cnt === 1\s*\? \{ mode: 'limited'/.test(teamsJs),
 );
 
 // Thành viên: một dòng, chạm mở thao tác.
@@ -1524,17 +1534,17 @@ check(
 );
 check(
   'T5 nhấn giữ mở bảng cho mọi tin (cả tin của chủ)',
-  /S\.unpress = MP\.bind\(el, \{\s*selector: "\.tm-msg",/.test(teamsJs) &&
-    /S\.unswipe = SW\.bind\(el, \{\s*selector: "\.tm-msg",/.test(teamsJs),
+  /state\.unpress = MSG_PRESS\.bind\(node, \{\s*selector: '\.tm-msg',/.test(teamsJs) &&
+    /state\.unswipe = SWIPE\.bind\(node, \{\s*selector: '\.tm-msg',/.test(teamsJs),
 );
 
 // Trang chiếm trọn chiều cao, khung soạn một hàng ở đáy.
 check(
   'T5 console.js: trang Nhóm dùng cview-flush, body.on-teams; rời trang gỡ cả hai và báo teams.js',
-  /id === "teams"[\s\S]{0,700}el\.classList\.add\("cview-flush"\);\s*document\.body\.classList\.add\("on-teams"\);/.test(
+  /\b(\w+) === ['"]teams['"][\s\S]{0,700}(\w+)\.classList\.add\(['"]cview-flush['"]\);\s*document\.body\.classList\.add\(['"]on-teams['"]\);/.test(
     consoleJs,
   ) &&
-    /_pageLeave = \(\) => \{\s*el\.classList\.remove\("cview-flush"\);\s*document\.body\.classList\.remove\("on-teams"\);/.test(
+    /_pageLeave = \(\) => \{\s*\w+\.classList\.remove\(['"]cview-flush['"]\);\s*document\.body\.classList\.remove\(['"]on-teams['"]\);/.test(
       consoleJs,
     ),
 );
@@ -1562,7 +1572,7 @@ check(
 );
 check(
   'T5 ô chữ tự cao tới khoảng năm dòng',
-  /Math\.min\(input\.scrollHeight \|\| 0, INPUT_MAX_PX\)/.test(teamsJs) &&
+  /Math\.min\(inputEl\.scrollHeight \|\| 0, INPUT_MAX_HEIGHT\)/.test(teamsJs) &&
     /\.tm-input \{[^}]*max-height: 132px/.test(css),
 );
 check(
@@ -1578,9 +1588,9 @@ check(
 check(
   'T5 ngăn Việc | Nhóm đóng sẵn, mở từ chip việc hay nút ba chấm; Escape và nền mờ đóng được',
   /side: false/.test(teamsJs) &&
-    /d\.openJobs/.test(teamsJs) &&
+    /data\.openJobs/.test(teamsJs) &&
     /tm-gear/.test(teamsJs) &&
-    /e\.key === "Escape" && S\.side/.test(teamsJs) &&
+    /ev\.key === 'Escape' && state\.side/.test(teamsJs) &&
     /\.tm-scrim \{ display: block; position: fixed;/.test(css),
 );
 const t5Hidden = [
@@ -1683,7 +1693,7 @@ check(
 );
 check(
   'review T5 I5: bảng không còn thì bỏ trạng thái mở để tin mới vẫn tự cuộn',
-  /if \(S\.picker !== null && !box\.querySelector\('\[data-panel="' \+ S\.picker \+ '"\]'\)\) S\.picker = null;/.test(
+  /if \(state\.picker !== null && !boxEl\.querySelector\('\[data-panel="' \+ state\.picker \+ '"\]'\)\)\s*state\.picker = null;/.test(
     teamsJs,
   ),
 );
@@ -1700,20 +1710,20 @@ check(
 );
 check(
   'review T5: đang gõ trong ô chữ của ngăn thì sự kiện nhóm không vẽ lại ngăn (mất chữ đang gõ)',
-  /function drawSide\(force\) \{[\s\S]{0,400}if \(!force && S\.side && !side\.hidden && typingIn\(side\)\) return;/.test(
+  /function renderSide\(forced\) \{[\s\S]{0,400}if \(!forced && state\.side && !sidePanel\.hidden && typingTimer\(sidePanel\)\) return;/.test(
     teamsJs,
   ) &&
-    /a\.tagName === "INPUT" && !\/\^\(radio\|checkbox\|button\|submit\)\$\/i\.test/.test(teamsJs),
+    /item\.tagName === 'INPUT' && !\/\^\(radio\|checkbox\|button\|submit\)\$\/i\.test/.test(teamsJs),
 );
 check(
   'review T5: Cho thêm lượt lỗi thì vẽ lại dải việc (nút không kẹt tắt); đổi mức lỗi thì vẽ lại lựa chọn',
-  /"\/extend"\)\)\.then\(function \(r\) \{\s*if \(r\.code !== 200\) \{ fail\(r\); drawJobs\(\); loadQueue\(\); return; \}/.test(
+  /'\/extend'\)\)\.then\(\s*function \(resp\) \{\s*if \(resp\.code !== 200\) \{\s*showError\(resp\);\s*renderJobs\(\);\s*fetchQueue\(\);\s*return;\s*\}/.test(
     teamsJs,
-  ) && /if \(r\.code !== 200\) \{ fail\(r\); drawSide\(true\); return; \}/.test(teamsJs),
+  ) && /if \(resp\.code !== 200\) \{\s*showError\(resp\);\s*renderSide\(true\);\s*return;\s*\}/.test(teamsJs),
 );
 check(
   'review T5: sổ lượt về muộn sau khi đổi nhóm thì bỏ',
-  /function loadTurns\(\) \{[\s\S]{0,200}var forTeam = S\.activeId;[\s\S]{0,200}S\.activeId !== forTeam/.test(
+  /function fetchTurns\(\) \{[\s\S]{0,200}var teamAtStart = state\.activeId;[\s\S]{0,300}state\.activeId !== teamAtStart/.test(
     teamsJs,
   ),
 );
@@ -1727,7 +1737,7 @@ check(
   'review T5: nút mở ngăn có aria-expanded; đóng ngăn trả focus về đúng nút đã mở',
   /tm-gear" aria-expanded=/.test(teamsJs) &&
     /data-open-jobs="1" aria-expanded=/.test(teamsJs) &&
-    /S\.sideOpener/.test(teamsJs) &&
+    /state\.sideOpener/.test(teamsJs) &&
     /role="tabpanel"/.test(teamsJs),
 );
 check(
@@ -1921,7 +1931,7 @@ check(
 );
 check(
   'bật tắt ghim gọi POST /pin rồi tải lại danh sách',
-  /tm-pin-toggle[\s\S]{0,400}teamUrl\("\/pin"\)/.test(teamsJs),
+  /tm-pin-toggle[\s\S]{0,600}teamPath\('\/pin'\)/.test(teamsJs),
 );
 check(
   'CSS: ảnh nhóm ghép có luật cho 1 tới 4 ảnh và ô đếm, mọi lớp flex mới có [hidden]',
@@ -1957,7 +1967,7 @@ check(
     TM.mentionMatches([members[0]], '', []).every(function (m) {
       return m.agent_key !== 'ag_old';
     }) &&
-    /authors: S\.team \? S\.team\.authors/.test(teamsJs),
+    /authors: state\.team \? state\.team\.authors/.test(teamsJs),
 );
 h = TM.messageHtml(
   { id: 51, author_kind: 'agent', author_ref: 'ag_x', content: 'Tin cũ', meta: {} },
@@ -1975,8 +1985,8 @@ delete global.window;
 
 // Review 4f6268bd #2: lỗi ghim từ danh sách phải NHÌN THẤY ở danh sách trên điện thoại (khung chat bị ẩn), kèm Thử lại
 const shellSrc = teamsJs.slice(
-  teamsJs.indexOf('function shell()'),
-  teamsJs.indexOf('function drawList()'),
+  teamsJs.indexOf('function shellEl()'),
+  teamsJs.indexOf('function renderList()'),
 );
 check(
   '4f6268bd #2 vùng thông báo nằm ngoài khung chat (con trực tiếp của trang), là vùng đọc cho trình đọc màn hình',
@@ -2004,7 +2014,7 @@ check(
 );
 check(
   '4f6268bd #2 pinTeam của trang dùng pinTeamWith với setNote (vùng thông báo chung)',
-  /function pinTeam\(id, on, btn\) \{\s*return pinTeamWith\(id, on, btn,/.test(teamsJs),
+  /function togglePinTeam\(ident, isOn, button\) \{\s*return pinTeamWith\(ident, isOn, button,/.test(teamsJs),
 );
 
 // Review tích hợp: bấm thư về việc nhóm (kênh team:<id>) phải mở ĐÚNG nhóm ở trang Nhóm, không đổ vào khung chat
@@ -2020,9 +2030,9 @@ check(
 check(
   'NaotaTeams.open: đang ở trang Nhóm thì mở ngay; chưa thì ghi nhớ, sang trang Nhóm, mở sau khi tải danh sách',
   typeof TM.open === 'function' &&
-    /function open\(teamId, taskId\) \{[\s\S]{0,600}pendingOpen = /.test(teamsJs) &&
-    /NaotaNav\.go\("teams"\)/.test(teamsJs) &&
-    /if \(pendingOpen\) \{[\s\S]{0,200}openTeam\(/.test(teamsJs),
+    /function open\(teamIdent, taskIdent\) \{[\s\S]{0,600}pendingIsOpen = /.test(teamsJs) &&
+    /NaotaNav\.go\('teams'\)/.test(teamsJs) &&
+    /if \(pendingIsOpen\) \{[\s\S]{0,300}selectTeam\(/.test(teamsJs),
 );
 check('console.js không còn nhãn số giữ chỗ', !consoleJs.includes('0.111.0'));
 
@@ -2062,20 +2072,20 @@ check(
 );
 check(
   'nhấn giữ dòng nhóm mở menu, chặn cú bấm mở nhóm ngay sau đó; chuột phải mở menu; Escape đóng menu',
-  /var row = e\.target\.closest && e\.target\.closest\("\.tm-team"\);[\s\S]{0,400}S\.swallowClick = true;\s*openRowMenu\(row\.getAttribute\("data-team"\)\)/.test(
+  /var rowEl = ev\.target\.closest && ev\.target\.closest\('\.tm-team'\);[\s\S]{0,400}state\.swallowClick = true;\s*showRowMenu\(rowEl\.getAttribute\('data-team'\)\)/.test(
     teamsJs,
   ) &&
-    /if \(d\.team && S\.swallowClick\) \{ S\.swallowClick = false; return; \}/.test(teamsJs) &&
-    /"contextmenu"[\s\S]{0,500}\.tm-team"\);\s*if \(row\) \{ e\.preventDefault\(\); openRowMenu/.test(
+    /if \(data\.team && state\.swallowClick\) \{\s*state\.swallowClick = false;\s*return;\s*\}/.test(teamsJs) &&
+    /'contextmenu'[\s\S]{0,500}\.tm-team'\);\s*if \(rowEl\) \{\s*ev\.preventDefault\(\);\s*showRowMenu/.test(
       teamsJs,
     ) &&
-    /e\.key === "Escape" && S\.rowMenu/.test(teamsJs) &&
-    /function openRowMenu\(id\) \{\s*S\.rowMenu = id;/.test(teamsJs),
+    /ev\.key === 'Escape' && state\.rowMenu/.test(teamsJs) &&
+    /function showRowMenu\(ident\) \{\s*state\.rowMenu = ident;/.test(teamsJs),
 );
 check(
   'ghim từ danh sách dùng cùng cách lưu (lỗi thì báo, không kẹt)',
-  /function pinTeamWith\(id, on, btn, deps\)[\s\S]{0,500}savePin\(/.test(teamsJs) &&
-    /\/teams\/" \+ q\(id\) \+ "\/pin"/.test(teamsJs),
+  /function pinTeamWith\(ident, isOn, button, dependsOn\)[\s\S]{0,500}savePin\(/.test(teamsJs) &&
+    /\/teams\/' \+ qv\(ident\) \+ '\/pin'/.test(teamsJs),
 );
 check(
   'CSS: nút ... hiện khi rê chuột hay focus, máy chạm ẩn (dùng nhấn giữ); menu có [hidden], mục menu 44px',
@@ -2412,7 +2422,7 @@ check(
   check(
     'GOAL T1 tích Không giới hạn ở trần của chủ thì ô số tắt (cùng nhánh với hộp Toàn quyền)',
     teamsJs.includes('/^tm-(auth-(cap|ceil)|cap)-[a-z_]+-unl$/') &&
-      teamsJs.includes('if (cur !== null) caps[k] = { unlimited: true };'),
+      teamsJs.includes('if (current !== null) capMap[key] = { unlimited: true };'),
   );
   // Review T1 #1 (af85ad71): bỏ tích Không giới hạn mà chưa nhập số thì không gửi gì và chỉ ra trần thiếu số.
   (function () {
@@ -2513,9 +2523,9 @@ check(
     );
     check(
       'review T1 #3 nhãn kết quả mất quyền giữ có ở vi và en, nằm trong nhóm đến muộn',
-      teamsJs.includes('lease_lost: "teams.status.lease_lost"') &&
-        teamsJs.includes('"leader_changed", "lease_lost"]') &&
-        teamsJs.includes('lease_lost: "teams.reply.why.lease_lost"') &&
+      teamsJs.includes("lease_lost: 'teams.status.lease_lost'") &&
+        /'leader_changed',\s*'lease_lost',?\s*\]/.test(teamsJs) &&
+        teamsJs.includes("lease_lost: 'teams.reply.why.lease_lost'") &&
         !!vi['teams.reply.why.lease_lost'] &&
         !!en['teams.reply.why.lease_lost'] &&
         !!vi['teams.status.lease_lost'] &&
@@ -2531,11 +2541,13 @@ check(
     );
     check(
       "GitHub logo: the team's + menu, repo chip and info panel use it",
-      teamsJs.includes('item(\'role="menuitem" data-plus-github="1"\', ghLogo(), tw("gh.menu"))') &&
-        teamsJs.includes(
-          'esc(tw("gh.chip_label", { names: names.join(", ") })) + \'">\' + ghLogo() +',
+      teamsJs.includes(
+        "listItem('role=\"menuitem\" data-plus-github=\"1\"', githubLogo(), tr('gh.menu'))",
+      ) &&
+        /escapeHtml\(tr\('gh\.chip_label', \{ names: nameList\.join\(', '\) \}\)\) \+\s*'">' \+\s*githubLogo\(\) \+/.test(
+          teamsJs,
         ) &&
-        (teamsJs.match(/ic\("git-branch"\)/g) || []).length === 1,
+        (teamsJs.match(/iconSvg\('git-branch'\)/g) || []).length === 1,
     );
   })();
   process.exit(fails ? 1 : 0);

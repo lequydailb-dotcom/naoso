@@ -149,8 +149,8 @@ hub = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 check(
     'mcp_hub uses it when calling and when listing',
     hub.count('mcp_catalog.with_server_read_only(') == 2
-    and '(ent.get("spec") or {}).get("url")' in hub
-    and '(raw.get("spec") or {}).get("url")' in hub,
+    and "(ent.get('spec') or {}).get('url')" in hub
+    and "(raw.get('spec') or {}).get('url')" in hub,
 )
 for name in ('apply_migration', 'reset_branch', 'rebase_branch', 'pause_project'):
     check(f"a custom connection's {name} is not a read", mc.classify(None, name, {}) != 'read')

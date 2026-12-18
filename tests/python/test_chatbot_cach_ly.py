@@ -476,7 +476,7 @@ import context_runtime  # noqa: E402
 
 check(
     "'bot' là một đường hợp lệ, không rơi về legacy",
-    '"workflow", "sources", "bot"' in (SERVER / 'context_runtime.py').read_text(encoding='utf-8'),
+    "'workflow', 'sources', 'bot'" in (SERVER / 'context_runtime.py').read_text(encoding='utf-8'),
 )
 check(
     'lượt bot tự ghim đường của nó',
@@ -485,12 +485,12 @@ check(
 )
 # Bảng nhãn đường giờ chỉ còn MỘT bản, nằm ở khung chat (app.js): trang Tiết kiệm gộp vào
 # Mức dùng và mang theo bản sao thứ hai của bảng này.
-# Nhãn đã vào từ điển i18n: bảng CTX_PATH_LABEL nay giữ KHOÁ, window.t() giải nghĩa
+# Nhãn đã vào từ điển i18n: bảng CONTEXT_PATH_LABELS nay giữ KHOÁ, window.t() giải nghĩa
 # lúc vẽ. Kiểm hai vế để không hở: app.js trỏ đường bot vào đúng khoá, và khoá mang đúng chữ.
 _VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 check(
     'giao diện có nhãn tiếng Việt cho đường bot',
-    'bot: "app.ctx_bot"' in (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
+    "bot: 'app.ctx_bot'" in (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
     and _VI.get('app.ctx_bot') == 'Bot chuyên trách',
 )
 

@@ -74,7 +74,7 @@ check(
 check('CSS có .install-app-btn', css.indexOf('.install-app-btn') !== -1);
 
 // ---- 4. app.js bắt đúng luồng cài của Chromium ----
-check('nghe beforeinstallprompt', app.indexOf('addEventListener("beforeinstallprompt"') !== -1);
+check('nghe beforeinstallprompt', app.indexOf("addEventListener('beforeinstallprompt'") !== -1);
 check(
   'chặn mini-infobar tự bung (preventDefault)',
   /beforeinstallprompt[\s\S]{0,200}preventDefault\(\)/.test(app),
@@ -86,7 +86,7 @@ check(
 );
 check(
   'cài xong thì giấu nút (appinstalled)',
-  app.indexOf('addEventListener("appinstalled"') !== -1,
+  app.indexOf("addEventListener('appinstalled'") !== -1,
 );
 
 // ---- cache-bust: đổi manifest phải đổi ?v= để trình duyệt đọc bản mới ----

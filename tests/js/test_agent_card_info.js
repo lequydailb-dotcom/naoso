@@ -25,39 +25,43 @@ const cut = (from, to) => {
 };
 
 // The card: no role line for an assistant, workflows keep their group and step count.
-const muc = cut('  function mucHtml(x, chon) {', '  function agentInfoHtml(x, tg) {');
+const muc = cut('\tfunction rowHtml(', '\tfunction aboutHtml(member, tags) {');
 check(
   'assistant card draws no role line',
-  /var phu = S\.loai === "agent" \? "" :/.test(muc) && !/x\.role \|\| ""\) :/.test(muc),
+  /var subLine = '';\s*if \(!info\.isAgent\) \{/.test(muc) &&
+    !/subLine \+?= [^;]*member\.role/.test(muc),
 );
 check(
   'the small line is drawn only when there is text',
-  /\(phu \? '<small>' \+ esc\(phu\) \+ '<\/small>' : ""\)/.test(muc),
+  /\(subLine \? `<small>\$\{escapeHtml\(subLine\)\}<\/small>` : ''\)/.test(muc),
 );
 check(
   'the (i) sits outside the select button, last in the wrap',
-  /'<\/button>'\) \+\s*info \+ '<\/div>';/.test(muc),
+  /<\/span><\/button>`\s*\);/.test(muc) &&
+    /rowPickButton\([\s\S]*?\) \+[\s\S]*?rowMoreButton\(member\)\) \+\s*about \+\s*'<\/div>'/.test(
+      muc,
+    ),
 );
 check(
   'the wrap carries has-info only when there is an (i)',
-  /\(info \? " has-info" : ""\)/.test(muc),
+  /if \(about\) classes\.push\('has-info'\);/.test(muc),
 );
 
 // The (i) itself, rendered with the real info-tip.js.
 const ctx = vm.createContext({ window: {} });
 vm.runInContext(infoTip, ctx);
 ctx.t = (k, v) => (vi[k] || k).replace(/\{(\w+)\}/g, (m, n) => (v && v[n] != null ? v[n] : m));
-ctx.esc = (s) =>
+ctx.escapeHtml = (s) =>
   String(s == null ? '' : s).replace(
     /[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   );
 vm.runInContext(
-  cut('  function agentInfoHtml(x, tg) {', '  // Nối dây cho các nút vừa vẽ.') +
-    '\nwindow.agentInfoHtml = agentInfoHtml;',
+  cut('\tfunction aboutHtml(member, tags) {', '\tfunction wireList(') +
+    '\nwindow.aboutHtml = aboutHtml;',
   ctx,
 );
-const h = ctx.window.agentInfoHtml(
+const h = ctx.window.aboutHtml(
   {
     slug: 'may',
     name: 'Naota Mây <b>',
@@ -82,24 +86,24 @@ check(
 );
 check(
   'no role and no tags: no (i)',
-  ctx.window.agentInfoHtml({ slug: 'x', name: 'X', role: '  ' }, []) === '',
+  ctx.window.aboutHtml({ slug: 'x', name: 'X', role: '  ' }, []) === '',
 );
-const ctx2 = vm.createContext({ window: {}, t: ctx.t, esc: ctx.esc });
+const ctx2 = vm.createContext({ window: {}, t: ctx.t, escapeHtml: ctx.escapeHtml });
 vm.runInContext(
-  cut('  function agentInfoHtml(x, tg) {', '  // Nối dây cho các nút vừa vẽ.') +
-    '\nwindow.agentInfoHtml = agentInfoHtml;',
+  cut('\tfunction aboutHtml(member, tags) {', '\tfunction wireList(') +
+    '\nwindow.aboutHtml = aboutHtml;',
   ctx2,
 );
 check(
   "without info-tip.js nothing is drawn (the role stays in the card's tooltip)",
-  ctx2.window.agentInfoHtml({ slug: 'x', name: 'X', role: 'R' }, []) === '' &&
-    /var title = laAgent \? \[x\.name, x\.role/.test(src),
+  ctx2.window.aboutHtml({ slug: 'x', name: 'X', role: 'R' }, []) === '' &&
+    /var lines = \[member\.name, member\.role \|\| ''\];/.test(src),
 );
 
 // Collapsed column: the hover card still shows the role, read from the data now that the row has no small line.
 check(
   'mini card falls back to the role',
-  /sub: phu \? phu\.textContent : \(x && x\.role\) \|\| ""/.test(src),
+  /sub: subEl \? subEl\.textContent : \(member && member\.role\) \|\| ''/.test(src),
 );
 
 // CSS: top right on the name's row, left of the "..." slot, hidden in the collapsed column, small touch area.

@@ -81,13 +81,15 @@ check(
 check('có hàm _neSyncFull', CJS.indexOf('function _neSyncFull()') !== -1);
 check(
   'suy ra từ trạng thái thật (không hidden + đang có lớp ne-full)',
-  /_neSyncFull\(\)[\s\S]{0,320}!ed\.hidden && ed\.classList\.contains\("ne-full"\)/.test(CJS),
+  /_neSyncFull\(\)[\s\S]{0,320}!editor\.hidden && editor\.classList\.contains\(['"]ne-full['"]\)/.test(
+    CJS,
+  ),
 );
 // Mọi dòng ĐỘNG VÀO ne-full đều phải đồng bộ lại lớp body ngay dòng đó hoặc dòng kế.
 const dong = CJS.split('\n');
 const thieu = [];
 dong.forEach((d, i) => {
-  if (!/classList\.(remove|toggle|add)\("ne-full"\)/.test(d)) return;
+  if (!/classList\.(remove|toggle|add)\(['"]ne-full['"]\)/.test(d)) return;
   const ke = d + '\n' + (dong[i + 1] || '') + '\n' + (dong[i + 2] || '');
   if (ke.indexOf('_neSyncFull') === -1) thieu.push(i + 1);
 });

@@ -290,8 +290,10 @@ check(
 zsrc = (SERVER / 'zalo_personal_channel.py').read_text(encoding='utf-8')
 check(
     'the eviction notice time is kept in the inbox store, read back after a restart',
-    'conversations.ghi_trang_thai(f"zalo_thrash_bell:{cid}"' in zsrc
-    and 'conversations.doc_trang_thai(f"zalo_thrash_bell:{cid}"' in zsrc,
+    "store_key = f'zalo_thrash_bell:{account}'" in zsrc
+    and 'conversations.ghi_trang_thai(store_key, ' in zsrc
+    and "_remembered_time(state, 'tranh_phien_bao', store_key" in zsrc
+    and "conversations.doc_trang_thai(store_key, '0')" in zsrc,
 )
 
 dashes = [chr(0x2014), chr(0x2013)]

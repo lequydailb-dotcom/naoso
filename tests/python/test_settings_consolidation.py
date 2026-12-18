@@ -30,20 +30,23 @@ rail_block = CONSOLE.split('const RAIL_ITEMS = [', 1)[1].split('];', 1)[0]
 # literal kê từng trang. Thứ test này canh - "không còn trang Tổng quan" - vẫn kiểm được, chỉ
 # là kiểm trên danh sách id thay vì trên khối object.
 meta_block = CONSOLE.split('const VIEW_META = Object.fromEntries(', 1)[1].split(']));', 1)[0]
-router_block = CONSOLE.split('function renderPage(id)', 1)[1].split('// Trang Studio', 1)[0]
+router_block = CONSOLE.split('async function renderPage(', 1)[1].split(
+    'function renderStudioPage(', 1
+)[0]
+OVERVIEW = r"""['"]overview['"]"""
 
-check('rail không còn tab Tổng quan', '"overview"' not in rail_block)
-check('metadata không còn trang Tổng quan', '"overview"' not in meta_block)
-check('router không còn render Tổng quan', 'id === "overview"' not in router_block)
+check('rail không còn tab Tổng quan', re.search(OVERVIEW, rail_block) is None)
+check('metadata không còn trang Tổng quan', re.search(OVERVIEW, meta_block) is None)
+check('router không còn render Tổng quan', re.search(r'\w+ === ' + OVERVIEW, router_block) is None)
 boot_block = CONSOLE.split('function boot()', 1)[1]
 # Hợp đồng: MỞ APP LÀ VÀO MÀN NAOTA, mọi khổ màn hình. Bản cũ từng cho
 # lite-mode/mobile tự nhảy sang Trò chuyện; dùng thật thì rối hơn (mỗi lần tải lại rơi vào một
 # trang khác) nên bỏ. Trang Tổng quan cũ cũng không còn chỗ nào trỏ tới.
 check(
     'mở app là vào màn Naota, không tự nhảy trang khác',
-    'active: "home"' in CONSOLE
-    and 'navigateTo("chat")' not in boot_block
-    and 'navigateTo("overview")' not in CONSOLE,
+    re.search(r"""active: ['"]home['"]""", CONSOLE) is not None
+    and re.search(r"""navigateTo\(['"]chat['"]\)""", boot_block) is None
+    and re.search(r'navigateTo\(' + OVERVIEW + r'\)', CONSOLE) is None,
 )
 # Điều cần canh là deep-link CÒN ĐƯỢC XỬ sau khi vào màn Naota, chứ không phải nó gọi đúng
 # hàm nào. Nó gọi openVaultPath: file sửa được thì mở thẳng trình sửa, thư mục mới về
@@ -51,8 +54,12 @@ check(
 # mà mở tab mới lại không.
 check(
     'deep-link file vẫn được ưu tiên sau khi vào Naota',
-    'const m = /^#open=(.+)$/' in boot_block
-    and 'openVaultPath(decodeURIComponent(m[1]))' in boot_block,
+    re.search(
+        r'const (\w+) = /\^#open=\(\.\+\)\$/\.exec\(\w+\);\s*'
+        r'if \(\1\) openVaultPath\(decodeURIComponent\(\1\[1\]\)\)',
+        boot_block,
+    )
+    is not None,
 )
 # Soi "wireUpdateManager(el" chứ KHÔNG soi "wireUpdateManager(el)": điều cần canh là trang Cập
 # nhật có gọi bộ máy đó hay không, chứ không phải nó truyền mấy tham số. Khoá cả dấu đóng ngoặc

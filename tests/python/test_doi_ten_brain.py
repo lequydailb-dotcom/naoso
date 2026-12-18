@@ -10,6 +10,7 @@ TÊN HIỂN THỊ, lưu trong chính bộ não (`Naota/brain.json`), thư mục 
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -148,8 +149,8 @@ cs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 nv = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
 check(
     'các ô chọn brain ở Cài đặt và trang Nhiệm vụ hiện label',
-    cs.count('name: b.label || b.name, path: b.path') == 1
-    and 'name: x.label || x.name, path: x.path' in nv,
+    len(re.findall(r'name: (\w+)\.label \|\| \1\.name,\s*path: \1\.path', cs)) == 1
+    and re.search(r'name: x\.label \|\| x\.name,\s*path: x\.path', nv) is not None,
 )
 # rename moved from a button beside the picker onto each brain's row inside the picker panel.
 check(

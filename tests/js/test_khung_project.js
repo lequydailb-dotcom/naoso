@@ -47,7 +47,7 @@ check('và ở thanh tiêu đề trang Trò chuyện', /'<span class="proj-chip-
 check('renderChat vẽ lại chip sau khi dựng thanh tiêu đề', /NaotaChatSide\.chip\(\)/.test(CS));
 check(
   'module xuất hàm vẽ chip và hàm mở khung',
-  /chip: renderProjChip, moKhung: openProjDrawer/.test(SU),
+  /chip: drawChatChips,\s*\n\s*moKhung: showProjectDrawer,/.test(SU),
 );
 // nút "Mở khung project" trong menu ĐỔI thành nút GHIM (yêu cầu)
 // Khung vẫn vào được qua chip - chọn project rồi mở hội thoại là chip hiện ra - nên chỗ đó
@@ -57,26 +57,31 @@ check('menu project không còn nút mở khung', !/Mở khung project/.test(SU)
 // hover ở hàng nữa. Cái phải còn lại ở hàng là DẤU ghim - thứ giải thích thứ tự danh sách.
 check(
   'ghim nằm trong hộp chức năng',
-  /icon: "pin", run: function \(\) \{ ghimProject\(p\); \}/.test(SU),
+  /icon: 'pin',\s*\n\s*run: \(\) => toggleProjectPin\(proj\),/.test(SU),
 );
 check(
   'ghim gọi đúng route project (không phải route ghim file/link)',
-  /"\/projects\/" \+ encodeURIComponent\(p\.id\) \+ "\/pin",\s*\n\s*\{ pinned:/.test(SU),
+  /postForm\(pinUrl\('projects', proj\.id\), \{ pinned:/.test(SU) &&
+    /const pinUrl = \(kind, id\) => `\/\$\{kind\}\/\$\{encodeURIComponent\(id\)\}\/pin`;/.test(SU),
 );
 // `giuMo` vẫn còn trong openMenu như một khả năng của khung, dù hiện chưa hàng nào
 // dùng tới (ghim đã dời vào hộp chức năng, bấm xong quay về danh sách đã xếp lại).
-check('openMenu vẫn cho phép một nút giữ menu mở', /if \(!a\.giuMo\) closeMenu\(\);/.test(SU));
+check(
+  'showPopover vẫn cho phép một nút giữ menu mở',
+  /if \(!action\.giuMo\) dismissPopover\(\);/.test(SU),
+);
 // renderProjBar() thay node neo bằng node mới, giữ tham chiếu cũ là menu rơi ra ngoài màn.
 check(
   'và mở lại menu bằng neo HỎI LẠI chứ không giữ tham chiếu cũ',
-  /var neo = projBar && projBar\.querySelector\("\.cs-proj-cur"\);/.test(SU) &&
-    /if \(neo\) openProjMenu\(neo\);/.test(SU),
+  /const anchorBtn = projectBar && projectBar\.querySelector\('\.cs-proj-cur'\);/.test(SU) &&
+    /if \(anchorBtn\) showProjectPicker\(anchorBtn\);/.test(SU),
 );
 // Hàng nút trong menu chỉ hiện khi rê chuột, nên dấu ghim phải nằm NGOÀI hàng đó.
-check('dấu ghim nằm ngoài hàng nút hover', /pinIcon \? '<span class="cs-menu-pin">/.test(SU));
-const menuRow = (SU.match(/var row = el\('<div class="cs-menu-row[\s\S]*?cs-menu-acts[^;]*;/) || [
-  '',
-])[0];
+check(
+  'dấu ghim nằm ngoài hàng nút hover',
+  /item\.pinIcon && `<span class="cs-menu-pin">/.test(SU),
+);
+const menuRow = (SU.match(/function popoverRowHtml\(item\) \{[\s\S]*?cs-menu-acts[^;]*;/) || [''])[0];
 check(
   'dấu ghim nằm TRONG nút chính (luôn hiện), trước hàng nút hover',
   menuRow.indexOf('cs-menu-pin') > 0 &&
@@ -101,7 +106,7 @@ check(
 );
 check(
   'DB cũ được thêm cột pinned qua migration',
-  /\("pinned", "INTEGER NOT NULL DEFAULT 0"\)/.test(PY),
+  /\(['"]pinned['"], ['"]INTEGER NOT NULL DEFAULT 0['"]\)/.test(PY),
 );
 
 // ============================================================
@@ -142,34 +147,40 @@ check(
 // ============================================================
 // 2. Chip đọc project CỦA PHIÊN, không đọc bộ lọc cột trái
 // ============================================================
-const duAn = (SU.match(/async function duAnCuaLuot\(\)[\s\S]*?\n  \}/) || [''])[0];
+const duAn = (SU.match(/async function projectOfChat\(\)[\s\S]*?\n\t\}/) || [''])[0];
 check('có hàm hỏi project của lượt chat', !!duAn);
 check(
   'hỏi hàng phiên qua /sessions/{id}/meta chứ không đọc bộ lọc',
-  /\/sessions\/" \+ encodeURIComponent\(sid\) \+ "\/meta/.test(duAn),
+  /`\/sessions\/\$\{encodeURIComponent\(sid\)\}\/meta`/.test(duAn),
   duAn.slice(0, 120),
 );
 // Chat chưa gửi tin nào thì chưa có hàng trong DB; lúc đó bộ lọc MỚI là câu trả lời đúng vì
 // NaotaProjects.claim sẽ gắn tin đầu tiên vào đúng project đang lọc.
-check('chưa có phiên thì mới rơi về bộ lọc', /if \(!sid\) return locThat;/.test(duAn));
-check('404 (id đã mint, chưa gửi tin) cũng rơi về bộ lọc', /pid = locThat;/.test(duAn));
+check('chưa có phiên thì mới rơi về bộ lọc', /if \(!sid\) return pickedReal;/.test(duAn));
+check('404 (id đã mint, chưa gửi tin) cũng rơi về bộ lọc', /pid = pickedReal;/.test(duAn));
 // Mạng hỏng mà ghi cache thì cái sai đó sống tới khi đổi phiên.
-check('mạng hỏng thì KHÔNG ghi cache', /catch \(e\) \{ return locThat; \}/.test(duAn));
+check(
+  'mạng hỏng thì KHÔNG ghi cache',
+  /catch \(failure\) \{\s*return pickedReal;\s*\}/.test(duAn),
+);
+const doiPhien = (SU.match(/function onSessionsChanged\(evt\) \{[\s\S]*?\n\t\}/) || [''])[0];
 check(
   'đổi phiên là bỏ cache rồi vẽ lại chip',
-  /naota:sessions-changed", function \(\) \{\s*\n\s*quenPhienProj\(\);\s*\n\s*renderProjChip\(\);/.test(
-    SU,
-  ),
+  /forgetChatMeta\(\);\s*\n\s*drawChatChips\(\);/.test(doiPhien) &&
+    SU.includes("window.addEventListener('naota:sessions-changed', onSessionsChanged);"),
 );
 // refresh() thoát sớm khi cột trái chưa mount, mà chip còn đứng ở màn Naota - nơi cột đó
 // không bao giờ mount. Nên chip phải nghe sự kiện bằng listener RIÊNG.
 check(
   'chip có listener riêng, không dựa vào refresh() của cột trái',
-  (SU.match(/addEventListener\("naota:sessions-changed"/g) || []).length === 2,
+  // The one handler calls the chip itself, outside scheduleRefresh, which returns early when the column is not mounted.
+  (SU.match(/addEventListener\('naota:sessions-changed'/g) || []).length === 1 &&
+    /drawChatChips\(\);/.test(doiPhien) &&
+    !/drawChatChips/.test((SU.match(/function scheduleRefresh\([\s\S]*?\n\t\}/) || [''])[0]),
 );
 check(
   'đổi project của một cuộc cũng làm chip vẽ lại',
-  /quenPhienProj\(\);\s*\n\s*renderProjChip\(\);\s*\n\s*cached = null;/.test(SU),
+  /forgetChatMeta\(\);\s*\n\s*drawChatChips\(\);\s*\n\s*listCache = null;/.test(SU),
 );
 
 // ============================================================
@@ -177,29 +188,29 @@ check(
 // ============================================================
 check(
   'gõ xong 800ms mới lưu',
-  /setTimeout\(function \(\) \{ luuHuongDan\(ta\.value\); \}, 800\)/.test(SU),
+  /setTimeout\(\(\) => saveInstructions\(ta\.value\), 800\)/.test(SU),
 );
-const xa = (SU.match(/function xaLuuHuongDan\(\)[\s\S]*?\n  \}/) || [''])[0];
+const xa = (SU.match(/function flushInstructions\(\)[\s\S]*?\n\t\}/) || [''])[0];
 check(
   'có hàm xả cái đang chờ',
-  /clearTimeout\(pdLuuTimer\)/.test(xa) && /luuHuongDan\(ta\.value\)/.test(xa),
+  /clearTimeout\(instructionsTimer\)/.test(xa) && /saveInstructions\(ta\.value\)/.test(xa),
 );
 check(
   'đóng ngăn kéo thì xả',
-  /function closeProjDrawer\(\) \{\s*\n(?:.*\n)*?\s*xaLuuHuongDan\(\);/.test(SU),
+  /function closeDrawer\(\) \{\s*\n(?:.*\n)*?\s*flushInstructions\(\);/.test(SU),
 );
-check('rời tab thì xả', /function showProjTab\(tab\) \{\s*\n\s*xaLuuHuongDan\(\);/.test(SU));
-check('rời ô nhập thì xả', /ta\.onblur = function \(\) \{ xaLuuHuongDan\(\); \};/.test(SU));
-check('trần ký tự khớp server', /PROJ_INSTR_MAX = 4000/.test(SU));
+check('rời tab thì xả', /function selectDrawerTab\(tab\) \{\s*\n\s*flushInstructions\(\);/.test(SU));
+check('rời ô nhập thì xả', /ta\.onblur = flushInstructions;/.test(SU));
+check('trần ký tự khớp server', /INSTRUCTIONS_CHAR_LIMIT = 4000/.test(SU));
 check('và 4000 đúng là trần server đang cắt', /PROJECT_INSTRUCTIONS_MAX = 4000/.test(PY));
 check(
   'ô nhập tự chặn ở 4000 chứ không để gõ thừa rồi bị cắt lặng lẽ',
-  /maxlength="' \+ PROJ_INSTR_MAX \+ '"/.test(SU),
+  /maxlength="`?,?\s*`?\$\{INSTRUCTIONS_CHAR_LIMIT\}"/.test(SU),
 );
 // Chip đọc has_instructions từ danh sách project, nên lưu xong phải nạp lại danh sách.
 check(
   'lưu hướng dẫn xong thì nạp lại danh sách để chấm báo trên chip đúng',
-  /datTrangThaiLuu\("saved"\);\s*\n(?:.*\n)*?\s*loadProjects\(\);/.test(SU),
+  /setSaveState\('saved'\);\s*\n(?:.*\n)*?\s*fetchProjects\(\);/.test(SU),
 );
 
 // ============================================================
@@ -209,11 +220,11 @@ check(
 // VÙNG CACHE - media_gc dọn nó theo tuổi (mặc định 30 ngày) và theo trần dung lượng - nên
 // tài liệu của một project để ở đó là hẹn ngày mất, và mất rồi thì project còn lại một hàng
 // trỏ vào hư không.
-const taiLen = (SU.match(/async function taiLenMot\([\s\S]*?\n  \}/) || [''])[0];
+const taiLen = (SU.match(/async function uploadOne\([\s\S]*?\n\t\}/) || [''])[0];
 check('có hàm tải file lên', !!taiLen);
 check(
   'CANARY: tải vào sources, KHÔNG còn nhắc attachments',
-  /"folder", "sources"/.test(taiLen) && !/attachments/.test(taiLen),
+  /'folder', 'sources'/.test(taiLen) && !/attachments/.test(taiLen),
 );
 // Dòng chú thích dưới ô thả từng ghi "nằm ở thư mục attachments" - sai từ lúc đường tải đổi
 // sang sources, và nó là thứ DUY NHẤT người dùng đọc để biết file mình vừa tải đi đâu.
@@ -231,7 +242,7 @@ check(
 );
 check(
   'đăng ký vào project đúng đường SERVER trả về',
-  /themFile\(up\.path, up\.name, null\)/.test(taiLen),
+  /attachFile\(uploaded\.path, uploaded\.name, null\)/.test(taiLen),
 );
 check(
   'tìm file trong brain dùng /files/search mode=name',
@@ -240,26 +251,30 @@ check(
 // Nút của file đã thêm trước đây là chữ "Đã thêm" tắt cứng, nên lỡ thêm nhầm là phải
 // đóng form, lần tìm nó trong danh sách trên rồi mới gỡ được. Nay nó đổi thành "Gỡ" ngay tại
 // hàng kết quả - thêm và bỏ cùng một chỗ, cùng một cú bấm.
-const veNut = (SU.match(/function veNutKetQua\([\s\S]*?\n  \}/) || [''])[0];
+const veNut = (SU.match(/function paintResultButtons\([\s\S]*?\n\t\}/) || [''])[0];
 check(
   'kết quả tìm kiếm có nút đổi Thêm / Gỡ',
   !!veNut && /proj\.remove_short/.test(veNut) && /proj\.add/.test(veNut),
 );
 check(
   'nút đọc lại trạng thái từ dữ liệu đang mở chứ không đóng cứng lúc vẽ',
-  /\(p\.files \|\| \[\]\)\.forEach\(function \(f\) \{ if \(f\.id\) theoDuong\[f\.path\] = f; \}\)/.test(
-    veNut,
-  ),
+  /const data = drawerData\(\);/.test(veNut) &&
+    /for \(const file of data\.files \|\| \[\]\) \{\s*if \(file\.id\) byPath\[file\.path\] = file;\s*\}/.test(
+      veNut,
+    ),
 );
 check(
   'và gỡ ngay tại kết quả gọi đúng route xoá file khỏi project',
-  /async function goNhanhFile\(f, nut\)[\s\S]*?\/files\/" \+\s*\n?\s*encodeURIComponent\(f\.id\) \+ "\/delete"/.test(
+  /async function detachFromResults\(file, button\)[\s\S]*?postAsset\(detachPath\(file\), \{\}\)/.test(
     SU,
-  ),
+  ) && /const detachPath = \(file\) => `\/files\/\$\{encodeURIComponent\(file\.id\)\}\/delete`;/.test(SU),
 );
 check(
   'thêm hoặc gỡ xong thì vẽ lại nút, không phải tìm lại từ đầu',
-  (SU.match(/veNutKetQua\(\);/g) || []).length >= 3,
+  // attachFile and detachFromResults both end in the shared reload that repaints the buttons.
+  /if \(withResults\) paintResultButtons\(\);/.test(SU) &&
+    (SU.match(/afterDocumentChange\(true\);/g) || []).length >= 2 &&
+    /boxEl\.innerHTML = rows\.map\(searchResultHtml\)\.join\(''\);\s*\n\s*paintResultButtons\(\);/.test(SU),
 );
 check('nhãn Gỡ có ở cả hai từ điển', !!VI['proj.remove_short'] && !!EN['proj.remove_short']);
 
@@ -275,18 +290,21 @@ check(
 );
 check(
   'có vòng tải lần lượt từng file kèm đếm n/tổng',
-  /async function taiLenNhieu\(files, drop\)/.test(SU) &&
-    /\(i \+ 1\) \+ "\/" \+ ds\.length/.test(SU),
+  /async function uploadAll\(incoming, dropBtn\)/.test(SU) &&
+    /\$\{pos \+ 1\}\/\$\{list\.length\}/.test(SU),
 );
-check('một file hỏng không chặn những file còn lại', /loi\.push\(ds\[i\]\.name/.test(SU));
+check(
+  'một file hỏng không chặn những file còn lại',
+  /failures\.push\(`\$\{list\[pos\]\.name\}/.test(SU),
+);
 check(
   'CANARY: cả tấm ngăn kéo là vùng thả, tự chặn bọt lên window',
-  /\.setAttribute\("data-localdrop", "1"\)/.test(SU) &&
-    /e\.stopPropagation\(\);\s+\/\/ không để app\.js/.test(SU),
+  /\.setAttribute\('data-localdrop', '1'\)/.test(SU) &&
+    /panel\.addEventListener\('drop', \(evt\) => \{[\s\S]{0,160}evt\.stopPropagation\(\);/.test(SU),
 );
 check(
   'CANARY: app.js bỏ qua drop rơi vào vùng thả riêng',
-  /closest\("\[data-localdrop\]"\)/.test(APP) && /if \(inLocalDrop\(e\)\) return;/.test(APP),
+  /closest\('\[data-localdrop\]'\)/.test(APP) && /if \(isLocalDrop\(ev\)\) return;/.test(APP),
 );
 check(
   'và ô .pd-drop không còn bắt drop lần thứ hai (thả trúng nút là tải lên hai lần)',
@@ -306,9 +324,12 @@ check('dải đính kèm cuộn được khi tràn', /overflow-y:\s*auto/.test(d
 // ============================================================
 check(
   'nút ghim gọi đúng route ghim file',
-  /\/files\/" \+\s*\n?\s*encodeURIComponent\(f\.id\) \+ "\/pin"/.test(SU),
+  /postAsset\(pinUrl\('files', file\.id\)/.test(SU),
 );
-check('ghim đảo trạng thái hiện tại', /pinned: f\.pinned \? "0" : "1"/.test(SU));
+check(
+  'ghim đảo trạng thái hiện tại',
+  /pinned: flag\(!file\.pinned\)/.test(SU) && /const flag = \(on\) => \(on \? '1' : '0'\);/.test(SU),
+);
 check(
   'chú thích nói rõ ghim là nạp sẵn NỘI DUNG, không phải đổi thứ tự',
   /nạp sẵn/.test(VI['proj.pin_on'] || '') && /2000/.test(VI['proj.pin_note'] || ''),
@@ -323,7 +344,8 @@ check(
 // đúng tên thứ mà file sắp bị gỡ khỏi.
 check(
   'hỏi lại trước khi gỡ file, và nói rõ file vẫn còn trong brain',
-  /confirm\(pdT\(pdK\("confirm_remove_file"\)/.test(SU) &&
+  /phrase\(modeKey\('confirm_remove_file'\)/.test(SU) &&
+    /if \(!confirm\(question\)\) return;/.test(SU) &&
     /vẫn còn trong bộ não/.test(VI['proj.confirm_remove_file'] || ''),
 );
 check(
@@ -335,20 +357,21 @@ check('link mở ở tab mới có rel=noopener', /rel="noopener noreferrer"/.te
 // ============================================================
 // 6. Onboarding: tạo project xong là mở khung ra ngay
 // ============================================================
-const moi = (SU.match(/async function newProject\(\)[\s\S]*?\n  \}/) || [''])[0];
-check('tạo xong thì mở luôn khung project', /openProjDrawer\(r\.id\)/.test(moi));
-check('kèm banner chào', /pdOnboard = true;/.test(moi));
+const moi = (SU.match(/async function createProject\(\)[\s\S]*?\n\t\}/) || [''])[0];
+check('tạo xong thì mở luôn khung project', /showProjectDrawer\(created\.id\)/.test(moi));
+check('kèm banner chào', /showWelcome = true;/.test(moi));
 check(
   'và mở sẵn một hội thoại trống để tin đầu rơi vào project mới',
-  /NaotaSessions\.new\(\)/.test(moi),
+  /sessionsApi\(\) && sessionsApi\(\)\.new\(\)/.test(moi) &&
+    /const sessionsApi = \(\) => window\.NaotaSessions;/.test(SU),
 );
 check(
   'banner chỉ sống trong lần mở đó, đóng khung là tắt',
-  /pdOnboard = false;/.test((SU.match(/function closeProjDrawer\(\)[\s\S]*?\n  \}/) || [''])[0]),
+  /showWelcome = false;/.test((SU.match(/function closeDrawer\(\)[\s\S]*?\n\t\}/) || [''])[0]),
 );
 check(
   'xoá project đang mở thì đóng khung theo',
-  /if \(projChiTiet && projChiTiet\.id === p\.id\) \{ projChiTiet = null; closeProjDrawer\(\); \}/.test(
+  /if \(projectDetail && projectDetail\.id === proj\.id\) \{\s*projectDetail = null;\s*closeDrawer\(\);\s*\}/.test(
     SU,
   ),
 );
@@ -368,8 +391,12 @@ check(
   'có vạch kéo, chỉ hiện ở bản hẹp',
   /\.pd-grip \{ display: none; \}/.test(CSS) && /\.pd-grip \{ display: block;/.test(CSS),
 );
-check('chạm nền mờ là đóng', /\.pd-scrim"\)\.onclick = closeProjDrawer/.test(SU));
-check('Esc cũng đóng', /e\.key === "Escape" && pdEl && pdEl\.classList\.contains\("on"\)/.test(SU));
+check('chạm nền mờ là đóng', /\.pd-scrim'\)\.onclick = closeDrawer/.test(SU));
+check(
+  'Esc cũng đóng',
+  /evt\.key === 'Escape' && drawerOpen\(\) && closeDrawer\(\)/.test(SU) &&
+    /const drawerOpen = \(\) => !!\(drawerEl && drawerEl\.classList\.contains\('on'\)\);/.test(SU),
+);
 check(
   'nền mờ dùng token --scrim (tông sáng không bị phủ đen)',
   /\.pd-scrim \{[^}]*background: var\(--scrim\)/.test(CSS),
@@ -378,13 +405,14 @@ check(
 // không bỏ node đi thì hai nút đó nói tiếng cũ mãi mãi.
 check(
   'đổi ngôn ngữ thì bỏ node khung đi để lần sau dựng lại',
-  /addEventListener\("naota:i18n", function \(\) \{[\s\S]*?pdEl = null;/.test(SU),
+  /function onLanguageChange\(\) \{[\s\S]*?drawerEl = null;/.test(SU) &&
+    SU.includes("window.addEventListener('naota:i18n', onLanguageChange);"),
 );
 
 // ============================================================
 // 8. i18n: khung mới không được là ốc đảo tiếng Việt cứng
 // ============================================================
-const khoa = [...new Set((SU.match(/pdT\("([\w.]+)"/g) || []).map((s) => s.slice(5, -1)))];
+const khoa = [...new Set((SU.match(/phrase\('([\w.]+)'/g) || []).map((s) => s.slice(8, -1)))];
 check('có dùng t() cho chuỗi của khung', khoa.length > 20, String(khoa.length));
 const thieuVi = khoa.filter((k) => !(k in VI));
 check('mọi khoá đều có trong vi.json', thieuVi.length === 0, thieuVi.join(', '));
@@ -402,19 +430,25 @@ check(
 // chính là chỗ người ta đi tìm tài liệu.
 check(
   "tên file là NÚT mở, dùng lại ba nấc của chip 'file đang mở'",
-  /NaotaOpenNoteAt === "function" && window\.NaotaOpenNoteAt\(f\.path, ten\)/.test(SU) &&
-    /NaotaEditFile === "function"/.test(SU) &&
-    /NaotaOpenFiles === "function"/.test(SU),
+  /hasNoteEditor && attempt\(\(\) => window\.NaotaOpenNoteAt\(file\.path, title\), false\)/.test(SU) &&
+    /const hasNoteEditor = typeof window\.NaotaOpenNoteAt === 'function';/.test(SU) &&
+    /NaotaEditFile === 'function'/.test(SU) &&
+    /NaotaOpenFiles === 'function'/.test(SU),
 );
 check(
   'mở file thì đóng ngăn kéo (trình sửa hiện ra sau nó)',
-  /function moFile\(f\) \{[\s\S]*?closeProjDrawer\(\);/.test(SU),
+  /function openDocument\(file\) \{[\s\S]*?closeDrawer\(\);/.test(SU),
 );
 // <a> lồng trong <button> là HTML sai và trình duyệt nuốt cú bấm vào link.
-check('hàng LINK không bọc thẻ <a> trong <button>', /: '<span class="pd-row-body">'\) \+/.test(SU));
+check(
+  'hàng LINK không bọc thẻ <a> trong <button>',
+  /: '<span class="pd-row-body">';/.test(SU),
+);
 check(
   'có nút xoá HẲN khỏi brain, tách khỏi nút gỡ khỏi project',
-  /class="pd-row-act pd-xoa"/.test(SU) && /post\("\/files\/delete"/.test(SU),
+  /rowActButton\('pd-xoa'/.test(SU) &&
+    /class="pd-row-act \$\{cls\}"/.test(SU) &&
+    /postForm\('\/files\/delete'/.test(SU),
 );
 // Hai hành động, hai hậu quả rất khác nhau, nên hai câu hỏi lại phải khác nhau rõ ràng.
 check(
@@ -424,19 +458,26 @@ check(
 );
 check(
   'xoá file xong thì gỡ luôn khỏi project, không để lại dòng trỏ vào hư không',
-  /function xoaHanFile[\s\S]*?\/files\/" \+\s*\n?\s*encodeURIComponent\(f\.id\) \+ "\/delete"/.test(
-    SU,
-  ),
+  /function deleteFileForever[\s\S]*?postAsset\(detachPath\(file\), \{\}\)/.test(SU),
 );
-check('ba tab có icon', /icoTab|ico: "scroll-text"/.test(SU) && /\.pd-tab \.ic \{/.test(CSS));
+check(
+  'ba tab có icon',
+  /tab\('instr', 'scroll-text'/.test(SU) &&
+    /const tab = \(k, ico, labelKey, n\) => \(\{ k, ico, nhan: phrase\(labelKey\), n \}\);/.test(SU) &&
+    /\.pd-tab \.ic \{/.test(CSS),
+);
 // Vẽ lại cả khung là form tìm kiếm dựng lại từ đầu: mất chữ đã gõ, mất kết quả, muốn thêm
 // file thứ hai phải gõ lại - đúng lỗi đã gặp.
 check(
   'thêm file xong chỉ vẽ lại danh sách, KHÔNG vẽ lại cả khung',
-  /veLaiDanhSach\(\);\s*\/\/ KHÔNG veDrawer/.test(SU),
+  /async function afterDocumentChange\(withResults\) \{[^}]*repaintDocuments\(\);[^}]*\}/.test(SU) &&
+    !/async function afterDocumentChange\(withResults\) \{[^}]*paintDrawer\(\)/.test(SU),
 );
-check('danh sách nằm trong hộp riêng để vẽ lại được', /'<div class="pd-list">'/.test(SU));
-check('thêm link xong cũng giữ form và dọn ô để dán tiếp', /u\.value = ""; u\.focus\(\);/.test(SU));
+check('danh sách nằm trong hộp riêng để vẽ lại được', /<div class="pd-list">\$\{documentListHtml/.test(SU));
+check(
+  'thêm link xong cũng giữ form và dọn ô để dán tiếp',
+  /freshUrl\.value = '';\s*\n\s*freshUrl\.focus\(\);/.test(SU),
+);
 
 // ============================================================
 // 10. File và link của một CUỘC TRÒ CHUYỆN
@@ -448,33 +489,34 @@ check('có nút mở khung đó ở thanh tiêu đề', /class="cts-btn"/.test(S
 // The chip is built on its own (`chipHtml`, the Partners page bar shows it alone), then ADDED to html.
 check(
   'chip CỘNG THÊM vào nút đó chứ không gán đè',
-  /chipHtml = '<button class="proj-chip/.test(SU) &&
-    /html \+= chipHtml;/.test(SU) &&
-    !/html = '<button class="proj-chip/.test(SU) &&
-    !/html = chipHtml/.test(SU),
+  /const chipHtml = proj \? projectChipHtml\(proj\) : '';/.test(SU) &&
+    /return `<button class="proj-chip/.test(SU) &&
+    /markup \+= chipHtml;/.test(SU) &&
+    !/markup = `<button class="proj-chip/.test(SU) &&
+    !/markup = chipHtml/.test(SU),
 );
 // Chat dài đẻ ra tài liệu ở MỌI cuộc, kể cả cuộc chưa xếp vào project nào.
 check(
   'nút hiện theo phiên đã lưu, không phụ thuộc project',
-  /var html = currentId\(\)\s*\n\s*\? '<button class="cts-btn"/.test(SU),
+  /let markup = openChatId\(\)\s*\n\s*\? \[\s*\n\s*`<button class="cts-btn"/.test(SU),
 );
 check(
   'gọi endpoint tài sản của phiên',
-  /"\/sessions\/" \+ encodeURIComponent\(sid\) \+ "\/assets\?brain="/.test(SU),
+  /`\/sessions\/\$\{encodeURIComponent\(sid\)\}\/assets\?brain=/.test(SU),
 );
 // Dựng khung thứ hai cho hai danh sách trông giống nhau, hành xử giống nhau, chỉ khác nguồn
 // dữ liệu là nhân đôi số chỗ phải sửa về sau.
 check(
   'dùng lại vỏ ngăn kéo của project chứ không dựng khung thứ hai',
-  (SU.match(/class="pd-panel"/g) || []).length === 1 && /pdCheDo = "cuoc"/.test(SU),
+  (SU.match(/class="pd-panel"/g) || []).length === 1 && /drawerMode = 'cuoc'/.test(SU),
 );
 check(
   'thanh tab dựng động: chế độ cuộc và trợ lý chỉ có tab Tài liệu (file, thư mục, link gộp một chỗ)',
-  /if \(pdLaCuoc\(\) \|\| pdLaAgent\(\)\) return \[tabDocs\];/.test(SU),
+  /if \(inChatMode\(\) \|\| inAssistantMode\(\)\) return \[tabDocs\];/.test(SU),
 );
 check(
   'mở khung project thì trả chế độ về project',
-  /pdDung\(\);\s*\n\s*pdCheDo = "project";/.test(SU),
+  /if \(!id \|\| !ensureDrawer\(\)\) return;\s*\n\s*drawerMode = 'project';/.test(SU),
 );
 check(
   'file đã dời vẫn hiện, mờ đi và gạch ngang',
@@ -495,9 +537,9 @@ check('ghi rõ link do ai gửi', !!VI['cts.from_you'] && !!VI['cts.from_naota']
 // đúng cái nhãn. Vế phủ định giữ nguyên ý: KHÔNG còn act icon trần nào bên cạnh nút ba chấm.
 check(
   'một nút ba chấm thay cho bốn icon hover',
-  /icon: "ellipsis-vertical", title: window\.t\("sess\.proj_acts"\)/.test(SU) &&
+  /icon: 'ellipsis-vertical',\s*\n\s*title: window\.t\('sess\.proj_acts'\)/.test(SU) &&
     /Chức năng của project/.test(VI['sess.proj_acts'] || '') &&
-    !/\{ icon: "palette", title:/.test(SU),
+    !/icon: 'palette',\s*\n\s*title:/.test(SU),
 );
 check(
   'icon ba chấm có thật trong bộ đã vendor',
@@ -513,28 +555,28 @@ check(
 // cả năm hàng mà tên mục này hứa, chứ bản cũ bỏ sót ghim và đổi icon.
 check(
   'hộp chức năng có đủ ghim, đổi icon, đổi tên, xoá, và lối quay lại',
-  /function openProjActs/.test(SU) &&
-    /window\.t\("sess\.proj_pin"\)/.test(SU) &&
+  /function showProjectActions/.test(SU) &&
+    /window\.t\('sess\.proj_pin'\)/.test(SU) &&
     /ghim/i.test(VI['sess.proj_pin'] || '') &&
-    /window\.t\("sess\.proj_icon"\)/.test(SU) &&
+    /window\.t\('sess\.proj_icon'\)/.test(SU) &&
     /Đổi icon/.test(VI['sess.proj_icon'] || '') &&
-    /window\.t\("proj\.rename"\)/.test(SU) &&
+    /window\.t\('proj\.rename'\)/.test(SU) &&
     /Đổi tên project/.test(VI['proj.rename'] || '') &&
-    /window\.t\("sess\.proj_delete"\)/.test(SU) &&
+    /window\.t\('sess\.proj_delete'\)/.test(SU) &&
     /Xoá project/.test(VI['sess.proj_delete'] || '') &&
-    /window\.t\("sess\.proj_back"\)/.test(SU) &&
+    /window\.t\('sess\.proj_back'\)/.test(SU) &&
     /Quay lại danh sách/.test(VI['sess.proj_back'] || ''),
 );
 check(
   'và có cả lối mở khung Hướng dẫn / File / Link',
-  /window\.t\("sess\.proj_drawer"\)/.test(SU) &&
+  /window\.t\('sess\.proj_drawer'\)/.test(SU) &&
     /Mở khung Hướng dẫn/.test(VI['sess.proj_drawer'] || ''),
 );
 // Đi sâu trong CÙNG một popover: hai lớp nổi chồng nhau thì bấm ra ngoài lớp trong đóng
 // nhầm cả hai.
 check(
   'hộp đi sâu trong cùng popover, không bung lớp nổi thứ hai',
-  /function openProjActs\(anchor, p\) \{\s*\n\s*openMenu\(anchor, \[/.test(SU),
+  /function showProjectActions\(anchorEl, proj\) \{\s*\n\s*showPopover\(anchorEl, \[/.test(SU),
 );
 check('nút chức năng không còn nấp sau hover', /\.cs-menu-acts \{[^}]*opacity: \.55/.test(CSS));
 // Chỗ vừa lấy lại từ 4 icon phải về tay cái TÊN, không thì sửa xong vẫn cụt như cũ.

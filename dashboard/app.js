@@ -1,6080 +1,8810 @@
-// Lấy host động → mở từ máy khác / đổi cổng vẫn chạy (không hardcode localhost)
-const WS_ORIGIN = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`;
-const WS_URL = `${WS_ORIGIN}/ws`;
-let ws = null;
-let isProcessing = false;      // = phiên ĐANG XEM có lượt chạy không (dẫn xuất từ turns[savedSessionId])
-let cancelledTurn = false;     // (giữ để tương thích - không còn dùng)
-// ĐA HỘI THOẠI SONG SONG: mỗi phiên giữ trạng thái stream RIÊNG, định tuyến theo session_id. Mở
-// "hội thoại mới" KHÔNG giết phiên đang chạy - nó chạy nền + tự lưu, vào Lịch sử bấm lại xem tiếp.
-const turns = {};              // sid -> { text, bubble, spoke, running }
-if (!window.NaotaRunning) window.NaotaRunning = new Set();   // sid đang generate → sidebar hiện icon đang chạy
-function newSid() { try { return crypto.randomUUID().replace(/-/g, ""); } catch (e) { return Date.now().toString(36) + Math.random().toString(36).slice(2, 10); } }
-function setSessionRunning(sid, on) {
-  if (!sid) return;
-  if (on) window.NaotaRunning.add(sid); else window.NaotaRunning.delete(sid);
-  try { if (window.NaotaChatSide && window.NaotaChatSide.refresh) window.NaotaChatSide.refresh(); } catch (e) {}
-  emitTurnProgress(sid);
+// Build the socket host from the page location so another device or a changed
+// port still works; localhost is never hardcoded.
+const SOCKET_ORIGIN = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
+const SOCKET_URL = `${SOCKET_ORIGIN}/ws`;
+let chatSocket = null;
+// Shared no-op for promises whose failure does not matter.
+const ignoreError = () => {};
+let isBusyTurn = false; // true when the chat on screen has a turn running (from turns[activeSid])
+let turnWasCancelled = false; // kept only for compatibility, unused now
+// Several chats can stream at once: each session keeps its own stream state,
+// routed by session_id. Starting a new chat leaves a running one alive in the
+// background, saving itself; reopen it from History to keep watching.
+const turns = {}; // sid -> { text, bubble, spoke, running }
+if (!window.NaotaRunning) window.NaotaRunning = new Set(); // sids generating now; sidebar shows a running icon
+function newSid() {
+	try {
+		return crypto.randomUUID().replace(/-/g, '');
+	} catch (err) {
+		return Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+	}
 }
-// A chat turn started, made a step, or ended. The Jobs tab of the Partners page (agent-jobs.js) listens to show the
-// assistant's running chat turn with its plan: a chat turn is not a queued job, so the tab looked empty while the
-// assistant was clearly working.
-function emitTurnProgress(sid) {
-  try { window.dispatchEvent(new CustomEvent("naota:chat-turn", { detail: { sid: sid } })); } catch (e) {}
+function markSessionRunning(chatId, enabled) {
+	if (!chatId) return;
+	if (enabled) window.NaotaRunning.add(chatId);
+	else window.NaotaRunning.delete(chatId);
+	try {
+		if (window.NaotaChatSide && window.NaotaChatSide.refresh) window.NaotaChatSide.refresh();
+	} catch (err) {}
+	announceTurn(chatId);
 }
-// { sid, running, steps, buoc } of a chat's turn (the open chat when `sid` is empty), or null when none ran here.
+// Fires when a chat turn starts, takes a step or finishes. agent-jobs.js (Jobs
+// tab on the Partners page) listens so it can list the running chat turn and its
+// plan; such a turn is not a queued job, so without this the tab sat empty while
+// work was visibly going on.
+function announceTurn(chatId) {
+	try {
+		window.dispatchEvent(new CustomEvent('naota:chat-turn', { detail: { sid: chatId } }));
+	} catch (err) {}
+}
+// Returns { sid, running, steps, buoc } for one chat's turn (the chat on screen
+// if `sid` is blank), or null if no turn ran in this page.
 window.NaotaChatLive = {
-  turn: function (sid) {
-    const id = sid || savedSessionId;
-    const t = id ? turns[id] : null;
-    if (!t) return null;
-    return { sid: id, running: !!t.running, steps: (t.buoc && t.buoc.so) || 0, buoc: t.buoc || null };
-  },
+	turn: function (chatId) {
+		const sessId = chatId || activeSid;
+		const run = sessId ? turns[sessId] : null;
+		if (!run) return null;
+		return {
+			sid: sessId,
+			running: !!run.running,
+			steps: (run.buoc && run.buoc.so) || 0,
+			buoc: run.buoc || null,
+		};
+	},
 };
 
-// Lưu & khôi phục phiên gần nhất (hội thoại + số liệu + session Claude)
-const SESSION_KEY = "naota.session.v1";
-let convo = [];            // [{role:"user"|"naota", text, atts}]
-let savedSessionId = null; // session_id của Claude để resume sau khi F5
-// Typed messages the server has not confirmed yet (chat_ack), kept in localStorage so a page the phone killed in the
-// background still sends them after it reloads. See _trackUnacked.
-const UNACKED_KEY = "naota.unacked.v1";
-let _unacked = [];
-try { const a = JSON.parse(localStorage.getItem(UNACKED_KEY) || "[]"); if (Array.isArray(a)) _unacked = a; } catch (e) {}
-const stopBtn = document.getElementById("stopBtn");
-let stopTag = null;        // tag phiên chat server phát qua message hello → Stop chỉ ngắt phiên MÌNH
+// Persist and restore the latest session: messages, figures and the Claude
+// session.
+const LAST_SESSION_KEY = 'naota.session.v1';
+let chatLog = []; // [{role:"user"|"naota", text, atts}]
+let activeSid = null; // Claude session_id, used to resume after F5
+// localStorage copy of typed messages still lacking a chat_ack, so that a page
+// the phone killed in the background resends them once it reloads. See
+// rememberUnacked.
+const PENDING_KEY = 'naota.unacked.v1';
+let unackedList = [];
+try {
+	const item = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]');
+	if (Array.isArray(item)) unackedList = item;
+} catch (err) {}
+const stopBtn = document.getElementById('stopBtn');
+let stopToken = null; // server tag from hello; Stop only ends our own chat
 
-function updateStopBtn() {
-  const active = isProcessing || voice.isSpeaking();
-  // while Naota works, typed text can still go out (as an add-on to the running turn).
-  // 2026-11-19 (owner: "khi gõ trong lúc 1 lệnh đang chạy thì anh muốn nút ngắt lệnh chuyển thành nút gửi thêm việc
-  // đang làm để không tốn thêm diện tích"): Stop and the add-on send share ONE spot. Text or an attachment in the box
-  // turns Stop into send; emptying the box brings Stop back.
-  const boSung = coTheGuiBoSung();
-  stopBtn.style.display = active && !boSung ? "flex" : "none";
-  // With Stop gone, the send in its spot must be pressable: text that arrives without a keystroke (dictation, an
-  // attachment) only reaches this function, not syncActiveUI, so the lock is refreshed here too.
-  if (isProcessing) sendBtn.disabled = !boSung || (sendBtn.dataset || {}).wsLock === "1";
-  // two buttons. An empty box shows the voice chat button; text or an attachment turns
-  // it into send. In a call the button stays the red hang-up and the dictate mic steps aside.
-  const goi = handsFreeActive();
-  const coNoiDung = coNoiDungGui();
-  sendBtn.style.display = (active ? boSung : coNoiDung) ? "flex" : "none";
-  sendBtn.title = boSung ? window.t("app.steer_send") : window.t("bar.send");
-  voiceBtn.style.display = goi || (!active && !coNoiDung) ? "" : "none";
-  const dictBtn = document.getElementById("dictBtn");
-  if (dictBtn) dictBtn.style.display = goi ? "none" : "";
+function refreshStopBtn() {
+	const busyNow = isBusyTurn || voice.isSpeaking();
+	// Typed text may still be sent while Naota is working, as an add-on to the turn
+	// in progress. To save room, Stop and the add-on send occupy a single slot:
+	// anything in the box (text or an attachment) turns Stop into send, and clearing
+	// the box restores Stop.
+	const canAddon = canSendAddon();
+	stopBtn.style.display = busyNow && !canAddon ? 'flex' : 'none';
+	// Since send now sits where Stop was, it has to be clickable. Input that arrives
+	// without a keypress (dictation, an attachment) reaches only this function and
+	// not syncBusyUi, so the lock gets recomputed here as well.
+	if (isBusyTurn) sendBtn.disabled = !canAddon || (sendBtn.dataset || {}).wsLock === '1';
+	// Two buttons. With the box empty, the voice chat button shows; text or an
+	// attachment swaps it for send. During a call the button remains the red hang-up
+	// and the dictation mic moves out of the way.
+	const inCall = handsFreeActive();
+	const hasContent = composerHasContent();
+	sendBtn.style.display = (busyNow ? canAddon : hasContent) ? 'flex' : 'none';
+	sendBtn.title = canAddon ? window.t('app.steer_send') : window.t('bar.send');
+	voiceBtn.style.display = inCall || (!busyNow && !hasContent) ? '' : 'none';
+	const dictateBtn = document.getElementById('dictBtn');
+	if (dictateBtn) dictateBtn.style.display = inCall ? 'none' : '';
 }
-function coNoiDungGui() {
-  try { return !!(chatInput.value.trim() || pendingAttachments.some(a => a.path)); }
-  catch (e) { return false; }
+function composerHasContent() {
+	try {
+		return !!(chatInput.value.trim() || queuedFiles.some((item) => item.path));
+	} catch (err) {
+		return false;
+	}
 }
-function coTheGuiBoSung() {
-  try { return isProcessing && !handsFreeActive() && !!(chatInput.value.trim() || pendingAttachments.some(a => a.path)); }
-  catch (e) { return false; }
+function canSendAddon() {
+	try {
+		return (
+			isBusyTurn &&
+			!handsFreeActive() &&
+			!!(chatInput.value.trim() || queuedFiles.some((item) => item.path))
+		);
+	} catch (err) {
+		return false;
+	}
 }
 
-// Đồng bộ nút gửi/dừng + cờ isProcessing theo lượt của phiên ĐANG XEM (savedSessionId).
-function syncActiveUI() {
-  const t = savedSessionId ? turns[savedSessionId] : null;
-  isProcessing = !!(t && t.running);
-  // Workspace may lock send while its session is not ready (dataset.wsLock); both reasons count.
-  sendBtn.disabled = (isProcessing && !coTheGuiBoSung()) || sendBtn.dataset.wsLock === "1";
-  // Đang trả lời thì khoá nút gửi lại của mọi tin (CSS .transcript.busy) cho khỏi chồng lượt.
-  try { chatArea.classList.toggle("busy", isProcessing); } catch (e) {}
-  updateStopBtn();
+// Match the send/stop button and the isBusyTurn flag to the turn of the chat
+// being viewed (activeSid).
+function syncBusyUi() {
+	const run = activeSid ? turns[activeSid] : null;
+	isBusyTurn = !!(run && run.running);
+	// Workspace can also block send until its session is ready (dataset.wsLock);
+	// either cause disables it.
+	sendBtn.disabled = (isBusyTurn && !canSendAddon()) || sendBtn.dataset.wsLock === '1';
+	// While an answer is in progress, disable the resend button on every message
+	// (CSS .transcript.busy) so turns cannot pile up.
+	try {
+		chatArea.classList.toggle('busy', isBusyTurn);
+	} catch (err) {}
+	refreshStopBtn();
 }
 
-function stopCurrent() {
-  try { ketThucTheoLoi(false); } catch (e) {}
-  voice.stopSpeaking();
-  const sid = savedSessionId;
-  try { if (window.NaotaLenh) window.NaotaLenh.tamDungVi(sid); } catch (e) {}   // Dừng cũng tạm dừng /goal (không xoá)
-  if (sid && adaptiveCurrent.has(sid)) adaptiveCancelled.add(adaptiveCurrent.get(sid));
-  // Dừng ĐÚNG phiên đang xem (phiên nền khác vẫn chạy). Server huỷ lượt + gửi turn_done về.
-  if (sid && ws && ws.readyState === WebSocket.OPEN) {
-    try { ws.send(JSON.stringify({ action: "stop", session_id: sid })); } catch (e) {}
-  }
-  // Stopped: a message of this chat still waiting for its ack must not be sent again on the next socket.
-  if (sid && _unacked.some(u => u.sid === sid)) { _unacked = _unacked.filter(u => u.sid !== sid); _saveUnacked(); }
-  if (sid) {
-    // Luôn gửi thêm qua HTTP: socket có thể OPEN trên giấy mà đã chết (máy ngủ, đổi Wi-Fi), lệnh
-    // Dừng gửi vào đó là rơi mất. Dừng hai lần vô hại, server huỷ theo phiên. Job không phụ thuộc
-    // connection nên HTTP luôn tới được đúng lượt.
-    fetch("/stop", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sid }),
-    }).catch(() => {});
-  }
-  hideActivity();
-  // Nhớ lượt vừa dừng: turn_done của nó có thể về SAU khi lượt mới đã chạy (xem _luotDaDung).
-  if (sid && turns[sid] && turns[sid].running && turns[sid].id) _luotDaDung[sid] = turns[sid].id;
-  if (sid && turns[sid]) turns[sid].running = false;
-  setSessionRunning(sid, false);
-  try { runActions(turn.turnDone()); } catch (e) {}   // bấm Dừng: hết lượt, orb theo đạo diễn
-  syncActiveUI();
+function stopTurn() {
+	try {
+		endFollow(false);
+	} catch (err) {}
+	voice.stopSpeaking();
+	const chatId = activeSid;
+	try {
+		if (window.NaotaLenh) window.NaotaLenh.tamDungVi(chatId);
+	} catch (err) {} // Stop also pauses /goal without deleting it
+	if (chatId && adaptiveLive.has(chatId)) adaptiveDropped.add(adaptiveLive.get(chatId));
+	// Stop only the chat on screen; other background chats keep going. The server
+	// cancels the turn and sends turn_done back.
+	if (chatId && chatSocket && chatSocket.readyState === WebSocket.OPEN) {
+		try {
+			chatSocket.send(JSON.stringify({ action: 'stop', session_id: chatId }));
+		} catch (err) {}
+	}
+	// Once stopped, any message of this chat still awaiting its ack must not be
+	// resent over the next socket.
+	if (chatId && unackedList.some((entry) => entry.sid === chatId)) {
+		unackedList = unackedList.filter((entry) => entry.sid !== chatId);
+		persistUnacked();
+	}
+	if (chatId) {
+		// Always send over HTTP too: a socket can report OPEN yet be dead (sleeping
+		// device, Wi-Fi switch), and a Stop pushed into it vanishes. A double Stop is
+		// harmless since the server cancels per session, and because jobs do not depend
+		// on the connection, HTTP always hits the right turn.
+		fetch('/stop', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ session_id: chatId }),
+		}).catch(ignoreError);
+	}
+	clearActivity();
+	// Remember the turn just stopped: its turn_done may arrive after a newer turn
+	// has already started (see stoppedTurns).
+	if (chatId && turns[chatId] && turns[chatId].running && turns[chatId].id)
+		stoppedTurns[chatId] = turns[chatId].id;
+	if (chatId && turns[chatId]) turns[chatId].running = false;
+	markSessionRunning(chatId, false);
+	try {
+		applyActions(turnTaker.turnDone());
+	} catch (err) {} // Stop pressed: turn over, orb follows the director
+	syncBusyUi();
 }
-function handsFreeActive() { return typeof handsFree !== "undefined" && handsFree; }
-// (Naota Core spec 9): one line in the chat saying the open chat belongs to another brain, with a button to
-// switch the dashboard to it. Naota already answers on that chat's brain (server side); this makes it visible.
-function veNhanBrain(ten, uiVal) {
-  try {
-    const area = document.getElementById("chatArea");
-    if (!area || !ten) return;
-    const cu = area.querySelector(".nt-brain-note");
-    if (cu) cu.remove();
-    const d = document.createElement("div");
-    d.className = "nt-brain-note";
-    d.setAttribute("role", "status");
-    const sp = document.createElement("span");
-    sp.textContent = window.t("app.brain_of_chat", { name: ten });
-    d.appendChild(sp);
-    const gs = document.getElementById("graphSource");
-    if (gs && uiVal && [...gs.options].some(o => o.value === uiVal)) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "nt-brain-note-btn";
-      b.textContent = window.t("app.brain_switch_to", { name: ten });
-      b.onclick = () => { gs.value = uiVal; gs.dispatchEvent(new Event("change")); d.remove(); };
-      d.appendChild(b);
-    }
-    area.insertBefore(d, area.firstChild);
-  } catch (e) {}
+function handsFreeActive() {
+	return typeof talkMode !== 'undefined' && talkMode;
+}
+// Naota Core spec 9: a single chat line noting that the open chat belongs to a
+// different brain, plus a button that switches the dashboard over. The server
+// already answers on that brain; this just makes it visible.
+function drawBrainLabel(nameKey, uiValue) {
+	try {
+		const chatBox = document.getElementById('chatArea');
+		if (!chatBox || !nameKey) return;
+		const existing = chatBox.querySelector('.nt-brain-note');
+		if (existing) existing.remove();
+		const obj = document.createElement('div');
+		obj.className = 'nt-brain-note';
+		obj.setAttribute('role', 'status');
+		const spanEl = document.createElement('span');
+		spanEl.textContent = window.t('app.brain_of_chat', { name: nameKey });
+		obj.appendChild(spanEl);
+		const sourceSel = document.getElementById('graphSource');
+		if (sourceSel && uiValue && [...sourceSel.options].some((opt2) => opt2.value === uiValue)) {
+			const node = document.createElement('button');
+			node.type = 'button';
+			node.className = 'nt-brain-note-btn';
+			node.textContent = window.t('app.brain_switch_to', { name: nameKey });
+			node.onclick = () => {
+				sourceSel.value = uiValue;
+				sourceSel.dispatchEvent(new Event('change'));
+				obj.remove();
+			};
+			obj.appendChild(node);
+		}
+		chatBox.insertBefore(obj, chatBox.firstChild);
+	} catch (err) {}
 }
 function currentBrainPath() {
-  const v = document.getElementById("graphSource").value;
-  return v.startsWith("path:") ? v.slice(5) : "brain";
+	const val2 = document.getElementById('graphSource').value;
+	return val2.startsWith('path:') ? val2.slice(5) : 'brain';
 }
 
-// Elements
-const chatArea = document.getElementById("chatArea");
-const chatInput = document.getElementById("chatInput");
-const sendBtn = document.getElementById("sendBtn");
-const voiceBtn = document.getElementById("voiceBtn");
-const voiceInterim = document.getElementById("voiceInterim");
+// == Elements ==
+const chatArea = document.getElementById('chatArea');
+const chatInput = document.getElementById('chatInput');
+const sendBtn = document.getElementById('sendBtn');
+const voiceBtn = document.getElementById('voiceBtn');
+const voiceInterim = document.getElementById('voiceInterim');
 
-// ---- Voice V3: chữ đang nghe hiện NGAY TRONG KHUNG CHAT ----
-// Trước đây chữ tạm đè lên khối não (#voiceInterim), xa cột hội thoại. Nay nó là một bong bóng
-// NHÁP ở cuối cột chat, cùng vị trí tin thật sẽ xuất hiện khi gửi, như ChatGPT Voice. Rỗng thì
-// gỡ bong bóng. Bong bóng nháp không vào convo, không lưu; khi gửi thì appendUserMessage thay nó.
-let _nhapGiongEl = null;
-function nhapGiong(text) {
-  text = String(text || "").trim();
-  if (voiceInterim) voiceInterim.textContent = "";
-  if (!text) {
-    if (_nhapGiongEl) { try { _nhapGiongEl.remove(); } catch (e) {} _nhapGiongEl = null; }
-    return;
-  }
-  if (!_nhapGiongEl || !_nhapGiongEl.isConnected) {
-    const div = document.createElement("div");
-    div.className = "msg msg-user msg-nhap-giong";
-    div.innerHTML = '<div class="bubble"><div class="utext"></div></div>';
-    chatAppend(div);
-    _nhapGiongEl = div;
-  }
-  _nhapGiongEl.querySelector(".utext").textContent = text;
-  scrollBottom();
+// Voice: words being heard now appear inside the chat column as a draft bubble
+// at the bottom, where the real message lands once sent (like ChatGPT Voice),
+// instead of over the brain block (#voiceInterim), far from the conversation.
+// Empty text removes the bubble. The draft is never added to convo or saved;
+// appendUserMessage replaces it on send.
+let dictationBubble = null;
+function nhapGiong(txt) {
+	txt = String(txt || '').trim();
+	if (voiceInterim) voiceInterim.textContent = '';
+	if (!txt) {
+		if (dictationBubble) {
+			try {
+				dictationBubble.remove();
+			} catch (err) {}
+			dictationBubble = null;
+		}
+		return;
+	}
+	if (!dictationBubble || !dictationBubble.isConnected) {
+		const elem = document.createElement('div');
+		elem.className = 'msg msg-user msg-nhap-giong';
+		elem.innerHTML = '<div class="bubble"><div class="utext"></div></div>';
+		appendToChat(elem);
+		dictationBubble = elem;
+	}
+	dictationBubble.querySelector('.utext').textContent = txt;
+	stickToBottom();
 }
-const orbState = document.getElementById("orbState");
+const orbState = document.getElementById('orbState');
 
-// Thanh trạng thái đã bỏ tên workspace + ngày tháng - element có thể không còn,
-// nên mọi truy cập phải guard để trang không chết trắng nếu thiếu.
-fetch("/config").then(r => r.json()).then(cfg => {
-  const wn = document.getElementById("workspaceName");
-  if (wn) wn.textContent = cfg.workspace_name || "NAOTA";
-}).catch(() => {});
+// The status bar no longer shows the workspace name or date, so its element may
+// be missing; guard every access so the page never goes blank when it is absent.
+fetch('/config')
+	.then((resp2) => resp2.json())
+	.then((config) => {
+		const wsNameEl = document.getElementById('workspaceName');
+		if (wsNameEl) wsNameEl.textContent = config.workspace_name || 'NAOTA';
+	})
+	.catch(ignoreError);
 
-// ============================================
-// Orb state
-// ============================================
-function setOrbState(state, label, petState) {
-  orbState.className = "orb-state " + state;
-  orbState.textContent = label;
-  const thinking = state === "thinking";
-  _thinkingActive = thinking;
-  if (naotaGraph) naotaGraph.setThinking(thinking);
-  // Linh vật ở mép màn hình diễn theo ĐÚNG trạng thái này, không có nguồn riêng: nếu chữ
-  // trên orb nói "đang nghĩ" mà pet vẫn ngồi chớp mắt thì một trong hai đang nói dối.
-  // Lớp rỗng "" của orb là trạng thái nghỉ.
-  // `petState` chỉ khác `state` ở chỗ orb không vẽ riêng: "hearing" (mic đã bắt được giọng,
-  // orb vẫn hiện lớp listening như lúc chờ nghe).
-  try { if (window.NaotaPet) window.NaotaPet.setState(petState || state || "idle"); } catch (e) {}
-  try { if (window.NaotaWorkspace) window.NaotaWorkspace.onChatState(state || "idle"); } catch (e) {}
+// == Orb state ==
+function setOrbState(orbMode, labelText, petMood) {
+	orbState.className = 'orb-state ' + orbMode;
+	orbState.textContent = labelText;
+	const isThinking = orbMode === 'thinking';
+	thinkingOn = isThinking;
+	if (graphInstance) graphInstance.setThinking(isThinking);
+	// The edge-of-screen mascot acts out exactly this state and has no source of its
+	// own: an orb saying "thinking" next to a pet idly blinking means one of them is
+	// wrong. The orb's empty class "" is the idle state. `petMood` differs from
+	// `state` only where the orb has no separate look: "hearing" (the mic picked up
+	// a voice while the orb still shows the waiting listening class).
+	try {
+		if (window.NaotaPet) window.NaotaPet.setState(petMood || orbMode || 'idle');
+	} catch (err) {}
+	try {
+		if (window.NaotaWorkspace) window.NaotaWorkspace.onChatState(orbMode || 'idle');
+	} catch (err) {}
 }
 
-// ============================================
-// Voice
-// ============================================
-const attention = new window.NaotaVoiceAttention.Attention();
+// == Voice ==
+const listenGate = new window.NaotaVoiceAttention.Attention();
 const voice = new NaotaVoice({
-  lang: "vi-VN",
-  // KHÔNG bật preserveTranscript. Bản trước bật nó: chữ Groq Whisper chỉ còn là "gợi
-  // ý", tin gửi đi luôn là chữ Chrome, nên người đã CHỌN Groq cũng chỉ nhận được bản Chrome
-  // tiếng Việt chép tiếng Anh thành "clash", "cloud Play". Phản hồi: "lần trước có bản
-  // nhận đúng Việt Anh, tuyệt vời lắm, giờ không tái hiện được" - chính là bản trước đó.
-  // Chữ Chrome vẫn hiện TẠM lúc đang nói; câu chốt gửi đi là chữ Groq (Groq lỗi thì chữ Chrome).
-  onPlaybackError: () => ghiChuThoang(window.t("app.voice_playback_failed")),
-  acceptTranscript: (text) => !handsFree || attention.accept(text),
-  // Câu bị rào chú ý chặn nhưng mở đầu gần giống tên gọi ("Nau ta ơi"): cho tai nghe lại rồi
-  // xét lại trên chữ của tai (voice.js onTranscript).
-  wakeCandidate: (text) => handsFree && attention.wakeCandidate(text),
-  onStart: () => {
-    voiceBtn.classList.add("recording");
-    if (!adaptive.running()) nhapGiong("");
-    adaptive.start();
-    runActions(turn.micOn());
-  },
-  onInterim: (text) => {
-    if (handsFree && !attention.preview(text)) { nhapGiong(""); return; }
-    if (adaptive.input(text)) return;
-    nhapGiong(text);
-    if (text) petReact("nghe");   // mỗi lần bắt thêm chữ, linh vật gật nhẹ một cái
-    // Đang tạm dừng vì nghi chen ngang mà có chữ -> chen ngang THẬT: đạo diễn trả stop_tts.
-    // Đọc phần Naota đã đọc ra tiếng TRƯỚC khi dừng, để tin kế tiếp mang ngắt_lời=.
-    if (turn.interrupted && text) turn.setInterruptedAt(voice.lastSpokenPrefix());
-    runActions(turn.interim(text));
-  },
-  onTranscript: (text) => {
-    voiceBtn.classList.remove("recording");
-    if (adaptive.manual(text)) return;
-    nhapGiong("");
-    text = veTinTuGiong(text);   // luật CHỜ / DỪNG của đạo diễn: trả "" khi không gửi
-    if (text) sendMessage(text);
-  },
-  onEnd: () => {
-    voiceBtn.classList.remove("recording");
-    // Hands-free: giữ trạng thái chờ nghe lại, đừng reset về SẴN SÀNG cho đỡ nháy.
-    // Phiên nghe kết thúc mà không có chữ (tiếng ồn rồi im) thì vẫn phải hạ cờ "đang nói":
-    // endpoint("") không gửi gì, chỉ trả đạo diễn về listening để tin nền được đọc tiếp.
-    if (adaptive.holding() || adaptive.blocked()) return;
-    if (!handsFree) runActions(turn.micOff());
-    else runActions(turn.endpoint(""));
-  },
-  onTranscribing: () => capNhatOrb(),
-  onError: (err) => {
-    adaptive.save("capture_error");
-    voiceBtn.classList.remove("recording");
-    // Mic hỏng hẳn thì TẮT chế độ rảnh tay. Không tắt thì vòng giữ mic 500ms bên dưới cứ mở
-    // lại mãi, mỗi lần một hộp thoại chặn - người dùng bấm OK xong nửa giây sau nó nổ tiếp,
-    // không còn đường nào bấm vào trang nữa. Đúng cảnh người dùng từng gặp.
-    if (voice.micHong && voice.micHong()) { tatRanhTay(); runActions(turn.errorMic(err)); }
-    else runActions(turn.micOff());
-    alertMic(err);
-  },
-  // ---- Voice V1: móc nối đạo diễn (voice-turn.js) ----
-  endpointDelay: (text) => turn.delayFor(text),
-  onBargeStart: () => runActions(turn.bargeStart()),
-  // Nhá tiếng xong, chắc là người thật: dừng hẳn và mở tai ngay, không qua cửa sổ chờ chữ.
-  onBargeConfirm: () => runActions(turn.bargeConfirmed(voice.lastSpokenPrefix())),
-  onSpeakStart: () => runActions(turn.ttsStart()),
-  onSpeakEnd: () => { runActions(turn.ttsEnd()); setTimeout(guiCauChoLuot, 0); },   // loa im thì gửi câu đang chờ
-  onSlow: (cham) => runActions(turn.setSlow(cham)),
+	lang: 'vi-VN',
+	// Leave preserveTranscript off. With it on, the Groq Whisper text was only a
+	// hint and the message sent was always Chrome's, so users who had chosen Groq
+	// still got Chrome's Vietnamese transcript turning English words into "clash" or
+	// "cloud Play". Chrome's text shows temporarily while speaking; the final
+	// sentence sent is Groq's, falling back to Chrome's if Groq fails.
+	onPlaybackError: () => flashNote(window.t('app.voice_playback_failed')),
+	acceptTranscript: (txt) => !talkMode || listenGate.accept(txt),
+	// An utterance blocked by the attention gate but starting close to the name
+	// ("Nau ta oi"): let the ear re-listen, then judge it again on the ear's text
+	// (voice.js onTranscript).
+	wakeCandidate: (txt) => talkMode && listenGate.wakeCandidate(txt),
+	onStart() {
+		voiceBtn.classList.add('recording');
+		if (!adaptUi.running()) nhapGiong('');
+		adaptUi.start();
+		applyActions(turnTaker.micOn());
+	},
+	onInterim: (txt) => {
+		if (talkMode && !listenGate.preview(txt)) {
+			nhapGiong('');
+			return;
+		}
+		if (adaptUi.input(txt)) return;
+		nhapGiong(txt);
+		if (txt) petReaction('nghe'); // mascot nods a little on each new chunk of words
+		// Paused on a suspected barge-in and now words arrive: the barge-in is real, so
+		// the director returns stop_tts. Record how much Naota had said aloud before
+		// stopping so the next message carries the interruption point.
+		if (turnTaker.interrupted && txt) turnTaker.setInterruptedAt(voice.lastSpokenPrefix());
+		applyActions(turnTaker.interim(txt));
+	},
+	onTranscript: (txt) => {
+		voiceBtn.classList.remove('recording');
+		if (adaptUi.manual(txt)) return;
+		nhapGiong('');
+		txt = drawVoiceMsg(txt); // director's WAIT/STOP rule: "" means do not send
+		if (txt) sendMessage(txt);
+	},
+	onEnd() {
+		voiceBtn.classList.remove('recording');
+		// Hands-free: stay in the waiting-to-listen state rather than flicking back to
+		// READY. A listening session that ends with no words (noise, then silence) must
+		// still drop the "speaking" flag: endpoint("") sends nothing and only returns
+		// the director to listening so background messages can be read out.
+		if (adaptUi.holding() || adaptUi.blocked()) return;
+		if (!talkMode) applyActions(turnTaker.micOff());
+		else applyActions(turnTaker.endpoint(''));
+	},
+	onTranscribing: () => refreshOrb(),
+	onError: (failure) => {
+		adaptUi.save('capture_error');
+		voiceBtn.classList.remove('recording');
+		// If the mic is fully broken, switch hands-free off. Otherwise the 500ms
+		// mic-keeping loop below keeps reopening it, each time with a blocking dialog
+		// that pops back half a second after OK, leaving the page impossible to use. A
+		// user hit exactly that.
+		if (voice.micHong && voice.micHong()) {
+			stopHandsFree();
+			applyActions(turnTaker.errorMic(failure));
+		} else applyActions(turnTaker.micOff());
+		warnMicError(failure);
+	},
+	// Voice: hooks into the turn director (voice-turn.js)
+	endpointDelay: (txt) => turnTaker.delayFor(txt),
+	onBargeStart: () => applyActions(turnTaker.bargeStart()),
+	// After a short sound it is surely a real person: stop fully and open the ear at
+	// once, skipping the wait-for-words window.
+	onBargeConfirm: () => applyActions(turnTaker.bargeConfirmed(voice.lastSpokenPrefix())),
+	onSpeakStart: () => applyActions(turnTaker.ttsStart()),
+	onSpeakEnd: () => {
+		applyActions(turnTaker.ttsEnd());
+		setTimeout(sendQueuedFiller, 0);
+	}, // speaker is silent: send the pending sentence
+	onSlow: (isSlow) => applyActions(turnTaker.setSlow(isSlow)),
 });
 
-// ============================================
-// Voice V1 - đạo diễn hội thoại (voice-call-spec phụ lục A1)
-// ============================================
-// voice-turn.js giữ toàn bộ luật (chờ bao lâu rồi gửi, "khoan" nghĩa là gì, chen ngang thật
-// hay giả); app.js chỉ THỰC HIỆN mảng hành động nó trả về và vẽ orb theo trạng thái thật.
-const turn = new window.NaotaVoiceTurn.VoiceTurn({
-  minDelay: parseInt(localStorage.getItem("naota.endpoint") || "1200", 10) || 1200,
+// == Voice: conversation director (voice-call-spec appendix A1) == voice-turn.js
+// owns every rule (how long to wait before sending, what "khoan" means, real vs
+// false barge-in); app.js only carries out the action list it returns and draws
+// the orb from the actual state.
+const turnTaker = new window.NaotaVoiceTurn.VoiceTurn({
+	minDelay: parseInt(localStorage.getItem('naota.endpoint') || '1200', 10) || 1200,
 });
-let adaptiveCapable = false;
-const adaptiveOutbox = new Map(), adaptiveCurrent = new Map(), adaptiveCancelled = new Set();
-let adaptiveContinuation = '';
-const adaptive = window.NaotaAdaptiveUI({
-  browserMode:()=>voiceMode!=="live", capable:()=>adaptiveCapable,
-  handsFree:()=>handsFree, connected:()=>!!ws&&ws.readyState===WebSocket.OPEN,
-  speaking:()=>voice.isSpeaking(), managed:on=>{voice.managedEndpoint=on && !attention.waiting() && !adaptive.blocked();},
-  cancelCapture:()=>voice.cancelListening(), draft:nhapGiong,
-  preserve:text=>{chatInput.value=[chatInput.value,text].filter(Boolean).join("\n");},
-  accept:text=>!handsFree||attention.accept(text),
-  state:holding=>{turn.userSpeaking=holding;turn.waiting=holding;runActions(turn._recompute());},
-  expireAttention:()=>{attention.until=0;attention.candidateUntil=0;},
-  keepAttention:()=>attention.keepActive(), openAttention:()=>attention.start(),
-  listen:()=>voice.startListening(true),
-  stop:()=>stopCurrent(),
-  interrupt:()=>{
-    if((isProcessing || voice._awaitingFirstAudio) && savedSessionId) {
-      adaptiveContinuation=adaptiveCurrent.get(savedSessionId)||'';
-      if(adaptiveContinuation) adaptiveCancelled.add(adaptiveContinuation);
-      stopCurrent(); cum.reset();
-    }
-  },
-  send:text=>{_tuGiong=true;sendMessage(text,{adaptive:{utterance_id:newSid(),response_policy:'ack_only',continuation_of:adaptiveContinuation}});adaptiveContinuation='';},
-  // Chế độ tự nhiên chốt câu: tách bản ghi cho tai nghe lại trước khi huỷ phiên nhận dạng, rồi
-  // mới gửi. Không có tai thì commitWithEar trả ngay chữ nháp.
-  commit(text){const d=this;voice.commitWithEar(text).then(t=>d.send(t||text));}
+let supportsAdaptive = false;
+const adaptivePending = new Map(),
+	adaptiveLive = new Map(),
+	adaptiveDropped = new Set();
+let adaptiveCarry = '';
+const adaptUi = window.NaotaAdaptiveUI({
+	browserMode: () => callMode !== 'live',
+	capable: () => supportsAdaptive,
+	handsFree: () => talkMode,
+	connected: () => !!chatSocket && chatSocket.readyState === WebSocket.OPEN,
+	speaking: () => voice.isSpeaking(),
+	managed: (enabled) => {
+		voice.managedEndpoint = enabled && !listenGate.waiting() && !adaptUi.blocked();
+	},
+	cancelCapture: () => voice.cancelListening(),
+	draft: nhapGiong,
+	preserve: (txt) => {
+		chatInput.value = [chatInput.value, txt].filter(Boolean).join('\n');
+	},
+	accept: (txt) => !talkMode || listenGate.accept(txt),
+	state: (isHolding) => {
+		turnTaker.userSpeaking = isHolding;
+		turnTaker.waiting = isHolding;
+		applyActions(turnTaker._recompute());
+	},
+	expireAttention: () => {
+		listenGate.until = 0;
+		listenGate.candidateUntil = 0;
+	},
+	keepAttention: () => listenGate.keepActive(),
+	openAttention: () => listenGate.start(),
+	listen: () => voice.startListening(true),
+	stop: () => stopTurn(),
+	interrupt: () => {
+		if ((isBusyTurn || voice._awaitingFirstAudio) && activeSid) {
+			adaptiveCarry = adaptiveLive.get(activeSid) || '';
+			if (adaptiveCarry) adaptiveDropped.add(adaptiveCarry);
+			stopTurn();
+			voiceChunker.reset();
+		}
+	},
+	send: (txt) => {
+		fromVoice = true;
+		sendMessage(txt, {
+			adaptive: {
+				utterance_id: newSid(),
+				response_policy: 'ack_only',
+				continuation_of: adaptiveCarry,
+			},
+		});
+		adaptiveCarry = '';
+	},
+	// Natural mode finalizes a sentence: split the recording off for the ear to
+	// re-listen before cancelling recognition, then send. Without an ear,
+	// commitWithEar returns the draft text right away.
+	commit(txt) {
+		const obj = this;
+		voice.commitWithEar(txt).then((run) => obj.send(run || txt));
+	},
 });
-function renderVoiceReceipt(el, data) {
-    if(el) {
-      const b=document.createElement('button'); b.type='button';b.className='js-btn';
-      b.textContent=window.t('app.adaptive_answer');
-      b.onclick=()=>{
-        if(!ws||ws.readyState!==WebSocket.OPEN||isProcessing)return;
-        adaptiveCancelled.delete(data.utterance_id);
-        adaptiveCurrent.set(data.session_id,data.utterance_id);
-        turns[data.session_id]={text:'',bubble:null,spoke:false,running:true};
-        ws.send(JSON.stringify({action:'voice_answer',session_id:data.session_id,message_id:data.message_id,brain:currentBrainPath()}));
-        b.disabled=true;syncActiveUI();runActions(turn.turnStart());
-      };
-      const label=document.createElement('span'); label.textContent=window.t('app.adaptive_ack')+' ';el.append(label,b);
-    }
+function drawVoiceReceipt(elm, pkt) {
+	if (elm) {
+		const node = document.createElement('button');
+		node.type = 'button';
+		node.className = 'js-btn';
+		node.textContent = window.t('app.adaptive_answer');
+		node.onclick = () => {
+			if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN || isBusyTurn) return;
+			adaptiveDropped.delete(pkt.utterance_id);
+			adaptiveLive.set(pkt.session_id, pkt.utterance_id);
+			turns[pkt.session_id] = { text: '', bubble: null, spoke: false, running: true };
+			chatSocket.send(
+				JSON.stringify({
+					action: 'voice_answer',
+					session_id: pkt.session_id,
+					message_id: pkt.message_id,
+					brain: currentBrainPath(),
+				}),
+			);
+			node.disabled = true;
+			syncBusyUi();
+			applyActions(turnTaker.turnStart());
+		};
+		const labelText = document.createElement('span');
+		labelText.textContent = window.t('app.adaptive_ack') + ' ';
+		elm.append(labelText, node);
+	}
 }
-function adaptiveReceipt(data) {
-  const pending=adaptiveOutbox.get(data.utterance_id);
-  if(pending) { adaptiveOutbox.delete(data.utterance_id); if(pending.retryButton) pending.retryButton.remove(); }
-  if(data.session_id!==savedSessionId) return;
-  if(adaptiveCancelled.has(data.utterance_id) || (adaptiveCurrent.has(data.session_id) && adaptiveCurrent.get(data.session_id)!==data.utterance_id)) return;
-  if(data.type==='voice_commit_error') {appendNaotaError(data.content);runActions(turn.turnDone());return;}
-  if(data.response_policy==='ack_only' && !data.answer_requested) {
-    const el=pending&&pending.element;
-    renderVoiceReceipt(el,data);
-    delete turns[data.session_id];setSessionRunning(data.session_id,false);hideActivity();syncActiveUI();runActions(turn.turnDone());
-  } else if(data.created===false && !data.answer_requested && !data.running) {
-    // A retry only retrieves a receipt; never regenerate a possibly executed action.
-    delete turns[data.session_id];setSessionRunning(data.session_id,false);hideActivity();syncActiveUI();runActions(turn.turnDone());
-    ghiChuThoang(window.t('app.adaptive_received'));
-  }
+function onAdaptiveReceipt(pkt) {
+	const waiting = adaptivePending.get(pkt.utterance_id);
+	if (waiting) {
+		adaptivePending.delete(pkt.utterance_id);
+		if (waiting.retryButton) waiting.retryButton.remove();
+	}
+	if (pkt.session_id !== activeSid) return;
+	if (
+		adaptiveDropped.has(pkt.utterance_id) ||
+		(adaptiveLive.has(pkt.session_id) && adaptiveLive.get(pkt.session_id) !== pkt.utterance_id)
+	)
+		return;
+	if (pkt.type === 'voice_commit_error') {
+		addErrorMessage(pkt.content);
+		applyActions(turnTaker.turnDone());
+		return;
+	}
+	if (pkt.response_policy === 'ack_only' && !pkt.answer_requested) {
+		const elm = waiting && waiting.element;
+		drawVoiceReceipt(elm, pkt);
+		delete turns[pkt.session_id];
+		markSessionRunning(pkt.session_id, false);
+		clearActivity();
+		syncBusyUi();
+		applyActions(turnTaker.turnDone());
+	} else if (pkt.created === false && !pkt.answer_requested && !pkt.running) {
+		// A retry only retrieves a receipt; an action that may already have run is never
+		// generated again.
+		delete turns[pkt.session_id];
+		markSessionRunning(pkt.session_id, false);
+		clearActivity();
+		syncBusyUi();
+		applyActions(turnTaker.turnDone());
+		flashNote(window.t('app.adaptive_received'));
+	}
 }
-let _bargeTimer = null;   // 2 giây sau khi tạm dừng mà không có chữ -> chen ngang giả
-let _waitTimer = null;    // "khoan" rồi im lâu -> thôi chờ
-let _ngatLoiTai = "";     // câu Naota bị ngắt lúc đọc, đi vào tin kế tiếp rồi xoá
+let bargeTimer = null; // no words 2s after pausing -> false barge-in
+let fillerHoldTimer = null; // "khoan" then a long silence -> stop waiting
+let cutSpeechText = ''; // Naota sentence cut while reading; sent next, then cleared
 
-// ---- Voice V3: cắt cụm cho loa + câu tiến độ (voice-call-spec phụ lục A2) ----
-// Chữ stream của MỌI làn đi qua voice-chunker.js rồi mới ra loa: đọc theo cụm tự nhiên (hết
-// câu, hoặc phẩy/liên từ khi cụm đầu, hoặc im lâu mà loa đang im) thay vì đọc từng mẩu vài từ.
-const cum = new window.NaotaVoiceChunker.Chunker();
-let _cumTimer = null;
-function docCum(chunks, t) {
-  if (t && t.imLoa) return;   // người dùng đã cắt lời lượt này, chữ còn lại chỉ hiện, không đọc
-  (chunks || []).forEach((c) => {
-    if (!c || !c.trim()) return;
-    voice.enqueueSpeak(c);
-    if (t) t.spoke = true;
-    turn.noteSpoke();
-  });
+// Voice: speaker chunking plus progress lines (voice-call-spec appendix A2).
+// Streamed text from every lane passes through voice-chunker.js before the
+// speaker, so it is read in natural chunks (end of sentence, a comma or
+// conjunction for the first chunk, or a long pause while the speaker is quiet)
+// instead of a few words at a time.
+const voiceChunker = new window.NaotaVoiceChunker.Chunker();
+let chunkTimer = null;
+function speakChunks(pieces, run) {
+	if (run && run.imLoa) return; // user cut this turn off: show the rest, do not read it
+	(pieces || []).forEach((each) => {
+		if (!each || !each.trim()) return;
+		voice.enqueueSpeak(each);
+		if (run) run.spoke = true;
+		turnTaker.noteSpoke();
+	});
 }
-// Đồng hồ 150 ms chạy suốt lượt: đẩy cụm dở khi im lâu mà loa im, và nói câu tiến độ khi xử lý
-// quá lâu chưa có chữ nào (chỉ trong phiên nói chuyện bằng giọng, tức đang rảnh tay).
-function batDongHoCum() {
-  if (_cumTimer) return;
-  _cumTimer = setInterval(() => {
-    const t = savedSessionId ? turns[savedSessionId] : null;
-    if (!t || !t.running) { clearInterval(_cumTimer); _cumTimer = null; return; }
-    if (!voice.ttsEnabled || adaptive.holding()) return;
-    docCum(cum.tick(Date.now(), !voice.isSpeaking()), t);
-    if (handsFree) runActions(turn.fillerCheck(Date.now()));
-  }, 150);
+// A 150 ms clock runs for the whole turn: it flushes a partial chunk after a
+// long pause while the speaker is quiet, and speaks a progress line when
+// processing drags with no text yet (only during a voice conversation, i.e.
+// hands-free).
+function startChunkClock() {
+	if (chunkTimer) return;
+	chunkTimer = setInterval(() => {
+		const run = activeSid ? turns[activeSid] : null;
+		if (!run || !run.running) {
+			clearInterval(chunkTimer);
+			chunkTimer = null;
+			return;
+		}
+		if (!voice.ttsEnabled || adaptUi.holding()) return;
+		speakChunks(voiceChunker.tick(Date.now(), !voice.isSpeaking()), run);
+		if (talkMode) applyActions(turnTaker.fillerCheck(Date.now()));
+	}, 150);
 }
-function noiTienDo() {
-  const opts = String(window.t("app.voice_filler") || "").split("|").map(s => s.trim()).filter(Boolean);
-  // uncounted: câu tiến độ không thuộc câu trả lời, không tính vào số từ đã đọc (chữ theo lời).
-  if (opts.length) voice.enqueueSpeak(opts[Math.floor(Math.random() * opts.length)], { uncounted: true });
-}
-
-// ---- Voice V3: chữ hiện THEO LỜI ĐỌC (karaoke), như ChatGPT Voice ----
-// Đang nói chuyện bằng giọng thì hiện trọn cụm đang đọc để chữ không chạy sau loa
-// (voice.visibleWords); ở Live thì theo tỉ lệ ms đã phát trên ms
-// đã xếp lịch (NaotaVoiceLive.progress). Bị ngắt lời thì bong bóng dừng đúng chỗ đã nói kèm "…".
-// Đọc xong hết mới vẽ markdown đầy đủ (ảnh, link, bảng, chip hỏi lại). Chữ đã về từ model mà
-// chưa tới lượt phát thì chưa hiện.
-let _theoLoi = null;   // { el, text, ask, live, shown, chuaXong }
-function dangTheoLoi() { return handsFree && voice.ttsEnabled; }
-function batTheoLoi(el, text, ask, live) {
-  if (!el) return;
-  if (_theoLoi && _theoLoi.el !== el) ketThucTheoLoi(false);
-  const cu = (_theoLoi && _theoLoi.el === el) ? _theoLoi : null;
-  _theoLoi = { el, text: String(text || ""), ask: ask || (cu && cu.ask) || null, live: !!live,
-               shown: cu ? cu.shown : -1, chuaXong: cu ? cu.chuaXong : true };
-  veTheoLoi();
-}
-function _chuTheoLoi(s) { return s.live ? s.text : voice._cleanForTTS(s.text); }
-function veTheoLoi() {
-  const s = _theoLoi; if (!s) return;
-  const C = window.NaotaVoiceChunker;
-  const full = _chuTheoLoi(s), tong = C.countWords(full);
-  let n;
-  if (s.live) {
-    const p = window.NaotaVoiceLive ? window.NaotaVoiceLive.progress() : null;
-    n = (p && p.total > 0) ? Math.round(tong * Math.min(1, p.played / p.total)) : Math.max(0, s.shown);
-  } else n = voice.visibleWords();
-  n = Math.max(s.shown, Math.min(n, tong));
-  if (n === s.shown) return;
-  s.shown = n;
-  s.el.querySelector(".bubble").innerHTML = n > 0 ? escapeHtml(C.takeWords(full, n)) : '<span class="theo-loi-cho">…</span>';
-  scrollBottom();
-}
-// Kết thúc: vẽ đầy đủ (đọc xong hoặc chuyển lượt) hoặc đóng băng ở chỗ đã nói (bị ngắt lời).
-function ketThucTheoLoi(biNgat) {
-  const s = _theoLoi; if (!s) return;
-  _theoLoi = null;
-  const host = s.el.querySelector(".bubble");
-  const full = _chuTheoLoi(s), tong = window.NaotaVoiceChunker.countWords(full);
-  if (biNgat && s.shown > 0 && s.shown < tong) {
-    host.innerHTML = escapeHtml(window.NaotaVoiceChunker.takeWords(full, s.shown)) + " …";
-  } else {
-    host.innerHTML = markdownToHtml(s.text, undefined, s.el.dataset.anhV);
-  }
-  if (s.ask) window.NaotaAsk.render(s.el, s.ask, true);
-  if (s.live && window.NaotaVoiceLive) window.NaotaVoiceLive.resetProgress();
-}
-// Gọi ~20 lần/giây từ vòng vẽ orb: cập nhật chữ, và khi lượt xong + loa im thì vẽ đầy đủ.
-function nhipTheoLoi() {
-  const s = _theoLoi; if (!s) return;
-  veTheoLoi();
-  let dangChay, loaIm;
-  if (s.live) {
-    dangChay = s.chuaXong;
-    loaIm = !(window.NaotaVoiceLive && window.NaotaVoiceLive.isSpeaking());
-  } else {
-    const t = savedSessionId ? turns[savedSessionId] : null;
-    dangChay = !!(t && t.running);
-    loaIm = !voice.isSpeaking() && !voice.isPaused() && !(voice.speechQueue && voice.speechQueue.length);
-  }
-  if (!dangChay && loaIm) ketThucTheoLoi(false);
+function speakProgress() {
+	const options = String(window.t('app.voice_filler') || '')
+		.split('|')
+		.map((str) => str.trim())
+		.filter(Boolean);
+	// uncounted: progress lines are not part of the answer and do not count toward
+	// words read (text-follows-speech).
+	if (options.length)
+		voice.enqueueSpeak(options[Math.floor(Math.random() * options.length)], { uncounted: true });
 }
 
-const ORB_LABEL = {
-  idle: ["", "orb.ready"],
-  listening: ["listening", null],
-  user_speaking: ["listening", null],
-  waiting_for_user: ["waiting", "app.orb_waiting"],
-  processing: ["thinking", "app.orb_thinking"],
-  speaking: ["speaking", "app.orb_speaking"],
-  interrupted: ["paused", "app.orb_paused"],
-  reconnecting: ["reconnecting", "app.orb_reconnecting"],
-  error: ["error", "app.orb_mic_error"],
+// Voice: text appears in step with speech (karaoke), like ChatGPT Voice. In a
+// voice conversation the whole chunk being read is shown so text never lags the
+// speaker (voice.visibleWords); in Live it follows played ms over scheduled ms
+// (NaotaVoiceLive.progress). On interruption the bubble freezes where speech
+// stopped and adds "...". Full markdown (images, links, tables, ask chips) is
+// drawn only after everything is read. Text received from the model but not yet
+// due to play stays hidden.
+let followState = null; // { el, text, ask, live, shown, chuaXong }
+function followActive() {
+	return talkMode && voice.ttsEnabled;
+}
+function startFollow(elm, txt, askBlock, isLive) {
+	if (!elm) return;
+	if (followState && followState.el !== elm) endFollow(false);
+	const existing = followState && followState.el === elm ? followState : null;
+	followState = {
+		el: elm,
+		text: String(txt || ''),
+		ask: askBlock || (existing && existing.ask) || null,
+		live: !!isLive,
+		shown: existing ? existing.shown : -1,
+		chuaXong: existing ? existing.chuaXong : true,
+	};
+	drawFollow();
+}
+function followText(str) {
+	return str.live ? str.text : voice._cleanForTTS(str.text);
+}
+function drawFollow() {
+	const str = followState;
+	if (!str) return;
+	const chunker = window.NaotaVoiceChunker;
+	const fullText = followText(str),
+		totalBytes = chunker.countWords(fullText);
+	let num;
+	if (str.live) {
+		const prog = window.NaotaVoiceLive ? window.NaotaVoiceLive.progress() : null;
+		num =
+			prog && prog.total > 0
+				? Math.round(totalBytes * Math.min(1, prog.played / prog.total))
+				: Math.max(0, str.shown);
+	} else num = voice.visibleWords();
+	num = Math.max(str.shown, Math.min(num, totalBytes));
+	if (num === str.shown) return;
+	str.shown = num;
+	str.el.querySelector('.bubble').innerHTML =
+		num > 0 ? escapeHtml(chunker.takeWords(fullText, num)) : '<span class="theo-loi-cho">…</span>';
+	stickToBottom();
+}
+// Finish: render fully (reading done or turn changed), or freeze at the point
+// reached (interrupted).
+function endFollow(interrupted) {
+	const str = followState;
+	if (!str) return;
+	followState = null;
+	const hostEl = str.el.querySelector('.bubble');
+	const fullText = followText(str),
+		totalBytes = window.NaotaVoiceChunker.countWords(fullText);
+	if (interrupted && str.shown > 0 && str.shown < totalBytes) {
+		hostEl.innerHTML = escapeHtml(window.NaotaVoiceChunker.takeWords(fullText, str.shown)) + ' …';
+	} else {
+		hostEl.innerHTML = markdownToHtml(str.text, undefined, str.el.dataset.anhV);
+	}
+	if (str.ask) window.NaotaAsk.render(str.el, str.ask, true);
+	if (str.live && window.NaotaVoiceLive) window.NaotaVoiceLive.resetProgress();
+}
+// Called about 20 times a second from the orb draw loop: updates the text, and
+// renders fully once the turn is done and the speaker silent.
+function followTick() {
+	const str = followState;
+	if (!str) return;
+	drawFollow();
+	let isRunning, speakerQuiet;
+	if (str.live) {
+		isRunning = str.chuaXong;
+		speakerQuiet = !(window.NaotaVoiceLive && window.NaotaVoiceLive.isSpeaking());
+	} else {
+		const run = activeSid ? turns[activeSid] : null;
+		isRunning = !!(run && run.running);
+		speakerQuiet =
+			!voice.isSpeaking() &&
+			!voice.isPaused() &&
+			!(voice.speechQueue && voice.speechQueue.length);
+	}
+	if (!isRunning && speakerQuiet) endFollow(false);
+}
+
+const ORB_TEXT = {
+	idle: ['', 'orb.ready'],
+	listening: ['listening', null],
+	user_speaking: ['listening', null],
+	waiting_for_user: ['waiting', 'app.orb_waiting'],
+	processing: ['thinking', 'app.orb_thinking'],
+	speaking: ['speaking', 'app.orb_speaking'],
+	interrupted: ['paused', 'app.orb_paused'],
+	reconnecting: ['reconnecting', 'app.orb_reconnecting'],
+	error: ['error', 'app.orb_mic_error'],
 };
-function capNhatOrb() {
-  let [cls, key] = ORB_LABEL[turn.state] || ORB_LABEL.idle;
-  let label;
-  if (handsFree && attention.waiting()) {
-    cls = "waiting"; label = window.t("app.voice_focus_waiting");
-  } else if (voice.isTranscribing && !voice.isListening && !voice.isSpeaking()) {
-    cls = "thinking"; label = window.t("app.orb_transcribing");
-  } else if (turn.state === "listening" || turn.state === "user_speaking") {
-    label = handsFree ? window.t("app.orb_listening_always") : window.t("app.orb_listening");
-  } else if (turn.state === "processing" && turn.tool) {
-    label = window.t("app.orb_tool", { tool: compactToolLabel(turn.tool).label });
-  } else {
-    label = window.t(key);
-  }
-  if (turn.slow) label += " · " + window.t("app.orb_slow");
-  if (turn.background > 0 && (turn.state === "idle" || turn.state === "listening")) {
-    label += " · " + window.t("app.orb_background", { n: turn.background });
-  }
-  // Linh vật tách "đang chờ nghe" với "ĐÃ BẮT ĐƯỢC giọng" (user_speaking): orb dùng chung một
-  // lớp cho cả hai, nên trước đây nói xong một câu mà pet không tỏ ra là đã nghe thấy gì.
-  setOrbState(cls, label, cls === "listening" && turn.state === "user_speaking" ? "hearing" : cls);
-  if (typeof capNhatThanhGoi === "function") capNhatThanhGoi();
+function refreshOrb() {
+	let [cssClass, labelKey] = ORB_TEXT[turnTaker.state] || ORB_TEXT.idle;
+	let labelText;
+	if (talkMode && listenGate.waiting()) {
+		cssClass = 'waiting';
+		labelText = window.t('app.voice_focus_waiting');
+	} else if (voice.isTranscribing && !voice.isListening && !voice.isSpeaking()) {
+		cssClass = 'thinking';
+		labelText = window.t('app.orb_transcribing');
+	} else if (turnTaker.state === 'listening' || turnTaker.state === 'user_speaking') {
+		labelText = talkMode ? window.t('app.orb_listening_always') : window.t('app.orb_listening');
+	} else if (turnTaker.state === 'processing' && turnTaker.tool) {
+		labelText = window.t('app.orb_tool', { tool: shortToolLabel(turnTaker.tool).label });
+	} else {
+		labelText = window.t(labelKey);
+	}
+	if (turnTaker.slow) labelText += ' · ' + window.t('app.orb_slow');
+	if (turnTaker.background > 0 && (turnTaker.state === 'idle' || turnTaker.state === 'listening')) {
+		labelText += ' · ' + window.t('app.orb_background', { n: turnTaker.background });
+	}
+	// The mascot tells "waiting to hear" apart from "voice caught" (user_speaking);
+	// the orb uses one class for both, so the pet used to show no sign of having
+	// heard a finished sentence.
+	setOrbState(
+		cssClass,
+		labelText,
+		cssClass === 'listening' && turnTaker.state === 'user_speaking' ? 'hearing' : cssClass,
+	);
+	if (typeof refreshCallBar === 'function') refreshCallBar();
 }
-// Báo linh vật những việc không phải trạng thái orb (xem NaotaPet.react trong pet.js).
-function petReact(ten) { try { if (window.NaotaPet && window.NaotaPet.react) window.NaotaPet.react(ten); } catch (e) {} }
-
-function runActions(acts) {
-  (acts || []).forEach((a) => {
-    switch (a.type) {
-      case "state": capNhatOrb(); break;
-      case "arm_endpoint": break;                    // voice.js tự đặt đồng hồ qua endpointDelay()
-      case "commit": _ngatLoiTai = a.interruptedAt || _ngatLoiTai; break;   // sendMessage đọc rồi xoá
-      case "hold":
-        clearTimeout(_waitTimer);
-        _waitTimer = setTimeout(() => runActions(turn.waitTimeout()), turn.opts.waitTimeoutMs);
-        break;
-      case "stop_tts": {
-        if (a.interrupted) { clearTimeout(_bargeTimer); _bargeTimer = null; ketThucTheoLoi(true); }   // V3: đóng băng chỗ đã nói
-        voice.stopSpeaking();
-        // lượt vẫn chạy tiếp tới hết (không dừng), nhưng phần còn lại không đọc nữa, chỉ
-        // hiện chữ. Không thì Naota nói đè lên câu người dùng vừa chen vào.
-        const _tLuot = savedSessionId ? turns[savedSessionId] : null;
-        if (_tLuot && _tLuot.running) { _tLuot.imLoa = true; cum.reset(); }
-        break;
-      }
-      case "pause_tts":
-        voice.pauseSpeaking();
-        clearTimeout(_bargeTimer);
-        _bargeTimer = setTimeout(() => { _bargeTimer = null; runActions(turn.bargeTimeout()); }, turn.opts.falseInterruptMs);
-        break;
-      case "resume_tts": voice.resumeSpeaking(); break;
-      case "listen": voice.startListening(true, true); break;       // giữ tiếng đang tạm dừng
-      case "abort_listen": voice._muteRecognition(); break;         // đóng recognition, mic mở lại sau khi đọc xong
-      case "stop_turn": stopCurrent(); break;
-      case "flush_deferred": (a.texts || []).forEach(t => { if (voice.ttsEnabled) voice.enqueueSpeak(t, { uncounted: true }); }); break;
-      case "speak_filler": noiTienDo(); break;                    // V3: "để mình xem nhé" khi việc lâu
-      default: break;
-    }
-  });
+// Tell the mascot about events that are not orb states (see NaotaPet.react in
+// pet.js).
+function petReaction(nameKey) {
+	try {
+		if (window.NaotaPet && window.NaotaPet.react) window.NaotaPet.react(nameKey);
+	} catch (err) {}
 }
 
-// Chữ nghe xong -> đạo diễn quyết: gửi (trả lại chữ), chờ, hay dừng (trả "").
-function veTinTuGiong(text) {
-  const acts = turn.endpoint(text || "");
-  runActions(acts);
-  const c = acts.find(a => a.type === "commit");
-  if (c) _tuGiong = true;   // sendMessage kế tiếp là tin từ mic
-  return c ? c.text : "";
+function applyActions(actionList) {
+	(actionList || []).forEach((item) => {
+		switch (item.type) {
+			case 'state':
+				refreshOrb();
+				break;
+			case 'arm_endpoint':
+				break; // voice.js sets its own timer via endpointDelay()
+			case 'commit':
+				cutSpeechText = item.interruptedAt || cutSpeechText;
+				break; // sendMessage reads then clears it
+			case 'hold':
+				clearTimeout(fillerHoldTimer);
+				fillerHoldTimer = setTimeout(
+					() => applyActions(turnTaker.waitTimeout()),
+					turnTaker.opts.waitTimeoutMs,
+				);
+				break;
+			case 'stop_tts': {
+				if (item.interrupted) {
+					clearTimeout(bargeTimer);
+					bargeTimer = null;
+					endFollow(true);
+				} // freeze where speech stopped
+				voice.stopSpeaking();
+				// The turn keeps running to the end without stopping, but the remainder is only
+				// shown, not read aloud; otherwise Naota would talk over what the user just
+				// interjected.
+				const openTurn = activeSid ? turns[activeSid] : null;
+				if (openTurn && openTurn.running) {
+					openTurn.imLoa = true;
+					voiceChunker.reset();
+				}
+				break;
+			}
+			case 'pause_tts':
+				voice.pauseSpeaking();
+				clearTimeout(bargeTimer);
+				bargeTimer = setTimeout(() => {
+					bargeTimer = null;
+					applyActions(turnTaker.bargeTimeout());
+				}, turnTaker.opts.falseInterruptMs);
+				break;
+			case 'resume_tts':
+				voice.resumeSpeaking();
+				break;
+			case 'listen':
+				voice.startListening(true, true);
+				break; // hold the paused audio
+			case 'abort_listen':
+				voice._muteRecognition();
+				break; // close recognition; mic reopens after reading
+			case 'stop_turn':
+				stopTurn();
+				break;
+			case 'flush_deferred':
+				(item.texts || []).forEach((run) => {
+					if (voice.ttsEnabled) voice.enqueueSpeak(run, { uncounted: true });
+				});
+				break;
+			case 'speak_filler':
+				speakProgress();
+				break; // "let me check" when the job is slow
+			default:
+				break;
+		}
+	});
 }
-let _tuGiong = false;
 
-// ============================================
-// Voice V2 - cài đặt giọng nói (chế độ, nghe bằng Groq) và bậc Live
-// ============================================
-let voiceMode = "standard";   // standard | fast | live (đọc từ /voice/call, xem napCaiDatGiong)
-// Rào im lâu chỉ bật ở đường Live (bỏ công tắc Tập trung): im 30 giây thì ngắt nhà cung cấp
-// cho đỡ tốn hạn mức, câu nói thật đầu tiên là nối lại. Đường Cơ bản không có gì để ngắt nên nghe
-// suốt cuộc gọi. Mọi chỗ đổi voiceMode đi qua hàm này để hai thứ không lệch nhau.
-attention.enabled = false;
-function datCheDoGiong(mode) {
-  voiceMode = mode;
-  attention.enabled = mode === "live";
+// Finished hearing -> the director decides: send (returns text), wait, or stop
+// (returns "").
+function drawVoiceMsg(txt) {
+	const actionList = turnTaker.endpoint(txt || '');
+	applyActions(actionList);
+	const each = actionList.find((item) => item.type === 'commit');
+	if (each) fromVoice = true; // next sendMessage comes from the mic
+	return each ? each.text : '';
+}
+let fromVoice = false;
+
+// == Voice settings: modes, Groq listening, Live tier ==
+let callMode = 'standard'; // standard | fast | live (from /voice/call, napCaiDatGiong)
+// The long-silence gate is on only for the Live path (the Focus toggle is gone):
+// after 30 seconds of silence the provider is disconnected to save quota, and
+// the first real utterance reconnects. The Basic path has nothing to disconnect,
+// so it listens for the whole call. Every callMode change goes through this
+// function so the two never drift apart.
+listenGate.enabled = false;
+function setVoiceMode(modeName) {
+	callMode = modeName;
+	listenGate.enabled = modeName === 'live';
 }
 
-// ============================================
-// Gọi điện (voice-call-spec mục 4): bấm mic là GỌI Naota. Thanh gọi
-// (call-bar.js) trên khung chat cho biết cuộc gọi đang ở đâu, có nút tắt mic và cúp máy. Trạng
-// thái lấy từ đúng nguồn thật của orb (đạo diễn lượt nói, rào chú ý, phiên Live).
-// ============================================
-// `var`, không `let/const`: capNhatOrb có thể chạy trước dòng này (vùng chết tạm thời ném lỗi).
-var _callInfo = { engine: "basic", voice_mode: "standard", basic_mode: "standard", live_provider: "" };
-var _callMuted = false;
-// the conversation a call belongs to. Opening another conversation (Partners page, history, the bell) no
-// longer hangs up (the mascot already has a hang-up button), so a ChatGPT Live call stays with
-// the conversation it started in: reconnects reuse it, and its bubbles are drawn only while that one is on screen
-// (the server stores every turn in it either way). Cleared on hang-up.
-var _callSid = null;
-function cuocGoiTrenManHinh() { return !_callSid || _callSid === savedSessionId; }
-// Leaving a conversation during a call: drop what was still heading to it (half-heard words, a queued barge-in, a
-// reconnect resend) without ending the call. The same lines tatRanhTay runs before it hangs up.
-function boViecPhienCu() {
-  _sendEpoch++;
-  clearTimeout(_tinChoTimer); _tinChoTimer = null; _tinChoLuot = null;
-  _cauChoLuot = []; _cauChoOpts = null;
-  clearTimeout(_tinDutMangTimer); _tinDutMangTimer = null; _tinDutMang = [];
-  if (voiceMode !== "live") voice.cancelListening();   // the hands-free loop opens the mic again
+// == Calling (voice-call-spec section 4) == Pressing the mic calls Naota. The
+// call bar (call-bar.js) above the chat shows where the call stands, with mute
+// and hang-up buttons, its state taken from the orb's real sources (turn
+// director, attention gate, Live session). Declared with `var` rather than
+// let/const because refreshOrb can run before this line, and the temporal dead
+// zone would throw.
+var callState = {
+	engine: 'basic',
+	voice_mode: 'standard',
+	basic_mode: 'standard',
+	live_provider: '',
+};
+var callMicMuted = false;
+// Which conversation a call belongs to. Opening a different one (Partners page,
+// history, the bell) does not hang up any more, since the mascot has its own
+// hang-up button, so a ChatGPT Live call sticks to the chat it began in:
+// reconnects reuse it and its bubbles render only while that chat is visible
+// (the server stores every turn there regardless). Reset on hang-up.
+var callSessionId = null;
+function callOnScreen() {
+	return !callSessionId || callSessionId === activeSid;
 }
-var callBar = window.NaotaCallBar ? window.NaotaCallBar.create({
-  el: document.getElementById("callBar"),
-  t: (k, p) => window.t(k, p),
-  onMute: (want) => datTatMic(want),
-  onHangup: () => cupMay(),
-}) : null;
-const _TEN_LIVE_API = { gemini: "Gemini", openai: "OpenAI", "gpt-live": "GPT-Live" };
-function tenDuongGoi() {
-  if (voiceMode !== "live") return window.t("call.engine_basic");
-  if (_callInfo.engine === "chatgpt") return "ChatGPT Live";
-  return window.t("call.engine_api", { provider: _TEN_LIVE_API[_callInfo.live_provider] || "API" });
+// Switching conversation mid-call: discard anything still bound for the old one
+// (half-heard words, a queued barge-in, a reconnect resend) while keeping the
+// call alive. These are the lines stopHandsFree runs before hanging up.
+function dropOldSessionWork() {
+	sendGeneration++;
+	clearTimeout(fillerTimer);
+	fillerTimer = null;
+	queuedFiller = null;
+	fillerQueue = [];
+	fillerOpts = null;
+	clearTimeout(offlineQueueTimer);
+	offlineQueueTimer = null;
+	offlineQueue = [];
+	if (callMode !== 'live') voice.cancelListening(); // hands-free loop reopens the mic
 }
-function capNhatThanhGoi() {
-  if (!callBar || !handsFree) return;
-  const live = window.NaotaVoiceLive;
-  let st = "listening", info = "";
-  if (_liveSom) st = "reconnecting";   // đang nghe nốt câu đánh thức, đường gọi đang nối sẵn
-  else if (_liveWaitingWake || attention.waiting()) st = "waiting_wake";
-  else if (turn.state === "reconnecting") st = "reconnecting";
-  else if (voiceMode === "live" && !(live && live.isOn())) st = "connecting";
-  else if (turn.state === "speaking" || (voiceMode === "live" && live && live.isSpeaking())) st = "speaking";
-  else if (turn.state === "processing" || _liveToolCount > 0) {
-    st = "working";
-    // ask_naota là "giao bộ não chính", không phải tên công cụ người dùng hiểu: để "Đang làm việc".
-    if (turn.tool && turn.tool !== "ask_naota") info = compactToolLabel(turn.tool).label;
-  }
-  callBar.setState(st, info);
+var callStrip = window.NaotaCallBar
+	? window.NaotaCallBar.create({
+			el: document.getElementById('callBar'),
+			t: (keyName, prog) => window.t(keyName, prog),
+			onMute: (wantMute) => setMicMuted(wantMute),
+			onHangup: () => hangUp(),
+		})
+	: null;
+const LIVE_ENGINE_LABELS = { gemini: 'Gemini', openai: 'OpenAI', 'gpt-live': 'GPT-Live' };
+function callRouteName() {
+	if (callMode !== 'live') return window.t('call.engine_basic');
+	if (callState.engine === 'chatgpt') return 'ChatGPT Live';
+	return window.t('call.engine_api', {
+		provider: LIVE_ENGINE_LABELS[callState.live_provider] || 'API',
+	});
 }
-// Tắt mic giữa cuộc gọi: Naota vẫn nói được, chỉ không nghe. Live tắt track; đường Cơ bản dừng
-// nghe và vòng giữ mic (bên dưới) không mở lại cho tới khi bật lại.
-function datTatMic(muted) {
-  _callMuted = !!muted;
-  // Cờ nằm trên voice (voice.muted): startListening tự từ chối, nên vòng giữ mic không cần biết.
-  voice.muted = _callMuted && voiceMode !== "live";
-  if (voiceMode === "live") { try { window.NaotaVoiceLive.setMuted(_callMuted); } catch (e) {} }
-  else if (_callMuted) voice.cancelListening();
-  if (callBar) callBar.setMuted(_callMuted);
+function refreshCallBar() {
+	if (!callStrip || !talkMode) return;
+	const isLive = window.NaotaVoiceLive;
+	let snap = 'listening',
+		detail = '';
+	if (earlyLiveSession)
+		snap = 'reconnecting'; // hearing the rest of the wake phrase; line pre-connected
+	else if (liveAwaitingWake || listenGate.waiting()) snap = 'waiting_wake';
+	else if (turnTaker.state === 'reconnecting') snap = 'reconnecting';
+	else if (callMode === 'live' && !(isLive && isLive.isOn())) snap = 'connecting';
+	else if (turnTaker.state === 'speaking' || (callMode === 'live' && isLive && isLive.isSpeaking()))
+		snap = 'speaking';
+	else if (turnTaker.state === 'processing' || liveToolCalls > 0) {
+		snap = 'working';
+		// ask_naota means "hand off to the main brain", not a tool name users know, so
+		// keep "Working".
+		if (turnTaker.tool && turnTaker.tool !== 'ask_naota')
+			detail = shortToolLabel(turnTaker.tool).label;
+	}
+	callStrip.setState(snap, detail);
 }
-function cupMay() {
-  tatRanhTay();
-  try { if (window.NaotaTts) window.NaotaTts.set(false); } catch (e) {}
+// Muting mid-call: Naota can still talk, it just stops listening. Live disables
+// the track; on the Basic path listening stops and the mic-keeping loop below
+// leaves it closed until unmuted.
+function setMicMuted(isMuted) {
+	callMicMuted = !!isMuted;
+	// The flag lives on voice (voice.muted) and startListening refuses on its own,
+	// so the mic-keeping loop needs no knowledge of it.
+	voice.muted = callMicMuted && callMode !== 'live';
+	if (callMode === 'live') {
+		try {
+			window.NaotaVoiceLive.setMuted(callMicMuted);
+		} catch (err) {}
+	} else if (callMicMuted) voice.cancelListening();
+	if (callStrip) callStrip.setMuted(callMicMuted);
 }
-// Live (ChatGPT Live hay Live API) mở không được trước khi sẵn sàng: cuộc gọi chuyển sang đường
-// Cơ bản thay vì cúp, báo một dòng (spec mục 4). Lần gọi sau vẫn thử đường chính trước.
-function chuyenSangCoBan(cauDangNoi = "", ghiChu = "call.fallback") {
-  if (!voice.isSupported()) { tatRanhTay(); return false; }
-  datCheDoGiong(_callInfo.basic_mode || "standard");
-  ghiChuThoang(window.t(ghiChu));
-  if (callBar) callBar.setEngine(window.t("call.engine_basic"));
-  voice.handsFree = true;
-  adaptive.start();
-  // The sentence that was heading to Live is not lost: it goes to the main model as a normal turn.
-  if (cauDangNoi) sendMessage(cauDangNoi);
-  else voice.startListening();
-  return true;
+function hangUp() {
+	stopHandsFree();
+	try {
+		if (window.NaotaTts) window.NaotaTts.set(false);
+	} catch (err) {}
 }
-// ChatGPT Live hết lượt giữa chừng: máy chủ đã cho tài khoản đó nghỉ tới giờ mở lại, nên hỏi
-// lại đường gọi và mở NGAY đường kế tiếp: tài khoản ChatGPT thứ hai, Live qua API key, hay đường Cơ bản (trả lời bằng
-// model chính). Trước đây cuộc gọi cứ nối lại đúng ChatGPT Live đã cạn và báo lỗi mãi. Giới hạn số lần đổi trong một
-// cuộc gọi để hai đường cùng hỏng không đẩy qua đẩy lại vô tận.
-const DOI_DUONG_MAX = 3;
-let _lanDoiDuong = 0;
-async function doiDuongGoi(cauDangNoi) {
-  if (!handsFree) return false;
-  _lanDoiDuong++;
-  let call = null;
-  try { call = await fetch("/voice/call", { cache: "no-store" }).then(r => r.json()); } catch (e) { call = null; }
-  if (!handsFree) return false;
-  if (call && call.voice_mode) _callInfo = call;
-  if (_lanDoiDuong <= DOI_DUONG_MAX && call && call.voice_mode === "live") {
-    _liveWaitingWake = false;
-    if (callBar) callBar.setEngine(tenDuongGoi());
-    return batLive(cauDangNoi || "");
-  }
-  tatLive();
-  return chuyenSangCoBan(cauDangNoi || "", call && call.detail === "quota" ? "call.quota_basic" : "call.fallback");
+// If Live (ChatGPT Live or Live API) fails to open before it is ready, the call
+// moves to the Basic path rather than hanging up, with one notice line (spec
+// section 4). The next call still tries the main path first.
+function fallBackToStandard(spokenSoFar = '', noteKey = 'call.fallback') {
+	if (!voice.isSupported()) {
+		stopHandsFree();
+		return false;
+	}
+	setVoiceMode(callState.basic_mode || 'standard');
+	flashNote(window.t(noteKey));
+	if (callStrip) callStrip.setEngine(window.t('call.engine_basic'));
+	voice.handsFree = true;
+	adaptUi.start();
+	// What was about to go to Live is kept: the main model receives it as an
+	// ordinary turn.
+	if (spokenSoFar) sendMessage(spokenSoFar);
+	else voice.startListening();
+	return true;
 }
-async function napCaiDatGiong() {
-  try {
-    // Tai nghe lại: máy chủ chọn tai (voice_ear.select_ear) từ cài đặt, key và bộ
-    // não chính, nên trình duyệt không tự đoán từ stt_provider nữa. /voice/ear lỗi thì coi
-    // như không có tai: câu gửi đi là chữ của trình duyệt như trước.
-    // Đường gọi: máy chủ chọn ChatGPT Live / Live API / Cơ bản (voice_call.py), nên
-    // chế độ của nút mic không còn đọc thẳng từ voice.mode nữa. /voice/call lỗi thì giữ khoá cũ.
-    const [s, ear, call] = await Promise.all([
-      fetch("/settings").then(r => r.json()),
-      fetch("/voice/ear").then(r => r.json()).catch(() => ({})),
-      fetch("/voice/call").then(r => r.json()).catch(() => null),
-    ]);
-    const v = (s && s.voice) || {};
-    // the Edge voice saved on the server wins over the one this browser remembered. It used to live
-    // only in localStorage, so a voice picked on the laptop never reached the phone, which kept speaking with
-    // its old voice however many times the owner saved.
-    const vs = document.getElementById("voiceSel");
-    if (vs && v.edge_voice && v.edge_voice !== vs.value
-        && Array.from(vs.options).some(o => o.value === v.edge_voice)) {
-      vs.value = v.edge_voice;
-      vs.dispatchEvent(new Event("change"));
-    }
-    const upload = !!(ear && ear.kind === "upload");
-    if (call && call.voice_mode) _callInfo = call;
-    const mode = (call && call.voice_mode) || v.mode || "standard";
-    if (voiceMode !== mode || voice.sttUpload !== upload) tatRanhTay();
-    datCheDoGiong(mode);
-    voice.sttUpload = upload;
-  } catch (e) {}
+// ChatGPT Live running out mid-call: the server has rested that account until it
+// reopens, so ask for the call route again and switch at once to the next one (a
+// second ChatGPT account, Live via API key, or Basic answering with the main
+// model) instead of reconnecting to the exhausted one and erroring forever.
+// Switches per call are capped so two broken routes cannot bounce back and forth
+// endlessly.
+const ROUTE_SWITCH_LIMIT = 3;
+let routeSwitchCount = 0;
+async function switchCallRoute(spokenSoFar) {
+	if (!talkMode) return false;
+	routeSwitchCount++;
+	let callInfo = null;
+	try {
+		callInfo = await fetch('/voice/call', { cache: 'no-store' }).then((resp2) => resp2.json());
+	} catch (err) {
+		callInfo = null;
+	}
+	if (!talkMode) return false;
+	if (callInfo && callInfo.voice_mode) callState = callInfo;
+	if (routeSwitchCount <= ROUTE_SWITCH_LIMIT && callInfo && callInfo.voice_mode === 'live') {
+		liveAwaitingWake = false;
+		if (callStrip) callStrip.setEngine(callRouteName());
+		return startLive(spokenSoFar || '');
+	}
+	stopLive();
+	return fallBackToStandard(
+		spokenSoFar || '',
+		callInfo && callInfo.detail === 'quota' ? 'call.quota_basic' : 'call.fallback',
+	);
 }
-// a call or dictation in a partner's chat is heard by the ear of that partner's own model.
-voice.sttSession = () => savedSessionId || "";
-napCaiDatGiong();
-window.NaotaVoiceMode = { refresh: napCaiDatGiong, get: () => voiceMode, voice };
+async function loadVoiceSettings() {
+	try {
+		// Ear: the server picks it (voice_ear.select_ear) from settings, keys and the
+		// main brain, so the browser stops guessing from stt_provider. If /voice/ear
+		// fails, treat it as no ear and send the browser's own text as before. Route:
+		// the server chooses ChatGPT Live / Live API / Basic (voice_call.py), so the mic
+		// button's mode is no longer read straight from voice.mode. If /voice/call
+		// fails, keep the previous key.
+		const [str, earInfo, callInfo] = await Promise.all([
+			fetch('/settings').then((resp2) => resp2.json()),
+			fetch('/voice/ear')
+				.then((resp2) => resp2.json())
+				.catch(() => ({})),
+			fetch('/voice/call')
+				.then((resp2) => resp2.json())
+				.catch(() => null),
+		]);
+		const val2 = (str && str.voice) || {};
+		// The Edge voice stored on the server overrides the one this browser remembers.
+		// It used to be kept only in localStorage, so a voice chosen on the laptop never
+		// reached the phone, which kept its old voice no matter how often the owner
+		// saved.
+		const voiceSelect = document.getElementById('voiceSel');
+		if (
+			voiceSelect &&
+			val2.edge_voice &&
+			val2.edge_voice !== voiceSelect.value &&
+			Array.from(voiceSelect.options).some((opt2) => opt2.value === val2.edge_voice)
+		) {
+			voiceSelect.value = val2.edge_voice;
+			voiceSelect.dispatchEvent(new Event('change'));
+		}
+		const isUpload = !!(earInfo && earInfo.kind === 'upload');
+		if (callInfo && callInfo.voice_mode) callState = callInfo;
+		const modeName = (callInfo && callInfo.voice_mode) || val2.mode || 'standard';
+		if (callMode !== modeName || voice.sttUpload !== isUpload) stopHandsFree();
+		setVoiceMode(modeName);
+		voice.sttUpload = isUpload;
+	} catch (err) {}
+}
+// A call or dictation in a partner's chat is heard by the ear of that partner's
+// own model.
+voice.sttSession = () => activeSid || '';
+loadVoiceSettings();
+window.NaotaVoiceMode = { refresh: loadVoiceSettings, get: () => callMode, voice: voice };
 
-// Bậc Live: mic bấm là mở phiên nghe nói thẳng thay cho Web Speech. Bản ghi chữ hai chiều
-// vào khung chat như tin thường; orb theo cùng đạo diễn (nói / nghe / gọi tool).
-let _liveUserBubble = null, _liveNaotaText = "", _liveNaotaBubble = null, _liveCtxTimer = null;
-let _liveStartSeq = 0;
-let _liveWaitingWake = false, _liveBusyUntil = 0;
-// Nối lại NHANH. Đo trên server thử: từ lúc người dùng ngừng nói tới
-// lúc nghe Naota mất ~5 giây, trong đó ~2,6 giây là mở mic, nối máy chủ, OpenAI dựng phiên và nối
-// đường âm thanh. Nên nghe được mấy chữ đầu là bắt tay NGAY (noiSom), song song với lúc người dùng
-// còn đang nói; câu chốt xong chỉ còn gắn mic và gửi câu (noiTiepPhienSom). Bắt tay lúc đó CHƯA giữ
-// mic (deferMic) vì bộ nghe của trình duyệt còn đang nghe nốt câu và điện thoại chỉ cho một bên giữ mic.
-let _liveSom = null;
-const NOI_SOM_HUY_MS = 12000;   // nối sớm mà mãi không có câu chốt (tiếng động) thì đóng, đỡ tốn hạn mức
-// Cuộc gọi này đã nối Live ít nhất một lần. Từ đó trở đi, nối lại hỏng KHÔNG chuyển sang đường
-// Cơ bản: ChatGPT Live lo trọn cuộc gọi, còn đường Cơ bản đọc bằng giọng Edge khác hẳn
-// nên nghe như Naota "tự đổi giọng nữ sang giọng nam" giữa chừng.
-let _cuocGoiDaNoi = false;
-let _liveToolCount = 0;
-// Only one capture is alive: Live is closed before this free browser listener starts.
-// Lúc Live đã ngắt vì im lâu, CÂU NÓI THẬT đầu tiên là nối lại (attention.wakes): không
-// bắt buộc gọi "Naota" nữa, vì trình duyệt hay chép tên thành "Nau ta" và cuộc gọi không nối lại được.
-// Câu đó đi làm lời đầu của phiên mới (batLive) nên không mất chữ.
-const liveWake = new NaotaVoice({
-  lang: "vi-VN",
-  inputOnly: true,
-  endpointDelay: text => doTreChotCauCho(text),
-  onInterim: text => {
-    if (!_liveWaitingWake || !handsFree) return;
-    nhapGiong(text);
-    if (voiceMode === "live" && attention.wakes(text)) noiSom();
-  },
-  onTranscript: text => {
-    const ok = _liveWaitingWake && handsFree && voiceMode === "live" && attention.wakes(text);
-    try { console.debug("[naota] heard while waiting:", JSON.stringify(text), ok ? "-> resume" : "-> ignore"); } catch (e) {}
-    nhapGiong("");
-    if (ok) resumeVoiceFocus(text);
-    else huyNoiSom();
-  },
-  onError: () => updateVoiceFocus(),
+// Live tier: pressing the mic opens a direct speech session instead of Web
+// Speech. Both sides are transcribed into the chat as normal messages, and the
+// orb follows the same director (speaking / listening / calling a tool).
+let liveUserMsg = null,
+	liveReplyText = '',
+	liveReplyBubble = null,
+	liveContextTimer = null;
+let liveStartCounter = 0;
+let liveAwaitingWake = false,
+	liveBusyTill = 0;
+// Fast reconnect. Measured on a test server, about 5 s passed between the user
+// stopping and hearing Naota, about 2.6 s of it spent opening the mic, reaching
+// the server, OpenAI building the session and linking audio. So the handshake
+// starts as soon as the first words are heard (connectEarly), in parallel with the
+// user still talking; once the sentence is final only the mic is attached and
+// the sentence sent (resumeEarlySession). That early handshake does not take the
+// mic yet (deferMic), because the browser listener is still hearing the end of
+// the sentence and a phone lets only one side hold the mic.
+let earlyLiveSession = null;
+const EARLY_CONNECT_TIMEOUT_MS = 12000; // early connect with no final sentence (noise): close it
+// Set once this call has reached Live at least once. After that a failed
+// reconnect does not fall back to Basic: ChatGPT Live handles the whole call,
+// and Basic speaks with a quite different Edge voice, so Naota would seem to
+// switch from a female to a male voice mid-call.
+let callConnected = false;
+let liveToolCalls = 0;
+// Only one capture runs at a time: Live is closed before this free browser
+// listener starts. After Live dropped for silence, the first real utterance
+// reconnects (attention.wakes); saying "Naota" is no longer required because the
+// browser often transcribes it as "Nau ta" and the call could not reconnect.
+// That utterance becomes the opening words of the new session (startLive), so
+// nothing is lost.
+const wakeVoice = new NaotaVoice({
+	lang: 'vi-VN',
+	inputOnly: true,
+	endpointDelay: (txt) => settleFillerLater(txt),
+	onInterim: (txt) => {
+		if (!liveAwaitingWake || !talkMode) return;
+		nhapGiong(txt);
+		if (callMode === 'live' && listenGate.wakes(txt)) connectEarly();
+	},
+	onTranscript: (txt) => {
+		const passed = liveAwaitingWake && talkMode && callMode === 'live' && listenGate.wakes(txt);
+		try {
+			console.debug(
+				'[naota] heard while waiting:',
+				JSON.stringify(txt),
+				passed ? '-> resume' : '-> ignore',
+			);
+		} catch (err) {}
+		nhapGiong('');
+		if (passed) continueVoiceFocus(txt);
+		else cancelEarlyConnect();
+	},
+	onError: () => refreshVoiceFocus(),
 });
 
-// Lúc chờ, câu trọn ý chốt sau 0,7 giây im thay vì 1,2 giây: đường gọi đã nối sẵn nên phần
-// nói thêm sau đó vẫn tới model qua mic. Câu dở dang (kết bằng "và", dấu phẩy...) giữ độ chờ dài của
-// đạo diễn, không cắt ngang người đang nói.
-const CHOT_CAU_CHO_MS = 700;
-function doTreChotCauCho(text) {
-  const d = turn.delayFor(text);
-  return d > turn.opts.minDelay ? d : Math.min(d, CHOT_CAU_CHO_MS);
+// While waiting, a complete sentence is finalized after 0.7 s of silence instead
+// of 1.2 s; the line is already up, so anything said afterwards still reaches
+// the model through the mic. An unfinished sentence (ending in "and", a
+// comma...) keeps the director's longer wait so the speaker is not cut off.
+const FILLER_SETTLE_MS = 700;
+function settleFillerLater(txt) {
+	const obj = turnTaker.delayFor(txt);
+	return obj > turnTaker.opts.minDelay ? obj : Math.min(obj, FILLER_SETTLE_MS);
 }
-// Nối lại hỏng GIỮA cuộc gọi: thử lại một lần với đúng câu vừa nói (câu không mất); vẫn hỏng thì báo
-// một dòng và quay về chờ, nói lại là thử tiếp. Lý do hỏng đã hiện ở dòng lỗi của onError.
-const NOI_LAI_THU_LAI_MS = 800;
-function noiLaiHong(text, lanThu) {
-  if (!handsFree) return false;
-  if (lanThu < 1) {
-    setTimeout(() => {
-      if (handsFree && voiceMode === "live" && !_liveWaitingWake && !_liveSom) batLive(text, { lanThu: lanThu + 1 });
-    }, NOI_LAI_THU_LAI_MS);
-    return false;
-  }
-  ghiChuThoang(window.t("call.reconnect_failed"));
-  _liveWaitingWake = true;   // bộ nghe chờ câu sau (tickVoiceFocus mở lại nó)
-  capNhatThanhGoi();
-  return false;
+// A reconnect failing mid-call: retry once with the very sentence just spoken
+// (so it is not lost); if that fails too, show one line and go back to waiting,
+// and speaking again tries again. The reason is already shown in onError's error
+// line.
+const RECONNECT_RETRY_MS = 800;
+function reconnectBroken(txt, tryNo) {
+	if (!talkMode) return false;
+	if (tryNo < 1) {
+		setTimeout(() => {
+			if (talkMode && callMode === 'live' && !liveAwaitingWake && !earlyLiveSession)
+				startLive(txt, { lanThu: tryNo + 1 });
+		}, RECONNECT_RETRY_MS);
+		return false;
+	}
+	flashNote(window.t('call.reconnect_failed'));
+	liveAwaitingWake = true; // listener waits for the next sentence (voiceFocusTick)
+	refreshCallBar();
+	return false;
 }
-function noiSom() {
-  if (_liveSom || !_liveWaitingWake || !handsFree || voiceMode !== "live" || !window.NaotaVoiceLive) return;
-  batLive("", { som: true });
+function connectEarly() {
+	if (
+		earlyLiveSession ||
+		!liveAwaitingWake ||
+		!talkMode ||
+		callMode !== 'live' ||
+		!window.NaotaVoiceLive
+	)
+		return;
+	startLive('', { som: true });
 }
-function huyNoiSom() {
-  const phien = _liveSom;
-  if (!phien) return;
-  _liveSom = null;
-  clearTimeout(phien.henHuy);
-  if (_liveWaitingWake) tatLive();   // vẫn đang chờ: đóng đường nối sớm, bộ nghe chờ câu sau
-  capNhatThanhGoi();
+function cancelEarlyConnect() {
+	const liveSession = earlyLiveSession;
+	if (!liveSession) return;
+	earlyLiveSession = null;
+	clearTimeout(liveSession.henHuy);
+	if (liveAwaitingWake) stopLive(); // still waiting: close early line, listen for next
+	refreshCallBar();
 }
-// Câu đánh thức chốt xong mà đường gọi đã nối sớm: nhả mic của bộ nghe, gắn mic vào phiên, gửi câu.
-async function noiTiepPhienSom(phien, wakeText) {
-  _liveSom = null;
-  clearTimeout(phien.henHuy);
-  const released = await liveWake.waitForCaptureEnd();
-  if (phien.ticket !== _liveStartSeq || !handsFree) return false;
-  if (!released) { tatRanhTay(); appendNaotaError(window.t("app.voice_focus_mic_busy")); return false; }
-  phien.pendingWake = wakeText;
-  const ok = await phien.promise;   // bắt tay còn dở thì chờ nốt
-  if (phien.ticket !== _liveStartSeq) return false;
-  if (!ok) {
-    if (handsFree) return _cuocGoiDaNoi ? noiLaiHong(wakeText, 0) : chuyenSangCoBan();
-    return false;
-  }
-  if (!(await window.NaotaVoiceLive.attachMic())) return false;   // lỗi mic: attachMic tự báo và đóng
-  phien.guiCauDanhThuc();
-  return true;
-}
-
-// Dự phòng khi máy không có bộ nhận giọng của trình duyệt (hay nó bị chặn): đo âm lượng mic, có
-// người nói là nối lại. Câu đầu mất chữ (không có gì chép lại), nhưng cuộc gọi không kẹt ở "Đang chờ".
-let _levelWake = null, _levelWakeLoi = false;
-async function batNgheAmLuong() {
-  if (_levelWake || _levelWakeLoi) return;
-  let dung = false;
-  _levelWake = { stop: () => { dung = true; } };   // giữ chỗ: vòng 500 ms không mở lần hai
-  try {
-    const micOptions = { echoCancellation: true, noiseSuppression: true };   // the mic picked in Settings > Voice
-    const stream = await (window.NaotaAudioDevices ? window.NaotaAudioDevices.getMic(micOptions)
-      : navigator.mediaDevices.getUserMedia({ audio: micOptions }));
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const an = ctx.createAnalyser();
-    an.fftSize = 1024;
-    ctx.createMediaStreamSource(stream).connect(an);
-    const buf = new Float32Array(an.fftSize), det = new window.NaotaVoiceAttention.SpeechLevel();
-    const thoiNghe = () => { clearInterval(timer); stream.getTracks().forEach(t => t.stop()); try { ctx.close(); } catch (e) {} };
-    const timer = setInterval(() => {
-      an.getFloatTimeDomainData(buf);
-      let sum = 0;
-      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
-      if (det.feed(Math.sqrt(sum / buf.length))) {
-        try { console.debug("[naota] heard while waiting: speech detected (volume meter) -> resume"); } catch (e) {}
-        tatNgheAmLuong();
-        resumeVoiceFocus("");
-      }
-    }, 100);
-    if (dung) { thoiNghe(); return; }
-    _levelWake = { stop: thoiNghe };
-  } catch (e) {
-    _levelWake = null; _levelWakeLoi = true;   // không mở được mic: còn nút "Bấm để tiếp tục"
-    updateVoiceFocus();
-  }
-}
-function tatNgheAmLuong() {
-  const w = _levelWake;
-  _levelWake = null; _levelWakeLoi = false;
-  if (w) { try { w.stop(); } catch (e) {} }
+// Wake sentence finalized and the line already pre-connected: release the
+// listener's mic, attach it to the session, send the sentence.
+async function resumeEarlySession(liveSession, wakePhrase) {
+	earlyLiveSession = null;
+	clearTimeout(liveSession.henHuy);
+	const wasReleased = await wakeVoice.waitForCaptureEnd();
+	if (liveSession.ticket !== liveStartCounter || !talkMode) return false;
+	if (!wasReleased) {
+		stopHandsFree();
+		addErrorMessage(window.t('app.voice_focus_mic_busy'));
+		return false;
+	}
+	liveSession.pendingWake = wakePhrase;
+	const passed = await liveSession.promise; // handshake still in progress: wait for it
+	if (liveSession.ticket !== liveStartCounter) return false;
+	if (!passed) {
+		if (talkMode) return callConnected ? reconnectBroken(wakePhrase, 0) : fallBackToStandard();
+		return false;
+	}
+	if (!(await window.NaotaVoiceLive.attachMic())) return false; // mic error: attachMic reports and closes itself
+	liveSession.guiCauDanhThuc();
+	return true;
 }
 
-function updateVoiceFocus() {
-  const button = document.getElementById("voiceFocusResume");
-  if (!button) return;
-  button.hidden = !handsFree || !attention.waiting();
-  const wakeAvailable = voiceMode !== "live" || (liveWake.isSupported() && !liveWake.micHong()) || !_levelWakeLoi;
-  button.textContent = window.t(wakeAvailable ? "app.voice_focus_waiting" : "app.voice_focus_click");
-  voiceBtn.classList.toggle("focus-waiting", !button.hidden);
+// Fallback when the device lacks a browser speech recognizer (or it is blocked):
+// watch mic volume and reconnect once someone talks. The first sentence's words
+// are lost since nothing transcribed them, but the call no longer sticks on
+// "Waiting".
+let levelWatcher = null,
+	levelWatcherFailed = false;
+async function startLevelWatch() {
+	if (levelWatcher || levelWatcherFailed) return;
+	let stopped = false;
+	levelWatcher = {
+		stop: () => {
+			stopped = true;
+		},
+	}; // placeholder so the 500 ms loop won't open twice
+	try {
+		const micConstraints = { echoCancellation: true, noiseSuppression: true }; // mic chosen in Settings > Voice
+		const micStream = await (window.NaotaAudioDevices
+			? window.NaotaAudioDevices.getMic(micConstraints)
+			: navigator.mediaDevices.getUserMedia({ audio: micConstraints }));
+		const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+		const analyser = audioCtx.createAnalyser();
+		analyser.fftSize = 1024;
+		audioCtx.createMediaStreamSource(micStream).connect(analyser);
+		const samples = new Float32Array(analyser.fftSize),
+			levelDetector = new window.NaotaVoiceAttention.SpeechLevel();
+		const stopListening = () => {
+			clearInterval(pollTimer);
+			micStream.getTracks().forEach((run) => run.stop());
+			try {
+				audioCtx.close();
+			} catch (err) {}
+		};
+		const pollTimer = setInterval(() => {
+			analyser.getFloatTimeDomainData(samples);
+			let total2 = 0;
+			for (let idx = 0; idx < samples.length; idx++) total2 += samples[idx] * samples[idx];
+			if (levelDetector.feed(Math.sqrt(total2 / samples.length))) {
+				try {
+					console.debug('[naota] heard while waiting: speech detected (volume meter) -> resume');
+				} catch (err) {}
+				stopLevelWatch();
+				continueVoiceFocus('');
+			}
+		}, 100);
+		if (stopped) {
+			stopListening();
+			return;
+		}
+		levelWatcher = { stop: stopListening };
+	} catch (err) {
+		levelWatcher = null;
+		levelWatcherFailed = true; // mic failed: "tap to continue" button remains
+		refreshVoiceFocus();
+	}
+}
+function stopLevelWatch() {
+	const watcher = levelWatcher;
+	levelWatcher = null;
+	levelWatcherFailed = false;
+	if (watcher) {
+		try {
+			watcher.stop();
+		} catch (err) {}
+	}
 }
 
-function resumeVoiceFocus(text = "") {
-  if (!handsFree) return;
-  // A click must not commit the ambient utterance already buffered while waiting.
-  if (adaptive.blocked()) { adaptive.resume(); return; }
-  if (voiceMode !== "live") voice.cancelListening();
-  attention.start();
-  if (_liveWaitingWake) {
-    _liveWaitingWake = false;
-    tatNgheAmLuong();
-    liveWake.cancelListening();
-    batLive(text);
-  } else if (voiceMode !== "live") {
-    voice.startListening();
-  }
-  updateVoiceFocus(); capNhatOrb();
+function refreshVoiceFocus() {
+	const btnEl = document.getElementById('voiceFocusResume');
+	if (!btnEl) return;
+	btnEl.hidden = !talkMode || !listenGate.waiting();
+	const canWake =
+		callMode !== 'live' || (wakeVoice.isSupported() && !wakeVoice.micHong()) || !levelWatcherFailed;
+	btnEl.textContent = window.t(canWake ? 'app.voice_focus_waiting' : 'app.voice_focus_click');
+	voiceBtn.classList.toggle('focus-waiting', !btnEl.hidden);
 }
 
-function tickVoiceFocus() {
-  if (!handsFree) return;
-  // Only foreground replies prolong an already-open conversation. A background notification
-  // cannot reopen it; stale processing is bounded for Live providers without turn_done.
-  const busy = voiceMode === "live"
-    ? !_liveWaitingWake && (Date.now() < _liveBusyUntil || _liveToolCount > 0 || (window.NaotaVoiceLive && window.NaotaVoiceLive.isSpeaking()))
-    : isProcessing || voice.isSpeaking() || voice.isTranscribing;
-  if (busy) attention.keepActive();
-  if (attention.waiting() && voiceMode === "live" && !_liveWaitingWake) {
-    _liveWaitingWake = true;
-    tatLive(); // close the provider BEFORE listening for a wake word
-    liveWake.setRecognitionLang(voice.lang);
-  }
-  if (_liveWaitingWake) {
-    const nghe = liveWake.isSupported() && !liveWake.micHong();
-    if (nghe && !liveWake.isListening && !liveWake.isTranscribing) liveWake.startListening(true);
-    else if (!nghe) batNgheAmLuong();
-  }
-  updateVoiceFocus(); capNhatOrb();
+function continueVoiceFocus(txt = '') {
+	if (!talkMode) return;
+	// A click must not finalize the ambient speech already buffered during the wait.
+	if (adaptUi.blocked()) {
+		adaptUi.resume();
+		return;
+	}
+	if (callMode !== 'live') voice.cancelListening();
+	listenGate.start();
+	if (liveAwaitingWake) {
+		liveAwaitingWake = false;
+		stopLevelWatch();
+		wakeVoice.cancelListening();
+		startLive(txt);
+	} else if (callMode !== 'live') {
+		voice.startListening();
+	}
+	refreshVoiceFocus();
+	refreshOrb();
 }
-// Ngữ cảnh giao diện vào phiên Live (GPT-Live gọi là "share UI context"): cùng khối V1 gửi cho
-// bộ não chính, đẩy khi ĐỔI (sendContext tự lọc trùng), dò 1,5 s một lần trong lúc mic mở.
-function guiNguCanhLive() {
-  try {
-    if (!window.NaotaVoiceLive || !window.NaotaVoiceLive.isOn()) return;
-    const ctx = window.NaotaUiContext ? window.NaotaUiContext.build({ page: nguCanhTrang(), selection: nguCanhChon() }) : "";
-    window.NaotaVoiceLive.sendContext(ctx);
-  } catch (e) {}
-}
-async function batLive(wakeText = "", { som = false, lanThu = 0 } = {}) {
-  if (!window.NaotaVoiceLive) { alert(window.t("app.live_missing")); return false; }
-  if (!som && _liveSom) return noiTiepPhienSom(_liveSom, wakeText);
-  const ticket = ++_liveStartSeq;
-  // Web Speech abort is asynchronous. On phones, wait until it actually releases capture.
-  // Nối sớm thì KHÔNG chờ: bộ nghe còn đang nghe nốt câu, phiên chưa giữ mic (deferMic).
-  if (!som) {
-    const released = await liveWake.waitForCaptureEnd();
-    if (ticket !== _liveStartSeq || !handsFree) return false;
-    if (!released) { tatRanhTay(); appendNaotaError(window.t("app.voice_focus_mic_busy")); return false; }
-  }
-  const phien = { ticket, pendingWake: wakeText, readySeen: false, promise: null, henHuy: 0, doiDuong: false };
-  let readySeen = false;
-  // Câu đánh thức đi làm lời đầu, chỉ khi phiên đã sẵn sàng; nối sớm thì câu tới sau ready.
-  phien.guiCauDanhThuc = () => {
-    if (!phien.pendingWake || !phien.readySeen || ticket !== _liveStartSeq) return;
-    const text = phien.pendingWake; phien.pendingWake = ""; // some providers emit ready twice
-    window.NaotaVoiceLive.sendText(text);
-    if (cuocGoiTrenManHinh()) { appendUserMessage(text, []); recordTurn("user", text, []); }
-    _liveBusyUntil = Date.now() + 120000;
-  };
-  if (som) {
-    _liveSom = phien;
-    phien.henHuy = setTimeout(() => { if (_liveSom === phien) huyNoiSom(); }, NOI_SOM_HUY_MS);
-    capNhatThanhGoi();
-  }
-  _liveToolCount = 0;
-  _liveBusyUntil = Date.now() + 120000; // bounded setup, cleared by the first ready
-  _liveNaotaText = ""; _liveNaotaBubble = null;
-  const startP = window.NaotaVoiceLive.start({
-    deferMic: som,
-    sessionId: () => _callSid || savedSessionId,
-    brain: () => currentBrainPath(),
-    language: () => voice.langAuto ? "auto" : voice.lang,
-    onStarted: () => {
-      voiceBtn.classList.add("recording"); runActions(turn.micOn());
-      clearInterval(_liveCtxTimer); _liveCtxTimer = setInterval(guiNguCanhLive, 1500); guiNguCanhLive();
-    },
-    onStopped: () => {
-      clearInterval(_liveCtxTimer); _liveCtxTimer = null; nhapGiong("");
-      if (_liveNaotaText.trim() && cuocGoiTrenManHinh()) recordTurn("naota", _liveNaotaText.trim(), null, null);
-      if (_theoLoi && _theoLoi.live) ketThucTheoLoi(true);
-      _liveNaotaText = ""; _liveNaotaBubble = null;
-      voiceBtn.classList.remove("recording"); runActions(turn.micOff());
-    },
-    onReady: (d) => {
-      if (ticket !== _liveStartSeq || !handsFree) return;
-      if (!readySeen) { readySeen = phien.readySeen = true; _cuocGoiDaNoi = true; _lanDoiDuong = 0; _liveBusyUntil = 0; attention.keepActive(); }
-      if (d && d.session_id && !savedSessionId) { savedSessionId = d.session_id; persistSession(); }
-      if (d && d.session_id && !_callSid) _callSid = d.session_id;
-      // Nối sớm: mic chưa gắn thì câu đánh thức chờ noiTiepPhienSom gửi sau khi gắn mic.
-      if (_liveSom !== phien) phien.guiCauDanhThuc();
-    },
-    onSpeakStart: () => runActions(turn.ttsStart()),
-    onSpeakEnd: () => { _liveBusyUntil = 0; attention.keepActive(); runActions(turn.ttsEnd()); },
-    onInterrupted: () => { ketThucTheoLoi(true); attention.keepActive(); _liveBusyUntil = Date.now() + 120000; _liveNaotaText = ""; _liveNaotaBubble = null; },
-    // Kết quả ĐẦY ĐỦ của bộ não chính (bảng, link, file) thành bong bóng riêng: model nói chuyện
-    // chỉ đọc phần tóm tắt, không có bong bóng này thì số liệu chi tiết mất hút.
-    onToolResult: (name, text) => {
-      if (!String(text || "").trim() || !cuocGoiTrenManHinh()) return;
-      appendNaotaMessage(text, Date.now(), currentBrainPath());
-      recordTurn("naota", text, null, null);
-    },
-    onTool: (name, status) => {
-      // A running tool is real work, not idle: only done/connection close/user stop may
-      // release it. An arbitrary idle timeout must not cancel a legitimate long task.
-      if (status === "running") _liveToolCount++;
-      else { _liveToolCount = Math.max(0, _liveToolCount - 1); attention.keepActive(); }
-      if (status === "running") runActions(turn.toolCall(name)); else runActions(turn.turnDone());
-    },
-    onTranscript: (role, text, final) => {
-      const trenManHinh = cuocGoiTrenManHinh();
-      if (role === "user") {
-        if (text.trim()) { attention.keepActive(); _liveBusyUntil = Date.now() + 120000; }
-        if (!trenManHinh) return;
-        if (final && text.trim()) { nhapGiong(""); appendUserMessage(text.trim(), []); recordTurn("user", text.trim(), []); }
-        else nhapGiong(text);
-        return;
-      }
-      _liveNaotaText += text;
-      if (!trenManHinh) return;
-      if (!_liveNaotaBubble) _liveNaotaBubble = createStreamingBubble();
-      _liveNaotaBubble.dataset.md = _liveNaotaText;   // copy ra markdown gốc, kể cả hội thoại bằng giọng
-      if (dangTheoLoi()) batTheoLoi(_liveNaotaBubble, _liveNaotaText, null, true);   // V3: chữ theo tiếng
-      else { _liveNaotaBubble.querySelector(".bubble").innerHTML = markdownToHtml(_liveNaotaText, undefined, _liveNaotaBubble.dataset.anhV); scrollBottom(); }
-    },
-    onTurnDone: () => {
-      _liveBusyUntil = 0; attention.keepActive();
-      if (_liveNaotaText.trim() && cuocGoiTrenManHinh()) recordTurn("naota", _liveNaotaText.trim(), null, null);
-      if (_theoLoi && _theoLoi.live && _theoLoi.el === _liveNaotaBubble) _theoLoi.chuaXong = false;   // vẽ đủ khi loa im
-      _liveNaotaText = ""; _liveNaotaBubble = null;
-      runActions(turn.turnDone());
-    },
-    onError: (msg, code) => {
-      _liveBusyUntil = 0;
-      if (code === "quota" || code === "use_basic") {
-        // Not a fault to retry: the path is out (ChatGPT plan out of quota). One quiet line, then the next path.
-        phien.doiDuong = true;
-        if (_liveSom !== phien) ghiChuThoang(String(msg || ""));
-        runActions(turn.turnDone());
-        // Mid-call (the line was up): the provider may keep the dead session open, so close it and move on now.
-        // Before the line is up, the failed handshake below takes the same turn.
-        if (readySeen && ticket === _liveStartSeq && handsFree) { tatLive(); doiDuongGoi(""); }
-        return;
-      }
-      if (_liveSom === phien) return;   // nối sớm hỏng: im lặng, câu chốt sẽ mở lại từ đầu
-      appendNaotaError(String(msg || "").startsWith("mic:") ? window.t("app.mic_denied") : (window.t("app.live_error") + " " + msg));
-      runActions(turn.turnDone());
-    },
-    // Đóng TRƯỚC khi sẵn sàng là mở không được: để nhánh dưới chuyển sang đường Cơ bản.
-    onClosed: () => {
-      if (_liveSom === phien) { _liveSom = null; clearTimeout(phien.henHuy); capNhatThanhGoi(); return; }
-      if (!readySeen || ticket !== _liveStartSeq) return;
-      if (phien.doiDuong && handsFree) { doiDuongGoi(""); return; }   // ran out mid-call: next path at once
-      // a Live connection that drops in the middle of a call (network, the provider, the browser) used to
-      // hang the whole call up. Now the call waits, like after a silence: speaking reopens Live. Only the Hang up
-      // button, the mascot or Esc end the call.
-      if (!handsFree) return;
-      ghiChuThoang(window.t("call.dropped"));
-      _liveWaitingWake = true;   // tickVoiceFocus opens the wake listener
-      capNhatThanhGoi(); updateVoiceFocus();
-    },
-  });
-  phien.promise = startP;
-  const ok = await startP;
-  if (ticket !== _liveStartSeq) return false;
-  if (som) {
-    // Nối sớm hỏng thì bỏ, vẫn chờ: câu chốt sẽ mở phiên mới (batLive thường).
-    if (!ok && _liveSom === phien) { _liveSom = null; clearTimeout(phien.henHuy); capNhatThanhGoi(); }
-    return ok;
-  }
-  if (!ok && phien.doiDuong && handsFree) return doiDuongGoi(phien.pendingWake || wakeText);
-  if (!ok) {
-    // Mở không được TRƯỚC khi sẵn sàng. Đầu cuộc gọi: chuyển đường Cơ bản như cũ. Giữa cuộc gọi: giữ
-    // ChatGPT Live, thử lại rồi chờ (noiLaiHong), không đổi giọng.
-    if (handsFree && !readySeen) return _cuocGoiDaNoi ? noiLaiHong(wakeText, lanThu) : chuyenSangCoBan();
-    tatRanhTay();
-  }
-  return ok;
-}
-function tatLive() { _liveStartSeq++; try { if (window.NaotaVoiceLive) window.NaotaVoiceLive.stop(); } catch (e) {} }
 
-// Dải việc nền (background-strip.js) báo số việc đang chạy để orb ghi hậu tố thật.
+function voiceFocusTick() {
+	if (!talkMode) return;
+	// Only foreground replies extend a conversation that is already open. Background
+	// notifications cannot reopen it, and stale processing is time-limited for Live
+	// providers that never send turn_done.
+	const isBusy =
+		callMode === 'live'
+			? !liveAwaitingWake &&
+				(Date.now() < liveBusyTill ||
+					liveToolCalls > 0 ||
+					(window.NaotaVoiceLive && window.NaotaVoiceLive.isSpeaking()))
+			: isBusyTurn || voice.isSpeaking() || voice.isTranscribing;
+	if (isBusy) listenGate.keepActive();
+	if (listenGate.waiting() && callMode === 'live' && !liveAwaitingWake) {
+		liveAwaitingWake = true;
+		stopLive(); // shut provider BEFORE listening for a wake word
+		wakeVoice.setRecognitionLang(voice.lang);
+	}
+	if (liveAwaitingWake) {
+		const canListen = wakeVoice.isSupported() && !wakeVoice.micHong();
+		if (canListen && !wakeVoice.isListening && !wakeVoice.isTranscribing)
+			wakeVoice.startListening(true);
+		else if (!canListen) startLevelWatch();
+	}
+	refreshVoiceFocus();
+	refreshOrb();
+}
+// UI context for the Live session (GPT-Live calls it "share UI context"): the
+// same V1 block the main brain gets, pushed on change (sendContext drops
+// duplicates), polled every 1.5 s while the mic is open.
+function pushLiveContext() {
+	try {
+		if (!window.NaotaVoiceLive || !window.NaotaVoiceLive.isOn()) return;
+		const audioCtx = window.NaotaUiContext
+			? window.NaotaUiContext.build({ page: pageContext(), selection: selectionContext() })
+			: '';
+		window.NaotaVoiceLive.sendContext(audioCtx);
+	} catch (err) {}
+}
+async function startLive(wakePhrase = '', { som: early = false, lanThu: tryNo = 0 } = {}) {
+	if (!window.NaotaVoiceLive) {
+		alert(window.t('app.live_missing'));
+		return false;
+	}
+	if (!early && earlyLiveSession) return resumeEarlySession(earlyLiveSession, wakePhrase);
+	const token = ++liveStartCounter;
+	// Web Speech abort completes asynchronously, so on phones wait for it to really
+	// release capture. With early connect, skip the wait: the listener is still
+	// hearing the sentence out and the session has not taken the mic (deferMic).
+	if (!early) {
+		const wasReleased = await wakeVoice.waitForCaptureEnd();
+		if (token !== liveStartCounter || !talkMode) return false;
+		if (!wasReleased) {
+			stopHandsFree();
+			addErrorMessage(window.t('app.voice_focus_mic_busy'));
+			return false;
+		}
+	}
+	const liveSession = {
+		ticket: token,
+		pendingWake: wakePhrase,
+		readySeen: false,
+		promise: null,
+		henHuy: 0,
+		doiDuong: false,
+	};
+	let sawReady = false;
+	// The wake sentence becomes the opening words, but only once the session is
+	// ready; with early connect it arrives after ready.
+	liveSession.guiCauDanhThuc = () => {
+		if (!liveSession.pendingWake || !liveSession.readySeen || token !== liveStartCounter) return;
+		const txt = liveSession.pendingWake;
+		liveSession.pendingWake = ''; // some providers fire ready twice
+		window.NaotaVoiceLive.sendText(txt);
+		if (callOnScreen()) {
+			appendUserMessage(txt, []);
+			logTurn('user', txt, []);
+		}
+		liveBusyTill = Date.now() + 120000;
+	};
+	if (early) {
+		earlyLiveSession = liveSession;
+		liveSession.henHuy = setTimeout(() => {
+			if (earlyLiveSession === liveSession) cancelEarlyConnect();
+		}, EARLY_CONNECT_TIMEOUT_MS);
+		refreshCallBar();
+	}
+	liveToolCalls = 0;
+	liveBusyTill = Date.now() + 120000; // setup time limit, cleared by the first ready
+	liveReplyText = '';
+	liveReplyBubble = null;
+	const liveStart = window.NaotaVoiceLive.start({
+		deferMic: early,
+		sessionId: () => callSessionId || activeSid,
+		brain() {
+			return currentBrainPath();
+		},
+		language: () => (voice.langAuto ? 'auto' : voice.lang),
+		onStarted() {
+			voiceBtn.classList.add('recording');
+			applyActions(turnTaker.micOn());
+			clearInterval(liveContextTimer);
+			liveContextTimer = setInterval(pushLiveContext, 1500);
+			pushLiveContext();
+		},
+		onStopped() {
+			clearInterval(liveContextTimer);
+			liveContextTimer = null;
+			nhapGiong('');
+			if (liveReplyText.trim() && callOnScreen())
+				logTurn('naota', liveReplyText.trim(), null, null);
+			if (followState && followState.live) endFollow(true);
+			liveReplyText = '';
+			liveReplyBubble = null;
+			voiceBtn.classList.remove('recording');
+			applyActions(turnTaker.micOff());
+		},
+		onReady: (obj) => {
+			if (token !== liveStartCounter || !talkMode) return;
+			if (!sawReady) {
+				sawReady = liveSession.readySeen = true;
+				callConnected = true;
+				routeSwitchCount = 0;
+				liveBusyTill = 0;
+				listenGate.keepActive();
+			}
+			if (obj && obj.session_id && !activeSid) {
+				activeSid = obj.session_id;
+				saveSession();
+			}
+			if (obj && obj.session_id && !callSessionId) callSessionId = obj.session_id;
+			// Early connect: with the mic not yet attached, the wake sentence waits for
+			// resumeEarlySession to send it after attaching.
+			if (earlyLiveSession !== liveSession) liveSession.guiCauDanhThuc();
+		},
+		onSpeakStart: () => applyActions(turnTaker.ttsStart()),
+		onSpeakEnd: () => {
+			liveBusyTill = 0;
+			listenGate.keepActive();
+			applyActions(turnTaker.ttsEnd());
+		},
+		onInterrupted: () => {
+			endFollow(true);
+			listenGate.keepActive();
+			liveBusyTill = Date.now() + 120000;
+			liveReplyText = '';
+			liveReplyBubble = null;
+		},
+		// The main brain's complete result (tables, links, files) gets its own bubble:
+		// the conversation model reads only a summary aloud, so without it the detailed
+		// figures would disappear.
+		onToolResult: (tname, txt) => {
+			if (!String(txt || '').trim() || !callOnScreen()) return;
+			addAssistantMessage(txt, Date.now(), currentBrainPath());
+			logTurn('naota', txt, null, null);
+		},
+		onTool: (tname, toolStatus) => {
+			// A running tool means real work, not idleness: only done, connection close or a
+			// user stop may release it, and no arbitrary idle timeout may cancel a
+			// legitimate long job.
+			if (toolStatus === 'running') liveToolCalls++;
+			else {
+				liveToolCalls = Math.max(0, liveToolCalls - 1);
+				listenGate.keepActive();
+			}
+			if (toolStatus === 'running') applyActions(turnTaker.toolCall(tname));
+			else applyActions(turnTaker.turnDone());
+		},
+		onTranscript: (speaker, txt, isFinal) => {
+			const onScreen = callOnScreen();
+			if (speaker === 'user') {
+				if (txt.trim()) {
+					listenGate.keepActive();
+					liveBusyTill = Date.now() + 120000;
+				}
+				if (!onScreen) return;
+				if (isFinal && txt.trim()) {
+					nhapGiong('');
+					appendUserMessage(txt.trim(), []);
+					logTurn('user', txt.trim(), []);
+				} else nhapGiong(txt);
+				return;
+			}
+			liveReplyText += txt;
+			if (!onScreen) return;
+			if (!liveReplyBubble) liveReplyBubble = makeStreamBubble();
+			liveReplyBubble.dataset.md = liveReplyText; // copy yields source markdown, voice chats included
+			if (followActive())
+				startFollow(liveReplyBubble, liveReplyText, null, true); // text follows speech
+			else {
+				liveReplyBubble.querySelector('.bubble').innerHTML = markdownToHtml(
+					liveReplyText,
+					undefined,
+					liveReplyBubble.dataset.anhV,
+				);
+				stickToBottom();
+			}
+		},
+		onTurnDone() {
+			liveBusyTill = 0;
+			listenGate.keepActive();
+			if (liveReplyText.trim() && callOnScreen())
+				logTurn('naota', liveReplyText.trim(), null, null);
+			if (followState && followState.live && followState.el === liveReplyBubble)
+				followState.chuaXong = false; // render fully once speaker is silent
+			liveReplyText = '';
+			liveReplyBubble = null;
+			applyActions(turnTaker.turnDone());
+		},
+		onError: (note, errCode) => {
+			liveBusyTill = 0;
+			if (errCode === 'quota' || errCode === 'use_basic') {
+				// Not an error worth retrying: this route is exhausted (ChatGPT plan out of
+				// quota). Show one quiet line and move to the next route.
+				liveSession.doiDuong = true;
+				if (earlyLiveSession !== liveSession) flashNote(String(note || ''));
+				applyActions(turnTaker.turnDone());
+				// Mid-call with the line up, the provider may leave the dead session open, so
+				// close it and move on right away. Before the line is up, the failed-handshake
+				// branch below does the same.
+				if (sawReady && token === liveStartCounter && talkMode) {
+					stopLive();
+					switchCallRoute('');
+				}
+				return;
+			}
+			if (earlyLiveSession === liveSession) return; // early connect failed: stay silent, final reopens
+			addErrorMessage(
+				String(note || '').startsWith('mic:')
+					? window.t('app.mic_denied')
+					: window.t('app.live_error') + ' ' + note,
+			);
+			applyActions(turnTaker.turnDone());
+		},
+		// Closing before ready means it could not open: let the branch below switch to
+		// the Basic path.
+		onClosed() {
+			if (earlyLiveSession === liveSession) {
+				earlyLiveSession = null;
+				clearTimeout(liveSession.henHuy);
+				refreshCallBar();
+				return;
+			}
+			if (!sawReady || token !== liveStartCounter) return;
+			if (liveSession.doiDuong && talkMode) {
+				switchCallRoute('');
+				return;
+			} // quota ran out mid-call: next route now
+			// A Live link dropping mid-call (network, provider, browser) used to hang up the
+			// whole call. Now the call waits as it does after a silence, and speaking
+			// reopens Live. Only the Hang up button, the mascot or Esc ends the call.
+			if (!talkMode) return;
+			flashNote(window.t('call.dropped'));
+			liveAwaitingWake = true; // voiceFocusTick opens the wake listener
+			refreshCallBar();
+			refreshVoiceFocus();
+		},
+	});
+	liveSession.promise = liveStart;
+	const passed = await liveStart;
+	if (token !== liveStartCounter) return false;
+	if (early) {
+		// A failed early connect is dropped and waiting continues: the final sentence
+		// opens a fresh session (normal startLive).
+		if (!passed && earlyLiveSession === liveSession) {
+			earlyLiveSession = null;
+			clearTimeout(liveSession.henHuy);
+			refreshCallBar();
+		}
+		return passed;
+	}
+	if (!passed && liveSession.doiDuong && talkMode)
+		return switchCallRoute(liveSession.pendingWake || wakePhrase);
+	if (!passed) {
+		// Failed to open before ready. At the start of a call, switch to Basic as
+		// before. Mid-call, stay on ChatGPT Live, retry and then wait (reconnectBroken),
+		// without changing voice.
+		if (talkMode && !sawReady)
+			return callConnected ? reconnectBroken(wakePhrase, tryNo) : fallBackToStandard();
+		stopHandsFree();
+	}
+	return passed;
+}
+function stopLive() {
+	liveStartCounter++;
+	try {
+		if (window.NaotaVoiceLive) window.NaotaVoiceLive.stop();
+	} catch (err) {}
+}
+
+// The background strip (background-strip.js) reports how many jobs are running
+// so the orb can show an accurate suffix.
 window.NaotaOrb = {
-  setBackground: (n) => runActions(turn.setBackground(n)),
-  setVoiceJobs: (n) => datSoViecGiong(n),
+	setBackground: (num) => applyActions(turnTaker.setBackground(num)),
+	setVoiceJobs: (num) => setVoiceJobCount(num),
 };
 
-// ---- Voice V3: Naota TỰ HỎI THĂM khi việc nền chạy lâu ----
-// Giao việc xong mà im lặng hàng phút thì người dùng "không rõ nó có chạy nền thật hay
-// không": nên cho nó nói kiểu "để em xem nhé", "chờ em tý", "em vẫn chưa xong". Người thật
-// nhận việc lâu thì thỉnh thoảng ngẩng lên nói một câu, chứ không ngồi câm.
-//
-// Ba luật giữ cho nó không thành phiền:
-//   - THƯA DẦN: 25 giây, rồi 60, rồi 120, rồi mỗi 180 giây. Nhắc dày là tra tấn.
-//   - Chỉ nói khi RẢNH THẬT (đạo diễn cho phép: không ai đang nói, loa đang im). Chen một câu
-//     hỏi thăm vào giữa lời người dùng là đúng cái tội mà ngắt lời sinh ra để chữa.
-//   - Chỉ khi đang rảnh tay và loa đang bật. Gõ chữ thì màn hình đã có dải việc nền rồi.
-// Số việc đến từ /background (sổ thật của server), không phải đếm mò ở trình duyệt.
-let _soViecGiong = 0, _mocViecGiong = 0, _lanHoiTham = 0, _hoiThamTimer = null;
-const NHIP_HOI_THAM = [25000, 60000, 120000];   // sau đó lặp lại 180 giây một lần
-function datSoViecGiong(n) {
-  const so = Math.max(0, parseInt(n, 10) || 0);
-  if (so === _soViecGiong) return;
-  const truoc = _soViecGiong;
-  _soViecGiong = so;
-  if (so > 0 && truoc === 0) { _mocViecGiong = Date.now(); _lanHoiTham = 0; }
-  if (so === 0) { _mocViecGiong = 0; _lanHoiTham = 0; }
+// Voice check-ins while background work runs long, so a hands-free user is not
+// left wondering whether anything is happening. Rules: the gap grows (25 s, 60,
+// 120, then every 180 s); Naota speaks only when the director allows it (nobody
+// talking, speaker quiet); only in hands-free with the speaker on, since typing
+// users see the background strip. Job counts come from /background, the server's
+// own ledger.
+let voiceJobCount = 0,
+	voiceJobMark = 0,
+	checkInCount = 0,
+	checkInTimer = null;
+const CHECKIN_STEPS = [25000, 60000, 120000]; // then repeat every 180 seconds
+function setVoiceJobCount(num) {
+	const tally = Math.max(0, parseInt(num, 10) || 0);
+	if (tally === voiceJobCount) return;
+	const prevCount = voiceJobCount;
+	voiceJobCount = tally;
+	if (tally > 0 && prevCount === 0) {
+		voiceJobMark = Date.now();
+		checkInCount = 0;
+	}
+	if (tally === 0) {
+		voiceJobMark = 0;
+		checkInCount = 0;
+	}
 }
-function nhipHoiTham() {
-  return _lanHoiTham < NHIP_HOI_THAM.length ? NHIP_HOI_THAM[_lanHoiTham] : 180000;
+function scheduleCheckIn() {
+	return checkInCount < CHECKIN_STEPS.length ? CHECKIN_STEPS[checkInCount] : 180000;
 }
-function hoiThamViecNen() {
-  if (!_soViecGiong || !_mocViecGiong) return;
-  if (!handsFree || !voice.ttsEnabled) return;
-  if (!turn.canSpeakNow()) return;              // đang nghe người dùng nói, hay loa đang bận
-  if (Date.now() - _mocViecGiong < nhipHoiTham()) return;
-  // Quá hai phút thì đổi giọng điệu: thừa nhận là lâu, đừng "sắp xong rồi" mãi.
-  const key = (Date.now() - _mocViecGiong) > 120000 ? "app.voice_cho_viec_lau" : "app.voice_cho_viec";
-  const opts = String(window.t(key) || "").split("|").map(s => s.trim()).filter(Boolean);
-  if (!opts.length) return;
-  _lanHoiTham++;
-  _mocViecGiong = Date.now();
-  // uncounted: câu hỏi thăm không thuộc câu trả lời nào, không tính vào chữ hiện theo lời đọc.
-  voice.enqueueSpeak(opts[Math.floor(Math.random() * opts.length)], { uncounted: true });
+function checkBackgroundJobs() {
+	if (!voiceJobCount || !voiceJobMark) return;
+	if (!talkMode || !voice.ttsEnabled) return;
+	if (!turnTaker.canSpeakNow()) return; // user is speaking or the speaker is busy
+	if (Date.now() - voiceJobMark < scheduleCheckIn()) return;
+	// After two minutes, change tone: admit it is taking a while instead of
+	// repeating "almost done".
+	const labelKey =
+		Date.now() - voiceJobMark > 120000 ? 'app.voice_cho_viec_lau' : 'app.voice_cho_viec';
+	const options = String(window.t(labelKey) || '')
+		.split('|')
+		.map((str) => str.trim())
+		.filter(Boolean);
+	if (!options.length) return;
+	checkInCount++;
+	voiceJobMark = Date.now();
+	// uncounted: a check-in belongs to no answer and is excluded from
+	// text-follows-speech counting.
+	voice.enqueueSpeak(options[Math.floor(Math.random() * options.length)], { uncounted: true });
 }
-_hoiThamTimer = setInterval(hoiThamViecNen, 2000);
+checkInTimer = setInterval(checkBackgroundJobs, 2000);
 
-// ============================================
-// WebSocket
-// ============================================
-function connect() {
-  // Chống nối trùng: connect() giờ được gọi từ HAI đường (chuỗi retry 3s của onclose, và
-  // bộ hồi sức sau khi app màn hình chính bị iOS đóng băng nền). Hai đường cùng chạy mà
-  // không có chốt này là hai socket song song, mọi tin nhắn về gấp đôi.
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-  ws = new WebSocket(WS_URL);
-  _wsLastFrameAt = Date.now(); _wsPingAt = 0;
-  // a handshake that hangs (server busy, a proxy holding the request) used to leave the page "reconnecting"
-  // for minutes, since nothing retried a socket stuck in CONNECTING. Give it WS_MO_MS, then close it: onclose retries.
-  const dangMo = ws;
-  setTimeout(() => {
-    if (dangMo === ws && dangMo.readyState === WebSocket.CONNECTING) { _ghiDut("connect_timeout", false, 0); try { dangMo.close(); } catch (e) {} }
-  }, WS_MO_MS);
-  ws.onopen = () => { _wsMoLuc = Date.now(); };
-  // Mất socket là trạng thái THẬT người dùng cần thấy ("ĐANG KẾT NỐI LẠI"), không phải đoán.
-  ws.onclose = (e) => {
-    _ghiDut(e && e.code, !!(e && e.wasClean), _wsMoLuc);
-    if (!_wsMoLuc) _checkLoginAfterRefusal();
-    _wsMoLuc = 0;
-    try { runActions(turn.wsDown()); } catch (e2) {}
-    baoDutMang(true);
-    setTimeout(connect, 3000);
-  };
-  ws.onmessage = (e) => {
-    _wsLastFrameAt = Date.now(); _wsPingAt = 0;
-    const data = JSON.parse(e.data);
-    if (data.type !== "pong") handleMessage(data);
-  };
+// == WebSocket ==
+function dialSocket() {
+	// Guard against a duplicate connection: connect() has two callers now (the 3 s
+	// retry chain from onclose, and the revival after iOS froze the home-screen app
+	// in the background). Without this guard both could run, giving two parallel
+	// sockets and every message arriving twice.
+	if (
+		chatSocket &&
+		(chatSocket.readyState === WebSocket.OPEN || chatSocket.readyState === WebSocket.CONNECTING)
+	)
+		return;
+	chatSocket = new WebSocket(SOCKET_URL);
+	lastFrameAt = Date.now();
+	lastPingAt = 0;
+	// A stalled handshake (busy server, a proxy holding the request) used to leave
+	// the page "reconnecting" for minutes because nothing retried a socket stuck in
+	// CONNECTING. Allow it SOCKET_OPEN_MS, then close it so onclose retries.
+	const openSocket = chatSocket;
+	setTimeout(() => {
+		if (openSocket === chatSocket && openSocket.readyState === WebSocket.CONNECTING) {
+			logDisconnect('connect_timeout', false, 0);
+			try {
+				openSocket.close();
+			} catch (err) {}
+		}
+	}, SOCKET_OPEN_MS);
+	chatSocket.onopen = () => {
+		socketOpenedAt = Date.now();
+	};
+	// A lost socket is a real state the user must see ("RECONNECTING"), not a guess.
+	chatSocket.onclose = (ev) => {
+		logDisconnect(ev && ev.code, !!(ev && ev.wasClean), socketOpenedAt);
+		if (!socketOpenedAt) recheckLoginAfterRefusal();
+		socketOpenedAt = 0;
+		try {
+			applyActions(turnTaker.wsDown());
+		} catch (err2) {}
+		showOffline(true);
+		setTimeout(dialSocket, 3000);
+	};
+	chatSocket.onmessage = (ev) => {
+		lastFrameAt = Date.now();
+		lastPingAt = 0;
+		const pkt = JSON.parse(ev.data);
+		if (pkt.type !== 'pong') onServerMessage(pkt);
+	};
 }
 
-// ---- Socket chết mà không đóng ----
-// Máy ngủ, đổi Wi-Fi, router rớt kết nối: trình duyệt vẫn giữ socket ở trạng thái OPEN và không
-// bao giờ gọi onclose. Lượt chat vẫn chạy xong trên server, nhưng câu trả lời không tới được, nên
-// chữ "Naota đang suy nghĩ..." đếm mãi, người dùng phải gửi lại câu lệnh.
-// Im quá WS_IM_MS thì hỏi server một tiếng; không ai đáp trong WS_PONG_MS là socket chết thật:
-// bỏ nó, nối socket mới. Lời chào "hello" của socket mới đồng bộ lại lượt đang chạy và câu trả lời
-// đã xong trong lúc đứt.
-// pong wait 10s -> 20s. A server busy for a few seconds answers late, and dropping a live socket then only
-// adds a reconnect on top of the wait.
-const WS_IM_MS = 30000, WS_PONG_MS = 20000, WS_MO_MS = 10000;
-let _wsLastFrameAt = 0, _wsPingAt = 0;
+// Sockets that die without closing. A sleeping device, a Wi-Fi change or a
+// router drop leaves the browser holding an OPEN socket that never fires
+// onclose. The turn still completes on the server but the answer never arrives,
+// so "Naota is thinking..." counts forever and the user must resend. After
+// SOCKET_QUIET_MS of silence, ping the server; no reply within SOCKET_PONG_MS means the
+// socket is truly dead, so drop it and open a new one, whose "hello" resyncs
+// running turns and answers completed during the gap. The pong wait is 20 s
+// rather than 10 s: a server busy for a few seconds replies late, and dropping a
+// healthy socket then just adds a reconnect on top of the wait.
+const SOCKET_QUIET_MS = 30000,
+	SOCKET_PONG_MS = 20000,
+	SOCKET_OPEN_MS = 10000;
+let lastFrameAt = 0,
+	lastPingAt = 0;
 
-// ---- Dấu vết đứt kết nối ----
-// Từng gặp: Safari mất kết nối tới 10 phút trong khi Chrome mở cùng lúc vẫn chạy. Không có số liệu thì mỗi lần
-// chỉ đoán được. Mỗi lần đứt ghi mã đóng (1006 = đứt không lời chào, "ping" = socket im không đáp, "connect_timeout"
-// = bắt tay treo), socket đã sống bao lâu, mốc bắt đầu đứt; nối lại được thì gửi một lần về máy chủ (POST
-// /diag/ws-drops, xem ở /health/loop). Chỉ giữ 10 lần gần nhất, gửi hỏng thì bỏ.
-let _wsMoLuc = 0, _wsDut = [], _wsDutTu = 0;
-function _ghiDut(code, clean, moLuc) {
-  const now = Date.now();
-  if (!_wsDutTu) _wsDutTu = now;
-  _wsDut.push({ code: String(code == null ? "" : code), clean: !!clean, open_s: moLuc ? (now - moLuc) / 1000 : 0,
-    at: now / 1000 });
-  if (_wsDut.length > 10) _wsDut.shift();
+// Disconnect trail. Safari was once seen losing its connection for up to 10
+// minutes while Chrome alongside kept working, and without data every case was
+// guesswork. Each drop records the close code (1006 = dropped without a close
+// frame, "ping" = silent socket with no reply, "connect_timeout" = stalled
+// handshake), how long the socket lived and when the drop began; after
+// reconnecting, the record is sent once to the server (POST /diag/ws-drops,
+// visible at /health/loop). Only the latest 10 are kept, and a failed send is
+// discarded.
+let socketOpenedAt = 0,
+	socketDrops = [],
+	socketDropsSince = 0;
+function logDisconnect(errCode, cleanClose, openedAt) {
+	const nowTs = Date.now();
+	if (!socketDropsSince) socketDropsSince = nowTs;
+	socketDrops.push({
+		code: String(errCode == null ? '' : errCode),
+		clean: !!cleanClose,
+		open_s: openedAt ? (nowTs - openedAt) / 1000 : 0,
+		at: nowTs / 1000,
+	});
+	if (socketDrops.length > 10) socketDrops.shift();
 }
-// ---- A socket refused at the handshake: maybe the login, not the network (users) ----
-// The server refuses /ws when the session cookie is no longer valid (it expired after 30 days, a password change or a
-// reset signed every browser out). The browser only sees a socket that never opened, so the page said "Mất kết nối
-// tới máy chủ" and retried every 3 seconds forever, every list read 0, and restarting the server changed nothing.
-// Ask /auth/status (public, cheap) at most every 15 s; signed out means the sign-in screen, not "reconnecting".
-let _loginCheckAt = 0;
-// True once this page has seen a valid session. A browser that was never signed in (first visit, someone else's device)
-// also gets its socket refused, and must see a plain sign-in screen, not "your sign-in has expired" (2026-11-14).
-let _authedThisPage = false;
-async function _checkLoginAfterRefusal() {
-  if (Date.now() - _loginCheckAt < 15000) return;
-  _loginCheckAt = Date.now();
-  const s = await _fetchAuthStatus(1, 0);
-  if (!(s && s.auth_required && !s.authed)) return;
-  baoDutMang(false);
-  await initAuthGate();
-  const err = document.getElementById("authErr");
-  if (_authedThisPage && err && authOverlay && authOverlay.classList.contains("open")) err.textContent = window.t("app.ws_login_lost");
+// A socket rejected at the handshake can mean the login, not the network. The
+// server refuses /ws once the session cookie is invalid (expired after 30 days,
+// a password change, or a reset that signed out every browser). The browser just
+// sees a socket that never opened, so the page showed "Mat ket noi toi may chu",
+// retried every 3 seconds indefinitely, every list read 0, and restarting the
+// server did nothing. Query /auth/status (public, cheap) no more than once per
+// 15 s; signed out means the sign-in screen, not "reconnecting".
+let loginCheckedAt = 0;
+// Becomes true once this page has seen a valid session. A browser never signed
+// in (first visit, another person's device) also gets its socket refused and
+// must see a plain sign-in screen rather than "your sign-in has expired".
+let signedInHere = false;
+async function recheckLoginAfterRefusal() {
+	if (Date.now() - loginCheckedAt < 15000) return;
+	loginCheckedAt = Date.now();
+	const str = await fetchAuthState(1, 0);
+	if (!(str && str.auth_required && !str.authed)) return;
+	showOffline(false);
+	await setupAuthGate();
+	const failure = document.getElementById('authErr');
+	if (signedInHere && failure && authOverlay && authOverlay.classList.contains('open'))
+		failure.textContent = window.t('app.ws_login_lost');
 }
-// The same check when an HTTP call gets 401 while the socket is still open (fetch-gop.js raises the event): the
-// session expired mid-use, so chat still answered but images and lists failed silently (2026-11-10).
-window.addEventListener("naota:unauthorized", () => { _checkLoginAfterRefusal(); });
-function _baoDutVeMayChu() {
-  if (!_wsDut.length) return;
-  const body = { ua: navigator.userAgent, down_s: _wsDutTu ? (Date.now() - _wsDutTu) / 1000 : 0, drops: _wsDut };
-  _wsDut = []; _wsDutTu = 0;
-  try {
-    fetch("/diag/ws-drops", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
-      .catch(() => {});
-  } catch (e) {}
-}
-function _dropDeadSocket(why) {
-  _ghiDut(why || "ping", false, _wsMoLuc);
-  _wsMoLuc = 0;
-  const cu = ws;
-  ws = null;
-  if (cu) {
-    cu.onclose = null; cu.onmessage = null;
-    try { cu.close(); } catch (e) {}
-  }
-  try { runActions(turn.wsDown()); } catch (e) {}
-  baoDutMang(true);
-  connect();
-}
-function _checkSocket() {
-  if (!ws || ws.readyState !== WebSocket.OPEN || document.hidden) return;
-  const now = Date.now();
-  if (_wsPingAt) {
-    if (now - _wsPingAt > WS_PONG_MS) _dropDeadSocket();
-    return;
-  }
-  if (now - _wsLastFrameAt < WS_IM_MS) return;
-  _pingNow();
-}
-// Ask the server "still there?" now; _checkSocket drops the socket when no pong comes within WS_PONG_MS.
-function _pingNow() {
-  if (!ws || ws.readyState !== WebSocket.OPEN || _wsPingAt) return;
-  _wsPingAt = Date.now();
-  try { ws.send(JSON.stringify({ action: "ping" })); } catch (e) { _dropDeadSocket(); }
-}
-setInterval(_checkSocket, 5000);
-
-// ---- Hồi sức sau giấc ngủ nền (app "Thêm vào màn hình chính" trên iPhone) ----
-// iOS đóng băng toàn bộ JS khi app xuống nền: socket chết, tin nhắn đến trong lúc ngủ
-// không bao giờ tới luồng live. Tab Safari thường thì user vuốt F5 là xong; app standalone
-// KHÔNG có nút reload nào cả - nên phải tự hồi sức: nối lại socket ngay (không đợi chuỗi
-// retry 3s bắt kịp) và kéo lại hội thoại đang xem từ server để bù tin đã lỡ.
-let _hiddenAt = 0;
-let _daChao = false;   // đã nhận "hello" lần nào chưa: lần sau là socket nối lại
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { _hiddenAt = Date.now(); adaptive.save("hidden"); return; }
-  _resumeSauNgu(false);
+// Run the same check when an HTTP call returns 401 while the socket is still
+// open (fetch-gop.js fires the event): the session expired during use, so chat
+// kept answering while images and lists failed without a word.
+window.addEventListener('naota:unauthorized', () => {
+	recheckLoginAfterRefusal();
 });
-// bfcache trả trang về từ bộ nhớ (persisted): trạng thái là ảnh chụp cũ, luôn hồi sức.
-window.addEventListener("pageshow", (e) => { if (e.persisted) _resumeSauNgu(true); });
-function _resumeSauNgu(force) {
-  // A message sent before the app went to the background is still unconfirmed: the socket died under it. Reconnect
-  // now whatever the sleep length, `hello` sends it again.
-  if (ws && ws.readyState === WebSocket.OPEN && _unackedOverdue()) { _hiddenAt = 0; _dropDeadSocket(); return; }
-  // Ngủ dưới 20 giây (chuyển app qua lại) thì socket thường còn sống, đừng kéo lại hội
-  // thoại một cách ồn ào - trừ khi bfcache (force) vì khi đó không biết đã ngủ bao lâu.
-  if (!force && (!_hiddenAt || Date.now() - _hiddenAt < 20000)) return;
-  _hiddenAt = 0;
-  const socketConSong = !!(ws && ws.readyState === WebSocket.OPEN);
-  try { connect(); } catch (e) {}   // đã có chốt chống trùng, gọi thừa vô hại
-  // Socket còn sống thì tin đã đến khung hiện tại: giữ nguyên DOM, vị trí đọc và ô đang gõ.
-  // Chỉ đồng bộ từ server khi socket đứt hoặc trang trở về từ bfcache.
-  if (savedSessionId && (force || !socketConSong)) {
-    try { openStoredSession(savedSessionId); } catch (e) {}
-  } else if (savedSessionId && turns[savedSessionId] && turns[savedSessionId].running) {
-    // Customer report, 17/11/2026: asked on the phone, locked the screen, came back and the answer never showed, with
-    // no reload button in the home-screen app. This page still believed the turn was running, so the last-message
-    // check below stood aside, and a frozen socket only got dropped after the pong wait (up to 20 s more). The turn
-    // may well have ended while the phone slept and its `turn_done` was lost with the socket: reconnect now, and
-    // `hello` brings the turns really running plus the answers finished meanwhile.
-    _dropDeadSocket("resume");
-  } else if (savedSessionId) {
-    // Socket "còn sống" trên giấy: iOS hay trả về một socket readyState OPEN mà thực ra đã
-    // chết trong lúc app ngủ, tin tới lúc đó rơi mất. Từng gặp: hỏi một câu mà
-    // khung chat không có câu trả lời nào, phải hỏi lại. Hỏi server tin CUỐI một cái (rẻ),
-    // lệch với khung đang hiện thì mới tải lại, không thì để yên.
-    _dongBoNeuLech();
-    // such a socket was only noticed after WS_IM_MS of silence plus the pong wait, up to 50 s of a chat
-    // that looked stopped while its turn ran on the server. Ask the server right away instead.
-    _pingNow();
-  }
+function reportDropToServer() {
+	if (!socketDrops.length) return;
+	const payload = {
+		ua: navigator.userAgent,
+		down_s: socketDropsSince ? (Date.now() - socketDropsSince) / 1000 : 0,
+		drops: socketDrops,
+	};
+	socketDrops = [];
+	socketDropsSince = 0;
+	try {
+		fetch('/diag/ws-drops', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload),
+		}).catch(ignoreError);
+	} catch (err) {}
+}
+function discardDeadSocket(cause) {
+	logDisconnect(cause || 'ping', false, socketOpenedAt);
+	socketOpenedAt = 0;
+	const existing = chatSocket;
+	chatSocket = null;
+	if (existing) {
+		existing.onclose = null;
+		existing.onmessage = null;
+		try {
+			existing.close();
+		} catch (err) {}
+	}
+	try {
+		applyActions(turnTaker.wsDown());
+	} catch (err) {}
+	showOffline(true);
+	dialSocket();
+}
+function probeSocket() {
+	if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN || document.hidden) return;
+	const nowTs = Date.now();
+	if (lastPingAt) {
+		if (nowTs - lastPingAt > SOCKET_PONG_MS) discardDeadSocket();
+		return;
+	}
+	if (nowTs - lastFrameAt < SOCKET_QUIET_MS) return;
+	pingServer();
+}
+// Ping the server now; probeSocket drops the socket if no pong arrives within
+// SOCKET_PONG_MS.
+function pingServer() {
+	if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN || lastPingAt) return;
+	lastPingAt = Date.now();
+	try {
+		chatSocket.send(JSON.stringify({ action: 'ping' }));
+	} catch (err) {
+		discardDeadSocket();
+	}
+}
+setInterval(probeSocket, 5000);
+
+// Revival after background sleep (iPhone "Add to Home Screen" app). iOS freezes
+// all JS when such an app goes to the background: the socket dies and messages
+// sent meanwhile never reach the live stream. A normal Safari tab can be
+// refreshed by the user, but a standalone app has no reload button at all, so it
+// must revive itself: reconnect the socket immediately (not waiting for the 3 s
+// retry chain) and reload the open conversation from the server to fill in
+// missed messages.
+let pageHiddenAt = 0;
+let greetedOnce = false; // seen "hello" before: next one is a reconnect
+document.addEventListener('visibilitychange', () => {
+	if (document.hidden) {
+		pageHiddenAt = Date.now();
+		adaptUi.save('hidden');
+		return;
+	}
+	resumeAfterSleep(false);
+});
+// bfcache restored the page from memory (persisted): its state is an old
+// snapshot, so always revive.
+window.addEventListener('pageshow', (ev) => {
+	if (ev.persisted) resumeAfterSleep(true);
+});
+function resumeAfterSleep(forced) {
+	// A message sent before the app went to the background is still unconfirmed,
+	// meaning the socket died beneath it. Reconnect now regardless of sleep length;
+	// `hello` sends it again.
+	if (chatSocket && chatSocket.readyState === WebSocket.OPEN && unackedLate()) {
+		pageHiddenAt = 0;
+		discardDeadSocket();
+		return;
+	}
+	// Under 20 seconds asleep (switching apps) the socket usually survives, so skip
+	// a noisy conversation reload, unless bfcache forced it, since then the sleep
+	// length is unknown.
+	if (!forced && (!pageHiddenAt || Date.now() - pageHiddenAt < 20000)) return;
+	pageHiddenAt = 0;
+	const socketAlive = !!(chatSocket && chatSocket.readyState === WebSocket.OPEN);
+	try {
+		dialSocket();
+	} catch (err) {} // duplicate guard exists, extra call is harmless
+	// A live socket means messages already reached the current view: keep the DOM,
+	// scroll position and the text being typed. Sync from the server only when the
+	// socket dropped or the page came back from bfcache.
+	if (activeSid && (forced || !socketAlive)) {
+		try {
+			loadSession(activeSid);
+		} catch (err) {}
+	} else if (activeSid && turns[activeSid] && turns[activeSid].running) {
+		// Customer report: asked something on the phone, locked the screen, returned,
+		// and the answer never appeared, with no reload button in the home-screen app.
+		// The page still believed the turn was running, so the last-message check below
+		// stayed out of it, and a frozen socket was only dropped after the pong wait (up
+		// to 20 s more). The turn may have ended while the phone slept, its `turn_done`
+		// lost along with the socket: reconnect now, and `hello` returns the turns truly
+		// running plus answers finished in the meantime.
+		discardDeadSocket('resume');
+	} else if (activeSid) {
+		// A socket "alive" only on paper: iOS often hands back a socket with readyState
+		// OPEN that actually died while the app slept, and messages sent then are lost
+		// (a question once got no answer in the chat and had to be asked again). Cheaply
+		// ask the server for the last message and reload only if it differs from what is
+		// shown; otherwise leave things alone.
+		syncIfDrifted();
+		// Such a socket used to be caught only after SOCKET_QUIET_MS of silence plus the pong
+		// wait, up to 50 s of a chat that seemed stalled while its turn ran on the
+		// server. Ask the server immediately instead.
+		pingServer();
+	}
 }
 
-// So tin cuối trên server với tin cuối đang hiện; lệch thì tải lại hội thoại từ server.
-// Bỏ khối ẩn <!-- ... --> và khoảng trắng trước khi so, vì bản live và bản lưu có thể khác ở
-// đúng mấy chỗ đó.
-function _chuanTinSo(s) {
-  return String(s || "").replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+// Compare the server's last message with the last one on screen, and reload the
+// conversation from the server if they differ. Hidden <!-- ... --> blocks and
+// whitespace are stripped first, since the live and stored copies may differ in
+// just those places.
+function normalizeNumberText(str) {
+	return String(str || '')
+		.replace(/<!--[\s\S]*?-->/g, '')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.slice(0, 80);
 }
-async function _dongBoNeuLech(isRetry) {
-  const sid = savedSessionId;
-  if (!sid || (turns[sid] && turns[sid].running)) return;
-  // A chat being opened meanwhile (the Partners page reopening its chat after a reload) wins: never redraw over it.
-  const seq = sessionOpenSeq;
-  try {
-    const s = await (await fetch(`/sessions/${encodeURIComponent(sid)}?limit=1`)).json();
-    if (sid !== savedSessionId || seq !== sessionOpenSeq || !s || s.error || (turns[sid] && turns[sid].running)) return;
-    const m = (s.messages || []).slice(-1)[0];
-    if (!m) return;
-    const c = convo.length ? convo[convo.length - 1] : null;
-    const cungVai = !!c && ((m.role === "assistant") === (c.role === "naota"));
-    const chuSv = m.role === "user" ? chuNguoiGo(m.content || "") : (m.content || "");
-    if (!cungVai || _chuanTinSo(chuSv) !== _chuanTinSo(c.text)) openStoredSession(sid);
-    else _hideOpenNotice();   // what is on screen is current after all
-  } catch (e) {
-    // A phone just back from sleep often has no network for a second or two: ask once more instead of giving up.
-    if (!isRetry) setTimeout(() => _dongBoNeuLech(true), 2000);
-    // Customer report, 2026-11-20: giving up used to be silent, so the copy this browser kept looked current.
-    else if (sid === savedSessionId && seq === sessionOpenSeq && convo.length) _showOpenNotice(sid, "stale");
-  }
-}
-
-function handleMessage(data) {
-  // Server chào khi kết nối: đồng bộ các job vẫn đang chạy. Job thuộc server,
-  // không thuộc WebSocket nên đóng/F5 tab rồi mở lại vẫn xem và Stop được.
-  if (data.type === "hello") {
-    // Socket NỐI LẠI (không phải lần chào đầu): tin tới trong lúc đứt có thể đã rơi mất, ví dụ
-    // câu trả lời của một lượt chạy xong khi điện thoại đang tắt màn hình. Đồng bộ nhẹ.
-    // Customer report, 17/11/2026: the FIRST hello checks too. A home-screen app that iOS closed in the background starts
-    // again from this browser's own copy of the chat (restoreSession), so an answer finished while it was closed never
-    // showed: only a reconnect used to ask the server. One cheap read of the last message, a reload only when it differs.
-    setTimeout(_dongBoNeuLech, 300);
-    _baoDutVeMayChu();
-    // Nhóm chat: gói team_message/team_replies lỡ trong lúc mất kết nối không được gửi lại, nên trang Nhóm
-    // tự tải lại tin và kết cục lượt trả lời của nhóm đang mở khi socket nối lại.
-    if (_daChao) { try { window.dispatchEvent(new CustomEvent("naota:team-event", { detail: { type: "team_resync" } })); } catch (e) {} }
-    // T2: gói chat_reaction (trạng thái host đổi) lỡ trong lúc mất kết nối: hỏi lại reaction của phiên đang mở.
-    if (_daChao) { try { if (window.NaotaChatReactions && savedSessionId) window.NaotaChatReactions.refresh(savedSessionId); } catch (e) {} }
-    // Live inbox: a customer chat that changed while the socket was down sent its event to nobody. The open inbox reloads.
-    if (_daChao) { try { window.dispatchEvent(new CustomEvent("naota:conversations-changed", { detail: { ids: [], all: true } })); } catch (e) {} }
-    _daChao = true;
-    adaptiveCapable = (data.capabilities || []).includes("adaptive_voice_v1");
-    stopTag = data.stop_tag || null;
-    if (window.NaotaRunning) window.NaotaRunning.clear();
-    Object.keys(turns).forEach(sid => { if (turns[sid]) turns[sid].running = false; });
-    _luotDaDung = {};   // socket mới: turn_done của lượt đã dừng trên socket cũ không còn tới
-
-    (data.running || []).forEach(job => {
-      const sid = job.session_id;
-      if (!sid) return;
-      const old = turns[sid] || {};
-      turns[sid] = {
-        text: (job.text || old.text || ""),
-        bubble: old.bubble || null,
-        spoke: !!old.spoke,
-        running: true,
-      };
-      setSessionRunning(sid, true);
-    });
-    // Typed messages the old socket may have swallowed go out again now (the server drops a copy it already has).
-    _resendUnacked();
-    // Lượt của phiên đang xem đã xong trong lúc đứt (lỗi hoặc không có chữ thì không có gì để tải
-    // lại): bỏ chip "đang suy nghĩ" còn sót, không thì nó đếm mãi trong khi nút Gửi đã mở lại.
-    if (savedSessionId && !(turns[savedSessionId] && turns[savedSessionId].running)) hideActivity();
-    syncActiveUI();
-    notifySessions();
-    // Lượt đang chờ gói thuê bao mở lại hạn mức: dựng lại thẻ "tự chạy lại" cho phiên đang xem.
-    try { if (window.NaotaResume) window.NaotaResume.fromHello(data.resumes || [], savedSessionId); } catch (e) {}
-    runActions(turn.wsUp());   // socket đã nối: orb thôi "ĐANG KẾT NỐI LẠI"
-    baoDutMang(false);
-    redrawRunningTurn();       // after baoDutMang: it removes the shared chip, the running turn's included
-    if(adaptiveCapable) adaptiveOutbox.forEach(p=>ws.send(JSON.stringify(p.payload)));
-    guiTinDutMang();           // và những câu nói lúc mất mạng được gửi đi, không bốc hơi
-    return;
-  }
-  if (["voice_receipt","voice_commit_error"].includes(data.type)) { adaptiveReceipt(data); return; }
-  if (data.type==='voice_busy' && data.utterance_id) {
-    const pending=adaptiveOutbox.get(data.utterance_id);
-    if(pending) {
-      // Never retry an obsolete utterance into a new session or over a newer request.
-      const retry=()=>{if(adaptiveOutbox.get(data.utterance_id)===pending && !adaptiveCancelled.has(data.utterance_id) && ws && ws.readyState===WebSocket.OPEN) ws.send(JSON.stringify(pending.payload));};
-      if(performance.now()-pending.since<30000) setTimeout(retry,1000);
-      else if(!pending.retryButton && pending.element) {
-        const b=document.createElement('button');b.className='js-btn';b.type='button';b.textContent=window.t('app.adaptive_retry');b.onclick=()=>{pending.since=performance.now();retry();};pending.element.appendChild(b);pending.retryButton=b;
-        if(data.session_id===savedSessionId) {delete turns[data.session_id];hideActivity();syncActiveUI();runActions(turn.turnDone());ghiChuThoang(window.t('app.adaptive_not_sent'));}
-      }
-    }
-    return;
-  }
-  if (["voice_busy","voice_answer_unavailable"].includes(data.type)) { if(data.session_id===savedSessionId){ghiChuThoang(window.t('app.adaptive_received'));delete turns[data.session_id];syncActiveUI();runActions(turn.turnDone());} return; }
-  if (data.utterance_id && (adaptiveCancelled.has(data.utterance_id) || (adaptiveCurrent.has(data.session_id) && adaptiveCurrent.get(data.session_id)!==data.utterance_id))) {
-    if(data.type==='turn_done' && data.session_id===savedSessionId && _tinChoLuot) guiTinCho();
-    return;
-  }
-  if (data.type === "chat_ack") { _onChatAck(data); return; }
-  if (data.type === "ui_action") {
-    // Tool naota_ui (server) bảo dashboard mở trang / file / việc. ui-actions.js kiểm rồi làm
-    // và tự trả ui_result về server để tool trả lời model ngay trong lượt.
-    try { if (window.NaotaUiActions) window.NaotaUiActions.handle(data); } catch (e) {}
-    return;
-  }
-
-  // Định tuyến theo session_id: sự kiện của phiên ĐANG XEM thì render trực tiếp; phiên nền thì
-  // chỉ tích luỹ vào buffer + đánh dấu "đang chạy" ở Lịch sử (server đã tự lưu vào DB).
-  const sid = data.session_id || null;
-  const isActive = !!sid && sid === savedSessionId;
-  // CHỈ khung của một LƯỢT mới được dựng bộ đệm và đánh dấu phiên "đang chạy". Khung NGOÀI
-  // lượt (push của việc nền, inbox...) tuyệt đối không được: `turn_done` đã xoá turns[sid] khi
-  // lượt kết thúc, nên dựng lại ở đây là HỒI SINH một lượt đã chết với cờ running=true mà
-  // không còn turn_done nào tới để hạ nó xuống. Hậu quả dây chuyền: syncActiveUI khoá nút gửi,
-  // sendMessage nuốt lặng mọi tin sau đó, và vòng giữ mic không mở lại vì tưởng đang xử lý -
-  // khung chat chết cứng ở "đang suy nghĩ" ngay sau khi một việc nền báo xong. Đã gặp
-  // "sau khi có đoạn chạy nền thì không nói nữa luôn, không nhắn tiếp vào khung chat".
-  const KHUNG_LUOT = ["status", "tool_call", "tool_result", "stream", "response", "error", "turn_done"];
-  const t = !sid ? null
-    : (turns[sid] || (KHUNG_LUOT.includes(data.type)
-        ? (turns[sid] = { text: "", bubble: null, spoke: false, running: true })
-        : null));
-  // Khung của lượt MỚI đã về: server chỉ nhận tin mới khi job cũ đã dứt, và turn_done của job
-  // cũ đi trước trên cùng socket, nên nó không thể còn tới nữa - thôi chờ (xem _luotDaDung).
-  if (sid && _luotDaDung[sid] != null && data.type !== "turn_done" && KHUNG_LUOT.includes(data.type)
-      && t && t.id && t.id !== _luotDaDung[sid]) delete _luotDaDung[sid];
-
-  if (data.type === "turn_saved" || data.type === "chat_unread") {
-    // 19/11/2026: an answer was saved somewhere: the red dots on the rail (rail-unread.js) read their counts again.
-    try { window.dispatchEvent(new CustomEvent("naota:chat-activity", { detail: data })); } catch (e) {}
-    if (data.type === "chat_unread") return;
-  }
-  if (data.type === "chat_agent_reaction") {
-    // The chat's assistant put an emoji on the owner's message: chips under that bubble, kept in convo for F5.
-    try {
-      if (window.NaotaChatReactions && window.NaotaChatReactions.onAgentFrame) {
-        window.NaotaChatReactions.onAgentFrame(data, { isOpen: isActive, entryFor: isActive ? userEntryFor : null });
-      }
-      // A chat kept in the cache but not on screen: read it again, so going back draws the chip.
-      if (sid && sid !== savedSessionId && _phienCache.has(sid)) _taiPhien(sid).catch(() => {});
-    } catch (e) {}
-    return;
-  }
-  if (data.type === "turn_saved" || data.type === "chat_reaction") {
-    // T2: turn_saved mang mã tin của câu trả lời vừa lưu (bong bóng vừa chốt nhận data-mid, hiện nút thả cảm xúc);
-    // chat_reaction vẽ lại reaction của tin đó ở mọi bong bóng đang mở, kể cả khi đổi ở tab khác. Không đụng lượt đang chạy
-    // (cả hai gói nằm ngoài KHUNG_LUOT nên không dựng lại turns[sid]).
-    try { if (window.NaotaChatReactions) window.NaotaChatReactions.onFrame(data, { bubble: t && t.bubble }); } catch (e) {}
-    // a chat answered while another one is on screen (the owner switched away mid-turn): refresh its kept
-    // copy now, so going back draws the answer at once.
-    try {
-      if (data.type === "turn_saved" && sid && sid !== savedSessionId && _phienCache.has(sid)) _taiPhien(sid).catch(() => {});
-    } catch (e) {}
-    return;
-  }
-  if (data.type === "route") {
-    // each turn says which model really answers. The model chip follows it (amber dot on a fallback
-    // card) and the chat gets one quiet line when the turn moves to a fallback card or back. Outside KHUNG_LUOT: it
-    // comes before "status" and must not start a turn of its own.
-    let _dong = "";
-    try { if (window.NaotaModelBar && window.NaotaModelBar.noteRoute) _dong = window.NaotaModelBar.noteRoute(sid, data); } catch (e) {}
-    if (isActive && _dong) ghiDoiDuong(_dong);
-    return;
-  }
-  if (data.type === "external_message") {
-    // an outside AI posted into this chat through Naota Gate (server/chat_bridge.py). The server stored the
-    // message already; the tab looking at the chat draws the bubble now, then the answer streams in like any turn.
-    if (isActive) {
-      appendUserMessage(data.content || "", [], Date.now());
-      recordTurn("user", chuNguoiGo(data.content || ""), null, null);
-      scrollBottom(true);
-    }
-    notifySessions();
-    return;
-  }
-  if (data.type === "push") {
-    // Tin do việc chạy NỀN đẩy vào (việc Kanban / loop / nhắc hẹn xong), không thuộc lượt
-    // hỏi-đáp nào. KHÔNG đụng turns[sid]: lượt đang chạy (nếu có) vẫn stream bình thường,
-    // tin này chỉ chèn thêm một bong bóng. Server đã lưu vào kho phiên nên F5 vẫn còn.
-    // a "call me" reminder rings whichever chat is open. Its message usually lands in the brain's Naota Core
-    // chat (a reminder made without a chat id), so ringing only when that chat was the open one meant no call at all.
-    const daGoi = goiDenTheoLich(data.content || "");
-    if (isActive) {
-      const el = appendNaotaMessage(data.content || "");
-      recordTurn("naota", data.content || "", null, null);
-      // a reminder made with "call me" rings as an incoming call; otherwise a reminder that reads
-      // aloud plays its voice note at once.
-      if (!daGoi) ringReminder(el, data.content || "");
-      // The memory receipt line is not a message: no reactions, never read aloud.
-      if (el && el.classList.contains("msg-nho")) { scrollBottom(); notifySessions(); return; }
-      // Tin đẩy về có mã tin: gắn hàng sáu cảm xúc ngay, kể cả tin báo goal (không còn hàng A3 riêng).
-      if (el && data.message_id != null && window.NaotaChatReactions && window.NaotaChatReactions.attach) {
-        window.NaotaChatReactions.attach(el, { sid: data.session_id, mid: data.message_id, sha: data.content_sha || "",
-          reaction: null, entry: null });
-      }
-      scrollBottom();
-      // Đọc tin nền chỉ khi người dùng KHÔNG đang nói hay đang nghe Naota nói dở (Voice V1):
-      // chen một bản tin vào giữa câu người dùng là cắt ngang họ. Hoãn tới lúc rảnh.
-      // Khối thẻ mục tiêu (Resonance M4, chat-resonance.js) đã vẽ ở bong bóng trên: bóc khỏi bản dùng để ĐỌC.
-      if (window.NaotaResonance) data.content = window.NaotaResonance.tach(data.content || "").clean;
-      if (voice.ttsEnabled) {
-        // Đọc phần chữ, không đọc khối ẩn NAOTA_VIEC.
-        const _doc = window.NaotaViec ? window.NaotaViec.tach(data.content || "").clean : (data.content || "");
-        if (turn.canSpeakNow()) voice.enqueueSpeak(_doc, { uncounted: true });
-        else turn.defer(_doc);
-      }
-      try { if (el) el.scrollIntoView({ block: "nearest" }); } catch (e) {}
-    }
-    // Đang xem phiên KHÁC thì tin vẫn nằm trong kho phiên (server ghi trước khi bắn), chỉ là
-    // không hiện ở khung đang mở. Làm tươi Lịch sử để phiên đó nổi lên - không thì kết quả
-    // nằm im trong DB và người dùng không có cách nào biết là đã có.
-    notifySessions();
-    // Một việc nền vừa báo xong = hàng đợi vừa đổi. Hỏi lại ngay thay vì đợi hết nhịp 6 giây,
-    // để dải trạng thái không còn khoe một việc vừa kết thúc.
-    try { if (window.NaotaBackground) window.NaotaBackground.refresh(); } catch (e) {}
-    return;
-  }
-  if (data.type === "steer_ack" || data.type === "steer_read" || data.type === "steer_turn" || data.type === "steer_dropped") {
-    // a message sent while Naota works was received, read by the running turn, or is now its own turn.
-    // steer_dropped: Stop ended the turn it waited for, so it will not run by itself (server _start_steer_turn).
-    try { trangThaiBoSung(data); } catch (e) {}
-    // The running turn took the message in, so its answer now covers it: move that answer below it.
-    if (data.type === "steer_read" && isActive && t) { try { moveTurnBelow(t); } catch (e) {} }
-    return;
-  }
-  if (data.type === "session_read") {
-    // a chat was read (this tab or another): its red unread dot goes away in every history list.
-    try { window.dispatchEvent(new CustomEvent("naota:session-read", { detail: data })); } catch (e) {}
-    return;
-  }
-  if (data.type === "agent_read") {
-    // a partner chat was read or muted (this tab or another): the Partners list reads its counts again.
-    try { window.dispatchEvent(new CustomEvent("naota:agent-read", { detail: data })); } catch (e) {}
-    return;
-  }
-  if (data.type === "conversations_changed") {
-    // Live inbox (server/inbox_live.py): these customer chats changed. The Conversations page reloads its list and the
-    // open chat on this instead of every 5 seconds; other pages ignore it.
-    try { window.dispatchEvent(new CustomEvent("naota:conversations-changed", { detail: data })); } catch (e) {}
-    return;
-  }
-  if (data.type === "team_message" || data.type === "team_state" || data.type === "team_replies" || data.type === "team_typing" ||
-      data.type === "team_read") {
-    // Nhóm chat team (T1): tin mới của thành viên, hàng đợi đổi. Trang Nhóm (teams.js) nghe sự kiện này để vẽ lại;
-    // trang khác bỏ qua. Không đụng khung chat chính.
-    try { window.dispatchEvent(new CustomEvent("naota:team-event", { detail: data })); } catch (e) {}
-    return;
-  }
-  if (data.type === "resonance_agents") {
-    // T0 nhóm chat team: trợ lý vừa được bật, tắt Cộng hưởng (tab này hay tab khác). Trang Cộng sự, bảng bên phải và trang Cài đặt tự tải lại trạng thái thật.
-    try { window.dispatchEvent(new CustomEvent("naota:resonance-agents-changed")); } catch (e) {}
-    return;
-  }
-  if (data.type === "brain_follow") {
-    // the turn ran on the brain this chat belongs to, not the one picked on screen. Say so in the chat.
-    if (isActive) veNhanBrain(data.brain_name || "", data.brain_ui || "");
-    return;
-  }
-  if (data.type === "inbox") {
-    // Việc nền vừa để lại một mẩu thư → chấm đỏ trên chuông nhảy NGAY, không đợi tải lại
-    // trang. Nếu thư thuộc đúng hội thoại đang mở thì coi như đã đọc luôn: người dùng đang
-    // nhìn thẳng vào nội dung, bắt họ bấm thêm một lần nữa trong hòm là đếm hai lần.
-    try {
-      if (window.NaotaInbox) {
-        if (sid && sid === savedSessionId) window.NaotaInbox.docPhien(sid);
-        else window.NaotaInbox.refresh();
-      }
-    } catch (e) {}
-    // `cleared`: a notice turned read (approval answered), not new work.
-    if (!data.cleared) { try { if (window.NaotaStar) window.NaotaStar.moment("work"); } catch (e) {} }
-    return;
-  }
-  if (data.type === "status") {
-    if (t) t.running = true;
-    setSessionRunning(sid, true);
-    if (isActive) { runActions(turn.turnStart()); showActivity(escapeHtml(data.content || "")); syncActiveUI(); }
-  } else if (data.type === "tool_call") {
-    if (t && window.NaotaSteps) t.buoc = window.NaotaSteps.nhan(t.buoc, data);
-    emitTurnProgress(sid);
-    if (isActive) {
-      runActions(turn.toolCall(data.tool || ""));
-      veKhoiBuoc(t, true);
-      // chip = dong dang chay + dong ho, luon nam duoi khoi. Ghi cung nhan RO VIEC nhu khoi
-      // ("Chay lenh: git status") thay cho "Dang goi: Bash".
-      const _nhan = window.NaotaSteps ? window.NaotaSteps.nhanDong(data) : (data.content || "");
-      // The engine just updated its plan: the chip says where it is in it ("Plan 2/5: Write the tests").
-      const _plan = (data.plan && window.NaotaSteps && window.NaotaSteps.planLine) ? window.NaotaSteps.planLine(t && t.buoc) : "";
-      showActivity(escapeHtml(_plan || _nhan));
-    }
-  } else if (data.type === "thinking") {
-    // A summary of the model's thinking (Antigravity over agy acp, server/agy_acp.py): one more step of the block, and
-    // the chip says what the model is weighing until the answer starts streaming.
-    if (t && window.NaotaSteps) t.buoc = window.NaotaSteps.nhan(t.buoc, data);
-    emitTurnProgress(sid);
-    if (isActive) {
-      veKhoiBuoc(t, true);
-      if (t && !t.bubble && window.NaotaSteps) showActivity(Icons.msg("brain", window.NaotaSteps.nhanDong(data)));
-    }
-  } else if (data.type === "tool_result") {
-    if (t && window.NaotaSteps) t.buoc = window.NaotaSteps.nhan(t.buoc, data);
-    emitTurnProgress(sid);
-    if (isActive) { veKhoiBuoc(t, true); showActivity(Icons.msg("check", window.t("app.act_analyzing"), { cls: "ic-ok" })); }
-  } else if (data.type === "stream") {
-    if (!t) return;
-    t.text += (data.content || "");
-    if (isActive) {
-      petReact("viet");   // chữ trả lời đang chảy về: linh vật chuyển từ nghĩ sang cắm cúi viết
-      if (!t.bubble) { t.bubble = createStreamingBubble(); showActivity(Icons.msg("pen-line", window.t("app.act_writing"))); }
-      t.bubble.dataset.md = t.text;   // copy giữa chừng vẫn ra markdown gốc, kể cả khi đang đọc theo giọng
-      // V3: đang nói chuyện bằng giọng thì chữ hiện THEO LỜI ĐỌC, không hiện trước loa.
-      if (dangTheoLoi() && data.tts !== false && !t.imLoa) batTheoLoi(t.bubble, t.text, null, false);
-      else henVeStream(t);   // Gom mẩu, không dựng lại cả bài mỗi vài ký tự
-      // Đọc NGAY đoạn trung gian (chỉ đọc phiên đang xem). OpenRouter gửi tts:false → đọc 1 lần ở cuối.
-      // Voice V3: gom chữ stream thành CỤM đọc được (voice-chunker.js) thay vì đọc từng mẩu.
-      // Trước đây mỗi khung stream của bộ não chính (vài từ) là một yêu cầu TTS riêng nên nghe
-      // cà nhắc; làn nhanh gửi nguyên câu thì qua đây vẫn phát ngay. OpenRouter gửi tts:false
-      // -> đọc 1 lần ở cuối.
-      if (voice.ttsEnabled && data.tts !== false) {
-        docCum(cum.push(data.content || "", Date.now()), t);
-        batDongHoCum();
-      }
-    }
-  } else if (data.type === "response") {
-    // Lượt vấp hạn mức gói thuê bao: câu báo đã hiện ở bong bóng lỗi (kèm thẻ tự chạy lại) và
-    // server không có câu trả lời nào, nên không vẽ thêm bong bóng "(không có nội dung)".
-    // Cùng luật cho MỌI lỗi engine (sai key, model 404, CLI thoát 1): bong bóng đỏ đã nói rõ,
-    // vẽ thêm một bong bóng xám "(không có nội dung)" ngay dưới chỉ làm người dùng tưởng lỗi kép.
-    if (t && (t.limit || (t.errored && !(t.text || "").trim())) && !(data.content || "").trim()) {
-      if (isActive) { hideActivity(); veKhoiBuoc(t, false); runActions(turn.turnDone()); }
-      refreshUsage();
-      return;
-    }
-    // /goal: dòng ẩn NAOTA_GOAL bóc ra TRƯỚC khối hỏi ngược, và đọc cả trong chữ đã stream khi khung
-    // response không mang lại nội dung. Chỉ ghi nhận ở đây; việc QUYẾT ĐỊNH chạy tiếp để turn_done làm.
-    const _gl = window.NaotaLenh ? window.NaotaLenh.tachMucTieu(data.content || "") : { clean: data.content || "", goal: null };
-    const { clean: askClean, ask } = window.NaotaAsk.extract(_gl.clean);
-    try {
-      if (window.NaotaLenh) {
-        const _mk = _gl.goal || window.NaotaLenh.tachMucTieu((t && t.text) || "").goal;
-        window.NaotaLenh.ghiNhan(sid, _mk, !!ask);
-      }
-    } catch (e) {}
-    huyVeStream(t);   // lượt chốt vẽ bản cuối ngay dưới, nhịp vẽ đang hẹn không được đè lên nó
-    // `replace` = the server's corrected answer of this turn (an assistant's marker lines stripped). Empty
-    // means nothing is left to show (an emoji with no words): the bubble and its kept copy go, never the raw text.
-    if (data.replace && t && !(data.content || "").trim()) {
-      if (t.rec) { const _i = convo.indexOf(t.rec); if (_i >= 0) { convo.splice(_i, 1); persistSession(); } t.rec = null; }
-      t.text = "";
-      if (isActive) {
-        hideActivity(); veKhoiBuoc(t, false);
-        if (t.bubble && t.bubble.parentNode) t.bubble.parentNode.removeChild(t.bubble);
-      }
-      t.bubble = null;
-      refreshUsage();
-      return;
-    }
-    const finalText = askClean || (t && t.text) || "";
-    const shownText = finalText || window.t("app.no_content");
-    if (t) t.text = shownText;
-    if (isActive) {
-      hideActivity();
-      veKhoiBuoc(t, false);   // het luot: khoi tien trinh gap thanh mot dong "Da chay N buoc"
-      let msgEl = t && t.bubble;
-      if (!msgEl) msgEl = appendNaotaMessage(shownText);
-      if (t && t.bubble) msgEl.dataset.md = shownText;   // copy ra markdown gốc dù đọc theo giọng hay không
-      if (dangTheoLoi() && t && finalText && !t.imLoa) {
-        batTheoLoi(msgEl, shownText, ask, false);        // V3: chữ theo lời tới khi đọc xong, rồi vẽ đủ + chip
-      } else {
-        if (t && t.bubble) msgEl.querySelector(".bubble").innerHTML = markdownToHtml(shownText, undefined, msgEl.dataset.anhV);
-        if (ask) window.NaotaAsk.render(msgEl, ask, true);   // chip chỉ mọc khi lượt xong
-      }
-      _renderCtxLine(msgEl, data);   // lượt này đi đường nào, tốn bao nhiêu
-      // V3: bộ não giọng vừa giao một việc chạy NỀN (tách nói khỏi làm). Ghi rõ dưới câu xác
-      // nhận để người dùng biết việc đã nhận; kết quả về sau bằng khung push (tự đọc khi loa rảnh).
-      // vẽ bằng chat-viec.js (dòng gọn có icon) và GHI kèm khối NAOTA_VIEC vào bản lưu
-      // cục bộ, để F5 vẫn còn dòng này. Server cũng lưu khối đó trong kho phiên.
-      let _ghi = finalText;
-      if (data.background) {
-        const _v = { kind: "voice", status: "giao", title: String(data.background).slice(0, 160) };
-        if (window.NaotaViec) window.NaotaViec.ve(msgEl, _v);
-        _ghi = finalText + "\n\n<!-- NAOTA_VIEC: " + JSON.stringify(_v) + " -->";
-      }
-      if (finalText.trim()) {
-        // The corrected answer (`replace`) updates this turn's kept copy instead of keeping the answer twice.
-        if (t && t.rec && data.replace) { t.rec.text = _ghi; t.rec.ask = ask || null; persistSession(); }
-        else { recordTurn("naota", _ghi, null, ask, t && t.buoc); if (t) t.rec = convo[convo.length - 1]; }
-      }
-      // T2: bong bóng vừa chốt chờ gói turn_saved mang mã tin; có mã mới hiện nút thả cảm xúc.
-      try {
-        if (window.NaotaChatReactions) window.NaotaChatReactions.expect(sid, msgEl, finalText.trim() ? ((t && t.rec) || convo[convo.length - 1]) : null);
-      } catch (e) {}
-      // Có câu trả lời thật thì linh vật vui một nhịp. Đang đọc thành tiếng thì nó tự đợi đọc
-      // xong mới nhảy (pet.js giữ cờ choXong), nên gọi ngay ở đây là đủ.
-      if (finalText.trim()) petReact("xong");
-      // Naota vừa làm một việc nhiều bước cho người dùng: một khoảnh khắc vui để mời tặng sao GitHub
-      // (star-nudge.js tự đợi người dùng rảnh tay, server quyết định có mời không).
-      try { if (finalText.trim() && t && ((t.buoc && t.buoc.so) || 0) >= 3 && window.NaotaStar) window.NaotaStar.moment("work"); } catch (e) {}
-      // Mỗi lượt xong, Claude Code / Codex vừa báo hạn mức gói mới: vòng tròn cạnh chip Effort đọc lại (plan-limit.js).
-      try { if (window.NaotaPlanLimit) window.NaotaPlanLimit.refresh(); } catch (e) {}
-      // data.tts === false: khung "response" này KHÔNG được đọc (vd bản sửa lại sau khi bóc
-      // NAOTA_LESSON của phiên trợ lý) - giống hệt cách nhánh "stream" đã tôn trọng data.tts.
-      if (voice.ttsEnabled && t && data.tts !== false) {
-        docCum(cum.flush(), t);                              // đẩy nốt phần đuôi chưa khép câu
-        // Đánh dấu ĐÃ ĐỌC ngay sau khi gọi, không chỉ đọc điều kiện: thiếu dòng này thì một
-        // khung "response" thứ hai của CÙNG lượt (vd bản sửa lại) sẽ gọi speak() lần nữa,
-        // cắt ngang rồi phát lại từ đầu.
-        if (!t.spoke && finalText) { voice.speak(finalText); t.spoke = true; }   // engine gửi tts:false: đọc 1 lần ở cuối
-      } else cum.reset();
-      maybeAutoLearn();
-    }
-    refreshUsage();     // cập nhật panel Mức dùng sau mỗi lượt
-  } else if (data.type === "error") {
-    if (t && data.limit) t.limit = data.limit;
-    if (t) t.errored = true;   // khung response rỗng theo sau không vẽ thêm "(không có nội dung)"
-    try { if (window.NaotaLenh) window.NaotaLenh.baoLoi(sid); } catch (e) {}   // /goal không chạy tiếp qua một vòng lỗi
-    if (isActive) {
-      hideActivity();
-      veKhoiBuoc(t, false);
-      const errEl = appendNaotaError(data.content);
-      runActions(turn.turnDone());   // lỗi cũng là hết lượt; turn_done theo sau chỉ lặp lại
-      if (data.limit) {
-        // Hết lượt gói thuê bao: câu báo là tin cuối của lượt (server không trả gì thêm), ghi
-        // vào convo để F5 còn thấy, rồi gắn thẻ "tự chạy lại" dưới nó (limit-resume.js).
-        recordTurn("naota", data.content || "", null, null);
-        try { if (window.NaotaResume) window.NaotaResume.attach(errEl, sid, data.limit); } catch (e) {}
-      }
-    }
-  } else if (data.type === "resume") {
-    // Trạng thái lịch tự chạy lại (hẹn / tắt / đang chạy / huỷ) - thẻ tự vẽ lại.
-    // "partial" = hết lượt giữa câu trả lời; thẻ "Chạy lại ngay" gắn dưới chính câu trả lời dở đó.
-    try {
-      if (window.NaotaResume && data.reason === "partial" && isActive) {
-        const _dos = chatArea.querySelectorAll(".msg-naota");
-        const _cuoi = (t && t.bubble) || _dos[_dos.length - 1];
-        if (_cuoi) window.NaotaResume.attach(_cuoi, sid, { engine: data.engine || "" });
-      }
-    } catch (e) {}
-    try { if (window.NaotaResume) window.NaotaResume.onFrame(data); } catch (e) {}
-  } else if (data.type === "reroute") {
-    // đường đang chạy hết lượt TRƯỚC khi viết chữ hay gọi công cụ nào, server chạy lại đúng lượt
-    // này bằng đường kế tiếp. Bỏ những gì lần chạy đầu đã vẽ (câu "hết lượt" lỡ stream ra), để lại một dòng
-    // nói vì sao đổi đường, rồi chờ câu trả lời của đường mới như một lượt thường.
-    if (t) { t.text = ""; t.limit = null; t.errored = false; t.spoke = false; }
-    if (isActive) {
-      huyVeStream(t);
-      if (t && t.bubble) { try { t.bubble.remove(); } catch (e) {} t.bubble = null; }
-      cum.reset();
-      ghiDoiDuong(data.content || "");
-      showActivity(escapeHtml(data.content || ""));
-    }
-  } else if (data.type === "wf_event") {
-    // Tiến độ từng bước của một lần chạy quy trình (trang Cộng sự vẽ ở cột phải). Khung chat
-    // không vẽ gì: chip trạng thái đã đi bằng khung status riêng.
-    try { if (window.NaotaWorkspace) window.NaotaWorkspace.onWfEvent(data); } catch (e) {}
-  } else if (data.type === "user_text") {
-    if (data.voice_turn_id && (!t || String(t.id) !== String(data.voice_turn_id))) return;
-    // Lượt nói: server đã DIỄN GIẢI câu máy nghe (lớp sửa theo ngữ cảnh, hoặc bộ não giọng
-    // viết lại dòng NAOTA_NGHE). Bong bóng người dùng đang hiện chữ thô của máy nghe, nên thay
-    // bằng câu đã diễn giải và ghi chữ thô nhỏ bên dưới để đối chiếu. Ví dụ: nói
-    // "Naota" mà bong bóng vẫn "Nauta" thì không biết Naota đã hiểu đúng chưa.
-    // CỬA TẠP ÂM: bộ não giọng xét ra cả lượt chỉ là tiếng TV hay người khác trong phòng,
-    // không có câu nào nói với Naota. Gỡ HẲN bong bóng (ẩn luôn để mắt
-    // chỉ còn nội dung đang bàn), server đã xoá tin khỏi kho phiên nên F5 cũng không thấy lại.
-    // Chỉ để lại một dòng ghi chú tự tắt: im hoàn toàn thì lúc cửa xét NHẦM, người dùng nói mà
-    // không có gì xảy ra, trông y hệt mic hỏng và không có đầu mối nào để đi tắt bớt lọc.
-    if (data.bo_qua) {
-      if (isActive && goTinNguoiDungCuoi(data.raw || "")) ghiChuThoang(window.t("app.tap_am_bo_qua"));
-    } else if (isActive) capNhatTinNguoiDung(data.text || "", data.raw || "");
-  } else if (data.type === "system") {
-    if (isActive) appendNaotaMessage(data.content);
-  } else if (data.type === "turn_done") {
-    // Lượt của phiên này kết thúc (xong / lỗi / bị dừng): bỏ cờ chạy, dọn buffer, refresh Lịch sử.
-    // turn_done của lượt ĐÃ DỪNG mà về sau khi lượt mới đã gửi (câu nói chen ngang, lưới thời
-    // gian nổ trước) thì chỉ là tiếng vọng: bỏ qua, không xoá trạng thái lượt mới đang chạy.
-    const _idDung = _luotDaDung[sid];
-    if (_idDung != null) {
-      delete _luotDaDung[sid];
-      if (t && t.id && t.id !== _idDung) return;
-    }
-    try { if (window.NaotaResume) window.NaotaResume.turnDone(sid); } catch (e) {}
-    // Trang Cộng sự phải biết lượt đã đóng: tiến độ quy trình còn kẹt ở "đang chạy" thì icon
-    // quay mãi ở cột trái, kể cả khi lượt chết theo đường không kịp phát sự kiện nào.
-    try { if (window.NaotaWorkspace) window.NaotaWorkspace.onTurnDone(sid); } catch (e) {}
-    if (t) t.running = false;
-    setSessionRunning(sid, false);
-    // Chip "Đang soạn câu trả lời..." phải TẮT ở đây chứ không chỉ ở nhánh `response`: lượt
-    // của phiên quy trình (trang Cộng sự) kết thúc bằng `stream` + `turn_done`, không có
-    // `response` nào, nên trước đây chip đứng lại đếm giờ mãi dù kết quả đã in xong. Gọi thêm
-    // một lần ở đây vô hại với lượt thường - hideActivity() là thao tác không cộng dồn.
-    if (isActive) { hideActivity(); veKhoiBuoc(t, false); syncActiveUI(); runActions(turn.turnDone()); cum.reset(); }
-    // T2: bong bóng hay mã tin còn chờ ghép của lượt này chỉ sống thêm một quãng ngắn (xem chat-reactions.js).
-    try { if (window.NaotaChatReactions) window.NaotaChatReactions.turnDone(sid); } catch (e) {}
-    // Lượt vừa xong có thể đã tạo hay cài skill, agent, workflow: menu "/" lần tới nạp lại, không dùng bản cũ.
-    try { if (window.NaotaSlash && window.NaotaSlash.boCache) window.NaotaSlash.boCache(); } catch (e) {}
-    if (sid) delete turns[sid];
-    if (isActive && _tinChoLuot) guiTinCho();   // câu người dùng chen ngang: lượt cũ dừng hẳn rồi thì gửi
-    if (isActive) guiCauChoLuot();               // câu nói lúc đang trả lời (cuộc gọi): gửi nếu loa đã im
-    // a finished turn may have changed what the console pages show (a skill, a connection, a setting):
-    // forget the copies they would otherwise draw first (fetch-gop.js).
-    try { if (window.NaotaFetchGop && window.NaotaFetchGop.forget) window.NaotaFetchGop.forget(); } catch (e) {}
-    notifySessions();
-    // Lượt vừa xong có thể đã giao việc nền. Đây là ĐÚNG khoảnh khắc người dùng đọc câu trả
-    // lời "em đã giao 3 việc" và tự hỏi nó có chạy thật không - dải phải trả lời được ngay.
-    try { if (window.NaotaBackground) window.NaotaBackground.refresh(); } catch (e) {}
-    // /goal: lượt vừa đóng, đây là lúc duy nhất quyết định có tự gửi vòng tiếp không. Gọi cho cả chat
-    // chạy nền: mục tiêu của chat đó ghi nhận vòng đã xong, mở lại chat là nó đi tiếp.
-    try { if (window.NaotaLenh) window.NaotaLenh.hetLuot(sid); } catch (e) {}
-    // The likely next message in the empty box (chat-suggest.js). Not during a voice call: nobody types there.
-    try {
-      if (isActive && chatSuggest && !handsFreeActive() && convo.length && convo[convo.length - 1].role === "naota") {
-        const _want = sid;
-        chatSuggest.request(convo.slice(-6).map(m => ({ role: m.role === "user" ? "user" : "assistant", text: m.text })))
-          .then(() => { if (savedSessionId !== _want) dropSuggest(); });
-      }
-    } catch (e) {}
-  }
+async function syncIfDrifted(retrying) {
+	const chatId = activeSid;
+	if (!chatId || (turns[chatId] && turns[chatId].running)) return;
+	// If a chat is being opened in the meantime (the Partners page reopening its
+	// chat after a reload), it takes priority: never redraw on top of it.
+	const openSeq = openCounter;
+	try {
+		const str = await (await fetch(`/sessions/${encodeURIComponent(chatId)}?limit=1`)).json();
+		if (
+			chatId !== activeSid ||
+			openSeq !== openCounter ||
+			!str ||
+			str.error ||
+			(turns[chatId] && turns[chatId].running)
+		)
+			return;
+		const msg = (str.messages || []).slice(-1)[0];
+		if (!msg) return;
+		const each = chatLog.length ? chatLog[chatLog.length - 1] : null;
+		const sameRole = !!each && (msg.role === 'assistant') === (each.role === 'naota');
+		const serverText = msg.role === 'user' ? chuNguoiGo(msg.content || '') : msg.content || '';
+		if (!sameRole || normalizeNumberText(serverText) !== normalizeNumberText(each.text))
+			loadSession(chatId);
+		else clearOpenNotice(); // the screen was up to date after all
+	} catch (err) {
+		// A phone just woken often lacks network for a second or two: try once more
+		// rather than giving up.
+		if (!retrying) setTimeout(() => syncIfDrifted(true), 2000);
+		// Customer report: giving up used to happen silently, so the copy this browser
+		// held looked current.
+		else if (chatId === activeSid && openSeq === openCounter && chatLog.length)
+			showOpenNoticeLine(chatId, 'stale');
+	}
 }
 
-// ============================================
-// Messages
-// ============================================
-// Lượt Enter đang ĐỢI file tải lên xong. Chỉ giữ một lượt: bấm Enter hai lần trong lúc chờ
-// không được thành hai tin.
-let _choTaiLen = null;
-// A working-folder pin held on the empty chat: the first turn is sent once its /pin request settles.
-let _pinWait = null;
-let _sendEpoch = 0;   // callbacks queued in an old voice/chat context may not send in a new one
+function onServerMessage(pkt) {
+	// Server greeting on connect: resync jobs still running. Jobs belong to the
+	// server rather than the WebSocket, so after closing or refreshing the tab they
+	// can still be watched and stopped.
+	if (pkt.type === 'hello') {
+		// On a reconnect, messages sent during the gap may be lost, e.g. the answer of a
+		// turn that finished while the phone screen was off, so do a light sync. The
+		// first hello checks as well: a home-screen app that iOS closed in the
+		// background restarts from this browser's own chat copy (reloadSession), so an
+		// answer completed while closed never appeared when only reconnects asked the
+		// server. One cheap last-message read, reloading only on a difference.
+		setTimeout(syncIfDrifted, 300);
+		reportDropToServer();
+		// Team chat: team_message/team_replies packets missed while disconnected are
+		// never resent, so on reconnect the Teams page reloads the messages and the
+		// reply outcome of the open team.
+		if (greetedOnce) {
+			try {
+				window.dispatchEvent(
+					new CustomEvent('naota:team-event', { detail: { type: 'team_resync' } }),
+				);
+			} catch (err) {}
+		}
+		// T2: chat_reaction packets (host state changes) missed while disconnected:
+		// fetch the open chat's reactions again.
+		if (greetedOnce) {
+			try {
+				if (window.NaotaChatReactions && activeSid) window.NaotaChatReactions.refresh(activeSid);
+			} catch (err) {}
+		}
+		// Live inbox: a customer chat that changed while the socket was down sent its
+		// event nowhere, so the open inbox reloads.
+		if (greetedOnce) {
+			try {
+				window.dispatchEvent(
+					new CustomEvent('naota:conversations-changed', { detail: { ids: [], all: true } }),
+				);
+			} catch (err) {}
+		}
+		greetedOnce = true;
+		supportsAdaptive = (pkt.capabilities || []).includes('adaptive_voice_v1');
+		stopToken = pkt.stop_tag || null;
+		if (window.NaotaRunning) window.NaotaRunning.clear();
+		Object.keys(turns).forEach((chatId) => {
+			if (turns[chatId]) turns[chatId].running = false;
+		});
+		stoppedTurns = {}; // new socket: old socket's stopped turn_done won't come
 
-// ---- Tin đang đợi lượt cũ dừng HẲN rồi mới gửi ----
-// Server từ chối tin mới khi phiên còn job đang chạy ("Phiên này đang trả lời - đợi lượt hiện
-// tại xong đã"), mà lệnh Dừng chỉ HUỶ job chứ không kết thúc nó tức thì: engine CLI có thể mất
-// cả giây mới thật sự dừng. Gửi ngay sau stopCurrent() là rơi đúng vào lời từ chối đó, và câu
-// người dùng vừa nói biến mất không dấu vết. Nên đợi `turn_done` rồi gửi, kèm lưới thời gian
-// phòng khi lượt cũ chết mà không kịp báo.
-//
-// Lưới ấy từng là 1,5 giây và đó là một trong hai "trục trặc nhỏ lúc chèn câu" đã
-// gặp: engine CLI bị giết có khi mất hơn thế mới thật sự dừng, lưới nổ trước
-// `turn_done` là tin gửi đi đúng lúc server còn job và bị trả về lời từ chối; hoặc gửi được
-// rồi `turn_done` của lượt CŨ mới về và xoá sạch trạng thái lượt MỚI (chữ stream không hiện,
-// loa câm). Nay lưới rộng 5 giây, `turn_done` vẫn là tín hiệu chính, và lượt cũ được đánh dấu
-// (xem _luotDaDung) để turn_done muộn của nó không đụng vào lượt mới.
-let _tinChoLuot = null, _tinChoTimer = null;
-let _tinChoOpts = null;
-function datTinCho(text, opts) {
-  _tinChoOpts=opts;
-  _tinChoLuot = String(text || "");
-  clearTimeout(_tinChoTimer);
-  _tinChoTimer = setTimeout(guiTinCho, 5000);
-  // Trong lúc chờ, câu vừa nói vẫn phải Ở LẠI trên màn hình (bong bóng nháp), không thì
-  // người dùng thấy chữ biến mất vài giây rồi mới hiện lại và tưởng đã mất.
-  try { nhapGiong(_tinChoLuot); } catch (e) {}
-}
-function guiTinCho() {
-  clearTimeout(_tinChoTimer); _tinChoTimer = null;
-  const t = _tinChoLuot; _tinChoLuot = null;
-  // Lưới nổ mà turn_done chưa về: coi như lượt cũ không còn báo gì nữa, thôi chờ nó.
-  try { if (savedSessionId) delete _luotDaDung[savedSessionId]; } catch (e) {}
-  const opts=_tinChoOpts; _tinChoOpts=null;
-  if (t) sendMessage(t,opts);       // stopCurrent() đã hạ cờ running nên lần này không quay lại đây
-}
-// ---- Câu nói lúc Naota đang trả lời, trong cuộc gọi ----
-// Không dừng lượt đang chạy: câu xếp hàng (nói nhiều câu thì ghép lại), hiện thành bong bóng nháp,
-// và chỉ gửi khi lượt cũ đã xong VÀ loa đã đọc xong, vì hàm gửi tin cắt tiếng đang đọc.
-// Gọi từ turn_done và từ lúc loa đọc xong; điều kiện nào chưa đủ thì lần gọi sau gửi.
-let _cauChoLuot = [], _cauChoOpts = null;
-function xepCauChoLuot(text, opts) {
-  const t = String(text || "").trim();
-  if (t) _cauChoLuot.push(t);
-  if (opts) _cauChoOpts = opts;
-  try { nhapGiong(_cauChoLuot.join(" ")); } catch (e) {}
-}
-function guiCauChoLuot() {
-  if (!_cauChoLuot.length || !handsFree) return;
-  const sid = savedSessionId;
-  if (sid && turns[sid] && turns[sid].running) return;
-  if (voice.isSpeaking() || voice.isPaused() || (voice.speechQueue && voice.speechQueue.length)) return;
-  const t = _cauChoLuot.join(" "), opts = _cauChoOpts;
-  _cauChoLuot = []; _cauChoOpts = null;
-  sendMessage(t, opts || undefined);
-}
-// Lượt bị bấm Dừng (hay bị câu nói chen ngang dừng) mà chưa nhận turn_done: sid -> id lượt.
-// turn_done về sau khi lượt MỚI đã chạy thì thuộc về lượt cũ, không được xoá trạng thái lượt mới.
-let _luotDaDung = {}, _luotSeq = 0;
+		(pkt.running || []).forEach((jobInfo) => {
+			const chatId = jobInfo.session_id;
+			if (!chatId) return;
+			const prevTurn = turns[chatId] || {};
+			turns[chatId] = {
+				text: jobInfo.text || prevTurn.text || '',
+				bubble: prevTurn.bubble || null,
+				spoke: !!prevTurn.spoke,
+				running: true,
+			};
+			markSessionRunning(chatId, true);
+		});
+		// Resend typed messages the previous socket may have swallowed (the server
+		// ignores a copy it already holds).
+		resendPending();
+		// The viewed chat's turn ended during the outage (error or no text means nothing
+		// to reload): remove any leftover "thinking" chip, or it keeps counting while
+		// Send is already enabled again.
+		if (activeSid && !(turns[activeSid] && turns[activeSid].running)) clearActivity();
+		syncBusyUi();
+		announceSessions();
+		// A turn waiting for the subscription to restore quota: rebuild the "auto rerun"
+		// card for the chat on screen.
+		try {
+			if (window.NaotaResume) window.NaotaResume.fromHello(pkt.resumes || [], activeSid);
+		} catch (err) {}
+		applyActions(turnTaker.wsUp()); // socket up: orb drops "RECONNECTING"
+		showOffline(false);
+		repaintRunningTurn(); // after showOffline, which removes the shared chip too
+		if (supportsAdaptive)
+			adaptivePending.forEach((prog) => chatSocket.send(JSON.stringify(prog.payload)));
+		flushOffline(); // utterances made while offline get sent, not lost
+		return;
+	}
+	if (['voice_receipt', 'voice_commit_error'].includes(pkt.type)) {
+		onAdaptiveReceipt(pkt);
+		return;
+	}
+	if (pkt.type === 'voice_busy' && pkt.utterance_id) {
+		const waiting = adaptivePending.get(pkt.utterance_id);
+		if (waiting) {
+			// Never retry an outdated utterance into a new session or on top of a newer
+			// request.
+			const tryAgain = () => {
+				if (
+					adaptivePending.get(pkt.utterance_id) === waiting &&
+					!adaptiveDropped.has(pkt.utterance_id) &&
+					chatSocket &&
+					chatSocket.readyState === WebSocket.OPEN
+				)
+					chatSocket.send(JSON.stringify(waiting.payload));
+			};
+			if (performance.now() - waiting.since < 30000) setTimeout(tryAgain, 1000);
+			else if (!waiting.retryButton && waiting.element) {
+				const node = document.createElement('button');
+				node.className = 'js-btn';
+				node.type = 'button';
+				node.textContent = window.t('app.adaptive_retry');
+				node.onclick = () => {
+					waiting.since = performance.now();
+					tryAgain();
+				};
+				waiting.element.appendChild(node);
+				waiting.retryButton = node;
+				if (pkt.session_id === activeSid) {
+					delete turns[pkt.session_id];
+					clearActivity();
+					syncBusyUi();
+					applyActions(turnTaker.turnDone());
+					flashNote(window.t('app.adaptive_not_sent'));
+				}
+			}
+		}
+		return;
+	}
+	if (['voice_busy', 'voice_answer_unavailable'].includes(pkt.type)) {
+		if (pkt.session_id === activeSid) {
+			flashNote(window.t('app.adaptive_received'));
+			delete turns[pkt.session_id];
+			syncBusyUi();
+			applyActions(turnTaker.turnDone());
+		}
+		return;
+	}
+	if (
+		pkt.utterance_id &&
+		(adaptiveDropped.has(pkt.utterance_id) ||
+			(adaptiveLive.has(pkt.session_id) && adaptiveLive.get(pkt.session_id) !== pkt.utterance_id))
+	) {
+		if (pkt.type === 'turn_done' && pkt.session_id === activeSid && queuedFiller) flushFiller();
+		return;
+	}
+	if (pkt.type === 'chat_ack') {
+		handleChatAck(pkt);
+		return;
+	}
+	if (pkt.type === 'ui_action') {
+		// The server tool naota_ui asks the dashboard to open a page, file or task.
+		// ui-actions.js validates and performs it, then sends ui_result back so the tool
+		// can answer the model within the same turn.
+		try {
+			if (window.NaotaUiActions) window.NaotaUiActions.handle(pkt);
+		} catch (err) {}
+		return;
+	}
 
-// Báo mất mạng NGAY TRONG KHUNG CHAT. Orb đã có chữ "ĐANG KẾT NỐI LẠI", nhưng orb nằm
-// trong .hud-body và khối đó bị ẩn hẳn khi đang ở trang Trò chuyện, nên ở đúng chỗ người
-// dùng đang gõ thì không có dấu hiệu nào. Khung chat thì trang nào cũng thấy.
-//
-// Chờ 2,5 giây mới báo: iOS đóng socket mỗi lần trang bị ẩn rồi nối lại sau một nhịp, báo
-// ngay là nhấp nháy suốt ngày vì một chuyện tự khỏi.
-let _dutMangTimer = null, _dangBaoDutMang = false;
-function baoDutMang(dut) {
-  if (dut) {
-    if (_dutMangTimer || _dangBaoDutMang) return;
-    _dutMangTimer = setTimeout(() => {
-      _dutMangTimer = null;
-      if (!ws || ws.readyState !== WebSocket.OPEN) { _dangBaoDutMang = true; showActivity(Icons.warn(window.t("app.ws_mat_ket_noi"))); }
-    }, 2500);
-    return;
-  }
-  clearTimeout(_dutMangTimer); _dutMangTimer = null;
-  // Chỉ dọn dòng CỦA MÌNH: lượt đang chạy cũng dùng activity, xoá bừa là mất dấu "đang nghĩ".
-  if (_dangBaoDutMang) { _dangBaoDutMang = false; hideActivity(); }
+	// Route by session_id: events for the chat on screen render immediately;
+	// background chats only accumulate in a buffer and get marked "running" in
+	// History (the server already saved them to the DB).
+	const chatId = pkt.session_id || null;
+	const isViewed = !!chatId && chatId === activeSid;
+	// Only frames belonging to a turn may create a buffer and mark the chat as
+	// running. Frames outside a turn (background job pushes, inbox...) must never do
+	// so: `turn_done` deleted turns[sid] when the turn ended, so rebuilding it here
+	// would revive a dead turn with running=true and no turn_done left to clear it.
+	// The knock-on effects: syncBusyUi locks send, sendMessage silently swallows
+	// every later message, and the mic loop never reopens because it thinks work is
+	// in progress, so the chat freezes on "thinking" right after a background job
+	// reports. Users saw exactly this: no more speaking or typing after a background
+	// run.
+	const TURN_FRAMES = [
+		'status',
+		'tool_call',
+		'tool_result',
+		'stream',
+		'response',
+		'error',
+		'turn_done',
+	];
+	const run = !chatId
+		? null
+		: turns[chatId] ||
+			(TURN_FRAMES.includes(pkt.type)
+				? (turns[chatId] = { text: '', bubble: null, spoke: false, running: true })
+				: null);
+	// A frame of a new turn has arrived. The server accepts a new message only after
+	// the old job ended, and that job's turn_done travels first on the same socket,
+	// so it can no longer come: stop waiting (see stoppedTurns).
+	if (
+		chatId &&
+		stoppedTurns[chatId] != null &&
+		pkt.type !== 'turn_done' &&
+		TURN_FRAMES.includes(pkt.type) &&
+		run &&
+		run.id &&
+		run.id !== stoppedTurns[chatId]
+	)
+		delete stoppedTurns[chatId];
+
+	if (pkt.type === 'turn_saved' || pkt.type === 'chat_unread') {
+		// An answer got saved somewhere, so the red dots on the rail (rail-unread.js)
+		// refresh their counts.
+		try {
+			window.dispatchEvent(new CustomEvent('naota:chat-activity', { detail: pkt }));
+		} catch (err) {}
+		if (pkt.type === 'chat_unread') return;
+	}
+	if (pkt.type === 'chat_agent_reaction') {
+		// The chat's assistant reacted with an emoji to the owner's message: chips under
+		// that bubble, stored in convo to survive F5.
+		try {
+			if (window.NaotaChatReactions && window.NaotaChatReactions.onAgentFrame) {
+				window.NaotaChatReactions.onAgentFrame(pkt, {
+					isOpen: isViewed,
+					entryFor: isViewed ? userEntryOf : null,
+				});
+			}
+			// A chat held in the cache but not displayed: reload it so returning to it shows
+			// the chip.
+			if (chatId && chatId !== activeSid && sessionCache.has(chatId))
+				fetchSession(chatId).catch(ignoreError);
+		} catch (err) {}
+		return;
+	}
+	if (pkt.type === 'turn_saved' || pkt.type === 'chat_reaction') {
+		// T2: turn_saved carries the message id of the answer just stored (the finalized
+		// bubble gets data-mid and shows the reaction button); chat_reaction redraws
+		// that message's reactions in every open bubble, even when changed from another
+		// tab. Running turns are untouched, since both packets sit outside TURN_FRAMES
+		// and never rebuild turns[sid].
+		try {
+			if (window.NaotaChatReactions)
+				window.NaotaChatReactions.onFrame(pkt, { bubble: run && run.bubble });
+		} catch (err) {}
+		// A chat got its answer while another was on screen (the owner switched away
+		// mid-turn): refresh its stored copy now so switching back shows the answer
+		// immediately.
+		try {
+			if (pkt.type === 'turn_saved' && chatId && chatId !== activeSid && sessionCache.has(chatId))
+				fetchSession(chatId).catch(ignoreError);
+		} catch (err) {}
+		return;
+	}
+	if (pkt.type === 'route') {
+		// Each turn reports the model actually answering. The model chip follows it
+		// (amber dot on a fallback card), and the chat gets a single quiet line when the
+		// turn moves to a fallback card or back. Kept outside TURN_FRAMES because it
+		// precedes "status" and must not open a turn itself.
+		let pendingLine = '';
+		try {
+			if (window.NaotaModelBar && window.NaotaModelBar.noteRoute)
+				pendingLine = window.NaotaModelBar.noteRoute(chatId, pkt);
+		} catch (err) {}
+		if (isViewed && pendingLine) noteRouteSwitch(pendingLine);
+		return;
+	}
+	if (pkt.type === 'external_message') {
+		// An outside AI posted into this chat via Naota Gate (server/chat_bridge.py).
+		// The server already stored it; the tab viewing the chat draws the bubble now,
+		// and the reply then streams in like any other turn.
+		if (isViewed) {
+			appendUserMessage(pkt.content || '', [], Date.now());
+			logTurn('user', chuNguoiGo(pkt.content || ''), null, null);
+			stickToBottom(true);
+		}
+		announceSessions();
+		return;
+	}
+	if (pkt.type === 'push') {
+		// A message pushed by background work (a finished Kanban task, loop or
+		// reminder), unrelated to any question-answer turn. turns[sid] is left alone: a
+		// running turn keeps streaming normally and this only inserts an extra bubble.
+		// The server saved it in the session store, so F5 keeps it. A "call me" reminder
+		// rings in whichever chat is open: its message normally lands in the brain's
+		// Naota Core chat (reminders made without a chat id), so ringing only when that
+		// chat was open meant it hardly ever called.
+		const wasCalled = incomingFromReminder(pkt.content || '');
+		if (isViewed) {
+			const elm = addAssistantMessage(pkt.content || '');
+			logTurn('naota', pkt.content || '', null, null);
+			// A reminder created with "call me" rings like an incoming call; otherwise a
+			// read-aloud reminder plays its voice note right away.
+			if (!wasCalled) playReminder(elm, pkt.content || '');
+			// The memory receipt line is not a real message: no reactions and never spoken.
+			if (elm && elm.classList.contains('msg-nho')) {
+				stickToBottom();
+				announceSessions();
+				return;
+			}
+			// A pushed message with a message id gets the six-reaction row immediately, goal
+			// notices included (no separate A3 row any more).
+			if (
+				elm &&
+				pkt.message_id != null &&
+				window.NaotaChatReactions &&
+				window.NaotaChatReactions.attach
+			) {
+				window.NaotaChatReactions.attach(elm, {
+					sid: pkt.session_id,
+					mid: pkt.message_id,
+					sha: pkt.content_sha || '',
+					reaction: null,
+					entry: null,
+				});
+			}
+			stickToBottom();
+			// Read background messages aloud only when the user is neither speaking nor
+			// mid-way through hearing Naota (Voice V1): dropping a bulletin into the user's
+			// sentence interrupts them, so defer until free. The goal card block (Resonance
+			// M4, chat-resonance.js) was already drawn in the bubble above, so strip it from
+			// the text that gets spoken.
+			if (window.NaotaResonance) pkt.content = window.NaotaResonance.tach(pkt.content || '').clean;
+			if (voice.ttsEnabled) {
+				// Speak the text only, not the hidden NAOTA_VIEC block.
+				const taskCard = window.NaotaViec
+					? window.NaotaViec.tach(pkt.content || '').clean
+					: pkt.content || '';
+				if (turnTaker.canSpeakNow()) voice.enqueueSpeak(taskCard, { uncounted: true });
+				else turnTaker.defer(taskCard);
+			}
+			try {
+				if (elm) elm.scrollIntoView({ block: 'nearest' });
+			} catch (err) {}
+		}
+		// If another chat is on screen, the message is still in the session store (the
+		// server writes before broadcasting), just not in the open view. Refresh History
+		// so that chat rises to the top; otherwise the result would sit in the DB with
+		// no way for the user to notice it.
+		announceSessions();
+		// A background job reporting completion means the queue changed. Query now
+		// rather than waiting out the 6-second cycle so the status strip stops showing a
+		// job that already ended.
+		try {
+			if (window.NaotaBackground) window.NaotaBackground.refresh();
+		} catch (err) {}
+		return;
+	}
+	if (
+		pkt.type === 'steer_ack' ||
+		pkt.type === 'steer_read' ||
+		pkt.type === 'steer_turn' ||
+		pkt.type === 'steer_dropped'
+	) {
+		// A message sent while Naota works was received, read by the running turn, or
+		// became a turn of its own. steer_dropped: Stop ended the turn it was waiting
+		// on, so it will not run by itself (server _start_steer_turn).
+		try {
+			addonStatus(pkt);
+		} catch (err) {}
+		// The running turn absorbed the message, so its answer now addresses it: move
+		// that answer underneath it.
+		if (pkt.type === 'steer_read' && isViewed && run) {
+			try {
+				placeTurnLast(run);
+			} catch (err) {}
+		}
+		return;
+	}
+	if (pkt.type === 'session_read') {
+		// A chat was read (here or in another tab): remove its red unread dot from every
+		// history list.
+		try {
+			window.dispatchEvent(new CustomEvent('naota:session-read', { detail: pkt }));
+		} catch (err) {}
+		return;
+	}
+	if (pkt.type === 'agent_read') {
+		// A partner chat was read or muted (here or in another tab): the Partners list
+		// refetches its counts.
+		try {
+			window.dispatchEvent(new CustomEvent('naota:agent-read', { detail: pkt }));
+		} catch (err) {}
+		return;
+	}
+	if (pkt.type === 'conversations_changed') {
+		// Live inbox (server/inbox_live.py): these customer chats changed. The
+		// Conversations page reloads its list and open chat on this signal rather than
+		// polling every 5 seconds; other pages ignore it.
+		try {
+			window.dispatchEvent(new CustomEvent('naota:conversations-changed', { detail: pkt }));
+		} catch (err) {}
+		return;
+	}
+	if (
+		pkt.type === 'team_message' ||
+		pkt.type === 'team_state' ||
+		pkt.type === 'team_replies' ||
+		pkt.type === 'team_typing' ||
+		pkt.type === 'team_read'
+	) {
+		// Team chat (T1): new member message or queue change. The Teams page (teams.js)
+		// listens and redraws; other pages ignore it. The main chat is not touched.
+		try {
+			window.dispatchEvent(new CustomEvent('naota:team-event', { detail: pkt }));
+		} catch (err) {}
+		return;
+	}
+	if (pkt.type === 'resonance_agents') {
+		// Team chat T0: an assistant had Resonance switched on or off (this tab or
+		// another). The Partners page, right panel and Settings page reload the real
+		// state.
+		try {
+			window.dispatchEvent(new CustomEvent('naota:resonance-agents-changed'));
+		} catch (err) {}
+		return;
+	}
+	if (pkt.type === 'brain_follow') {
+		// The turn ran on the brain this chat belongs to rather than the one selected on
+		// screen; note that in the chat.
+		if (isViewed) drawBrainLabel(pkt.brain_name || '', pkt.brain_ui || '');
+		return;
+	}
+	if (pkt.type === 'inbox') {
+		// A background job just left an inbox item, so the bell's red dot updates
+		// immediately without a page reload. If the item belongs to the conversation
+		// already open, mark it read straight away: the user is looking right at it, and
+		// requiring another click in the inbox would count it twice.
+		try {
+			if (window.NaotaInbox) {
+				if (chatId && chatId === activeSid) window.NaotaInbox.docPhien(chatId);
+				else window.NaotaInbox.refresh();
+			}
+		} catch (err) {}
+		// `cleared`: a notice became read (approval answered), not new work.
+		if (!pkt.cleared) {
+			try {
+				if (window.NaotaStar) window.NaotaStar.moment('work');
+			} catch (err) {}
+		}
+		return;
+	}
+	if (pkt.type === 'status') {
+		if (run) run.running = true;
+		markSessionRunning(chatId, true);
+		if (isViewed) {
+			applyActions(turnTaker.turnStart());
+			showActivity(escapeHtml(pkt.content || ''));
+			syncBusyUi();
+		}
+	} else if (pkt.type === 'tool_call') {
+		if (run && window.NaotaSteps) run.buoc = window.NaotaSteps.nhan(run.buoc, pkt);
+		announceTurn(chatId);
+		if (isViewed) {
+			applyActions(turnTaker.toolCall(pkt.tool || ''));
+			drawSteps(run, true);
+			// The chip is the running line plus a clock, always below the block. It shows
+			// the same concrete label as the block ("Chay lenh: git status") instead of
+			// "Dang goi: Bash".
+			const stepLabel = window.NaotaSteps ? window.NaotaSteps.nhanDong(pkt) : pkt.content || '';
+			// A fresh plan arrived from the engine; the chip shows the current position in
+			// it, e.g. "Plan 2/5: Write the tests".
+			const planText =
+				pkt.plan && window.NaotaSteps && window.NaotaSteps.planLine
+					? window.NaotaSteps.planLine(run && run.buoc)
+					: '';
+			showActivity(escapeHtml(planText || stepLabel));
+		}
+	} else if (pkt.type === 'thinking') {
+		// Antigravity (agy acp, server/agy_acp.py) sent a summary of its reasoning: add
+		// a step to the block and let the chip show what the model is considering until
+		// answer text begins.
+		if (run && window.NaotaSteps) run.buoc = window.NaotaSteps.nhan(run.buoc, pkt);
+		announceTurn(chatId);
+		if (isViewed) {
+			drawSteps(run, true);
+			if (run && !run.bubble && window.NaotaSteps)
+				showActivity(Icons.msg('brain', window.NaotaSteps.nhanDong(pkt)));
+		}
+	} else if (pkt.type === 'tool_result') {
+		if (run && window.NaotaSteps) run.buoc = window.NaotaSteps.nhan(run.buoc, pkt);
+		announceTurn(chatId);
+		if (isViewed) {
+			drawSteps(run, true);
+			showActivity(Icons.msg('check', window.t('app.act_analyzing'), { cls: 'ic-ok' }));
+		}
+	} else if (pkt.type === 'stream') {
+		if (!run) return;
+		run.text += pkt.content || '';
+		if (isViewed) {
+			petReaction('viet'); // answer text is arriving: mascot switches from thinking to writing
+			if (!run.bubble) {
+				run.bubble = makeStreamBubble();
+				showActivity(Icons.msg('pen-line', window.t('app.act_writing')));
+			}
+			run.bubble.dataset.md = run.text; // a mid-stream copy still yields the source markdown, even in voice mode
+			// During a voice conversation, reveal text in step with the spoken audio instead
+			// of ahead of the speaker.
+			if (followActive() && pkt.tts !== false && !run.imLoa)
+				startFollow(run.bubble, run.text, null, false);
+			else scheduleStreamPaint(run); // batch fragments instead of re-rendering every few chars
+			// Speak intermediate text right away, only for the session on screen. Stream
+			// text is grouped into speakable chunks by voice-chunker.js rather than voicing
+			// each fragment: the main brain's stream frames carry only a few words each, and
+			// one TTS request per frame sounded choppy. The fast lane sends whole sentences,
+			// which still play immediately here. OpenRouter sends tts:false, so it is spoken
+			// once at the end.
+			if (voice.ttsEnabled && pkt.tts !== false) {
+				speakChunks(voiceChunker.push(pkt.content || '', Date.now()), run);
+				startChunkClock();
+			}
+		}
+	} else if (pkt.type === 'response') {
+		// A turn that hit the subscription plan limit already has its message in the
+		// error bubble (with the auto-retry card) and the server sends no answer, so
+		// skip the extra "(không có nội dung)" bubble. The same goes for every engine
+		// error (bad key, model 404, CLI exiting with 1): the red bubble explains it,
+		// and a grey empty bubble right below makes it look like two failures.
+		if (
+			run &&
+			(run.limit || (run.errored && !(run.text || '').trim())) &&
+			!(pkt.content || '').trim()
+		) {
+			if (isViewed) {
+				clearActivity();
+				drawSteps(run, false);
+				applyActions(turnTaker.turnDone());
+			}
+			updateUsage();
+			return;
+		}
+		// /goal: the hidden NAOTA_GOAL line is extracted before the ask-back block, and
+		// is also searched in the streamed text when the response frame carries no
+		// content. This only records it; whether to continue is decided in turn_done.
+		const commandInfo = window.NaotaLenh
+			? window.NaotaLenh.tachMucTieu(pkt.content || '')
+			: { clean: pkt.content || '', goal: null };
+		const { clean: askStripped, ask: askBlock } = window.NaotaAsk.extract(commandInfo.clean);
+		try {
+			if (window.NaotaLenh) {
+				const goalText =
+					commandInfo.goal || window.NaotaLenh.tachMucTieu((run && run.text) || '').goal;
+				window.NaotaLenh.ghiNhan(chatId, goalText, !!askBlock);
+			}
+		} catch (err) {}
+		cancelStreamPaint(run); // final render goes right below; a pending paint must not overwrite it
+		// `replace` carries the server's cleaned-up answer for this turn, with assistant
+		// marker lines removed. If it is empty there is nothing to display (say, a bare
+		// emoji), so remove the bubble and its stored copy rather than falling back to
+		// raw text.
+		if (pkt.replace && run && !(pkt.content || '').trim()) {
+			if (run.rec) {
+				const convoIndex = chatLog.indexOf(run.rec);
+				if (convoIndex >= 0) {
+					chatLog.splice(convoIndex, 1);
+					saveSession();
+				}
+				run.rec = null;
+			}
+			run.text = '';
+			if (isViewed) {
+				clearActivity();
+				drawSteps(run, false);
+				if (run.bubble && run.bubble.parentNode) run.bubble.parentNode.removeChild(run.bubble);
+			}
+			run.bubble = null;
+			updateUsage();
+			return;
+		}
+		const answerText = askStripped || (run && run.text) || '';
+		const displayText = answerText || window.t('app.no_content');
+		if (run) run.text = displayText;
+		if (isViewed) {
+			clearActivity();
+			drawSteps(run, false); // turn over: collapse the step block into "Da chay N buoc"
+			let msgNode = run && run.bubble;
+			if (!msgNode) msgNode = addAssistantMessage(displayText);
+			if (run && run.bubble) msgNode.dataset.md = displayText; // copy yields source markdown, voice playback or not
+			if (followActive() && run && answerText && !run.imLoa) {
+				startFollow(msgNode, displayText, askBlock, false); // text follows speech until done, then full render + chips
+			} else {
+				if (run && run.bubble)
+					msgNode.querySelector('.bubble').innerHTML = markdownToHtml(
+						displayText,
+						undefined,
+						msgNode.dataset.anhV,
+					);
+				if (askBlock) window.NaotaAsk.render(msgNode, askBlock, true); // chips only appear once the turn completes
+			}
+			drawContextLine(msgNode, pkt); // which route this turn took and what it cost
+			// The voice brain just handed off a background job, keeping talking separate
+			// from doing. Mark it under the confirmation so the user knows it was accepted;
+			// the outcome arrives later as a push frame and is read aloud when the speaker
+			// is free. chat-viec.js draws it as a compact line with an icon, and the
+			// NAOTA_VIEC block is saved into the local copy so the line survives F5. The
+			// server keeps that block in the session store too.
+			let persistText = answerText;
+			if (pkt.background) {
+				const voiceJob = {
+					kind: 'voice',
+					status: 'giao',
+					title: String(pkt.background).slice(0, 160),
+				};
+				if (window.NaotaViec) window.NaotaViec.ve(msgNode, voiceJob);
+				persistText = answerText + '\n\n<!-- NAOTA_VIEC: ' + JSON.stringify(voiceJob) + ' -->';
+			}
+			if (answerText.trim()) {
+				// Apply the corrected answer (`replace`) to this turn's stored copy so the
+				// answer is not kept twice.
+				if (run && run.rec && pkt.replace) {
+					run.rec.text = persistText;
+					run.rec.ask = askBlock || null;
+					saveSession();
+				} else {
+					logTurn('naota', persistText, null, askBlock, run && run.buoc);
+					if (run) run.rec = chatLog[chatLog.length - 1];
+				}
+			}
+			// The just-finished bubble waits for the turn_saved packet to bring its message
+			// id; the reaction button only appears once that id exists.
+			try {
+				if (window.NaotaChatReactions)
+					window.NaotaChatReactions.expect(
+						chatId,
+						msgNode,
+						answerText.trim() ? (run && run.rec) || chatLog[chatLog.length - 1] : null,
+					);
+			} catch (err) {}
+			// A real answer earns the mascot a short happy beat. If audio is still playing,
+			// pet.js holds the choXong flag and waits for playback to end before jumping, so
+			// calling it now is enough.
+			if (answerText.trim()) petReaction('xong');
+			// Naota just finished multi-step work for the user, a good moment to ask for a
+			// GitHub star. star-nudge.js waits until the user is idle, and the server
+			// decides whether to ask at all.
+			try {
+				if (answerText.trim() && run && ((run.buoc && run.buoc.so) || 0) >= 3 && window.NaotaStar)
+					window.NaotaStar.moment('work');
+			} catch (err) {}
+			// After every turn Claude Code / Codex report fresh plan limits, so the ring
+			// next to the Effort chip rereads them (plan-limit.js).
+			try {
+				if (window.NaotaPlanLimit) window.NaotaPlanLimit.refresh();
+			} catch (err) {}
+			// When data.tts is false this "response" frame must stay silent (for example the
+			// rewrite after an assistant session's NAOTA_LESSON was stripped), mirroring how
+			// the "stream" branch already honors data.tts.
+			if (voice.ttsEnabled && run && pkt.tts !== false) {
+				speakChunks(voiceChunker.flush(), run); // flush the trailing text that never closed a sentence
+				// Set the spoken flag immediately after the call, not just test it: otherwise a
+				// second "response" frame of the same turn (such as a correction) calls speak()
+				// again, interrupting and restarting playback.
+				if (!run.spoke && answerText) {
+					voice.speak(answerText);
+					run.spoke = true;
+				} // engine sent tts:false: speak once at the end
+			} else voiceChunker.reset();
+			autoLearnIfDue();
+		}
+		updateUsage(); // refresh the Usage panel after each turn
+	} else if (pkt.type === 'error') {
+		if (run && pkt.limit) run.limit = pkt.limit;
+		if (run) run.errored = true; // a trailing empty response adds no "(không có nội dung)"
+		try {
+			if (window.NaotaLenh) window.NaotaLenh.baoLoi(chatId);
+		} catch (err) {} // /goal does not continue through an error round
+		if (isViewed) {
+			clearActivity();
+			drawSteps(run, false);
+			const errorEl = addErrorMessage(pkt.content);
+			applyActions(turnTaker.turnDone()); // an error ends the turn too; the later turn_done is a repeat
+			if (pkt.limit) {
+				// Subscription plan exhausted: this notice is the turn's last message since the
+				// server sends nothing more. Log it to convo so it survives F5, then attach the
+				// auto-retry card beneath it (limit-resume.js).
+				logTurn('naota', pkt.content || '', null, null);
+				try {
+					if (window.NaotaResume) window.NaotaResume.attach(errorEl, chatId, pkt.limit);
+				} catch (err) {}
+			}
+		}
+	} else if (pkt.type === 'resume') {
+		// The auto-retry schedule state (scheduled / off / running / cancelled) redraws
+		// its own card. "partial" means the limit hit mid-answer, so the "Chạy lại ngay"
+		// card sits under that unfinished answer.
+		try {
+			if (window.NaotaResume && pkt.reason === 'partial' && isViewed) {
+				const naotaBubbles = chatArea.querySelectorAll('.msg-naota');
+				const lastBubble = (run && run.bubble) || naotaBubbles[naotaBubbles.length - 1];
+				if (lastBubble) window.NaotaResume.attach(lastBubble, chatId, { engine: pkt.engine || '' });
+			}
+		} catch (err) {}
+		try {
+			if (window.NaotaResume) window.NaotaResume.onFrame(pkt);
+		} catch (err) {}
+	} else if (pkt.type === 'reroute') {
+		// The active route ran out of quota before producing text or calling any tool,
+		// so the server reruns this same turn on the next route. Remove whatever the
+		// first attempt painted (a leaked "out of quota" line), leave one line
+		// explaining the route change, then treat the new route's reply as a normal
+		// turn.
+		if (run) {
+			run.text = '';
+			run.limit = null;
+			run.errored = false;
+			run.spoke = false;
+		}
+		if (isViewed) {
+			cancelStreamPaint(run);
+			if (run && run.bubble) {
+				try {
+					run.bubble.remove();
+				} catch (err) {}
+				run.bubble = null;
+			}
+			voiceChunker.reset();
+			noteRouteSwitch(pkt.content || '');
+			showActivity(escapeHtml(pkt.content || ''));
+		}
+	} else if (pkt.type === 'wf_event') {
+		// Per-step progress of a workflow run, drawn in the right column of the Partners
+		// page. The chat draws nothing here, because the status chip travels in its own
+		// status frame.
+		try {
+			if (window.NaotaWorkspace) window.NaotaWorkspace.onWfEvent(pkt);
+		} catch (err) {}
+	} else if (pkt.type === 'user_text') {
+		if (pkt.voice_turn_id && (!run || String(run.id) !== String(pkt.voice_turn_id))) return;
+		// Spoken turn reinterpreted by the server (the correction layer, or the voice
+		// brain rewriting the NAOTA_NGHE line): show the interpreted sentence in the
+		// bubble with the raw recognizer text small underneath, so "Nauta" heard as
+		// "Naota" is visibly understood. NOISE GATE: the voice brain decided the whole
+		// turn was TV or room chatter. Drop the bubble (the server already removed the
+		// message, so F5 will not bring it back) and leave a short self-dismissing note,
+		// because silent filtering would look like a broken mic.
+		if (pkt.bo_qua) {
+			if (isViewed && dropLastUserMsg(pkt.raw || '')) flashNote(window.t('app.tap_am_bo_qua'));
+		} else if (isViewed) updateUserMsg(pkt.text || '', pkt.raw || '');
+	} else if (pkt.type === 'system') {
+		if (isViewed) addAssistantMessage(pkt.content);
+	} else if (pkt.type === 'turn_done') {
+		// This session's turn ended (finished, failed or stopped): clear the running
+		// flag, empty the buffer, refresh History. A turn_done from a STOPPED turn that
+		// arrives after a new turn was already sent (an interrupting utterance, or the
+		// fallback timer firing first) is only an echo: ignore it and leave the new
+		// turn's state alone.
+		const stoppedTurnId = stoppedTurns[chatId];
+		if (stoppedTurnId != null) {
+			delete stoppedTurns[chatId];
+			if (run && run.id && run.id !== stoppedTurnId) return;
+		}
+		try {
+			if (window.NaotaResume) window.NaotaResume.turnDone(chatId);
+		} catch (err) {}
+		// The Partners page needs to learn the turn closed: a workflow left at "running"
+		// keeps its icon spinning in the left column forever, even if the turn died
+		// without emitting any event.
+		try {
+			if (window.NaotaWorkspace) window.NaotaWorkspace.onTurnDone(chatId);
+		} catch (err) {}
+		if (run) run.running = false;
+		markSessionRunning(chatId, false);
+		// The "Đang soạn câu trả lời..." chip must be switched OFF here, not only in the
+		// `response` branch: a workflow session on the Partners page ends with `stream`
+		// + `turn_done` and never sends a `response`, so the chip used to keep counting
+		// after the result had printed. Calling it again for a normal turn is harmless
+		// since clearActivity() does not accumulate.
+		if (isViewed) {
+			clearActivity();
+			drawSteps(run, false);
+			syncBusyUi();
+			applyActions(turnTaker.turnDone());
+			voiceChunker.reset();
+		}
+		// Any bubble or message id from this turn still waiting to be paired gets only a
+		// short grace period (see chat-reactions.js).
+		try {
+			if (window.NaotaChatReactions) window.NaotaChatReactions.turnDone(chatId);
+		} catch (err) {}
+		// The finished turn may have created or installed a skill, agent or workflow, so
+		// the "/" menu reloads next time rather than reusing the old list.
+		try {
+			if (window.NaotaSlash && window.NaotaSlash.boCache) window.NaotaSlash.boCache();
+		} catch (err) {}
+		if (chatId) delete turns[chatId];
+		if (isViewed && queuedFiller) flushFiller(); // interrupting message: send once the old turn fully stops
+		if (isViewed) sendQueuedFiller(); // message spoken mid-answer (call): send if speaker is silent
+		// A completed turn may have altered what the console pages display (a skill, a
+		// connection, a setting), so drop the cached copies they would paint first
+		// (fetch-gop.js).
+		try {
+			if (window.NaotaFetchGop && window.NaotaFetchGop.forget) window.NaotaFetchGop.forget();
+		} catch (err) {}
+		announceSessions();
+		// The finished turn may have dispatched background jobs. This is exactly when
+		// the user reads "em đã giao 3 việc" and wonders if they really run, so the
+		// strip must answer immediately.
+		try {
+			if (window.NaotaBackground) window.NaotaBackground.refresh();
+		} catch (err) {}
+		// /goal: the turn just closed, the only point where we decide whether to send
+		// the next round automatically. Called for background chats too, so that chat's
+		// goal records the round as done and resumes when the chat is reopened.
+		try {
+			if (window.NaotaLenh) window.NaotaLenh.hetLuot(chatId);
+		} catch (err) {}
+		// Suggest the probable next message in the empty input (chat-suggest.js).
+		// Skipped during a voice call since nobody types then.
+		try {
+			if (
+				isViewed &&
+				suggestCtl &&
+				!handsFreeActive() &&
+				chatLog.length &&
+				chatLog[chatLog.length - 1].role === 'naota'
+			) {
+				const wantedSid = chatId;
+				suggestCtl
+					.request(
+						chatLog
+							.slice(-6)
+							.map((msg) => ({ role: msg.role === 'user' ? 'user' : 'assistant', text: msg.text })),
+					)
+					.then(() => {
+						if (activeSid !== wantedSid) hideSuggest();
+					});
+			}
+		} catch (err) {}
+	}
 }
 
-// ---- Tin gửi lúc WebSocket đang đứt ----
-// Chỗ này TRƯỚC ĐÂY là một `return` trần, và đó là một lỗi mất chữ im lặng: đứt socket thì
-// câu vừa nói biến mất không dấu vết. Trên iPhone nó xảy ra thường xuyên, vì Safari đóng
-// WebSocket mỗi lần trang bị ẩn hay bị đóng băng nền (xem chú thích ở connect()), và người
-// dùng chỉ đổi khung chat là dính. Tệ hơn nữa: trạng thái "ĐANG KẾT NỐI LẠI" nằm trên orb,
-// mà orb bị ẩn hẳn khi đang ở trang Trò chuyện (body.on-chat .hud-body{visibility:hidden}) -
-// nên không có một dấu hiệu nào cho biết vì sao câu nói bốc hơi. Đúng lỗi đã gặp.
-//
-// Nay: giữ câu lại, báo NGAY trong khung chat (chỗ này thì trang nào cũng thấy), gửi khi nối
-// lại được. Quá lâu thì TRẢ CHỮ VỀ ô nhập - thà bắt người dùng bấm gửi lại còn hơn để họ
-// tưởng đã gửi rồi ngồi đợi một câu trả lời không bao giờ tới.
-const CHO_NOI_LAI_MS = 25000;
-let _tinDutMang = [], _tinDutMangTimer = null;
-function giuTinKhiDutMang(msg) {
-  const t = String(msg || "").trim();
-  if (!t) return;
-  if (_tinDutMang.length >= 5) _tinDutMang.shift();   // trần: đứt mạng lâu thì giữ 5 câu gần nhất
-  _tinDutMang.push(t);
-  chatInput.value = ""; chatInput.style.height = "auto";
-  clearTimeout(_dutMangTimer); _dutMangTimer = null;
-  _dangBaoDutMang = true;
-  showActivity(Icons.warn(window.t("app.ws_giu_tin")));
-  clearTimeout(_tinDutMangTimer);
-  _tinDutMangTimer = setTimeout(traTinDutMang, CHO_NOI_LAI_MS);
+// == Messages == An Enter press waiting for file uploads to finish. Only one is
+// kept, so pressing Enter twice while waiting cannot produce two messages.
+let uploadWait = null;
+// A working-folder pin set on the empty chat: the first turn goes out once its
+// /pin request resolves.
+let pinPending = null;
+let sendGeneration = 0; // callbacks from an old voice/chat context must not send
+
+// -- Messages waiting for the previous turn to end -- The server refuses a new
+// message while a job runs, and Stop cancels rather than halts instantly (a CLI
+// engine may need a second or more). Sending right after stopTurn() would be
+// refused and the words lost, so we wait for `turn_done`, with a 5 s fallback
+// timer in case the old turn dies quietly. A shorter timer fired before slow
+// engines stopped, and a late `turn_done` from the old turn could wipe the new
+// one; the old turn is therefore marked (see stoppedTurns) so its late event is
+// ignored.
+let queuedFiller = null,
+	fillerTimer = null;
+let queuedFillerOpts = null;
+function queueFiller(txt, options) {
+	queuedFillerOpts = options;
+	queuedFiller = String(txt || '');
+	clearTimeout(fillerTimer);
+	fillerTimer = setTimeout(flushFiller, 5000);
+	// While waiting, the just-spoken words must stay visible as a draft bubble;
+	// otherwise the text disappears for a few seconds and the user assumes it was
+	// lost.
+	try {
+		nhapGiong(queuedFiller);
+	} catch (err) {}
 }
-// Nối lại được: gửi lần lượt. Gọi từ nhánh `hello` chứ không từ onopen - hello mới là lúc
-// server đã dựng xong phiên và sẵn sàng nhận tin.
-function guiTinDutMang() {
-  clearTimeout(_tinDutMangTimer); _tinDutMangTimer = null;
-  const ds = _tinDutMang; _tinDutMang = [];
-  if (!ds.length) return;
-  hideActivity();
-  const epoch = _sendEpoch;
-  ds.forEach((t, i) => setTimeout(() => { if (epoch === _sendEpoch) sendMessage(t); }, i * 150));
+function flushFiller() {
+	clearTimeout(fillerTimer);
+	fillerTimer = null;
+	const run = queuedFiller;
+	queuedFiller = null;
+	// Timer fired before turn_done: assume the old turn will report nothing more and
+	// stop waiting on it.
+	try {
+		if (activeSid) delete stoppedTurns[activeSid];
+	} catch (err) {}
+	const options = queuedFillerOpts;
+	queuedFillerOpts = null;
+	if (run) sendMessage(run, options); // stopTurn() cleared running, so this won't loop back here
 }
-// Chờ mãi không nối lại: trả chữ về ô nhập, nói thẳng là chưa gửi được.
-function traTinDutMang() {
-  clearTimeout(_tinDutMangTimer); _tinDutMangTimer = null;
-  const ds = _tinDutMang; _tinDutMang = [];
-  if (!ds.length) return;
-  const con = chatInput.value.trim();
-  chatInput.value = ds.concat(con ? [con] : []).join("\n");
-  chatInput.style.height = "auto";
-  chatInput.style.height = Math.min(chatInput.scrollHeight, 200) + "px";
-  showActivity(Icons.warn(window.t("app.ws_tra_tin")));
+// -- Speech while Naota is answering, during a call -- The running turn is not
+// stopped. The utterance is queued (several are merged), shown as a draft
+// bubble, and sent only when the previous turn is done AND playback has
+// finished, because sending cuts off the current audio. Triggered from turn_done
+// and from playback end; whichever condition is still missing, the next call
+// sends it.
+let fillerQueue = [],
+	fillerOpts = null;
+function queueTurnFiller(txt, options) {
+	const run = String(txt || '').trim();
+	if (run) fillerQueue.push(run);
+	if (options) fillerOpts = options;
+	try {
+		nhapGiong(fillerQueue.join(' '));
+	} catch (err) {}
+}
+function sendQueuedFiller() {
+	if (!fillerQueue.length || !talkMode) return;
+	const chatId = activeSid;
+	if (chatId && turns[chatId] && turns[chatId].running) return;
+	if (
+		voice.isSpeaking() ||
+		voice.isPaused() ||
+		(voice.speechQueue && voice.speechQueue.length)
+	)
+		return;
+	const run = fillerQueue.join(' '),
+		options = fillerOpts;
+	fillerQueue = [];
+	fillerOpts = null;
+	sendMessage(run, options || undefined);
+}
+// Turns stopped by the Stop button (or by an interrupting utterance) that have
+// not yet received turn_done: sid -> turn id. A turn_done arriving after a NEW
+// turn started belongs to the old one and must not clear the new turn's state.
+let stoppedTurns = {},
+	turnCounter = 0;
+
+// Show the connection loss INSIDE the chat. The orb already says "ĐANG KẾT NỐI
+// LẠI", but it lives in .hud-body, which is hidden entirely on the Chat page, so
+// where the user types there is no sign at all. The chat area is visible on
+// every page. Wait 2.5 seconds before showing it: iOS closes the socket whenever
+// the page is hidden and reconnects a beat later, so reporting instantly would
+// flicker constantly over a problem that heals itself.
+let offlineTimer = null,
+	reportingDrop = false;
+function showOffline(isOffline) {
+	if (isOffline) {
+		if (offlineTimer || reportingDrop) return;
+		offlineTimer = setTimeout(() => {
+			offlineTimer = null;
+			if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) {
+				reportingDrop = true;
+				showActivity(Icons.warn(window.t('app.ws_mat_ket_noi')));
+			}
+		}, 2500);
+		return;
+	}
+	clearTimeout(offlineTimer);
+	offlineTimer = null;
+	// Clear only our own line: the running turn shares activity, and wiping it
+	// blindly loses the "thinking" indicator.
+	if (reportingDrop) {
+		reportingDrop = false;
+		clearActivity();
+	}
 }
 
-// ---- Messages sent but not yet confirmed by the server ----
-// "On the phone I type, press Enter, it spins, I swipe to another app and when I come back the whole exchange is
-// gone, not even in History. Sometimes, not always." A phone often lets the socket die in the background while the
-// page still sees it as OPEN, so ws.send() threw nothing and the message went nowhere. The spinner was local, the
-// server never got the message, and the resync on return redrew the chat from the server without it.
-// Now every typed message carries `client_msg_id` and stays here until the server answers `chat_ack`. No ack within
-// ACK_WAIT_MS means the socket is dead: drop it, and the next `hello` sends what is left again. The server stores
-// the id with the message, so a resend of a message it did get is answered with an ack and never runs twice.
-const ACK_WAIT_MS = 15000, UNACKED_TTL_MS = 30 * 60 * 1000;
-// Sockets a message may go out on without an ack before it goes back to the input box. Without a cap, a message the
-// server fails on every time (a bug, a broken disk) was resent on every reconnect, forever (users).
-const MAX_RESENDS = 3;
-function _saveUnacked() {
-  try {
-    if (_unacked.length) localStorage.setItem(UNACKED_KEY, JSON.stringify(_unacked.slice(-10)));
-    else localStorage.removeItem(UNACKED_KEY);
-  } catch (e) {}
+// -- Messages typed while the WebSocket is down -- Returning silently here used
+// to lose the text, often on iPhone where Safari closes the socket whenever the
+// page is hidden (see dialSocket()), and the reconnect state lives on the orb,
+// which the Chat page hides. Now the message is held, the outage is shown inside
+// the chat, and it is sent after reconnecting; if that takes too long the text
+// goes back to the input so the user can resend rather than wait for nothing.
+const RECONNECT_WAIT_MS = 25000;
+let offlineQueue = [],
+	offlineQueueTimer = null;
+function holdWhileOffline(note) {
+	const run = String(note || '').trim();
+	if (!run) return;
+	if (offlineQueue.length >= 5) offlineQueue.shift(); // cap: during a long outage keep the latest 5 messages
+	offlineQueue.push(run);
+	chatInput.value = '';
+	chatInput.style.height = 'auto';
+	clearTimeout(offlineTimer);
+	offlineTimer = null;
+	reportingDrop = true;
+	showActivity(Icons.warn(window.t('app.ws_giu_tin')));
+	clearTimeout(offlineQueueTimer);
+	offlineQueueTimer = setTimeout(returnOffline, RECONNECT_WAIT_MS);
 }
-function _trackUnacked(sid, msg, atts, payload) {
-  _unacked.push({ id: payload.client_msg_id, sid, msg, atts, payload, at: Date.now(), sentAt: 0 });
-  if (_unacked.length > 10) _unacked.shift();
-  _saveUnacked();
+// Reconnected: send them in order. Triggered from the `hello` branch rather than
+// onopen, since hello is when the server has finished setting up the session and
+// accepts messages.
+function flushOffline() {
+	clearTimeout(offlineQueueTimer);
+	offlineQueueTimer = null;
+	const list = offlineQueue;
+	offlineQueue = [];
+	if (!list.length) return;
+	clearActivity();
+	const generation = sendGeneration;
+	list.forEach((run, idx) =>
+		setTimeout(() => {
+			if (generation === sendGeneration) sendMessage(run);
+		}, idx * 150),
+	);
 }
-function _dropUnacked(id) {
-  const n = _unacked.length;
-  _unacked = _unacked.filter(u => u.id !== id);
-  if (_unacked.length !== n) _saveUnacked();
-}
-function _sendUnacked(u) {
-  u.sentAt = Date.now();
-  u.tries = (u.tries || 0) + 1;
-  _saveUnacked();
-  const sock = ws;
-  try { sock.send(JSON.stringify(u.payload)); } catch (e) {}
-  setTimeout(() => {
-    if (!_unacked.some(x => x.id === u.id)) return;
-    // Hidden page: timers are throttled and the phone may be asleep, _resumeSauNgu checks again on return.
-    if (sock === ws && ws.readyState === WebSocket.OPEN && !document.hidden) _dropDeadSocket();
-  }, ACK_WAIT_MS);
-}
-// A message waiting longer than ACK_WAIT_MS on the open socket: that socket is dead whatever readyState says.
-function _unackedOverdue() {
-  const now = Date.now();
-  return _unacked.some(u => u.sentAt && now - u.sentAt > ACK_WAIT_MS);
-}
-// From `hello`: the new socket sends again whatever the old one may have lost. Too old (the owner may have moved on)
-// goes back to the input box instead of running on its own.
-function _resendUnacked() {
-  if (!_unacked.length || !(ws && ws.readyState === WebSocket.OPEN)) return;   // held: the next hello sends them
-  const now = Date.now();
-  const stale = _unacked.filter(u => now - u.at > UNACKED_TTL_MS);
-  if (stale.length) {
-    _unacked = _unacked.filter(u => now - u.at <= UNACKED_TTL_MS);
-    _saveUnacked();
-    const mine = stale.filter(u => u.sid === savedSessionId).map(u => u.msg);
-    if (mine.length && !chatInput.value.trim()) {
-      chatInput.value = mine.join("\n");
-      ghiChuThoang(window.t("app.ws_tra_tin"));
-    }
-  }
-  const failed = _unacked.filter(u => u.tries >= MAX_RESENDS);
-  if (failed.length) {
-    _unacked = _unacked.filter(u => !(u.tries >= MAX_RESENDS));
-    _saveUnacked();
-    const mine = failed.filter(u => u.sid === savedSessionId).map(u => u.msg);
-    if (mine.length && !chatInput.value.trim()) chatInput.value = mine.join("\n");
-    if (mine.length) ghiChuThoang(window.t("app.ws_tin_loi"));
-  }
-  _unacked.forEach(u => {
-    if (!(turns[u.sid] && turns[u.sid].running)) {
-      turns[u.sid] = { text: "", bubble: null, spoke: false, running: true,
-                       id: Number(u.payload.voice_turn_id) || ++_luotSeq };
-    }
-    setSessionRunning(u.sid, true);
-    _sendUnacked(u);
-  });
-}
-function _onChatAck(d) {
-  _dropUnacked(d.client_msg_id);
-  if (!d.dup || d.running) return;
-  // The server already had this message and its turn ended while the socket was down: close the turn here and load
-  // the stored answer.
-  const sid = d.session_id;
-  if (!sid || !(turns[sid] && turns[sid].running)) return;
-  handleMessage({ type: "turn_done", session_id: sid });
-  if (sid === savedSessionId) openStoredSession(sid);
-}
-// Messages still waiting for this chat, drawn under what the server returned, so a resync while one is in flight
-// does not wipe it off the screen. `ds`: the stored messages just drawn.
-function _drawUnacked(id, ds) {
-  const recent = (ds || []).slice(-6).filter(m => m.role === "user").map(m => _chuanTinSo(chuNguoiGo(m.content || "")));
-  _unacked.forEach(u => {
-    if (u.sid !== id || recent.includes(_chuanTinSo(u.msg))) return;
-    appendUserMessage(u.msg, u.atts || [], u.at);
-    convo.push({ role: "user", text: u.msg, atts: u.atts || [], ts: u.at });
-  });
+// Never reconnected: put the text back in the input box and say plainly it was
+// not sent.
+function returnOffline() {
+	clearTimeout(offlineQueueTimer);
+	offlineQueueTimer = null;
+	const list = offlineQueue;
+	offlineQueue = [];
+	if (!list.length) return;
+	const remaining = chatInput.value.trim();
+	chatInput.value = list.concat(remaining ? [remaining] : []).join('\n');
+	chatInput.style.height = 'auto';
+	chatInput.style.height = Math.min(chatInput.scrollHeight, 200) + 'px';
+	showActivity(Icons.warn(window.t('app.ws_tra_tin')));
 }
 
-// Phiên cộng sự (agent:/workflow:) -> phiên Trò chuyện đã GỌI nó bằng lệnh "/". Sống trong
-// bộ nhớ trang: tải lại trang là quên, và như vậy là đúng - lúc đó người dùng không còn đang
-// theo dõi cuộc gọi ấy nữa.
-const _gocCongSu = {};
-// Đang nạp lại danh sách lệnh "/" trước khi gửi một tin (xem sendMessage).
-let _choNapLenh = null;
-// The partners page's code (workspace.js, a lazy file) is on its way for a "/agent" or "/workflow" command.
-let _partnerCodeLoad = null;
+// -- Sent messages awaiting the server's acknowledgement -- A phone can keep a
+// dead socket looking OPEN in the background, so ws.send() fails silently and a
+// typed message vanished, even from History. Each typed message now carries a
+// `client_msg_id` and waits here for `chat_ack`. With no ack within ACK_TIMEOUT_MS
+// the socket is treated as dead and dropped, and the next `hello` resends what
+// is left. The server stores the id, so a duplicate only earns an ack and never
+// runs twice.
+const ACK_TIMEOUT_MS = 15000,
+	PENDING_TTL_MS = 30 * 60 * 1000;
+// How many sockets a message may be sent on without an ack before it returns to
+// the input box. Without this cap, a message the server always fails on (a bug,
+// a broken disk) would be resent on every reconnect indefinitely.
+const RESEND_LIMIT = 3;
+function persistUnacked() {
+	try {
+		if (unackedList.length)
+			localStorage.setItem(PENDING_KEY, JSON.stringify(unackedList.slice(-10)));
+		else localStorage.removeItem(PENDING_KEY);
+	} catch (err) {}
+}
+function rememberUnacked(chatId, note, files, packet) {
+	unackedList.push({
+		id: packet.client_msg_id,
+		sid: chatId,
+		msg: note,
+		atts: files,
+		payload: packet,
+		at: Date.now(),
+		sentAt: 0,
+	});
+	if (unackedList.length > 10) unackedList.shift();
+	persistUnacked();
+}
+function forgetUnacked(sessId) {
+	const num = unackedList.length;
+	unackedList = unackedList.filter((entry) => entry.id !== sessId);
+	if (unackedList.length !== num) persistUnacked();
+}
+function transmitUnacked(entry) {
+	entry.sentAt = Date.now();
+	entry.tries = (entry.tries || 0) + 1;
+	persistUnacked();
+	const socket = chatSocket;
+	try {
+		socket.send(JSON.stringify(entry.payload));
+	} catch (err) {}
+	setTimeout(() => {
+		if (!unackedList.some((other) => other.id === entry.id)) return;
+		// Hidden page: timers are throttled and the phone may be asleep; resumeAfterSleep
+		// rechecks when the page returns.
+		if (socket === chatSocket && chatSocket.readyState === WebSocket.OPEN && !document.hidden)
+			discardDeadSocket();
+	}, ACK_TIMEOUT_MS);
+}
+// A message pending longer than ACK_TIMEOUT_MS on an open socket means that socket
+// is dead, regardless of readyState.
+function unackedLate() {
+	const nowTs = Date.now();
+	return unackedList.some((entry) => entry.sentAt && nowTs - entry.sentAt > ACK_TIMEOUT_MS);
+}
+// Called from `hello`: the new socket resends anything the old one may have
+// dropped. Messages that are too old (the owner may have moved on) go back to
+// the input box rather than running unattended.
+function resendPending() {
+	if (!unackedList.length || !(chatSocket && chatSocket.readyState === WebSocket.OPEN)) return; // held: the next hello will send them
+	const nowTs = Date.now();
+	const expired = unackedList.filter((entry) => nowTs - entry.at > PENDING_TTL_MS);
+	if (expired.length) {
+		unackedList = unackedList.filter((entry) => nowTs - entry.at <= PENDING_TTL_MS);
+		persistUnacked();
+		const ownMsgs = expired.filter((entry) => entry.sid === activeSid).map((entry) => entry.msg);
+		if (ownMsgs.length && !chatInput.value.trim()) {
+			chatInput.value = ownMsgs.join('\n');
+			flashNote(window.t('app.ws_tra_tin'));
+		}
+	}
+	const givenUp = unackedList.filter((entry) => entry.tries >= RESEND_LIMIT);
+	if (givenUp.length) {
+		unackedList = unackedList.filter((entry) => !(entry.tries >= RESEND_LIMIT));
+		persistUnacked();
+		const ownMsgs = givenUp.filter((entry) => entry.sid === activeSid).map((entry) => entry.msg);
+		if (ownMsgs.length && !chatInput.value.trim()) chatInput.value = ownMsgs.join('\n');
+		if (ownMsgs.length) flashNote(window.t('app.ws_tin_loi'));
+	}
+	unackedList.forEach((entry) => {
+		if (!(turns[entry.sid] && turns[entry.sid].running)) {
+			turns[entry.sid] = {
+				text: '',
+				bubble: null,
+				spoke: false,
+				running: true,
+				id: Number(entry.payload.voice_turn_id) || ++turnCounter,
+			};
+		}
+		markSessionRunning(entry.sid, true);
+		transmitUnacked(entry);
+	});
+}
+function handleChatAck(obj) {
+	forgetUnacked(obj.client_msg_id);
+	if (!obj.dup || obj.running) return;
+	// The server already received this message and its turn finished while the
+	// socket was down: close the turn locally and load the saved answer.
+	const chatId = obj.session_id;
+	if (!chatId || !(turns[chatId] && turns[chatId].running)) return;
+	onServerMessage({ type: 'turn_done', session_id: chatId });
+	if (chatId === activeSid) loadSession(chatId);
+}
+// Messages still pending for this chat, painted below the server's list so a
+// resync during sending does not erase them. `ds`: the stored messages just
+// painted.
+function paintUnacked(sessId, list) {
+	const latest = (list || [])
+		.slice(-6)
+		.filter((msg) => msg.role === 'user')
+		.map((msg) => normalizeNumberText(chuNguoiGo(msg.content || '')));
+	unackedList.forEach((entry) => {
+		if (entry.sid !== sessId || latest.includes(normalizeNumberText(entry.msg))) return;
+		appendUserMessage(entry.msg, entry.atts || [], entry.at);
+		chatLog.push({ role: 'user', text: entry.msg, atts: entry.atts || [], ts: entry.at });
+	});
+}
 
-// `opts.wfRun`: tin này đến từ nút CHẠY của trang Cộng sự. Server dùng cờ đó để không
-// đoán lại ý người dùng (xem workflow_chat.quyet_dinh_luot): bấm đúng nút Chạy thì chạy,
-// dù câu trong ô nhập có nghe như đang nói về chính quy trình.
-function sendMessage(text, opts) {
-  if (window.NaotaWorkspace && !window.NaotaWorkspace.canSend()) return;
-  try { dropSuggest(); } catch (e) {}   // a suggestion belongs to the reply it followed
-  let msg = (text || chatInput.value).trim();
-  // Lệnh / : session-command chạy tại chỗ; skill-command bung thành lời gọi skill.
-  // `opts.prefix` = tin do lệnh /plan, /goal (hoặc vòng tự động của /goal) gửi: khối chỉ dẫn đã
-  // dựng sẵn, và nội dung `msg` là câu người dùng nên KHÔNG được route lại (câu có thể tình cờ
-  // bắt đầu bằng "/").
-  const _slash = (opts && opts.prefix) ? { type: "prefix", prefix: opts.prefix, message: msg }
-    : (window.NaotaSlash && msg) ? window.NaotaSlash.route(msg) : { type: "passthrough" };
-  // Tin có "/ten" giữa câu mà danh sách skill/agent/workflow trang đang nhớ chưa có (vừa cài giữa cuộc trò
-  // chuyện): nạp lại danh sách MỘT lần rồi định tuyến lại, thay vì lặng lẽ gửi như chat thường. Chủ repo báo
-  // 19/11/2026: cài giữa chừng thì không gọi được, chỉ gõ ở đầu tin mới ăn.
-  if (_slash.type === "passthrough" && !(opts && (opts.prefix || opts._lenhMoi)) && window.NaotaSlash
-      && window.NaotaSlash.lamMoi && window.NaotaSlash.coLenhLa(msg)) {
-    if (_choNapLenh) return;   // Enter lần nữa trong lúc đang nạp: tin đầu sẽ đi, không gửi đôi
-    const o = Object.assign({}, opts || {}, { _lenhMoi: true });
-    const tiep = () => { _choNapLenh = null; sendMessage(msg, o); };
-    _choNapLenh = Promise.resolve(window.NaotaSlash.lamMoi()).then(tiep, tiep);
-    return;
-  }
-  if (_slash.type === "system") {
-    // Lệnh hệ thống (chat-lenh.js): tự xử lý tại chỗ, không gửi gì cho model. /plan và /goal thì
-    // tự gọi lại sendMessage với `opts.prefix` sau khi xin khối chỉ dẫn từ máy chủ.
-    chatInput.value = ""; chatInput.style.height = "auto";
-    if (window.NaotaLenh) window.NaotaLenh.chay(_slash.cmd, _slash.arg);
-    return;
-  }
-  if (_slash.type === "agent" || _slash.type === "workflow") {
-    // Workspace.js is a lazy file. Not there yet: load its group first, then open the partner below.
-    // A second Enter while it loads opens nothing twice.
-    if (!window.NaotaWorkspace && (!window.NaotaNapCham || _partnerCodeLoad)) return;
-    // Khung chat NGƯỜI DÙNG đang đứng lúc gõ lệnh. Gõ "/quy-trinh" là trang nhảy hẳn sang
-    // Cộng sự, việc chạy ở đó, và khung Trò chuyện vừa rời đi không bao giờ biết kết quả ra
-    // sao - đúng chỗ người dùng thấy vô lý. Nhớ lại nguồn rồi gửi kèm mỗi tin, để server đẩy
-    // kết quả NGƯỢC về đây kèm link mở lại cuộc hội thoại đã làm việc đó.
-    const goc = savedSessionId;
-    const openPartner = () => (window.NaotaWorkspace ? window.NaotaWorkspace.openCommand(_slash.type, _slash.slug) : false);
-    const loaded = () => { _partnerCodeLoad = null; return openPartner(); };
-    const opening = window.NaotaWorkspace ? openPartner()
-      : (_partnerCodeLoad = window.NaotaNapCham.cho("congviec").then(loaded, loaded));
-    Promise.resolve(opening).then(function (opened) {
-      if (!opened) return;
-      if (goc && savedSessionId && savedSessionId !== goc) _gocCongSu[savedSessionId] = goc;
-      chatInput.value = _slash.message || "";
-      if (_slash.message) sendMessage(_slash.message);
-      else chatInput.focus();
-    });
-    return;
-  }
-  if (_slash.type === "session") {
-    chatInput.value = ""; chatInput.style.height = "auto";
-    if (_slash.cmd === "stop") { try { stopCurrent(); } catch (e) {} }
-    else { try { newChat(); } catch (e) {} }   // new | reset -> hội thoại mới trên web
-    return;
-  }
-  if (!ws || ws.readyState !== WebSocket.OPEN) { if(opts && opts.adaptive){chatInput.value=msg;ghiChuThoang(window.t("app.ws_mat_ket_noi"));return;} giuTinKhiDutMang(msg); return; }
-  // File còn ĐANG TẢI LÊN thì đợi nó xong rồi gửi, KHÔNG gửi thiếu. Trước đây dòng lọc
-  // `a.path` bên dưới lặng lẽ bỏ file chưa tải xong: dán ảnh hay một đoạn văn dài rồi gõ câu
-  // hỏi và Enter ngay là tin bay đi tay không, bong bóng không có ảnh, Naota cũng không nhận
-  // được file - đúng lỗi đã gặp. Chip trên thanh đính kèm vẫn hiện "đang
-  // tải..." nên người dùng thấy vì sao tin chưa đi.
-  const dangTai = pendingAttachments.filter(a => a.uploading);
-  if (dangTai.length) {
-    if (!_choTaiLen) {
-      showActivity(escapeHtml(window.t("app.att_wait_send")));
-      const epoch = _sendEpoch;
-      _choTaiLen = Promise.all(dangTai.map(a => a.xong || Promise.resolve())).then(() => {
-        if (epoch !== _sendEpoch) return;
-        _choTaiLen = null;
-        const _t = savedSessionId && turns[savedSessionId];
-        if (!(_t && _t.running)) hideActivity();
-        sendMessage(text, opts);
-      });
-    }
-    return;
-  }
-  // File tải lên HỎNG cũng không được lặng lẽ bỏ qua: chip đã ghi lý do, thêm một dòng nói
-  // thẳng để người dùng gỡ file lỗi hoặc thử lại, rồi mới gửi.
-  if (pendingAttachments.some(a => !a.uploading && !a.path)) {
-    attachNote = window.t("app.att_failed_send");
-    renderChips();
-    return;
-  }
-  const atts = pendingAttachments.filter(a => a.path);
-  if (!msg && atts.length === 0) return;
-  // Trích dẫn: đoạn trích đứng ở đầu tin dạng "> ...", là một phần chữ của tin. Chỉ gắn vào
-  // tin thường, không gắn vào lệnh "/" và lượt tự động, rồi xoá chip để tin sau không mang theo nữa.
-  if (_quote && window.NaotaQuote && _slash.type === "passthrough" && !(opts && opts.adaptive)) {
-    msg = window.NaotaQuote.ghep(_quote.text, msg);
-    _quote = null;
-    renderChips();
-  }
-  if (!savedSessionId) {
-    savedSessionId = newSid();                           // hội thoại mới → mint id để định tuyến
-    // Đang mở một project ở cột Lịch sử thì hội thoại mới rơi thẳng vào project đó, khỏi phải
-    // gắn tay. Gắn NGAY tại đây vì đây là chỗ duy nhất biết "id này vừa được sinh ra".
-    let _projClaim = null;
-    try { if (window.NaotaProjects) _projClaim = window.NaotaProjects.claim(savedSessionId) || null; } catch (e) {}
-    // 2026-11-15: the first turn waits for that claim (below, with the pin and the repos), so the project's
-    // instructions and its GitHub repos reach this very first message instead of the next one.
-    // Model đã chọn khi khung chat còn trống -> ghim luôn cho phiên vừa sinh (model-picker.js).
-    try { if (window.NaotaModelBar) window.NaotaModelBar.claimPending(savedSessionId); } catch (e) {}
-    // A working folder pinned on the empty chat follows the session that was just minted.
-    try { if (window.NaotaPinnedFolder) _pinWait = window.NaotaPinnedFolder.claimPending(savedSessionId); } catch (e) {}
-    // GitHub repos picked on the empty chat: attached AFTER the pin, never at the same time (both rewrite
-    // the session's folder list), and before the turn runs so it starts inside the repos.
-    try {
-      if (window.NaotaGithubRepos) {
-        const _sidNew = savedSessionId;
-        _pinWait = (_pinWait || Promise.resolve()).then(() => window.NaotaGithubRepos.claimPending(_sidNew), () => window.NaotaGithubRepos.claimPending(_sidNew));
-      }
-    } catch (e) {}
-    if (_projClaim && _projClaim.then) {
-      const _before = _pinWait || Promise.resolve();
-      _pinWait = Promise.all([_before.catch(() => {}), _projClaim.catch(() => {})]);
-    }
-  }
-  const sid = savedSessionId;
-  // Phiên đang trả lời thì không gửi chồng lượt. NHƯNG tin từ MIC (hay gõ trong lúc rảnh tay)
-  // là người dùng CHEN NGANG: họ vừa cắt lời Naota rồi nói câu mới, nên câu mới phải thắng -
-  // dừng lượt cũ rồi gửi. Nuốt lặng như trước là kẹt cứng: đạo diễn đã bật `processing` trong
-  // endpoint() TRƯỚC khi gọi vào đây, mà lượt bị nuốt thì không bao giờ có turn_done để hạ nó,
-  // nên orb đứng mãi ở "đang suy nghĩ" và người dùng không thấy tin mình vừa nói ở đâu cả.
-  if ((turns[sid] && turns[sid].running) || (opts && opts.adaptive && _luotDaDung[sid]!=null)) {
-    // ("like Claude Code, type and send more while it works"): typed text goes to the
-    // running turn. It reads it at its next step, or it runs right after the turn (server steer_inbox.py).
-    // A /goal round is no longer stopped either. The message is a goal steer: the round reads it
-    // at its next step, and the goal keeps it for every later round (chat-lenh.js gopBoSung), so the goal goes on and
-    // adjusts to it instead of pausing.
-    if (!(_tuGiong || handsFree)) {
-      const _goal = !!(window.NaotaLenh && window.NaotaLenh.dangCoMucTieu());
-      if (guiBoSung(msg, atts, _goal) && _goal) { try { window.NaotaLenh.gopBoSung(sid, msg); } catch (e) {} }
-      return;
-    }
-    // Đang gọi: KHÔNG dừng lượt đang chạy. Câu mới xếp hàng, gửi khi lượt cũ xong và
-    // loa đọc xong. Đã gặp: nói chen một câu là "Đã dừng lượt này", mô hình bị
-    // cắt liên tục nên không liền mạch; cuộc gọi chỉ được dừng khi bấm lại nút mic.
-    if (handsFree) { xepCauChoLuot(msg, opts); return; }
-    stopCurrent();
-    datTinCho(msg, opts);   // gửi khi lượt cũ dừng HẲN, không gửi ngay (xem chú thích ở datTinCho)
-    return;
-  }
-  // Đang BUNG NÃO toàn màn (mobile) mà gửi tin thì thu lại: ở trạng thái đó khung chat bị
-  // ẩn hẳn, không thu thì người dùng gõ xong không thấy câu trả lời hiện ở đâu cả. Bấm hộ
-  // đúng cái nút để đi chung một đường (đổi aria + canh lại khung đồ thị).
-  if (document.body.classList.contains("brain-max")) {
-    try { document.getElementById("brainMaxBtn").click(); } catch (e) {}
-  }
-  voice.stopSpeaking();
-  cum.reset();
-  ketThucTheoLoi(false);       // bong bóng trước vẽ đủ
-  voice.resetSpokenWords();    // lượt mới đếm từ đã đọc lại từ 0
-  nhapGiong("");               // bong bóng nháp (chữ đang nghe) nhường chỗ cho tin thật
-  // Voice V3: đang ở phiên Live mà GÕ chữ thì đẩy thẳng vào phiên Live (cùng một cuộc nói
-  // chuyện, Naota đáp bằng giọng), không mở lượt chat riêng. Có file đính kèm thì đi đường thường.
-  if (voiceMode === "live" && !atts.length && window.NaotaVoiceLive && window.NaotaVoiceLive.isOn()) {
-    chatInput.value = ""; chatInput.style.height = "auto";
-    appendUserMessage(msg, []);
-    recordTurn("user", msg, []);
-    window.NaotaVoiceLive.sendText(msg);
-    return;
-  }
-  // có file thì cũng KHÔNG mở lượt chat thường. Trước đây lượt chat đọc ảnh và đọc ra
-  // loa bằng giọng Edge, trong khi model Live nghe "xem ảnh này" lại giao chính ảnh đó cho
-  // ask_naota: hai lượt bộ não, hai giọng chồng nhau. Nay gửi khung "ask" để server chạy MỘT lượt
-  // và model Live đọc kết quả; socket chưa mở thì mới rơi về đường thường.
-  if (voiceMode === "live" && atts.length && _slash.type === "passthrough"
-      && window.NaotaVoiceLive && window.NaotaVoiceLive.isOn() && window.NaotaVoiceLive.ask) {
-    const liveMsg = boiNguCanh(tinDocFile(atts, msg), true);
-    if (window.NaotaVoiceLive.ask(liveMsg, msg, atts.map(a => a.name))) {
-      chatInput.value = ""; chatInput.style.height = "auto";
-      appendUserMessage(msg, atts);
-      recordTurn("user", msg, atts.map(a => ({ name: a.name, kind: a.kind, url: a.url || "" })));
-      clearAttachments();
-      return;
-    }
-  }
-  window.NaotaAsk.freezeAll();   // trả lời rồi thì chip của lượt trước hết bấm được
-  // an automatic /goal round (block carries NAOTA_GOAL_ROUND) is drawn as the collapsible round line.
-  const _goalRound = (_slash.type === "prefix" && window.NaotaLenh && window.NaotaLenh.docVong)
-    ? window.NaotaLenh.docVong(_slash.prefix) : null;
-  const userElement = _goalRound ? appendGoalRound(_goalRound, true) : appendUserMessage(msg, atts);
-  // /goal đang chạy: tin do vòng tự động gửi thì gắn nó vào phiên này; tin người dùng tự gõ thì gộp vào
-  // mục tiêu (2026-11-16: không tạm dừng nữa), vòng sau đi ngay sau lượt của tin này.
-  try {
-    if (window.NaotaLenh) {
-      if (_slash.type === "prefix") window.NaotaLenh.daGui(sid, opts);
-      else window.NaotaLenh.chenNgang(sid, msg);
-    }
-  } catch (e) {}
-  // Lưu cả `url` (đường /upload/raw của file stage): thiếu nó thì F5 xong ảnh trong tin cũ
-  // không còn gì để trỏ tới, và bong bóng chỉ còn trơ cái tên file.
-  recordTurn("user", msg, atts.map(a => ({ name: a.name, kind: a.kind, url: a.url || "" })));
-  if (_goalRound) { convo[convo.length - 1].goalRound = _goalRound; persistSession(); }
+// Partner session (agent:/workflow:) -> the Chat session that invoked it with a
+// "/" command. Kept only in page memory: a reload forgets it, which is intended,
+// since by then the user is no longer following that call.
+const agentOriginals = {};
+// Set while the "/" command list reloads before a message is sent (see
+// sendMessage).
+let commandLoadWait = null;
+// The Partners page code (workspace.js, lazy-loaded) is being fetched for a
+// "/agent" or "/workflow" command.
+let partnerScriptLoad = null;
 
-  // Soạn message gửi Naota (kèm đường dẫn file trong Sources)
-  const _isSkill = _slash.type === "skill";
-  // Tin của /plan, /goal: khối chỉ dẫn đứng ngay TRƯỚC câu người dùng, và ở SAU mọi khối ngữ cảnh
-  // khác (file đính kèm, file ghim, ngữ cảnh giao diện). chuNguoiGo gỡ được từng khối theo thứ
-  // tự nên bong bóng vẫn chỉ hiện đúng câu họ gõ.
-  const _isPrefix = _slash.type === "prefix";
-  const _than = _isPrefix ? _slash.prefix + _slash.message : msg;
-  let outMsg = _isSkill ? _slash.message : _than;
-  if (atts.length) {
-    const lines = atts.map(a => `- ${a.path}`).join("\n");
-    const src = (atts.find(a => a.sources) || {}).sources || "", attDir = (atts.find(a => a.attachments) || {}).attachments || "";
-    if (_isSkill) {
-      // Với lệnh skill (vd /notes): đưa path như dữ liệu, để chính skill quyết định lưu.
-      outMsg = `[File đính kèm (đường dẫn), Sources="${src}", Attachments="${attDir}":\n${lines}]\n\n${_slash.message}`;
-    } else {
-      outMsg = tinDocFile(atts, _than);
-    }
-  }
-  // File đang ghim đi TRƯỚC mọi thứ: nó là ngữ cảnh nền của cả lượt, không phải dữ liệu
-  // đính kèm một lần. Gửi lại mỗi lượt vì engine API dựng lại payload từ SQLite mỗi lần,
-  // không giữ trạng thái "đang mở file nào" giữa các lượt.
-  // Ngữ cảnh giao diện (Voice V1, spec mục 5): trang đang mở, đoạn đang bôi đen, câu Naota bị
-  // ngắt lời. Đứng SAU khối file ghim và TRƯỚC câu hỏi; rỗng thì không chèn gì.
-  // `voice`: đang nói chuyện bằng giọng (tin từ mic, HAY gõ chữ khi mic rảnh tay đang bật):
-  // câu trả lời sẽ đọc ra loa nên model phải trả lời ngắn như người đang nói (V3).
-  outMsg = boiNguCanh(outMsg, _tuGiong || handsFree);
+// `opts.wfRun`: this message came from the RUN button on the Partners page. The
+// server uses the flag to skip re-guessing intent (see
+// workflow_chat.quyet_dinh_luot): pressing Run means run, even if the input text
+// sounds like it is discussing the workflow itself.
+function sendMessage(txt, options) {
+	if (window.NaotaWorkspace && !window.NaotaWorkspace.canSend()) return;
+	try {
+		hideSuggest();
+	} catch (err) {} // a suggestion belongs to the reply it came after
+	let note = (txt || chatInput.value).trim();
+	// Slash commands: a session-command runs locally; a skill-command expands into a
+	// skill call. `opts.prefix` marks a message sent by /plan, /goal (or a /goal
+	// auto round): the instruction block is prebuilt, and `msg` is the user's text,
+	// so it must NOT be routed again (it might happen to start with "/").
+	const slashInfo =
+		options && options.prefix
+			? { type: 'prefix', prefix: options.prefix, message: note }
+			: window.NaotaSlash && note
+				? window.NaotaSlash.route(note)
+				: { type: 'passthrough' };
+	// A message containing "/name" mid-sentence that the page's cached
+	// skill/agent/workflow list lacks (installed during the conversation): reload
+	// the list ONCE and route again, instead of quietly sending it as plain chat.
+	// The repo owner reported that something installed mid-chat could not be invoked
+	// unless typed at the very start of a message.
+	if (
+		slashInfo.type === 'passthrough' &&
+		!(options && (options.prefix || options._lenhMoi)) &&
+		window.NaotaSlash &&
+		window.NaotaSlash.lamMoi &&
+		window.NaotaSlash.coLenhLa(note)
+	) {
+		if (commandLoadWait) return; // Enter again while loading: first message goes, no duplicate
+		const opt2 = Object.assign({}, options || {}, { _lenhMoi: true });
+		const proceed = () => {
+			commandLoadWait = null;
+			sendMessage(note, opt2);
+		};
+		commandLoadWait = Promise.resolve(window.NaotaSlash.lamMoi()).then(proceed, proceed);
+		return;
+	}
+	if (slashInfo.type === 'system') {
+		// System command (chat-lenh.js): handled locally, nothing goes to the model.
+		// /plan and /goal fetch their instruction block from the server and then call
+		// sendMessage again with `opts.prefix`.
+		chatInput.value = '';
+		chatInput.style.height = 'auto';
+		if (window.NaotaLenh) window.NaotaLenh.chay(slashInfo.cmd, slashInfo.arg);
+		return;
+	}
+	if (slashInfo.type === 'agent' || slashInfo.type === 'workflow') {
+		// workspace.js is lazy-loaded. If it is missing, load its group first and then
+		// open the partner below; a second Enter during loading does not open it twice.
+		if (!window.NaotaWorkspace && (!window.NaotaNapCham || partnerScriptLoad)) return;
+		// The chat the USER was in when typing the command. Typing "/quy-trinh" jumps to
+		// the Partners page, where the job runs, and the Chat view just left would never
+		// learn the outcome, which felt absurd to users. Remember the source and send it
+		// with each message so the server pushes the result BACK here with a link to
+		// reopen the conversation that did the work.
+		const startSid = activeSid;
+		const goPartner = () =>
+			window.NaotaWorkspace
+				? window.NaotaWorkspace.openCommand(slashInfo.type, slashInfo.slug)
+				: false;
+		const onLoaded = () => {
+			partnerScriptLoad = null;
+			return goPartner();
+		};
+		const openPromise = window.NaotaWorkspace
+			? goPartner()
+			: (partnerScriptLoad = window.NaotaNapCham.cho('congviec').then(onLoaded, onLoaded));
+		Promise.resolve(openPromise).then(function (didOpen) {
+			if (!didOpen) return;
+			if (startSid && activeSid && activeSid !== startSid) agentOriginals[activeSid] = startSid;
+			chatInput.value = slashInfo.message || '';
+			if (slashInfo.message) sendMessage(slashInfo.message);
+			else chatInput.focus();
+		});
+		return;
+	}
+	if (slashInfo.type === 'session') {
+		chatInput.value = '';
+		chatInput.style.height = 'auto';
+		if (slashInfo.cmd === 'stop') {
+			try {
+				stopTurn();
+			} catch (err) {}
+		} else {
+			try {
+				startNewChat();
+			} catch (err) {}
+		} // new | reset -> new conversation on the web
+		return;
+	}
+	if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) {
+		if (options && options.adaptive) {
+			chatInput.value = note;
+			flashNote(window.t('app.ws_mat_ket_noi'));
+			return;
+		}
+		holdWhileOffline(note);
+		return;
+	}
+	// Files still UPLOADING: wait until they finish and then send, never send
+	// without them. Previously the `a.path` filter below silently dropped unfinished
+	// uploads: paste an image or a long text, type a question, hit Enter at once,
+	// and the message left empty-handed, with no image in the bubble and no file for
+	// Naota. The attachment bar chip still reads "đang tải..." so the user can see
+	// why the message is held.
+	const stillUploading = queuedFiles.filter((item) => item.uploading);
+	if (stillUploading.length) {
+		if (!uploadWait) {
+			showActivity(escapeHtml(window.t('app.att_wait_send')));
+			const generation = sendGeneration;
+			uploadWait = Promise.all(stillUploading.map((item) => item.xong || Promise.resolve())).then(
+				() => {
+					if (generation !== sendGeneration) return;
+					uploadWait = null;
+					const viewedTurn = activeSid && turns[activeSid];
+					if (!(viewedTurn && viewedTurn.running)) clearActivity();
+					sendMessage(txt, options);
+				},
+			);
+		}
+		return;
+	}
+	// A FAILED upload must not be skipped silently either: the chip already states
+	// the reason, so add a plain line telling the user to remove or retry the broken
+	// file, then send.
+	if (queuedFiles.some((item) => !item.uploading && !item.path)) {
+		attachmentNote = window.t('app.att_failed_send');
+		drawChips();
+		return;
+	}
+	const files = queuedFiles.filter((item) => item.path);
+	if (!note && files.length === 0) return;
+	// Quote: the excerpt goes at the start of the message as "> ...", as part of the
+	// message text. Attached only to ordinary messages, not to "/" commands or
+	// automatic rounds, and the chip is cleared afterwards so the next message does
+	// not carry it.
+	if (
+		quoteDraft &&
+		window.NaotaQuote &&
+		slashInfo.type === 'passthrough' &&
+		!(options && options.adaptive)
+	) {
+		note = window.NaotaQuote.ghep(quoteDraft.text, note);
+		quoteDraft = null;
+		drawChips();
+	}
+	if (!activeSid) {
+		activeSid = newSid(); // new conversation -> mint an id for routing
+		// If a project is open in the History column, the new conversation goes straight
+		// into it without manual assignment. Assigned right here because this is the
+		// only place that knows the id was just created.
+		let projectClaim = null;
+		try {
+			if (window.NaotaProjects) projectClaim = window.NaotaProjects.claim(activeSid) || null;
+		} catch (err) {}
+		// The first turn waits for that claim (below, along with the pin and repos), so
+		// the project's instructions and GitHub repos reach this very first message
+		// rather than the next. A model picked while the chat was still empty gets
+		// pinned to the freshly minted session (model-picker.js).
+		try {
+			if (window.NaotaModelBar) window.NaotaModelBar.claimPending(activeSid);
+		} catch (err) {}
+		// A working folder pinned on the empty chat moves to the session just created.
+		try {
+			if (window.NaotaPinnedFolder) pinPending = window.NaotaPinnedFolder.claimPending(activeSid);
+		} catch (err) {}
+		// GitHub repos chosen on the empty chat are attached AFTER the pin, never in
+		// parallel (both rewrite the session's folder list), and before the turn runs so
+		// it starts inside them.
+		try {
+			if (window.NaotaGithubRepos) {
+				const freshSid = activeSid;
+				pinPending = (pinPending || Promise.resolve()).then(
+					() => window.NaotaGithubRepos.claimPending(freshSid),
+					() => window.NaotaGithubRepos.claimPending(freshSid),
+				);
+			}
+		} catch (err) {}
+		if (projectClaim && projectClaim.then) {
+			const prevPinWait = pinPending || Promise.resolve();
+			pinPending = Promise.all([prevPinWait.catch(ignoreError), projectClaim.catch(ignoreError)]);
+		}
+	}
+	const chatId = activeSid;
+	// Do not stack a turn on a session that is still answering. BUT a message from
+	// the MIC (or typed while hands-free) is the user INTERRUPTING: they cut Naota
+	// off and said something new, so the new message must win: stop the old turn,
+	// then send. Silently dropping it, as before, deadlocked: the director had
+	// already set `processing` in endpoint() before calling here, and a dropped turn
+	// never yields a turn_done to clear it, so the orb stayed on "thinking" forever
+	// and the user's message showed up nowhere.
+	if (
+		(turns[chatId] && turns[chatId].running) ||
+		(options && options.adaptive && stoppedTurns[chatId] != null)
+	) {
+		// Behaves like Claude Code, where you can keep typing and sending while it
+		// works: typed text joins the running turn, which reads it at its next step or
+		// runs it right after (server steer_inbox.py). A /goal round is not stopped
+		// either: the message steers the goal, the round picks it up at its next step,
+		// and the goal keeps it for all later rounds (chat-lenh.js gopBoSung), so it
+		// adapts and continues instead of pausing.
+		if (!(fromVoice || talkMode)) {
+			const hasGoal = !!(window.NaotaLenh && window.NaotaLenh.dangCoMucTieu());
+			if (sendAddon(note, files, hasGoal) && hasGoal) {
+				try {
+					window.NaotaLenh.gopBoSung(chatId, note);
+				} catch (err) {}
+			}
+			return;
+		}
+		// In a call: do NOT stop the running turn. The new utterance is queued and sent
+		// after the old turn ends and playback finishes. Interrupting with one sentence
+		// used to produce "Đã dừng lượt này", and the model kept getting cut off so
+		// nothing flowed; a call should only stop when the mic button is pressed again.
+		if (talkMode) {
+			queueTurnFiller(note, options);
+			return;
+		}
+		stopTurn();
+		queueFiller(note, options); // send after old turn fully stops (see note at queueFiller)
+		return;
+	}
+	// Sending while the brain view is EXPANDED full screen (mobile) collapses it: in
+	// that state the chat is fully hidden, and without collapsing the user would
+	// type and never see where the reply went. Click the real button so it follows
+	// the same path (aria update + graph frame realignment).
+	if (document.body.classList.contains('brain-max')) {
+		try {
+			document.getElementById('brainMaxBtn').click();
+		} catch (err) {}
+	}
+	voice.stopSpeaking();
+	voiceChunker.reset();
+	endFollow(false); // previous bubble renders fully
+	voice.resetSpokenWords(); // new turn restarts the spoken-word count at 0
+	nhapGiong(''); // draft bubble (text being heard) gives way to real msg
+	// In a Live session, TYPED text is pushed straight into the Live session (same
+	// conversation, Naota answers by voice) instead of opening a separate chat turn.
+	// With attachments, use the normal path.
+	if (
+		callMode === 'live' &&
+		!files.length &&
+		window.NaotaVoiceLive &&
+		window.NaotaVoiceLive.isOn()
+	) {
+		chatInput.value = '';
+		chatInput.style.height = 'auto';
+		appendUserMessage(note, []);
+		logTurn('user', note, []);
+		window.NaotaVoiceLive.sendText(note);
+		return;
+	}
+	// With files attached, still do NOT open a normal chat turn. Previously the chat
+	// turn read the image and spoke via the Edge voice while the Live model, hearing
+	// "xem ảnh này", passed the same image to ask_naota: two brain turns and two
+	// overlapping voices. Now an "ask" frame is sent so the server runs ONE turn and
+	// the Live model reads the result; only if the socket is not open does it fall
+	// back to the normal path.
+	if (
+		callMode === 'live' &&
+		files.length &&
+		slashInfo.type === 'passthrough' &&
+		window.NaotaVoiceLive &&
+		window.NaotaVoiceLive.isOn() &&
+		window.NaotaVoiceLive.ask
+	) {
+		const liveText = wrapContext(withFileNote(files, note), true);
+		if (
+			window.NaotaVoiceLive.ask(
+				liveText,
+				note,
+				files.map((item) => item.name),
+			)
+		) {
+			chatInput.value = '';
+			chatInput.style.height = 'auto';
+			appendUserMessage(note, files);
+			logTurn(
+				'user',
+				note,
+				files.map((item) => ({ name: item.name, kind: item.kind, url: item.url || '' })),
+			);
+			dropAttachments();
+			return;
+		}
+	}
+	window.NaotaAsk.freezeAll(); // answered: the previous turn's chips are no longer clickable
+	// An automatic /goal round (its block contains NAOTA_GOAL_ROUND) is rendered as
+	// a collapsible round line.
+	const goalRoundInfo =
+		slashInfo.type === 'prefix' && window.NaotaLenh && window.NaotaLenh.docVong
+			? window.NaotaLenh.docVong(slashInfo.prefix)
+			: null;
+	const userMsgEl = goalRoundInfo
+		? addGoalRound(goalRoundInfo, true)
+		: appendUserMessage(note, files);
+	// /goal is active: a message sent by the auto round is tied to this session; a
+	// message the user typed is merged into the goal (no longer pausing it), and the
+	// next round follows right after this message's turn.
+	try {
+		if (window.NaotaLenh) {
+			if (slashInfo.type === 'prefix') window.NaotaLenh.daGui(chatId, options);
+			else window.NaotaLenh.chenNgang(chatId, note);
+		}
+	} catch (err) {}
+	// Also store `url` (the staged file's /upload/raw path): without it, after F5 an
+	// image in an old message has nothing to point to and the bubble shows only a
+	// bare filename.
+	logTurn(
+		'user',
+		note,
+		files.map((item) => ({ name: item.name, kind: item.kind, url: item.url || '' })),
+	);
+	if (goalRoundInfo) {
+		chatLog[chatLog.length - 1].goalRound = goalRoundInfo;
+		saveSession();
+	}
 
-  chatInput.value = ""; chatInput.style.height = "auto";
-  clearAttachments();
-  turns[sid] = { text: "", bubble: null, spoke: false, running: true, id: ++_luotSeq };
-  setSessionRunning(sid, true);
-  runActions(turn.turnStart());
-  showActivity(window.t("app.act_thinking"));   // hiện NGAY trong khung chat, không đợi server báo
-  syncActiveUI();
-  // Server đóng dấu model đang chạy cho phiên ngay từ tin đầu -> bar hiện "ghim" tại chỗ.
-  try { if (window.NaotaModelBar) window.NaotaModelBar.noteStamped(sid); } catch (e) {}
-  // Voice V2: tin đến từ MIC mang cờ `voice` để server đưa qua làn nhanh (bộ não giọng nói)
-  // khi cài đặt bật. V3: đang rảnh tay mà GÕ chữ thì cũng đi làn nhanh, vì đó vẫn là cuộc nói
-  // chuyện bằng giọng (vừa nói vừa gõ bổ sung, một luồng). Mic tắt thì đi bộ não chính như cũ.
-  // `origin_chat` chỉ đi kèm ĐÚNG MỘT tin: tin sinh ra từ cú gõ "/" ở khung Trò chuyện. Sau
-  // đó người dùng đã đứng ở trang Cộng sự và biết kết quả nằm đâu, nên chép mọi lượt tiếp
-  // theo về khung cũ là làm ngập nó bằng một cuộc trò chuyện của người khác.
-  const _goc = _gocCongSu[sid] || "";
-  delete _gocCongSu[sid];
-  const adaptiveMeta = adaptiveCapable && opts && opts.adaptive;
-  const payload = { message: outMsg, voice_text: adaptiveMeta ? msg : undefined, brain: currentBrainPath(), session_id: sid,
-                          voice: _tuGiong || handsFree, origin_chat: _goc,
-                          voice_input: _tuGiong, voice_turn_id: String(turns[sid].id),
-                          wf_run: !!(opts && opts.wfRun), ...(adaptiveMeta || {}) };
-  if(adaptiveMeta) { adaptiveCurrent.set(sid,adaptiveMeta.utterance_id);adaptiveOutbox.set(adaptiveMeta.utterance_id,{payload,element:userElement,since:performance.now()}); }
-  // Held until the server confirms it (chat_ack), resent on the next socket otherwise (see _trackUnacked).
-  // Adaptive voice already has its own receipt (adaptiveOutbox).
-  let _held = null;
-  if (!adaptiveMeta) {
-    payload.client_msg_id = newSid();
-    _trackUnacked(sid, msg, atts.map(a => ({ name: a.name, kind: a.kind, url: a.url || "" })), payload);
-    _held = _unacked[_unacked.length - 1];
-  }
-  const _send = () => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      // The socket dropped while the first turn waited for the folder pin: nothing was sent,
-      // so end the turn here and give the text back instead of losing it silently.
-      if (_held) _dropUnacked(_held.id);
-      if (turns[sid]) turns[sid].running = false;
-      setSessionRunning(sid, false); hideActivity(); syncActiveUI();
-      chatInput.value = msg;
-      ghiChuThoang(window.t("app.ws_mat_ket_noi"));
-      return;
-    }
-    if (_held) { _sendUnacked(_held); return; }
-    try { ws.send(JSON.stringify(payload)); } catch (e) {}
-  };
-  const _w = _pinWait; _pinWait = null;
-  if (_w) _w.then(_send, _send); else _send();
-  _tuGiong = false;
+	// Build the message for Naota (with file paths inside Sources).
+	const slashIsSkill = slashInfo.type === 'skill';
+	// For /plan and /goal the instruction block sits directly BEFORE the user's text
+	// and AFTER all other context blocks (attachments, pinned file, UI context).
+	// chuNguoiGo strips the blocks one by one in order, so the bubble still shows
+	// only what was typed.
+	const slashIsPrefix = slashInfo.type === 'prefix';
+	const bodyText = slashIsPrefix ? slashInfo.prefix + slashInfo.message : note;
+	let outgoing = slashIsSkill ? slashInfo.message : bodyText;
+	if (files.length) {
+		const pathLines = files.map((item) => `- ${item.path}`).join('\n');
+		const source2 = (files.find((item) => item.sources) || {}).sources || '',
+			attachDir = (files.find((item) => item.attachments) || {}).attachments || '';
+		if (slashIsSkill) {
+			// For a skill command (e.g. /notes), pass the path as data and let the skill
+			// decide where to save.
+			outgoing = `[File đính kèm (đường dẫn), Sources="${source2}", Attachments="${attachDir}":\n${pathLines}]\n\n${slashInfo.message}`;
+		} else {
+			outgoing = withFileNote(files, bodyText);
+		}
+	}
+	// The pinned file comes FIRST: it is background context for the whole turn, not
+	// a one-off attachment. It is resent every turn because API engines rebuild the
+	// payload from SQLite each time and keep no "open file" state between turns. UI
+	// context (spec section 5): the open page, the highlighted selection, the
+	// sentence Naota was interrupted on. It goes AFTER the pinned-file block and
+	// BEFORE the question; when empty nothing is inserted. `voice`: the conversation
+	// is spoken (mic input, OR typing while hands-free mic is on), so the reply will
+	// be read aloud and the model must keep it short like speech.
+	outgoing = wrapContext(outgoing, fromVoice || talkMode);
+
+	chatInput.value = '';
+	chatInput.style.height = 'auto';
+	dropAttachments();
+	turns[chatId] = { text: '', bubble: null, spoke: false, running: true, id: ++turnCounter };
+	markSessionRunning(chatId, true);
+	applyActions(turnTaker.turnStart());
+	showActivity(window.t('app.act_thinking')); // show it right away in chat, without waiting for server
+	syncBusyUi();
+	// The server stamps the running model on the session from the very first
+	// message, so the bar shows "pinned" in place.
+	try {
+		if (window.NaotaModelBar) window.NaotaModelBar.noteStamped(chatId);
+	} catch (err) {}
+	// A message from the MIC carries the `voice` flag so the server routes it
+	// through the fast lane (the voice brain) when that setting is on. Typing while
+	// hands-free also takes the fast lane, since it is still the spoken conversation
+	// (talking and typing additions in one stream). With the mic off it goes to the
+	// main brain as before. `origin_chat` is attached to EXACTLY ONE message: the
+	// one created by typing "/" in the Chat view. After that the user is on the
+	// Partners page and knows where the result is, so copying every later turn back
+	// to the old chat would flood it with someone else's conversation.
+	const originalAgentText = agentOriginals[chatId] || '';
+	delete agentOriginals[chatId];
+	const adaptiveOpts = supportsAdaptive && options && options.adaptive;
+	const packet = {
+		message: outgoing,
+		voice_text: adaptiveOpts ? note : undefined,
+		brain: currentBrainPath(),
+		session_id: chatId,
+		voice: fromVoice || talkMode,
+		origin_chat: originalAgentText,
+		voice_input: fromVoice,
+		voice_turn_id: String(turns[chatId].id),
+		wf_run: !!(options && options.wfRun),
+		...(adaptiveOpts || {}),
+	};
+	if (adaptiveOpts) {
+		adaptiveLive.set(chatId, adaptiveOpts.utterance_id);
+		adaptivePending.set(adaptiveOpts.utterance_id, {
+			payload: packet,
+			element: userMsgEl,
+			since: performance.now(),
+		});
+	}
+	// Kept until the server acknowledges it (chat_ack), otherwise resent on the next
+	// socket (see rememberUnacked). Adaptive voice has its own receipt mechanism
+	// (adaptivePending).
+	let heldText = null;
+	if (!adaptiveOpts) {
+		packet.client_msg_id = newSid();
+		rememberUnacked(
+			chatId,
+			note,
+			files.map((item) => ({ name: item.name, kind: item.kind, url: item.url || '' })),
+			packet,
+		);
+		heldText = unackedList[unackedList.length - 1];
+	}
+	const doSend = () => {
+		if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) {
+			// The socket dropped while the first turn waited on the folder pin: nothing went
+			// out, so end the turn here and return the text rather than losing it silently.
+			if (heldText) forgetUnacked(heldText.id);
+			if (turns[chatId]) turns[chatId].running = false;
+			markSessionRunning(chatId, false);
+			clearActivity();
+			syncBusyUi();
+			chatInput.value = note;
+			flashNote(window.t('app.ws_mat_ket_noi'));
+			return;
+		}
+		if (heldText) {
+			transmitUnacked(heldText);
+			return;
+		}
+		try {
+			chatSocket.send(JSON.stringify(packet));
+		} catch (err) {}
+	};
+	const waitingPin = pinPending;
+	pinPending = null;
+	if (waitingPin) waitingPin.then(doSend, doSend);
+	else doSend();
+	fromVoice = false;
 }
-// Khối "[File đính kèm để ĐỌC ...]" đứng trước câu người dùng gõ. Dùng chung cho lượt chat thường
-// và tin có file gửi lúc đang gọi Live, để F5 dựng lại bong bóng ảnh y như nhau.
-function tinDocFile(atts, than) {
-  const lines = atts.map(a => `- ${a.path}`).join("\n");
-  const src = (atts.find(a => a.sources) || {}).sources || "", attDir = (atts.find(a => a.attachments) || {}).attachments || "";
-  const ctx =
-    `[File đính kèm để ĐỌC (đường dẫn):\n${lines}\n` +
-    `Mặc định: chỉ đọc file rồi trả lời, KHÔNG tự lưu đi đâu.\n` +
-    `CHỈ khi user yêu cầu rõ (vd "lưu vào source", "ingest", "ghi vào second brain") thì mới: ` +
-    `chuyển thành .md (ảnh thì đọc hiểu + mô tả) lưu vào Sources="${src}" (ảnh gốc chuyển vào Attachments="${attDir}"), kèm frontmatter source.]`;
-  return than
-    ? `${ctx}\n\n${than}`
-    : `${ctx}\n\nHãy đọc (các) file trên và phản hồi / tóm tắt nội dung chính.`;
+// The "[File đính kèm để ĐỌC ...]" block placed before the user's typed text.
+// Shared by normal chat turns and by file messages sent during a Live call, so
+// F5 rebuilds the image bubble identically.
+function withFileNote(files, msgBody) {
+	const firstWith = (key) => (files.find((item) => item[key]) || {})[key] || '';
+	const sourcesDir = firstWith('sources');
+	const attachDir = firstWith('attachments');
+	const paths = files.map((item) => `- ${item.path}`).join('\n');
+	const note = `[File đính kèm để ĐỌC (đường dẫn):\n${paths}\nMặc định: chỉ đọc file rồi trả lời, KHÔNG tự lưu đi đâu.\nCHỈ khi user yêu cầu rõ (vd "lưu vào source", "ingest", "ghi vào second brain") thì mới: chuyển thành .md (ảnh thì đọc hiểu + mô tả) lưu vào Sources="${sourcesDir}" (ảnh gốc chuyển vào Attachments="${attachDir}"), kèm frontmatter source.]`;
+	const tail = msgBody || 'Hãy đọc (các) file trên và phản hồi / tóm tắt nội dung chính.';
+	return `${note}\n\n${tail}`;
 }
-// Ngữ cảnh giao diện (trang, đoạn bôi đen, câu bị ngắt lời) rồi file đang ghim, bọc NGOÀI tin.
-// Thứ tự này chuNguoiGo gỡ ngược lại được, nên bong bóng vẫn chỉ hiện đúng câu người dùng gõ.
-function boiNguCanh(outMsg, voice) {
-  try {
-    const ctxUi = window.NaotaUiContext ? window.NaotaUiContext.build({
-      page: nguCanhTrang(), selection: nguCanhChon(), interruptedAt: _ngatLoiTai, voice: voice,
-    }) : "";
-    if (ctxUi) outMsg = `${ctxUi}\n\n${outMsg}`;
-  } catch (e) {}
-  _ngatLoiTai = "";
-  if (pinnedNote) {
-    outMsg = `[FILE ĐANG MỞ trong trình sửa của Naota: ${pinnedNote.abs}\n`
-      + `Đây là file người dùng ĐANG LÀM VIỆC TRÊN ĐÓ - coi như đầu vào của cuộc trò chuyện này. `
-      + `Đọc nó trước khi trả lời. Khi được yêu cầu sửa/viết thêm/dọn lại mà không nói rõ file nào `
-      + `thì ghi thẳng vào chính file này.]\n\n${outMsg}`;
-  }
-  return outMsg;
+// Wraps the message OUTSIDE with UI context (page, selection, interrupted
+// sentence) and then the pinned file. chuNguoiGo can undo this order in reverse,
+// so the bubble still shows only the user's own text.
+function wrapContext(outgoing, spoken) {
+	try {
+		const uiContext = window.NaotaUiContext
+			? window.NaotaUiContext.build({
+					page: pageContext(),
+					selection: selectionContext(),
+					interruptedAt: cutSpeechText,
+					voice: spoken,
+				})
+			: '';
+		if (uiContext) outgoing = `${uiContext}\n\n${outgoing}`;
+	} catch (err) {}
+	cutSpeechText = '';
+	if (pinnedDoc) {
+		const pinHeader = `[FILE ĐANG MỞ trong trình sửa của Naota: ${pinnedDoc.abs}\n`;
+		const pinRule = `Đây là file người dùng ĐANG LÀM VIỆC TRÊN ĐÓ - coi như đầu vào của cuộc trò chuyện này. Đọc nó trước khi trả lời. Khi được yêu cầu sửa/viết thêm/dọn lại mà không nói rõ file nào thì ghi thẳng vào chính file này.]`;
+		outgoing = `${pinHeader}${pinRule}\n\n${outgoing}`;
+	}
+	return outgoing;
 }
-// Trang đang mở và đoạn đang bôi đen, cho khối NGỮ CẢNH GIAO DIỆN. Chọn trong ô nhập chat thì
-// không tính (đó là câu đang gõ, không phải thứ đang nhìn).
-function nguCanhTrang() {
-  try { return (window.Alpine && Alpine.store("nav") && Alpine.store("nav").active) || ""; } catch (e) { return ""; }
+// The open page and the highlighted text, for the UI CONTEXT block. A selection
+// inside the chat input is ignored, since that is text being typed, not what the
+// user is looking at.
+function pageContext() {
+	try {
+		return (window.Alpine && Alpine.store('nav') && Alpine.store('nav').active) || '';
+	} catch (err) {
+		return '';
+	}
 }
-function nguCanhChon() {
-  try {
-    const sel = window.getSelection ? window.getSelection() : null;
-    if (!sel || sel.isCollapsed) return "";
-    const node = sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
-    if (node && node.closest && node.closest("#chatInput, .chat-input, .msg-user")) return "";
-    return String(sel.toString() || "").trim();
-  } catch (e) { return ""; }
+function selectionContext() {
+	try {
+		const selection = window.getSelection ? window.getSelection() : null;
+		if (!selection || selection.isCollapsed) return '';
+		const graphNode =
+			selection.anchorNode &&
+			(selection.anchorNode.nodeType === 1
+				? selection.anchorNode
+				: selection.anchorNode.parentElement);
+		if (graphNode && graphNode.closest && graphNode.closest('#chatInput, .chat-input, .msg-user'))
+			return '';
+		return String(selection.toString() || '').trim();
+	} catch (err) {
+		return '';
+	}
 }
-// Chip lựa chọn (chat-ask.js) gửi đáp án qua đây: bấm chip = y như người dùng gõ tay nhãn đó.
+// The choice chips (chat-ask.js) submit their answer here: clicking a chip is
+// the same as typing that label by hand.
 window.NaotaSend = sendMessage;
-// Cầu nối cho chat-lenh.js (lệnh "/" hệ thống). Chỉ lộ đúng những gì lệnh cần, không lộ trạng
-// thái nội bộ: ghi chú lên khung chat, đọc phiên/brain đang mở, gửi một tin, đọc câu người dùng
-// gõ gần nhất, và làm sạch khối ngữ cảnh khỏi tin người dùng khi xuất hội thoại.
+// Bridge for chat-lenh.js (system "/" commands). Exposes only what the commands
+// need and no internal state: post a note to the chat, read the open
+// session/brain, send a message, read the user's latest typed text, and strip
+// context blocks from user messages when exporting a conversation.
 window.NaotaChatApi = {
-  note: appendLenhReply,
-  sid: () => savedSessionId,
-  brain: () => currentBrainPath(),
-  send: sendMessage,
-  lastUserText: lastUserText,
-  dangChay: (sid) => !!(sid && turns[sid] && turns[sid].running),
-  sach: chuNguoiGo,
+	note: addCommandReply,
+	sid: () => activeSid,
+	brain() {
+		return currentBrainPath();
+	},
+	send: sendMessage,
+	lastUserText: latestUserText,
+	dangChay: (chatId) => !!(chatId && turns[chatId] && turns[chatId].running),
+	sach: chuNguoiGo,
 };
-// Module ngoài (limit-resume.js) gửi một khung điều khiển thô lên server. true = đã gửi.
-// Whether the dashboard socket is up: pages that wait for pushed events (the inbox) fall back to polling when it is not.
-window.NaotaWsOpen = function () { return !!ws && ws.readyState === WebSocket.OPEN; };
-window.NaotaWsSend = function (obj) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-  try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+// Lets an outside module (limit-resume.js) send a raw control frame to the
+// server; true means sent. Also reports whether the dashboard socket is up, so
+// pages waiting for pushed events (the inbox) can fall back to polling.
+window.NaotaWsOpen = function () {
+	return !!chatSocket && chatSocket.readyState === WebSocket.OPEN;
+};
+window.NaotaWsSend = function (frame) {
+	if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) return false;
+	try {
+		chatSocket.send(JSON.stringify(frame));
+		return true;
+	} catch (err) {
+		return false;
+	}
 };
 
-// ============================================
-// Lưu / khôi phục phiên
-// ============================================
-function persistSession() {
-  try {
-    localStorage.setItem(SESSION_KEY, JSON.stringify({
-      convo: convo.slice(-200),
-      sessionId: savedSessionId,
-      // Brain của phiên đang mở. Ảnh trong tin nhắn là đường dẫn TƯƠNG ĐỐI nên phải biết
-      // gốc là brain nào; thiếu nó thì F5 xong đổi brain là ảnh cũ tro sai chỗ rồi 404.
-      brain: (typeof currentBrainPath === "function" ? currentBrainPath() : ""),
-      // Con trỏ tin cũ, để F5 xong vẫn cuộn lên đọc tiếp được. CHỈ lưu khi convo chưa bị
-      // slice(-200) ở trên cắt bớt: bị cắt thì con trỏ trỏ vào tin đã rụng khỏi khung, lượt
-      // tải sau sẽ chừa ra một lỗ hổng giữa cuộc mà không ai thấy.
-      tinCu: (_tinCu && convo.length <= 200) ? _tinCu : null,
-      savedAt: Date.now(),
-    }));
-  } catch (e) {}
+// == Save / restore session ==
+function saveSession() {
+	try {
+		localStorage.setItem(
+			LAST_SESSION_KEY,
+			JSON.stringify({
+				convo: chatLog.slice(-200),
+				sessionId: activeSid,
+				// The brain of the open session. Images in messages use RELATIVE paths, so the
+				// root brain must be known; without it, an F5 followed by a brain switch points
+				// old images at the wrong place and they 404.
+				brain: typeof currentBrainPath === 'function' ? currentBrainPath() : '',
+				// Cursor for older messages, so scrolling up to read more still works after F5.
+				// Saved ONLY if convo was not trimmed by the slice(-200) above: once trimmed,
+				// the cursor points at a message no longer in view, and the next load would
+				// leave an invisible gap mid-conversation.
+				tinCu: oldestMsgEl && chatLog.length <= 200 ? oldestMsgEl : null,
+				savedAt: Date.now(),
+			}),
+		);
+	} catch (err) {}
 }
-// Thay chữ của tin NGƯỜI DÙNG cuối cùng bằng câu đã diễn giải (sự kiện user_text), cả trên
-// bong bóng lẫn trong convo để F5 còn đúng. `raw` là chữ thô của máy nghe: CHỈ dùng để nhận
-// đúng bong bóng, KHÔNG hiện ra. Quyết định: dòng "Máy nghe: ..." nhỏ bên dưới không
-// cần, bong bóng chỉ hiện câu đã nhận diện (bản cũ có hiện).
-function capNhatTinNguoiDung(text, raw) {
-  if (!text || !text.trim()) return;
-  const lastUser = [...convo].reverse().find(m => m.role === "user");
-  if (raw && (!lastUser || lastUser.text.trim() !== raw.trim())) return;
-  const nodes = chatArea.querySelectorAll(".msg-user:not(.msg-nhap-giong)");
-  const div = nodes[nodes.length - 1];
-  if (div) {
-    div.dataset.text = text;
-    const u = div.querySelector(".utext");
-    if (u) u.textContent = text;
-  }
-  for (let i = convo.length - 1; i >= 0; i--) {
-    if (convo[i].role === "user") { convo[i].text = text; break; }
-  }
-  persistSession();
+// Replace the text of the LAST user message with the interpreted sentence
+// (user_text event), both in the bubble and in convo so F5 stays correct. `raw`
+// is the recognizer's raw text: used ONLY to find the right bubble, never
+// displayed. Decision: no small "Máy nghe: ..." line underneath; the bubble
+// shows only the recognized sentence (the older version did show it).
+function updateUserMsg(txt, rawText) {
+	if (!txt || !txt.trim()) return;
+	const lastUserMsg = [...chatLog].reverse().find((msg) => msg.role === 'user');
+	if (rawText && (!lastUserMsg || lastUserMsg.text.trim() !== rawText.trim())) return;
+	const userNodes = chatArea.querySelectorAll('.msg-user:not(.msg-nhap-giong)');
+	const elem = userNodes[userNodes.length - 1];
+	if (elem) {
+		elem.dataset.text = txt;
+		const entry = elem.querySelector('.utext');
+		if (entry) entry.textContent = txt;
+	}
+	for (let idx = chatLog.length - 1; idx >= 0; idx--) {
+		if (chatLog[idx].role === 'user') {
+			chatLog[idx].text = txt;
+			break;
+		}
+	}
+	saveSession();
 }
-// Gỡ bong bóng NGƯỜI DÙNG cuối cùng khỏi khung chat và khỏi convo (cửa tạp âm). Server đã xoá
-// tin khỏi kho phiên, đây là bản sao phía trình duyệt: không gỡ thì phải F5 mới sạch, còn màn
-// hình đang mở vẫn trơ đoạn tạp âm ra đó.
-function goTinNguoiDungCuoi(raw) {
-  const lastUser = [...convo].reverse().find(m => m.role === "user");
-  if (raw && (!lastUser || lastUser.text.trim() !== raw.trim())) return false;
-  const nodes = chatArea.querySelectorAll(".msg-user:not(.msg-nhap-giong)");
-  const div = nodes[nodes.length - 1];
-  if (div && div.parentNode) div.parentNode.removeChild(div);
-  for (let i = convo.length - 1; i >= 0; i--) {
-    if (convo[i].role === "user") { convo.splice(i, 1); break; }
-  }
-  persistSession();
-  return true;
+// Remove the LAST user bubble from the chat view and from convo (noise gate).
+// The server has already deleted it from the session store; this is the
+// browser-side copy, and without removing it the open screen would keep showing
+// the noise until an F5.
+function dropLastUserMsg(rawText) {
+	const lastUserMsg = [...chatLog].reverse().find((msg) => msg.role === 'user');
+	if (rawText && (!lastUserMsg || lastUserMsg.text.trim() !== rawText.trim())) return false;
+	const userNodes = chatArea.querySelectorAll('.msg-user:not(.msg-nhap-giong)');
+	const elem = userNodes[userNodes.length - 1];
+	if (elem && elem.parentNode) elem.parentNode.removeChild(elem);
+	for (let idx = chatLog.length - 1; idx >= 0; idx--) {
+		if (chatLog[idx].role === 'user') {
+			chatLog.splice(idx, 1);
+			break;
+		}
+	}
+	saveSession();
+	return true;
 }
-// Dòng ghi chú THOÁNG QUA giữa khung chat: hiện rồi tự tắt, không vào convo, không lưu
-// localStorage, không đọc ra loa, không đi vào ngữ cảnh lượt sau. Dùng cho chuyện Naota vừa
-// quyết mà không đáng để lại một lượt trong hội thoại.
-const GHI_CHU_MS = 6000;
-function ghiChuThoang(text) {
-  if (!text) return;
-  const el = document.createElement("div");
-  el.className = "msg msg-ghichu";
-  el.textContent = text;
-  chatAppend(el);
-  scrollBottom();
-  setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, GHI_CHU_MS);
+// A TRANSIENT note in the middle of the chat: appears and fades by itself, never
+// enters convo or localStorage, is not spoken, and is excluded from the next
+// turn's context. Used for decisions Naota just made that do not deserve a turn
+// in the conversation.
+const NOTE_SHOW_MS = 6000;
+function flashNote(txt) {
+	if (!txt) return;
+	const elm = document.createElement('div');
+	elm.className = 'msg msg-ghichu';
+	elm.textContent = txt;
+	appendToChat(elm);
+	stickToBottom();
+	setTimeout(() => {
+		if (elm.parentNode) elm.parentNode.removeChild(elm);
+	}, NOTE_SHOW_MS);
 }
-// one quiet line where a turn moved to the next route ("Đang dùng ChatGPT vì Claude hết lượt").
-// Unlike ghiChuThoang it stays, so the owner can see later which route answered and why.
-function ghiDoiDuong(text) {
-  if (!text) return;
-  const el = document.createElement("div");
-  el.className = "msg msg-ghichu msg-doiduong";
-  el.textContent = text;
-  chatAppend(el);
-  scrollBottom();
+// A single quiet line where a turn switched to the next route ("Đang dùng
+// ChatGPT vì Claude hết lượt"). Unlike flashNote it persists, so the owner
+// can later see which route answered and why.
+function noteRouteSwitch(txt) {
+	if (!txt) return;
+	const elm = document.createElement('div');
+	elm.className = 'msg msg-ghichu msg-doiduong';
+	elm.textContent = txt;
+	appendToChat(elm);
+	stickToBottom();
 }
-// The kept copy of the owner's message an assistant reacted to: by its id, else the owner message right
-// before the answer `answerId`, else (an emoji with no answer) the owner message that ends the chat.
-function userEntryFor(mid, answerId) {
-  for (let i = convo.length - 1; i >= 0; i--) if (convo[i].role === "user" && String(convo[i].mid) === String(mid)) return convo[i];
-  let from = -1;
-  if (answerId) {
-    for (let i = convo.length - 1; i >= 0; i--) if (convo[i].role !== "user" && String(convo[i].mid) === String(answerId)) { from = i; break; }
-    if (from < 0) return null;
-  } else from = convo.length;
-  for (let i = from - 1; i >= 0; i--) {
-    if (convo[i].role === "user") return convo[i].mid == null ? convo[i] : null;
-    if (answerId) return null;
-  }
-  return null;
+// Stored copy of the owner's message that an assistant reacted to: found by its
+// id, otherwise the owner message just before the answer `replyId`, otherwise
+// (an emoji with no answer) the owner message at the end of the chat.
+function userEntryOf(msgId, replyId) {
+	for (let idx = chatLog.length - 1; idx >= 0; idx--)
+		if (chatLog[idx].role === 'user' && String(chatLog[idx].mid) === String(msgId))
+			return chatLog[idx];
+	let startIdx = -1;
+	if (replyId) {
+		for (let idx = chatLog.length - 1; idx >= 0; idx--)
+			if (chatLog[idx].role !== 'user' && String(chatLog[idx].mid) === String(replyId)) {
+				startIdx = idx;
+				break;
+			}
+		if (startIdx < 0) return null;
+	} else startIdx = chatLog.length;
+	for (let idx = startIdx - 1; idx >= 0; idx--) {
+		if (chatLog[idx].role === 'user') return chatLog[idx].mid == null ? chatLog[idx] : null;
+		if (replyId) return null;
+	}
+	return null;
 }
-function recordTurn(role, text, atts, ask, buoc) {
-  convo.push({ role, text: text || "", atts: atts || [], ask: ask || null, ts: Date.now(),
-               // Mach buoc chi ghi khi luot that su co goi cong cu - luot tra loi thang
-               // khong co truong nay, nen tin cu luu truoc ban nay cung khong sao.
-               buoc: (buoc && window.NaotaSteps && window.NaotaSteps.tomTat(buoc).hien)
-                 ? buoc : undefined });
-  if (convo.length > 200) convo = convo.slice(-200);
-  persistSession();
+function logTurn(speaker, txt, files, askBlock, steps) {
+	chatLog.push({
+		role: speaker,
+		text: txt || '',
+		atts: files || [],
+		ask: askBlock || null,
+		ts: Date.now(),
+		// The step trail is only stored when the turn actually called tools; direct
+		// answers lack this field, so messages stored before this version are fine.
+		buoc: steps && window.NaotaSteps && window.NaotaSteps.tomTat(steps).hien ? steps : undefined,
+	});
+	if (chatLog.length > 200) chatLog = chatLog.slice(-200);
+	saveSession();
 }
-function restoreSession() {
-  let s = null;
-  try { s = JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch (e) {}
-  if (!s) return;
-  convo = Array.isArray(s.convo) ? s.convo : [];
-  savedSessionId = s.sessionId || null;
-  // brains-ui nạp các brain từ server SAU bước khôi phục này. Nếu option brain của cuộc
-  // đang xem chưa có trong dropdown, graphSource tạm là "brain"; sự kiện change khi option
-  // về là hoàn tất khởi động, không phải người dùng đổi brain. Nhớ brain thật của cuộc đã
-  // khôi phục để handler không xoá trắng khung chat và ghi đè localStorage bằng phiên rỗng.
-  if (savedSessionId && s.brain) _lastBrain = s.brain;
-  // Dựng lại bong bóng hội thoại
-  const _traLoi = [];   // T2: các câu trả lời vừa dựng lại, để refresh() sửa reaction và gắn mã còn thiếu
-  _dangDungLoat = true;   // one scroll at the end, not one per bubble (see chatScroll)
-  // 2026-11-20: each kept message on its own (_safeDraw), so one that fails no longer ends the restore there.
-  try { convo.forEach((t, i) => _safeDraw(() => {
-    // t.ts vắng mặt ở tin lưu từ trước bản này -> truyền 0 để ẩn giờ thay vì hiện giờ F5.
-    if (t.role === "user") {
-      if (t.goalRound && window.NaotaLenh && window.NaotaLenh.vongHtml) { appendGoalRound(t.goalRound, false); return; }
-      const _uel = appendUserMessage(t.text, t.atts || [], t.ts || 0);
-      if (t.agentReactions && t.agentReactions.length && window.NaotaChatReactions && window.NaotaChatReactions.markUser) {
-        window.NaotaChatReactions.markUser(_uel, { sid: savedSessionId, mid: t.mid, list: t.agentReactions });
-      }
-      return;
-    }
-    // t.brain vắng ở tin lưu từ trước bản này -> rơi về brain của cả phiên, rồi mới tới
-    // brain đang chọn. Không có thì hành vi y như cũ, không hỏng thêm gì.
-    if (t.buoc && window.NaotaSteps && window.NaotaSteps.tomTat(t.buoc).hien)
-      chatAppend(window.NaotaSteps.ve(null, t.buoc, false));
-    const el = appendNaotaMessage(t.text, t.ts || 0, t.brain || s.brain);
-    _traLoi.push({ el, entry: t });
-    // T2: tin đã có mã (lịch sử hay gói turn_saved) mang lại hàng reaction; tin lưu trước bản này không có mã thì không có nút.
-    try {
-      if (t.mid != null && window.NaotaChatReactions && !el.classList.contains("msg-nho")) window.NaotaChatReactions.attach(el, { sid: savedSessionId, mid: t.mid,
-        sha: t.sha || "", brain: t.brain || s.brain, reaction: t.reaction || null, entry: t });
-    } catch (e) {}
-    if (t.pinned && t.mid != null) datGhim(el, true);
-    // Chip chỉ sống lại ở tin CUỐI: có tin sau nó nghĩa là câu hỏi đã được trả lời rồi.
-    if (t.ask) window.NaotaAsk.render(el, t.ask, i === convo.length - 1);
-  }, { role: t.role === "user" ? "user" : "assistant", content: t.text, ts: (t.ts || 0) / 1000, id: t.mid,
-       content_sha: t.sha }, t.brain || s.brain)); } finally { _dangDungLoat = false; }
-  // Bản lưu cục bộ có thể giữ reaction cũ (đổi ở máy khác) hay thiếu mã tin: hỏi lại đủ số tin vừa dựng (tối đa 200).
-  try { if (window.NaotaChatReactions && savedSessionId) window.NaotaChatReactions.refresh(savedSessionId, _traLoi); } catch (e) {}
-  if (convo.length) { scrollBottom(true); ghimDay(sessionOpenSeq); }
-  // Con trỏ tin cũ sống sót qua F5 → vẫn cuộn lên đọc tiếp được, không phải bấm lại vào
-  // hội thoại trong danh sách mới có.
-  _tinCu = (s.tinCu && savedSessionId) ? { ...s.tinCu, sid: savedSessionId, dangTai: false } : null;
-  datMoiTinCu();
-  // hello thường tới SAU bước này; nếu tới trước (kết nối nhanh) thì thẻ "tự chạy lại" gắn ở đây.
-  try { if (window.NaotaResume && savedSessionId) window.NaotaResume.renderFor(savedSessionId); } catch (e) {}
-  notifySessions();   // panel Lịch sử tô đúng phiên đang xem thay vì không tô cái nào
-  syncActiveUI();
-}
-
-// ---- Tải dần tin cũ ----------------------------------------------------------------
-// Hội thoại vài trăm lượt mà dựng hết bong bóng một lượt thì mở cuộc nào cũng khựng vài
-// giây, và màn hay đứng lưng chừng thay vì rơi xuống câu trả lời gần nhất (ảnh tải xong mới
-// đẩy chiều cao ra). Nên mở cuộc chỉ kéo TIN_MOI_LUOT tin cuối; cuộn lên chạm mồi thì kéo
-// tiếp khúc cũ hơn.
-const TIN_MOI_LUOT = 30;
-// {sid, brain, ts, id, con, dangTai} - ts/id là con trỏ tới tin GIÀ NHẤT đang hiện.
-let _tinCu = null;
-let _moiTinCu = null, _quanSatMoi = null;
-
-// ---- One bad message must not cut a chat short (customer report, 2026-11-20) ----------------------------------
-// A customer saw an old last message on the computer for a week while the phone showed the new ones, and one chat of
-// 193 messages would not open at all. Drawing a chat ran every message inside one try/catch that swallowed errors: a
-// message the renderer choked on stopped the drawing there, so the screen ended on an older message, and nothing was
-// logged. Now each message is drawn on its own; one that fails is shown as plain text and reported to the Health page.
-function _reportCaught(where, err) {
-  try { if (window.NaotaLoiMayKhach && window.NaotaLoiMayKhach.report) window.NaotaLoiMayKhach.report(where, err); } catch (e) {}
-  try { console.error("[naota] " + where, err); } catch (e) {}
-}
-// A stored message as plain text: no markdown, no cards, hidden blocks removed. Returns its entry for convo.
-function _drawPlainMessage(m, brain) {
-  if (!m || (m.role !== "user" && m.role !== "assistant")) return null;
-  const ts = m.ts ? Math.round(m.ts * 1000) : 0;
-  const raw = String(m.content || "");
-  let text = raw;
-  try { text = (m.role === "user" ? chuNguoiGo(raw) : raw).replace(/<!--[\s\S]*?-->/g, "").trim(); } catch (e) {}
-  const div = document.createElement("div");
-  div.className = "msg " + (m.role === "user" ? "msg-user" : "msg-naota") + " msg-plain";
-  if (m.role === "user") div.dataset.text = text;
-  const bubble = document.createElement("div");
-  bubble.className = "bubble";
-  bubble.textContent = text;
-  div.appendChild(bubble);
-  chatAppend(div);
-  return m.role === "user"
-    ? { role: "user", text, atts: [], ts }
-    : { role: "naota", text, atts: [], ts, brain, mid: m.id, sha: m.content_sha || "" };
-}
-// Draws one stored message through `draw`; if it throws, reports it and falls back to plain text (unless the bubble
-// already made it on screen and only an extra after it failed).
-function _safeDraw(draw, m, brain) {
-  const before = chatArea.querySelectorAll(".msg").length;
-  try { return draw(); } catch (e) {
-    _reportCaught("chat.message", e);
-    if (chatArea.querySelectorAll(".msg").length > before) return null;
-    try { return _drawPlainMessage(m, brain); } catch (e2) { return null; }
-  }
-}
-
-// Draws ONE stored message, returns its convo entry (null when skipped). Shared by opening a chat and loading older
-// pages. convo is saved for the next F5, so it gets the CLEAN text, never the one with hidden blocks.
-function veTinDaLuu(m, brainCua, sidCua) {
-  const ts = m.ts ? Math.round(m.ts * 1000) : 0;   // the server stores epoch seconds (sessions.py)
-  if (m.role === "user") {
-    // Server chỉ lưu CHỮ đã gửi (kèm khối ngữ cảnh), không lưu riêng danh sách đính kèm.
-    // Đọc lại từ chính khối đó, không thì mở lại hội thoại là ảnh và file biến mất khỏi
-    // bong bóng, người dùng không xem lại được mình đã gửi gì (lỗi đã gặp).
-    const _sach = chuNguoiGo(m.content || "");
-    const _vongCu = window.NaotaLenh && window.NaotaLenh.docVong ? window.NaotaLenh.docVong(m.content || "") : null;
-    if (_vongCu) { appendGoalRound(_vongCu, false); return { role: "user", text: _sach, atts: [], ts, goalRound: _vongCu }; }
-    const _atts = docDinhKem(m.content || "");
-    // the Naota Gate sender ("from ChatGPT") is read from the stored text, which still has its block.
-    const el = appendUserMessage(_sach, _atts, ts, nguonGate(m.content || ""));
-    stampTs(el, m);
-    if(m.voice_metadata && m.voice_metadata.response_policy==='ack_only' && !m.voice_metadata.answer_requested) renderVoiceReceipt(el,{...m.voice_metadata,session_id:savedSessionId});
-    // The emoji the chat's assistant put on this message (read-only chips under the bubble).
-    const _ar = (m.agent_reactions || []).length ? m.agent_reactions : null;
-    try {
-      if (_ar && window.NaotaChatReactions && window.NaotaChatReactions.markUser) {
-        window.NaotaChatReactions.markUser(el, { sid: sidCua, mid: m.id, list: _ar });
-      }
-    } catch (e) {}
-    return { role: "user", text: _sach, atts: _atts, ts, voice_metadata:m.voice_metadata, mid: m.id,
-             agentReactions: _ar || undefined };
-  }
-  // brainCua: the chat's own brain, so pictures in a chat of another brain still resolve; kept in convo too.
-  if (m.role === "assistant") {
-    const el = appendNaotaMessage(m.content || "", ts, brainCua);
-    stampTs(el, m);
-    // T2: mã tin, content_sha và reaction đi theo bong bóng lẫn convo, để thả cảm xúc được và F5 vẫn còn.
-    const entry = { role: "naota", text: m.content || "", atts: [], ts, brain: brainCua,
-                    mid: m.id, sha: m.content_sha || "", reaction: m.reaction || null };
-    entry.pinned = !!m.pinned;   // pinned into the chat's contents (marks rail)
-    try {
-      if (window.NaotaChatReactions && !el.classList.contains("msg-nho")) window.NaotaChatReactions.attach(el, { sid: sidCua, mid: m.id, sha: m.content_sha || "",
-        brain: brainCua, reaction: m.reaction || null, entry });
-    } catch (e) {}
-    if (m.pinned) datGhim(el, true);
-    return entry;
-  }
-  return null;
+function reloadSession() {
+	let str = null;
+	try {
+		str = JSON.parse(localStorage.getItem(LAST_SESSION_KEY) || 'null');
+	} catch (err) {}
+	if (!str) return;
+	chatLog = Array.isArray(str.convo) ? str.convo : [];
+	activeSid = str.sessionId || null;
+	// brains-ui loads brains from the server AFTER this restore step. If the viewed
+	// chat's brain option is not in the dropdown yet, graphSource is temporarily
+	// "brain"; the change event when the option appears is startup completing, not a
+	// user switching brains. Remember the restored chat's real brain so the handler
+	// neither wipes the chat view nor overwrites localStorage with an empty session.
+	if (activeSid && str.brain) prevBrainPath = str.brain;
+	// Rebuild the conversation bubbles.
+	const rebuiltReplies = []; // replies just rebuilt, so refresh() fixes reactions/ids
+	buildingBatch = true; // scroll once at the end, not per bubble (see scrollCtl)
+	// Each stored message is drawn separately (drawSafely), so one failure no longer
+	// halts the whole restore.
+	try {
+		chatLog.forEach((run, idx) =>
+			drawSafely(
+				() => {
+					// t.ts is missing on messages saved before this version -> pass 0 to hide the
+					// time rather than show the F5 time.
+					if (run.role === 'user') {
+						if (run.goalRound && window.NaotaLenh && window.NaotaLenh.vongHtml) {
+							addGoalRound(run.goalRound, false);
+							return;
+						}
+						const userEl = appendUserMessage(run.text, run.atts || [], run.ts || 0);
+						if (
+							run.agentReactions &&
+							run.agentReactions.length &&
+							window.NaotaChatReactions &&
+							window.NaotaChatReactions.markUser
+						) {
+							window.NaotaChatReactions.markUser(userEl, {
+								sid: activeSid,
+								mid: run.mid,
+								list: run.agentReactions,
+							});
+						}
+						return;
+					}
+					// t.brain is missing on messages saved before this version -> fall back to the
+					// session's brain, then the selected brain. If neither exists, behavior is
+					// unchanged and nothing extra breaks.
+					if (run.buoc && window.NaotaSteps && window.NaotaSteps.tomTat(run.buoc).hien)
+						appendToChat(window.NaotaSteps.ve(null, run.buoc, false));
+					const elm = addAssistantMessage(run.text, run.ts || 0, run.brain || str.brain);
+					rebuiltReplies.push({ el: elm, entry: run });
+					// Messages that have an id (from history or a turn_saved packet) get their
+					// reaction row back; older stored messages without an id get no button.
+					try {
+						if (run.mid != null && window.NaotaChatReactions && !elm.classList.contains('msg-nho'))
+							window.NaotaChatReactions.attach(elm, {
+								sid: activeSid,
+								mid: run.mid,
+								sha: run.sha || '',
+								brain: run.brain || str.brain,
+								reaction: run.reaction || null,
+								entry: run,
+							});
+					} catch (err) {}
+					if (run.pinned && run.mid != null) setPinned(elm, true);
+					// Chips come back only on the LAST message: any later message means the question
+					// was already answered.
+					if (run.ask) window.NaotaAsk.render(elm, run.ask, idx === chatLog.length - 1);
+				},
+				{
+					role: run.role === 'user' ? 'user' : 'assistant',
+					content: run.text,
+					ts: (run.ts || 0) / 1000,
+					id: run.mid,
+					content_sha: run.sha,
+				},
+				run.brain || str.brain,
+			),
+		);
+	} finally {
+		buildingBatch = false;
+	}
+	// The local copy may hold stale reactions (changed on another device) or lack
+	// message ids, so re-query all just-rebuilt messages (up to 200).
+	try {
+		if (window.NaotaChatReactions && activeSid)
+			window.NaotaChatReactions.refresh(activeSid, rebuiltReplies);
+	} catch (err) {}
+	if (chatLog.length) {
+		stickToBottom(true);
+		pinBottom(openCounter);
+	}
+	// The older-message cursor survives F5 -> scrolling up still loads more without
+	// reopening the conversation from the list.
+	oldestMsgEl = str.tinCu && activeSid ? { ...str.tinCu, sid: activeSid, dangTai: false } : null;
+	showOlderPrompt();
+	// hello usually arrives AFTER this step; if it comes first (fast connection),
+	// the auto-retry card is attached here.
+	try {
+		if (window.NaotaResume && activeSid) window.NaotaResume.renderFor(activeSid);
+	} catch (err) {}
+	announceSessions(); // History panel highlights the viewed session, not none
+	syncBusyUi();
 }
 
-// The stored time (epoch seconds) on a drawn message: a history search hit opens the chat at it (chat-search-jump.js).
-function stampTs(el, m) { if (el && m.ts) el.dataset.ts = String(m.ts); }
+// -- Load older messages gradually -- Building every bubble of a conversation
+// with hundreds of turns at once stalled each open for seconds, and the view
+// often stopped halfway instead of landing on the latest reply (images loading
+// later pushed the height). So opening a chat pulls only the last MSGS_PER_PAGE
+// messages; scrolling up to the trigger fetches the next older chunk.
+const MSGS_PER_PAGE = 30;
+// {sid, brain, ts, id, con, dangTai}: ts/id point at the OLDEST message
+// currently shown.
+let oldestMsgEl = null;
+let olderPrompt = null,
+	newMsgObserver = null;
 
-// Pins the view to the BOTTOM for a moment after a chat opens: the list keeps growing for a few frames (the marks rail,
-// old pictures loading), and one scrollTop left a 120-message chat 174px short of its last answer. Lets go the moment
-// the owner scrolls, or when a search hit took this open to its message (_pinStop).
-let _pinStop = -1;
-function ghimDay(ticket, ms) {
-  const het = Date.now() + (ms || 700);
-  let thoi = false;
-  const nhaTay = () => { thoi = true; };
-  chatArea.addEventListener("wheel", nhaTay, { passive: true });
-  chatArea.addEventListener("touchmove", nhaTay, { passive: true });
-  const go = () => {
-    chatArea.removeEventListener("wheel", nhaTay);
-    chatArea.removeEventListener("touchmove", nhaTay);
-  };
-  const nhip = () => {
-    if (ticket === _pinStop) { go(); return; }
-    if (thoi || ticket !== sessionOpenSeq) { go(); return; }
-    scrollBottom(true);
-    if (Date.now() < het) requestAnimationFrame(nhip); else go();
-  };
-  requestAnimationFrame(nhip);
+// -- A single bad message must not truncate a chat -- A customer saw a stale
+// last message on desktop for a week while the phone showed newer ones, and one
+// 193-message chat would not open at all. Rendering ran every message inside one
+// try/catch that swallowed errors, so a message the renderer choked on halted
+// drawing there, leaving the screen on an older message with nothing logged. Now
+// each message renders independently; a failing one is shown as plain text and
+// reported to the Health page.
+function reportClientError(place, failure) {
+	try {
+		if (window.NaotaLoiMayKhach && window.NaotaLoiMayKhach.report)
+			window.NaotaLoiMayKhach.report(place, failure);
+	} catch (err) {}
+	try {
+		console.error('[naota] ' + place, failure);
+	} catch (err) {}
+}
+// Renders a stored message as plain text: no markdown, no cards, hidden blocks
+// stripped. Returns its convo entry.
+function drawPlainMsg(msg, brainPath) {
+	if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) return null;
+	const timeMs = msg.ts ? Math.round(msg.ts * 1000) : 0;
+	const rawText = String(msg.content || '');
+	let txt = rawText;
+	try {
+		txt = (msg.role === 'user' ? chuNguoiGo(rawText) : rawText)
+			.replace(/<!--[\s\S]*?-->/g, '')
+			.trim();
+	} catch (err) {}
+	const elem = document.createElement('div');
+	elem.className = 'msg ' + (msg.role === 'user' ? 'msg-user' : 'msg-naota') + ' msg-plain';
+	if (msg.role === 'user') elem.dataset.text = txt;
+	const bubbleEl = document.createElement('div');
+	bubbleEl.className = 'bubble';
+	bubbleEl.textContent = txt;
+	elem.appendChild(bubbleEl);
+	appendToChat(elem);
+	return msg.role === 'user'
+		? { role: 'user', text: txt, atts: [], ts: timeMs }
+		: {
+				role: 'naota',
+				text: txt,
+				atts: [],
+				ts: timeMs,
+				brain: brainPath,
+				mid: msg.id,
+				sha: msg.content_sha || '',
+			};
+}
+// Renders one stored message via `draw`; on an exception it reports and falls
+// back to plain text, unless the bubble already appeared and only something
+// added after it failed.
+function drawSafely(drawFn, msg, brainPath) {
+	const countBefore = chatArea.querySelectorAll('.msg').length;
+	try {
+		return drawFn();
+	} catch (err) {
+		reportClientError('chat.message', err);
+		if (chatArea.querySelectorAll('.msg').length > countBefore) return null;
+		try {
+			return drawPlainMsg(msg, brainPath);
+		} catch (err2) {
+			return null;
+		}
+	}
 }
 
-// Bong bóng ĐẦU TIÊN trong khung. Chèn ngược phải neo vào nó chứ không vào firstChild: đầu
-// khung còn có đồ nội thất dán sẵn (#chatMarks) tính là mình vẫn đứng đầu, chen lên trước là
-// đẩy nó ra khỏi chỗ. Chưa có tin nào thì trả null, chatAppend rơi về chèn trước #newMsgBtn.
-function dauKhungChat() {
-  return chatArea.querySelector(".msg");
+// Renders ONE stored message and returns its convo entry (null if skipped). Used
+// both when opening a chat and when loading older pages. convo is persisted for
+// the next F5, so it receives the CLEAN text, never the version containing
+// hidden blocks.
+function drawStoredMsg(msg, ownerBrain, ownerSid) {
+	const timeMs = msg.ts ? Math.round(msg.ts * 1000) : 0; // server stores epoch seconds (sessions.py)
+	if (msg.role === 'user') {
+		// The server keeps only the sent TEXT (with its context block), not a separate
+		// attachment list. Recover attachments from that block; otherwise reopening a
+		// conversation drops images and files from the bubble, and the user cannot see
+		// what they sent (a bug that occurred).
+		const cleanText = chuNguoiGo(msg.content || '');
+		const previousRounds =
+			window.NaotaLenh && window.NaotaLenh.docVong
+				? window.NaotaLenh.docVong(msg.content || '')
+				: null;
+		if (previousRounds) {
+			addGoalRound(previousRounds, false);
+			return { role: 'user', text: cleanText, atts: [], ts: timeMs, goalRound: previousRounds };
+		}
+		const parsedAtts = readAttachments(msg.content || '');
+		// The Naota Gate sender ("from ChatGPT") is parsed from the stored text, which
+		// still includes its block.
+		const elm = appendUserMessage(cleanText, parsedAtts, timeMs, gateSource(msg.content || ''));
+		addTimestamp(elm, msg);
+		if (
+			msg.voice_metadata &&
+			msg.voice_metadata.response_policy === 'ack_only' &&
+			!msg.voice_metadata.answer_requested
+		)
+			drawVoiceReceipt(elm, { ...msg.voice_metadata, session_id: activeSid });
+		// Emoji the chat's assistant placed on this message (read-only chips beneath the
+		// bubble).
+		const agentReacts = (msg.agent_reactions || []).length ? msg.agent_reactions : null;
+		try {
+			if (agentReacts && window.NaotaChatReactions && window.NaotaChatReactions.markUser) {
+				window.NaotaChatReactions.markUser(elm, { sid: ownerSid, mid: msg.id, list: agentReacts });
+			}
+		} catch (err) {}
+		return {
+			role: 'user',
+			text: cleanText,
+			atts: parsedAtts,
+			ts: timeMs,
+			voice_metadata: msg.voice_metadata,
+			mid: msg.id,
+			agentReactions: agentReacts || undefined,
+		};
+	}
+	// ownerBrain is the chat's own brain, so images in a chat belonging to another
+	// brain still resolve; it is kept in convo as well.
+	if (msg.role === 'assistant') {
+		const elm = addAssistantMessage(msg.content || '', timeMs, ownerBrain);
+		addTimestamp(elm, msg);
+		// Message id, content_sha and reactions travel with both the bubble and convo,
+		// so reacting works and survives F5.
+		const record = {
+			role: 'naota',
+			text: msg.content || '',
+			atts: [],
+			ts: timeMs,
+			brain: ownerBrain,
+			mid: msg.id,
+			sha: msg.content_sha || '',
+			reaction: msg.reaction || null,
+		};
+		record.pinned = !!msg.pinned; // pinned into the chat contents (marks rail)
+		try {
+			if (window.NaotaChatReactions && !elm.classList.contains('msg-nho'))
+				window.NaotaChatReactions.attach(elm, {
+					sid: ownerSid,
+					mid: msg.id,
+					sha: msg.content_sha || '',
+					brain: ownerBrain,
+					reaction: msg.reaction || null,
+					entry: record,
+				});
+		} catch (err) {}
+		if (msg.pinned) setPinned(elm, true);
+		return record;
+	}
+	return null;
 }
 
-function goMoiTinCu() {
-  if (_quanSatMoi) { try { _quanSatMoi.disconnect(); } catch (e) {} _quanSatMoi = null; }
-  if (_moiTinCu && _moiTinCu.parentNode) _moiTinCu.parentNode.removeChild(_moiTinCu);
-  _moiTinCu = null;
+// Stored time (epoch seconds) on a rendered message: a history search hit opens
+// the chat at that point (chat-search-jump.js).
+function addTimestamp(elm, msg) {
+	if (elm && msg.ts) elm.dataset.ts = String(msg.ts);
 }
 
-// Mồi đặt ở ĐẦU khung: vừa là điểm quan sát để tự tải, vừa là nút bấm tay. Chỉ chèn khi
-// CHẮC CHẮN còn tin cũ - `.transcript:empty::after` là câu mời "Nói hoặc gõ để bắt đầu", một
-// node con thường trực là câu đó biến mất im lặng (cùng cái bẫy đã ghi cho #newMsgBtn).
-function datMoiTinCu() {
-  goMoiTinCu();
-  if (!_tinCu || !_tinCu.con) return;
-  const d = document.createElement("div");
-  d.className = "older-seed";
-  d.innerHTML = `<button type="button" class="older-btn">${escapeHtml(window.t("app.older_load"))}</button>`;
-  d.querySelector(".older-btn").onclick = () => taiTinCu();
-  chatArea.insertBefore(d, dauKhungChat());
-  _moiTinCu = d;
-  if (typeof IntersectionObserver !== "function") return;   // không có thì còn nút bấm tay
-  _quanSatMoi = new IntersectionObserver((mucs) => {
-    if (mucs.some(m => m.isIntersecting)) taiTinCu();
-  }, { root: chatArea, rootMargin: "240px 0px 0px 0px" });
-  _quanSatMoi.observe(d);
+// Keeps the view stuck to the BOTTOM briefly after a chat opens: the list grows
+// over a few frames (marks rail, old images loading), and a single scrollTop
+// once left a 120-message chat 174px above its last answer. Releases as soon as
+// the owner scrolls, or when a search hit opened the chat at its message
+// (pinStopAt).
+let pinStopAt = -1;
+function pinBottom(token, holdMs) {
+	const deadline = Date.now() + (holdMs || 700);
+	let quit = false;
+	const releaseHold = () => {
+		quit = true;
+	};
+	chatArea.addEventListener('wheel', releaseHold, { passive: true });
+	chatArea.addEventListener('touchmove', releaseHold, { passive: true });
+	const run = () => {
+		chatArea.removeEventListener('wheel', releaseHold);
+		chatArea.removeEventListener('touchmove', releaseHold);
+	};
+	const beat = () => {
+		if (token === pinStopAt) {
+			run();
+			return;
+		}
+		if (quit || token !== openCounter) {
+			run();
+			return;
+		}
+		stickToBottom(true);
+		if (Date.now() < deadline) requestAnimationFrame(beat);
+		else run();
+	};
+	requestAnimationFrame(beat);
 }
 
-async function taiTinCu() {
-  const st = _tinCu;
-  if (!st || !st.con || st.dangTai) return;
-  st.dangTai = true;
-  const nut = _moiTinCu && _moiTinCu.querySelector(".older-btn");
-  if (nut) { nut.disabled = true; nut.textContent = window.t("app.older_loading"); }
-  try {
-    const u = `/sessions/${encodeURIComponent(st.sid)}/messages?limit=${TIN_MOI_LUOT}&tools=0` +
-      `&before_ts=${encodeURIComponent(st.ts)}&before_id=${encodeURIComponent(st.id)}`;
-    const d = await (await fetch(u)).json();
-    // Đổi phiên giữa chừng thì khúc vừa về là của cuộc khác - vứt đi, đừng chèn nhầm.
-    if (!_tinCu || _tinCu !== st || st.sid !== savedSessionId || !d || d.error) return;
-    const ds = d.messages || [];
-    if (!ds.length) { st.con = false; goMoiTinCu(); return; }
-    // Giữ chỗ cuộn: đo khoảng cách từ ĐÁY khung trước khi chèn rồi đặt lại sau, vì phần chèn
-    // nằm phía trên nên scrollHeight tăng đúng bằng phần đó. Đo theo scrollTop thì sai.
-    const cachDay = chatArea.scrollHeight - chatArea.scrollTop;
-    _dangChenCu = true;
-    _neoChenCu = _moiTinCu ? _moiTinCu.nextSibling : dauKhungChat();
-    const them = [];
-    ngoaiAlpine(() => ds.forEach(m => { const t = _safeDraw(() => veTinDaLuu(m, st.brain, st.sid), m, st.brain); if (t) them.push(t); }));
-    _neoChenCu = null; _dangChenCu = false;
-    convo = them.concat(convo);
-    st.ts = ds[0].ts; st.id = ds[0].id; st.con = !!d.has_more;
-    // Dựng LẠI cái mồi (hoặc gỡ hẳn khi hết tin) TRƯỚC khi đặt lại chỗ cuộn, để chiều cao
-    // chốt xong rồi mới đo - gỡ mồi sau là màn nhích lên đúng bằng chiều cao cái mồi.
-    // Dựng lại chứ không dùng tiếp cái cũ: IntersectionObserver KHÔNG bắn lần nữa khi node
-    // vẫn nằm trong tầm nhìn liên tục, nên khúc vừa chèn mà ngắn hơn khung chat là kẹt luôn,
-    // cuộn thêm cũng không tải tiếp. observe() mới thì luôn có một nhịp đầu.
-    datMoiTinCu();
-    chatArea.scrollTop = chatArea.scrollHeight - cachDay;
-    persistSession();
-  } catch (e) {
-    if (nut) { nut.disabled = false; nut.textContent = window.t("app.older_load"); }
-  } finally { st.dangTai = false; _dangChenCu = false; _neoChenCu = null; }
+// The FIRST bubble in the view. Reverse insertion must anchor to it, not to
+// firstChild: the top of the view holds pre-placed fixtures (#chatMarks) that
+// would count as first, and inserting ahead pushes them out of place. With no
+// messages it returns null and appendToChat falls back to inserting before
+// #newMsgBtn.
+function chatTop() {
+	return chatArea.querySelector('.msg');
 }
 
-// ============================================
-// Phiên hội thoại lưu DB (panel Lịch sử - sessions-ui.js gọi qua window.NaotaSessions)
-// ============================================
-let sessionOpenSeq = 0;
+function removeOlderPrompt() {
+	if (newMsgObserver) {
+		try {
+			newMsgObserver.disconnect();
+		} catch (err) {}
+		newMsgObserver = null;
+	}
+	if (olderPrompt && olderPrompt.parentNode) olderPrompt.parentNode.removeChild(olderPrompt);
+	olderPrompt = null;
+}
 
-// ---- Bộ nhớ đệm phiên đã mở ----------------------------------------------------
-// Đổi qua lại giữa các cuộc chat trước đây luôn chờ một chuyến mạng (qua Cloudflare 150-400ms, lúc máy chủ bận
-// tới 1-2 giây) rồi mới vẽ. Giờ khúc tin cuối của vài cuộc gần nhất được giữ trong bộ nhớ: mở lại là vẽ NGAY từ đó,
-// đồng thời hỏi máy chủ bản mới; bản mới khác thì vẽ lại, giống thì thôi (không nháy). Rê chuột hay chạm vào một
-// mục trong danh sách cũng hỏi trước (prefetchSession), nên lần mở ĐẦU cũng thường đã có sẵn.
-// 50 chats instead of 16, kept
-// in this browser across reloads (chat-cache.js), and no 5-minute limit. The copy is only ever a first paint: the
-// server is asked every time and the chat redrawn when its answer differs, so an old copy cannot stay on screen.
-const _PHIEN_CACHE_MAX = 50;
-const _PHIEN_CACHE_TTL = 7 * 24 * 3600 * 1000;
-const _PREFETCH_TUOI = 15 * 1000;            // bản tải trước còn mới trong khoảng này thì khỏi hỏi lại
-const _WARM_MAX = 8;                      // chats the history list warms by itself once the page is idle
-const _WARM_FRESH_MS = 10 * 60 * 1000;        // ...unless a copy this fresh is already kept
-const _phienCache = new Map();               // id -> { sess, at }
-const _phienDangTai = new Map();             // id -> Promise<sess> (gộp các lượt hỏi trùng)
-let _phienMoLuc = null;                      // { id, len } - độ dài convo lúc mở, để biết cuộc đã đổi khi rời đi
-const _OPEN_SLOW_MS = 8000;                  // a chat's answer slower than this gets a line saying so
-let _openNoticeEl = null;                    // that line, while it is on screen (_showOpenNotice)
-// The copies kept by earlier visits, read once at start (oldest first, so the newest stay last in the LRU order).
-// openStoredSession waits for this read only while it races the server's answer.
-let _keptChatsLoading = null;
+// The trigger sits at the TOP of the view, serving both as the observation point
+// for auto-loading and as a manual button. Inserted only when older messages
+// DEFINITELY exist: `.transcript:empty::after` is the "Nói hoặc gõ để bắt đầu"
+// prompt, and a permanent child node would silently hide it (the same trap noted
+// for #newMsgBtn).
+function showOlderPrompt() {
+	removeOlderPrompt();
+	if (!oldestMsgEl || !oldestMsgEl.con) return;
+	const obj = document.createElement('div');
+	obj.className = 'older-seed';
+	obj.innerHTML = `<button type="button" class="older-btn">${escapeHtml(window.t('app.older_load'))}</button>`;
+	obj.querySelector('.older-btn').onclick = () => loadEarlierMsgs();
+	chatArea.insertBefore(obj, chatTop());
+	olderPrompt = obj;
+	if (typeof IntersectionObserver !== 'function') return; // without it, the manual button still works
+	newMsgObserver = new IntersectionObserver(
+		(levels) => {
+			if (levels.some((msg) => msg.isIntersecting)) loadEarlierMsgs();
+		},
+		{ root: chatArea, rootMargin: '240px 0px 0px 0px' },
+	);
+	newMsgObserver.observe(obj);
+}
+
+async function loadEarlierMsgs() {
+	const snap = oldestMsgEl;
+	if (!snap || !snap.con || snap.dangTai) return;
+	snap.dangTai = true;
+	const olderBtn = olderPrompt && olderPrompt.querySelector('.older-btn');
+	if (olderBtn) {
+		olderBtn.disabled = true;
+		olderBtn.textContent = window.t('app.older_loading');
+	}
+	try {
+		const entry =
+			`/sessions/${encodeURIComponent(snap.sid)}/messages?limit=${MSGS_PER_PAGE}&tools=0` +
+			`&before_ts=${encodeURIComponent(snap.ts)}&before_id=${encodeURIComponent(snap.id)}`;
+		const obj = await (await fetch(entry)).json();
+		// If the session changed meanwhile, this chunk belongs to another chat: discard
+		// it rather than inserting it wrongly.
+		if (!oldestMsgEl || oldestMsgEl !== snap || snap.sid !== activeSid || !obj || obj.error) return;
+		const list = obj.messages || [];
+		if (!list.length) {
+			snap.con = false;
+			removeOlderPrompt();
+			return;
+		}
+		// Preserve scroll position: measure distance from the view's BOTTOM before
+		// inserting and restore it after, since content added above grows scrollHeight
+		// by exactly that amount. Measuring by scrollTop would be wrong.
+		const distFromBottom = chatArea.scrollHeight - chatArea.scrollTop;
+		insertingOlder = true;
+		olderAnchor = olderPrompt ? olderPrompt.nextSibling : chatTop();
+		const added = [];
+		outsideAlpine(() =>
+			list.forEach((msg) => {
+				const run = drawSafely(() => drawStoredMsg(msg, snap.brain, snap.sid), msg, snap.brain);
+				if (run) added.push(run);
+			}),
+		);
+		olderAnchor = null;
+		insertingOlder = false;
+		chatLog = added.concat(chatLog);
+		snap.ts = list[0].ts;
+		snap.id = list[0].id;
+		snap.con = !!obj.has_more;
+		// Rebuild the trigger (or remove it when nothing is left) BEFORE restoring
+		// scroll, so the height is final when measured; removing it afterwards shifts
+		// the view up by its height. Rebuild instead of reusing: IntersectionObserver
+		// does NOT fire again while a node stays continuously visible, so a chunk
+		// shorter than the view would get stuck and further scrolling would load
+		// nothing. A fresh observe() always yields an initial callback.
+		showOlderPrompt();
+		chatArea.scrollTop = chatArea.scrollHeight - distFromBottom;
+		saveSession();
+	} catch (err) {
+		if (olderBtn) {
+			olderBtn.disabled = false;
+			olderBtn.textContent = window.t('app.older_load');
+		}
+	} finally {
+		snap.dangTai = false;
+		insertingOlder = false;
+		olderAnchor = null;
+	}
+}
+
+// == Chat sessions stored in the DB (History panel, called by sessions-ui.js
+// through window.NaotaSessions) ==
+let openCounter = 0;
+
+// -- Cache of opened sessions -- Switching between chats used to always wait for
+// a network round trip (150-400ms through Cloudflare, 1-2 seconds when the
+// server was busy) before painting. Now the last chunk of a few recent chats
+// stays in memory: reopening paints from it IMMEDIATELY while asking the server
+// for a fresh copy, redrawing only if it differs (no flicker). Hovering or
+// touching a list item also fetches ahead (warmSession), so even the FIRST
+// open is often ready. It holds 50 chats, persists in this browser across
+// reloads (chat-cache.js), and has no 5-minute expiry. The copy only ever serves
+// the first paint: the server is always asked and the chat redrawn when its
+// answer differs, so stale data cannot stick.
+const SESSION_CACHE_LIMIT = 50;
+const SESSION_CACHE_AGE = 7 * 24 * 3600 * 1000;
+const PREFETCH_FRESH_MS = 15 * 1000; // a prefetch this fresh is reused without asking again
+const WARM_LIMIT = 8; // chats the history list prewarms once the page is idle
+const WARM_FRESH_FOR = 10 * 60 * 1000; // ...unless a copy at least this fresh is already kept
+const sessionCache = new Map(); // id -> { sess, at }
+const sessionLoads = new Map(); // id -> Promise<sess> (dedupes concurrent requests)
+let openedSnapshot = null; // { id, len }: convo length at open, to detect changes on leave
+const OPEN_SLOW_MS = 8000; // slower answers than this get a notice line
+let openNoticeEl = null; // that notice line while visible (showOpenNoticeLine)
+// Copies saved by earlier visits, read once at startup (oldest first so the
+// newest end up last in LRU order). loadSession only waits on this read
+// while racing the server's reply.
+let keptChatsPromise = null;
 try {
-  if (window.NaotaChatCache) _keptChatsLoading = window.NaotaChatCache.all().then((ds) => {
-    for (let i = Math.min(ds.length, _PHIEN_CACHE_MAX) - 1; i >= 0; i--) {
-      if (!_phienCache.has(ds[i].id)) _phienCache.set(ds[i].id, { sess: ds[i].sess, at: ds[i].at });
-    }
-  }).catch(() => {}).finally(() => { _keptChatsLoading = null; });
-} catch (e) {}
+	if (window.NaotaChatCache)
+		keptChatsPromise = window.NaotaChatCache.all()
+			.then((list) => {
+				for (let idx = Math.min(list.length, SESSION_CACHE_LIMIT) - 1; idx >= 0; idx--) {
+					if (!sessionCache.has(list[idx].id))
+						sessionCache.set(list[idx].id, { sess: list[idx].sess, at: list[idx].at });
+				}
+			})
+			.catch(ignoreError)
+			.finally(() => {
+				keptChatsPromise = null;
+			});
+} catch (err) {}
 
-// tools=0: the chat view never shows stored tool calls, and they can be most of the payload (see sessions_get).
-function _urlPhien(id) { return `/sessions/${encodeURIComponent(id)}?limit=${TIN_MOI_LUOT}&tools=0`; }
-function _ghiCachePhien(id, sess) {
-  if (!id || !sess || sess.error) return;
-  const at = Date.now();
-  _phienCache.delete(id);
-  _phienCache.set(id, { sess, at });
-  while (_phienCache.size > _PHIEN_CACHE_MAX) _phienCache.delete(_phienCache.keys().next().value);
-  try { if (window.NaotaChatCache) window.NaotaChatCache.put(id, sess, at); } catch (e) {}
+// tools=0: the chat view never displays stored tool calls, and they can make up
+// most of the payload (see sessions_get).
+function sessionUrl(sessId) {
+	return `/sessions/${encodeURIComponent(sessId)}?limit=${MSGS_PER_PAGE}&tools=0`;
 }
-function _docCachePhien(id) {
-  const e = _phienCache.get(id);
-  if (!e) return null;
-  if (Date.now() - e.at > _PHIEN_CACHE_TTL) { _phienCache.delete(id); return null; }
-  return e;
+function writeSessionCache(sessId, session) {
+	if (!sessId || !session || session.error) return;
+	const stamp = Date.now();
+	sessionCache.delete(sessId);
+	sessionCache.set(sessId, { sess: session, at: stamp });
+	while (sessionCache.size > SESSION_CACHE_LIMIT)
+		sessionCache.delete(sessionCache.keys().next().value);
+	try {
+		if (window.NaotaChatCache) window.NaotaChatCache.put(sessId, session, stamp);
+	} catch (err) {}
 }
-// Vân tay của một khúc tin: giống nhau thì bản mới không đổi gì trên màn, khỏi vẽ lại.
-function _vanTayPhien(sess) {
-  const ds = (sess && sess.messages) || [];
-  return [sess && sess.brain, sess && sess.has_more ? 1 : 0, ds.length].concat(ds.map(m =>
-    `${m.id}:${m.content_sha || (m.content || "").length}:${m.reaction ? JSON.stringify(m.reaction) : ""}:${m.pinned ? 1 : 0}` +
-    `:${m.agent_reactions ? JSON.stringify(m.agent_reactions) : ""}`)).join("|");
+function readSessionCache(sessId) {
+	const ev = sessionCache.get(sessId);
+	if (!ev) return null;
+	if (Date.now() - ev.at > SESSION_CACHE_AGE) {
+		sessionCache.delete(sessId);
+		return null;
+	}
+	return ev;
 }
-function _taiPhien(id) {
-  // a load still in flight after STALE_MS is not handed out again. Retry on the Partners page used to join the
-  // very read that was hanging, so it hung too; now it asks the server afresh (the old read, if it ever answers, still
-  // fills the cache).
-  const STALE_MS = 10 * 1000;
-  const cur = _phienDangTai.get(id);
-  if (cur && Date.now() - (cur.at || 0) < STALE_MS) return cur;
-  const p = fetch(_urlPhien(id)).then(r => r.json()).then(sess => {
-    if (sess && !sess.error) _ghiCachePhien(id, sess);
-    return sess;
-  }).finally(() => { if (_phienDangTai.get(id) === p) _phienDangTai.delete(id); });
-  p.at = Date.now();
-  _phienDangTai.set(id, p);
-  return p;
+// Fingerprint of a message chunk: if equal, the new copy changes nothing on
+// screen, so skip the redraw.
+function sessionFingerprint(session) {
+	const list = (session && session.messages) || [];
+	return [session && session.brain, session && session.has_more ? 1 : 0, list.length]
+		.concat(
+			list.map(
+				(msg) =>
+					`${msg.id}:${msg.content_sha || (msg.content || '').length}:${msg.reaction ? JSON.stringify(msg.reaction) : ''}:${msg.pinned ? 1 : 0}` +
+					`:${msg.agent_reactions ? JSON.stringify(msg.agent_reactions) : ''}`,
+			),
+		)
+		.join('|');
 }
-// Hỏi trước một cuộc (rê chuột/chạm vào mục trong danh sách). Không vẽ gì, chỉ làm nóng bộ nhớ đệm.
-function prefetchSession(id) {
-  if (!id || id === savedSessionId) return;
-  const e = _phienCache.get(id);
-  if (e && Date.now() - e.at < _PREFETCH_TUOI) return;
-  _taiPhien(id).catch(() => {});
+function fetchSession(sessId) {
+	// A load still pending after STALE_AFTER is not reused. Retry on the Partners page
+	// used to attach to the very request that was hanging, so it hung as well; now
+	// it queries the server again (the old request still fills the cache if it ever
+	// returns).
+	const STALE_AFTER = 10 * 1000;
+	const current = sessionLoads.get(sessId);
+	if (current && Date.now() - (current.at || 0) < STALE_AFTER) return current;
+	const prog = fetch(sessionUrl(sessId))
+		.then((resp2) => resp2.json())
+		.then((session) => {
+			if (session && !session.error) writeSessionCache(sessId, session);
+			return session;
+		})
+		.finally(() => {
+			if (sessionLoads.get(sessId) === prog) sessionLoads.delete(sessId);
+		});
+	prog.at = Date.now();
+	sessionLoads.set(sessId, prog);
+	return prog;
 }
-// Phones have no hover: once the history list is drawn and the page idle, warm its first chats one at a time
-//. Skipped on a data-saving connection; a chat with a fresh enough copy is not asked again.
-let _warming = false;
-function prefetchMany(ids) {
-  if (_warming || !Array.isArray(ids)) return;
-  try { if (navigator.connection && navigator.connection.saveData) return; } catch (e) {}
-  const now = Date.now();
-  const todo = ids.filter((id) => {
-    const e = id && _phienCache.get(id);
-    return id && id !== savedSessionId && !_phienDangTai.has(id) && !(e && now - e.at < _WARM_FRESH_MS);
-  }).slice(0, _WARM_MAX);
-  if (!todo.length) return;
-  _warming = true;
-  const whenIdle = (fn) => (typeof requestIdleCallback === "function" ? requestIdleCallback(fn, { timeout: 2000 }) : setTimeout(fn, 400));
-  const next = () => {
-    const id = todo.shift();
-    if (!id) { _warming = false; return; }
-    whenIdle(() => { _taiPhien(id).catch(() => {}).finally(next); });
-  };
-  next();
+// Prefetch one chat (on hover or touch of a list item). Paints nothing, only
+// warms the cache.
+function warmSession(sessId) {
+	if (!sessId || sessId === activeSid) return;
+	const ev = sessionCache.get(sessId);
+	if (ev && Date.now() - ev.at < PREFETCH_FRESH_MS) return;
+	fetchSession(sessId).catch(ignoreError);
 }
-// Rời một cuộc mà nó đã có thêm tin (mình gửi, Naota trả lời): bản trong bộ nhớ đã cũ.
-// ask for the new copy right away instead of dropping the old one. Dropping it is why going back to the
-// chat being taught always waited for the server; now the copy is usually fresh again before the owner returns.
-function _quenPhienNeuDoi() {
-  if (_phienMoLuc && _phienMoLuc.id === savedSessionId && convo.length !== _phienMoLuc.len) {
-    _taiPhien(_phienMoLuc.id).catch(() => {});
-  }
+// Phones lack hover: once the history list is rendered and the page is idle,
+// warm its first chats one by one. Skipped on a data-saver connection; a chat
+// with a recent enough copy is not requested again.
+let warmingUp = false;
+function prefetchMany(idList) {
+	if (warmingUp || !Array.isArray(idList)) return;
+	try {
+		if (navigator.connection && navigator.connection.saveData) return;
+	} catch (err) {}
+	const nowTs = Date.now();
+	const toFetch = idList
+		.filter((sessId) => {
+			const ev = sessId && sessionCache.get(sessId);
+			return (
+				sessId &&
+				sessId !== activeSid &&
+				!sessionLoads.has(sessId) &&
+				!(ev && nowTs - ev.at < WARM_FRESH_FOR)
+			);
+		})
+		.slice(0, WARM_LIMIT);
+	if (!toFetch.length) return;
+	warmingUp = true;
+	const onIdle = (callback) =>
+		typeof requestIdleCallback === 'function'
+			? requestIdleCallback(callback, { timeout: 2000 })
+			: setTimeout(callback, 400);
+	const step = () => {
+		const sessId = toFetch.shift();
+		if (!sessId) {
+			warmingUp = false;
+			return;
+		}
+		onIdle(() => {
+			fetchSession(sessId).catch(ignoreError).finally(step);
+		});
+	};
+	step();
 }
-
-async function openStoredSession(id, stillCurrent, opts) {
-  // switching conversation keeps a call (see _callSid). Only the Hang up button, the mascot, Esc or a
-  // brain switch end it. Outside a call this still cancels capture, as before.
-  if (handsFree) boViecPhienCu(); else tatRanhTay();
-  const ticket = ++sessionOpenSeq;
-  _hideOpenNotice();
-  _quenPhienNeuDoi();
-  const conHieuLuc = () => ticket === sessionOpenSeq && (!stillCurrent || stillCurrent());
-  // Performance: a chat the caller has JUST created (Partners page, New conversation) has no messages,
-  // so asking the server for them was a second round trip in a row for nothing. Draw it empty right away.
-  if (opts && opts.empty) {
-    const rong = { messages: [], has_more: false, brain: currentBrainPath() };
-    _ghiCachePhien(id, rong);
-    _veLaiPhien(id, rong, ticket, false);
-    return;
-  }
-  // Stage 2: the reads a chat switch makes (messages, model bar, jobs strip, coding and GitHub chips)
-  // leave together in one batch from the second switch on (fetch-gop.js visit).
-  try { if (window.NaotaFetchGop && window.NaotaFetchGop.visit) window.NaotaFetchGop.visit("chat", { sid: id }); } catch (e) {}
-  // Có bản trong bộ nhớ: vẽ ngay, rồi so với bản mới.
-  let daCo = _docCachePhien(id);
-  const fresh = _taiPhien(id);   // the server is asked at once, whatever is kept
-  if (!daCo && _keptChatsLoading) {
-    // Just after a reload the kept copies may still be on their way from IndexedDB: take whichever comes first.
-    await Promise.race([_keptChatsLoading, fresh.catch(() => {})]);
-    if (!conHieuLuc()) return;
-    daCo = _docCachePhien(id);
-  }
-  let veRoi = "";
-  if (daCo) {
-    _veLaiPhien(id, daCo.sess, ticket, false);
-    veRoi = _vanTayPhien(daCo.sess);
-  }
-  // Customer report, 2026-11-20: the server's answer could take forever (or fail) and nothing said so. The kept copy
-  // stayed on screen as if current, and a chat with no copy just did not open. Now a slow or failed answer shows one
-  // line under the chat, with a Retry button. A late answer still lands and removes the line.
-  const slow = setTimeout(() => { if (conHieuLuc()) _showOpenNotice(id, daCo ? "stale" : "slow"); }, _OPEN_SLOW_MS);
-  try {
-    const sess = await fresh;
-    if (!conHieuLuc()) return;
-    if (!sess || sess.error) {
-      if (sess && sess.error === "not found") {
-        _phienCache.delete(id);
-        try { if (window.NaotaChatCache) window.NaotaChatCache.del(id); } catch (e) {}
-      }
-      _showOpenNotice(id, daCo ? "stale" : "failed");
-      return;
-    }
-    _hideOpenNotice();
-    // Bản mới y hệt bản đã vẽ: giữ nguyên màn (không nháy, không mất chỗ cuộn).
-    if (veRoi && veRoi === _vanTayPhien(sess)) return;
-    // Người dùng đã gửi tin trong lúc chờ (convo dài thêm): đừng xoá trắng lượt họ đang thấy.
-    if (veRoi && _phienMoLuc && _phienMoLuc.id === id && convo.length !== _phienMoLuc.len) return;
-    _veLaiPhien(id, sess, ticket, !!veRoi);
-  } catch (e) {
-    // Network gone after fetch-gop.js's retries, or an HTML error page instead of JSON.
-    if (conHieuLuc()) _showOpenNotice(id, daCo ? "stale" : "failed");
-  } finally { clearTimeout(slow); }
+// Leaving a chat that gained messages (sent by us or answered by Naota) leaves
+// the cached copy stale. Request the new copy immediately rather than discarding
+// the old one: discarding is why returning to the chat being taught always
+// waited on the server, while now the copy is usually fresh before the owner
+// comes back.
+function forgetSessionIfChanged() {
+	if (openedSnapshot && openedSnapshot.id === activeSid && chatLog.length !== openedSnapshot.len) {
+		fetchSession(openedSnapshot.id).catch(ignoreError);
+	}
 }
 
-// The line that says a chat could not be brought up to date (see openStoredSession). `kind`:
-//   "slow"   nothing drawn yet for the chat just picked, the server is taking long;
-//   "stale"  a copy kept in this browser is on screen, the newest messages are not loaded;
-//   "failed" the chat could not be loaded at all.
-function _hideOpenNotice() {
-  if (_openNoticeEl && _openNoticeEl.parentNode) _openNoticeEl.parentNode.removeChild(_openNoticeEl);
-  _openNoticeEl = null;
-}
-function _showOpenNotice(id, kind) {
-  _hideOpenNotice();
-  const el = document.createElement("div");
-  el.className = "msg msg-ghichu msg-open-notice";
-  el.setAttribute("role", "status");
-  const text = document.createElement("span");
-  const keys = { slow: "app.open_slow", stale: "app.open_stale", failed: "app.open_failed" };
-  text.textContent = window.t(keys[kind] || keys.failed);
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "older-btn";
-  btn.textContent = window.t("app.open_retry");
-  btn.onclick = () => {
-    _hideOpenNotice();
-    _phienDangTai.delete(id);   // the read that hung is not joined again: ask the server afresh
-    openStoredSession(id);
-  };
-  el.appendChild(text);
-  el.appendChild(btn);
-  chatAppend(el);
-  scrollBottom();
-  _openNoticeEl = el;
-}
-
-// `capNhat`: lượt vẽ LẠI cùng một cuộc vì bản mới khác bản trong bộ nhớ. Các phần ăn theo việc ĐỔI cuộc (báo danh
-// sách, dọn dải việc nền) đã chạy ở lượt vẽ đầu, khỏi chạy lần hai.
-function _veLaiPhien(id, sess, ticket, capNhat) {
-  try {
-    try { if (!capNhat) dropSuggest(); } catch (e) {}   // tests lift this function out alone
-    convo = [];
-    hideActivity();
-    goMoiTinCu();
-    chatArea.innerHTML = "";
-    const ds = sess.messages || [];
-    _dangDungLoat = true;
-    try { ngoaiAlpine(() => ds.forEach(m => { const t = _safeDraw(() => veTinDaLuu(m, sess.brain, id), m, sess.brain); if (t) convo.push(t); })); }
-    finally { _dangDungLoat = false; }
-    _drawUnacked(id, ds);
-    _tinCu = ds.length
-      ? { sid: id, brain: sess.brain, ts: ds[0].ts, id: ds[0].id, con: !!sess.has_more, dangTai: false }
-      : null;
-    datMoiTinCu();
-    // a chat of another brain (opened from the bell, history, a link) says whose it is.
-    if (sess.brain_ui && sess.brain_ui !== graphSource.value) veNhanBrain(sess.brain_name || "", sess.brain_ui);
-    savedSessionId = id;          // lượt gửi tiếp theo → server resume đúng phiên này
-    try { if (window.NaotaInbox) window.NaotaInbox.docPhien(id); } catch (e) {}
-    // Phiên này đang generate NỀN → gắn bong bóng SỐNG (kèm phần đã stream) để xem tiếp trực tiếp.
-    const t = turns[id];
-    if (t && t.running) {
-      // back on a chat whose turn has not written a word yet (thinking, running tools), an empty
-      // answer bubble used to sit above the activity chip. Draw the steps so far, a bubble only when there is text
-      // (the "stream" frame makes one as the first words arrive), then the chip. Same rule as redrawRunningTurn.
-      if (t.buocEl) chatAppend(t.buocEl);
-      t.bubble = null;
-      if (t.text) {
-        t.bubble = createStreamingBubble();
-        t.bubble.dataset.md = t.text;
-        t.bubble.querySelector(".bubble").innerHTML = markdownToHtml(t.text, undefined, t.bubble.dataset.anhV);
-      }
-      showActivity(t.text ? Icons.msg("pen-line", window.t("app.act_writing")) : window.t("app.act_thinking"));
-      runActions(turn.turnStart());
-    } else {
-      runActions(turn.turnDone());   // đổi sang phiên không chạy gì: đừng kẹt ở "ĐANG SUY NGHĨ"
-    }
-    // Phiên này đang chờ gói thuê bao mở lại hạn mức → gắn thẻ "tự chạy lại" dưới tin cuối.
-    try { if (window.NaotaResume) window.NaotaResume.renderFor(id); } catch (e) {}
-    persistSession();
-    _phienMoLuc = { id, len: convo.length };
-    scrollBottom(true);
-    ghimDay(ticket);
-    syncActiveUI();
-    if (capNhat) return;
-    notifySessions("open");
-    // Dải việc nền đánh dấu "việc CỦA hội thoại này" theo chat_id, nên đổi phiên là nó sai
-    // ngay. Xoá rồi hỏi lại thay vì để chip của phiên trước nằm lại vài giây.
-    try { if (window.NaotaBackground) window.NaotaBackground.reset(); } catch (e) {}
-  } catch (e) {
-    // Still swallowed (one broken extra must not take the chat page down), but no longer silent.
-    try { _reportCaught("chat.open", e); } catch (e2) {}
-  }
-}
-// Xoá trắng khung chat về trạng thái "hội thoại mới" - dùng chung cho nút + Hội thoại mới
-// và lúc ĐỔI BRAIN (không focus input để đổi brain không bật bàn phím trên mobile).
-function resetChatView() {
-  // an empty chat view keeps a call too (it stays in its own conversation, see _callSid): leaving the
-  // Partners page opens one, and that used to hang the call up. A brain switch still ends it, at its own call site.
-  if (handsFree) boViecPhienCu(); else tatRanhTay();
-  _quenPhienNeuDoi();
-  try { dropSuggest(); } catch (e) {}   // tests lift this function out alone
-  convo = [];
-  hideActivity();          // dọn chip + timer trước khi xoá trắng khung
-  _tinCu = null; goMoiTinCu();
-  chatArea.innerHTML = "";
-  savedSessionId = null;
-  persistSession();
-  notifySessions();
-  syncActiveUI();
-  try { if (window.NaotaBackground) window.NaotaBackground.reset(); } catch (e) {}
-}
-// Performance: clear the chat view the instant New conversation is clicked on the Partners page, while
-// the server makes the chat. Before, the old chat stayed on screen until the new one came back, which read as lag.
-// Quiet on purpose: nothing is persisted and no one is told, the open that follows does both.
-function blankChat() {
-  sessionOpenSeq++;
-  if (handsFree) boViecPhienCu(); else tatRanhTay();
-  _quenPhienNeuDoi();
-  try { dropSuggest(); } catch (e) {}   // tests lift this function out alone
-  convo = [];
-  hideActivity();
-  _tinCu = null; goMoiTinCu();
-  chatArea.innerHTML = "";
-  savedSessionId = null;
-  syncActiveUI();
-}
-function newChat() {
-  sessionOpenSeq++;
-  // KHÔNG reset server, KHÔNG đụng lượt đang chạy của phiên khác - chúng chạy nền + tự lưu; vào
-  // Lịch sử bấm lại để xem tiếp. Ở đây chỉ mở một khung trống cho hội thoại mới (mint id khi gửi).
-  resetChatView();
-  try { chatInput.focus(); } catch (e) {}
-}
-// older, hold: for chat-search-jump.js. hold() stops the open's pin to the bottom and the follow of the end.
-window.NaotaSessions = { open: openStoredSession, new: newChat, blank: blankChat, brain: () => currentBrainPath(),
-                         current: () => savedSessionId, prefetch: prefetchSession, prefetchMany: prefetchMany,
-                         older: loadOlderPage, hold: () => { _pinStop = sessionOpenSeq; chatScroll.setStuck(false); } };
-// Báo các UI khác (sidebar Lịch sử trong chat workspace) biết phiên/danh sách vừa đổi
-// Performance: `reason` "open" = only WHICH chat is on screen changed (a switch), no message was added.
-// Listeners that count or list messages (history list, unread and job counts) skip their network round on it.
-function notifySessions(reason) {
-  try {
-    const ev = typeof CustomEvent === "function"
-      ? new CustomEvent("naota:sessions-changed", { detail: { reason: reason || "" } })
-      : new Event("naota:sessions-changed");
-    window.dispatchEvent(ev);
-  } catch (e) {}
+async function loadSession(sessId, isCurrent, options) {
+	// A call survives a chat switch (see callSessionId); it ends only via the Hang up
+	// button, the mascot, Esc or a brain change. With no call running, this simply
+	// cancels capture like before.
+	if (talkMode) dropOldSessionWork();
+	else stopHandsFree();
+	const token = ++openCounter;
+	clearOpenNotice();
+	forgetSessionIfChanged();
+	const stillValid = () => token === openCounter && (!isCurrent || isCurrent());
+	// Speed: a chat the caller just made (Partners page, New conversation) holds no
+	// messages yet, so fetching them cost a pointless back-to-back round trip. Paint
+	// it blank immediately.
+	if (options && options.empty) {
+		const emptySess = { messages: [], has_more: false, brain: currentBrainPath() };
+		writeSessionCache(sessId, emptySess);
+		repaintSession(sessId, emptySess, token, false);
+		return;
+	}
+	// Stage 2: from the second switch onward, every read a chat switch triggers
+	// (messages, model bar, jobs strip, coding and GitHub chips) goes out as one
+	// batch (fetch-gop.js visit).
+	try {
+		if (window.NaotaFetchGop && window.NaotaFetchGop.visit)
+			window.NaotaFetchGop.visit('chat', { sid: sessId });
+	} catch (err) {}
+	// A cached copy exists: paint it now, then diff against the fresh one.
+	let cachedSess = readSessionCache(sessId);
+	const freshLoad = fetchSession(sessId); // always query the server, cache or not
+	if (!cachedSess && keptChatsPromise) {
+		// Right after a reload the cached copies may still be loading from IndexedDB, so
+		// use whichever settles first.
+		await Promise.race([keptChatsPromise, freshLoad.catch(ignoreError)]);
+		if (!stillValid()) return;
+		cachedSess = readSessionCache(sessId);
+	}
+	let paintedText = '';
+	if (cachedSess) {
+		repaintSession(sessId, cachedSess.sess, token, false);
+		paintedText = sessionFingerprint(cachedSess.sess);
+	}
+	// A user found that a slow or failing server reply gave no feedback: the cached
+	// copy looked current and an uncached chat never opened. Now a late or failed
+	// reply puts a single line with a Retry button under the chat; a reply that
+	// arrives later still renders and clears it.
+	const slowTimer = setTimeout(() => {
+		if (stillValid()) showOpenNoticeLine(sessId, cachedSess ? 'stale' : 'slow');
+	}, OPEN_SLOW_MS);
+	try {
+		const session = await freshLoad;
+		if (!stillValid()) return;
+		if (!session || session.error) {
+			if (session && session.error === 'not found') {
+				sessionCache.delete(sessId);
+				try {
+					if (window.NaotaChatCache) window.NaotaChatCache.del(sessId);
+				} catch (err) {}
+			}
+			showOpenNoticeLine(sessId, cachedSess ? 'stale' : 'failed');
+			return;
+		}
+		clearOpenNotice();
+		// Fresh copy matches what is painted: leave the screen alone (no flicker, scroll
+		// position kept).
+		if (paintedText && paintedText === sessionFingerprint(session)) return;
+		// The user sent something while we waited (the convo grew): do not wipe the turn
+		// they are looking at.
+		if (
+			paintedText &&
+			openedSnapshot &&
+			openedSnapshot.id === sessId &&
+			chatLog.length !== openedSnapshot.len
+		)
+			return;
+		repaintSession(sessId, session, token, !!paintedText);
+	} catch (err) {
+		// Either fetch-gop.js gave up retrying on a dead network, or JSON came back as
+		// an HTML error page.
+		if (stillValid()) showOpenNoticeLine(sessId, cachedSess ? 'stale' : 'failed');
+	} finally {
+		clearTimeout(slowTimer);
+	}
 }
 
-// Hàng nút dưới bong bóng (giờ + tua lại / trích dẫn / copy). Tách sang chat-acts.js để
-// test được bằng node; ở đây chỉ là lối thoát khi file đó chưa kịp nạp.
-function actsHtml(role, ts, canResend) {
-  return window.NaotaActs ? window.NaotaActs.actsHtml(role, ts, canResend) : "";
+// Notice shown when a chat cannot be refreshed (see loadSession). `kind`
+// values: "slow" = nothing painted yet for the chosen chat and the server is
+// lagging; "stale" = a browser-kept copy is shown without the latest messages;
+// "failed" = the chat could not load at all.
+function clearOpenNotice() {
+	if (openNoticeEl && openNoticeEl.parentNode) openNoticeEl.parentNode.removeChild(openNoticeEl);
+	openNoticeEl = null;
 }
-// Tin chỉ có ảnh (không kèm lời nhắn) thì chẳng có chữ nào để gửi lại. Ở tin của Naota
-// thì cái quyết định là CÂU HỎI ngay trên nó, nên soi tin người dùng cuối cùng đã nằm
-// trong khung (chatAppend chèn theo đúng thứ tự nên lúc này nó đã có mặt).
-function lastUserText() {
-  const els = chatArea.querySelectorAll(".msg-user");
-  const el = els.length ? els[els.length - 1] : null;
-  return el ? (el.dataset.text || "") : "";
-}
-// ts === undefined nghĩa là tin VỪA xảy ra; còn khôi phục tin cũ thì truyền ts thật
-// (hoặc 0 nếu tin lưu từ trước bản này chưa có mốc giờ, khi đó phần giờ được ẩn).
-// Khối ngữ cảnh do CHÍNH dashboard chèn vào ĐẦU tin trước khi gửi: file đang ghim trong trình
-// sửa, đường dẫn file đính kèm. Chúng là chỉ dẫn cho model, không phải câu người dùng gõ.
-// "[SKILL: " là khối do chat-slash.js dựng khi người dùng gõ lệnh "/". Gỡ nó ra thì bong bóng
-// hiện ĐÚNG câu họ đã gõ, thay vì câu máy dựng quanh câu đó - đã gặp đúng chuyện này.
-// Giữ MỘT DÒNG: test_dinh_kem_khong_roi.js bóc đúng dòng này ra để chạy docDinhKem bằng node.
-// "[CUSTOMER CHAT:": the customer chat a "Talk to the agent" turn from the inbox carries (inbox_agent_chat.py).
-// The Naota Gate block stays LAST: _KHOI_GATE below reads it from the end of the list.
-const _KHOI_NGU_CANH = ["[FILE ĐANG MỞ trong trình sửa của Naota:", "[File đính kèm", "[NGỮ CẢNH GIAO DIỆN:", "[SKILL: ", "[CHẾ ĐỘ KẾ HOẠCH:", "[MỤC TIÊU:", "[CUSTOMER CHAT:", "[GỬI QUA NAOTA GATE:"];
-// a message an outside AI (ChatGPT, Claude...) posted through Naota Gate starts with
-// "[GỬI QUA NAOTA GATE: <name>. ...]" (server/chat_bridge.py). The block is stripped like the others;
-// this reads the name back so the bubble can say who sent it.
-const _KHOI_GATE = _KHOI_NGU_CANH[_KHOI_NGU_CANH.length - 1];   // the Naota Gate block, last in the list
-function nguonGate(text) {
-  const t = String(text == null ? "" : text).replace(/^\s+/, "");
-  if (!t.startsWith(_KHOI_GATE + " ")) return "";
-  const m = /^([^.\]\n]{1,40})/.exec(t.slice(_KHOI_GATE.length + 1));
-  return m ? m[1].trim() : "";
+function showOpenNoticeLine(sessId, noticeKind) {
+	clearOpenNotice();
+	const elm = document.createElement('div');
+	elm.className = 'msg msg-ghichu msg-open-notice';
+	elm.setAttribute('role', 'status');
+	const txt = document.createElement('span');
+	const noticeKeys = { slow: 'app.open_slow', stale: 'app.open_stale', failed: 'app.open_failed' };
+	txt.textContent = window.t(noticeKeys[noticeKind] || noticeKeys.failed);
+	const button = document.createElement('button');
+	button.type = 'button';
+	button.className = 'older-btn';
+	button.textContent = window.t('app.open_retry');
+	button.onclick = () => {
+		clearOpenNotice();
+		sessionLoads.delete(sessId); // do not reuse the stuck read: fetch fresh
+		loadSession(sessId);
+	};
+	elm.appendChild(txt);
+	elm.appendChild(button);
+	appendToChat(elm);
+	stickToBottom();
+	openNoticeEl = elm;
 }
 
-// Gỡ mấy khối đó ra để lấy lại ĐÚNG câu người dùng đã gõ.
-//
-// Vì sao cần: lúc gõ, `appendUserMessage` nhận chữ sạch nên bong bóng đúng. Nhưng mở lại hội
-// thoại cũ (F5, bấm vào một cuộc trong danh sách) thì `loadSession` dựng bong bóng từ chữ
-// SERVER LƯU - tức là bản đã kèm khối. Và khối "file đang ghim" được gửi lại MỖI LƯỢT, nên
-// hội thoại càng dài thì càng nhiều bong bóng chỉ toàn chữ máy, còn thanh mốc hội thoại thành
-// một dãy dòng giống hệt nhau "[FILE ĐANG MỞ trong trình sửa..." - không nhìn ra câu nào với
-// câu nào. Đó đúng là cảnh đã gặp.
-//
-// Cắt ở ĐÂY chứ không ở từng nơi gọi: hàm này là cửa duy nhất dựng bong bóng người dùng, nên
-// mọi đường (gõ mới, F5, mở hội thoại cũ) đi qua cùng một chỗ. Và vì `dataset.text` cũng sạch
-// theo, ba thứ đọc ké nó được sửa luôn: thanh mốc hội thoại, nút gửi lại, nút sửa câu hỏi -
-// trước đây "gửi lại" một câu cũ là gửi kèm nguyên khối rồi bị chèn thêm khối mới lần nữa.
-function chuNguoiGo(text) {
-  let s = String(text == null ? "" : text);
-  for (let vong = 0; vong < 4; vong++) {   // ghim + đính kèm có thể lồng nhau
-    const t = s.replace(/^\s+/, "");
-    if (!_KHOI_NGU_CANH.some(k => t.startsWith(k))) break;
-    const i = t.indexOf("]\n\n");
-    if (i < 0) break;   // không thấy chỗ kết thúc → thà giữ nguyên còn hơn cắt mất câu hỏi
-    s = t.slice(i + 3);
-  }
-  return s;
+// `isUpdate`: a second paint of the same chat because the fresh copy differs from
+// the cached one. Work tied to SWITCHING chats (announcing the list, clearing
+// the jobs strip) already ran on the first paint, so skip it here.
+function repaintSession(sessId, session, token, isUpdate) {
+	try {
+		try {
+			if (!isUpdate) hideSuggest();
+		} catch (err) {} // tests extract this function on its own
+		chatLog = [];
+		clearActivity();
+		removeOlderPrompt();
+		chatArea.innerHTML = '';
+		const list = session.messages || [];
+		buildingBatch = true;
+		try {
+			outsideAlpine(() =>
+				list.forEach((msg) => {
+					const run = drawSafely(
+						() => drawStoredMsg(msg, session.brain, sessId),
+						msg,
+						session.brain,
+					);
+					if (run) chatLog.push(run);
+				}),
+			);
+		} finally {
+			buildingBatch = false;
+		}
+		paintUnacked(sessId, list);
+		oldestMsgEl = list.length
+			? {
+					sid: sessId,
+					brain: session.brain,
+					ts: list[0].ts,
+					id: list[0].id,
+					con: !!session.has_more,
+					dangTai: false,
+				}
+			: null;
+		showOlderPrompt();
+		// a chat from another brain (via the bell, history or a link) labels its owner.
+		if (session.brain_ui && session.brain_ui !== graphSource.value)
+			drawBrainLabel(session.brain_name || '', session.brain_ui);
+		activeSid = sessId; // next send resumes this exact session on server
+		try {
+			if (window.NaotaInbox) window.NaotaInbox.docPhien(sessId);
+		} catch (err) {}
+		// This session is generating in the BACKGROUND: attach the LIVE bubble (with
+		// what has streamed so far) so the user keeps watching it.
+		const run = turns[sessId];
+		if (run && run.running) {
+			// returning to a chat whose turn has produced no text yet (thinking, running
+			// tools) used to show an empty answer bubble above the activity chip. Paint the
+			// steps so far, add a bubble only once text exists (the "stream" frame creates
+			// it with the first words), then the chip. Mirrors repaintRunningTurn.
+			if (run.buocEl) appendToChat(run.buocEl);
+			run.bubble = null;
+			if (run.text) {
+				run.bubble = makeStreamBubble();
+				run.bubble.dataset.md = run.text;
+				run.bubble.querySelector('.bubble').innerHTML = markdownToHtml(
+					run.text,
+					undefined,
+					run.bubble.dataset.anhV,
+				);
+			}
+			showActivity(
+				run.text
+					? Icons.msg('pen-line', window.t('app.act_writing'))
+					: window.t('app.act_thinking'),
+			);
+			applyActions(turnTaker.turnStart());
+		} else {
+			applyActions(turnTaker.turnDone()); // idle session: don't stay stuck on "thinking"
+		}
+		// This session waits for the subscription quota to reopen: add the "auto rerun"
+		// tag under the last message.
+		try {
+			if (window.NaotaResume) window.NaotaResume.renderFor(sessId);
+		} catch (err) {}
+		saveSession();
+		openedSnapshot = { id: sessId, len: chatLog.length };
+		stickToBottom(true);
+		pinBottom(token);
+		syncBusyUi();
+		if (isUpdate) return;
+		announceSessions('open');
+		// The jobs strip marks jobs belonging to this chat by chat_id, so a session
+		// switch makes it wrong instantly. Clear and refetch rather than leave the
+		// previous session's chips up for a few seconds.
+		try {
+			if (window.NaotaBackground) window.NaotaBackground.reset();
+		} catch (err) {}
+	} catch (err) {
+		// Errors are still caught (a single faulty extra must not crash the chat page),
+		// just no longer hidden.
+		try {
+			reportClientError('chat.open', err);
+		} catch (err2) {}
+	}
 }
-// Chiều ngược của chuNguoiGo: đọc lại DANH SÁCH FILE ĐÍNH KÈM từ khối "[File đính kèm ...]"
-// mà sendMessage đã chèn vào đầu tin. Server chỉ lưu chữ đã gửi, không lưu riêng đính kèm,
-// nên đây là nguồn duy nhất để mở lại hội thoại mà bong bóng vẫn còn ảnh và thẻ file.
-//
-// Mỗi dòng "- <đường dẫn stage>" là một file. Tên file = đoạn cuối đường dẫn (nhận cả "/" lẫn
-// "\" vì máy chủ có thể là Windows). Ảnh trỏ về /upload/raw?name=<tên> - đúng URL mà /upload
-// đã trả lúc tải lên, nên xem lại được y như tin vừa gửi; stage bị dọn thì rơi vào khung
-// "không còn xem lại được" như mọi ảnh cũ khác.
-const _ANH_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i;
-function docDinhKem(text) {
-  const out = [];
-  let s = String(text == null ? "" : text);
-  for (let vong = 0; vong < 4; vong++) {
-    const t = s.replace(/^\s+/, "");
-    if (!_KHOI_NGU_CANH.some(k => t.startsWith(k))) break;
-    const i = t.indexOf("]\n\n");
-    if (i < 0) break;
-    const khoi = t.slice(0, i);
-    if (khoi.startsWith("[File đính kèm")) {
-      khoi.split("\n").forEach(dong => {
-        const m = /^- (.+)$/.exec(dong.trim());
-        if (!m) return;
-        const ten = m[1].trim().split(/[\\/]/).pop();
-        if (!ten) return;
-        out.push({ name: ten, kind: _ANH_EXT.test(ten) ? "image" : "file",
-                   url: "/upload/raw?name=" + encodeURIComponent(ten) });
-      });
-    }
-    s = t.slice(i + 3);
-  }
-  return out;
+// Reset the chat pane to a blank "new conversation" state; used by the + New
+// conversation button and on a BRAIN SWITCH (input is not focused, so a brain
+// switch does not pop the mobile keyboard).
+function clearChatView() {
+	// a blank chat view also keeps a call alive (the call stays in its own
+	// conversation, see callSessionId): leaving the Partners page opens one, which used
+	// to drop the call. A brain switch still hangs up, at its own call site.
+	if (talkMode) dropOldSessionWork();
+	else stopHandsFree();
+	forgetSessionIfChanged();
+	try {
+		hideSuggest();
+	} catch (err) {} // tests extract this function on its own
+	chatLog = [];
+	clearActivity(); // clear chip and timer before blanking the pane
+	oldestMsgEl = null;
+	removeOlderPrompt();
+	chatArea.innerHTML = '';
+	activeSid = null;
+	saveSession();
+	announceSessions();
+	syncBusyUi();
+	try {
+		if (window.NaotaBackground) window.NaotaBackground.reset();
+	} catch (err) {}
 }
-window.NaotaChuNguoiGo = chuNguoiGo;   // console.js dùng lại khi dựng bản xem trước hội thoại
+// Speed: empty the chat view the moment New conversation is clicked on the
+// Partners page, while the server creates the chat; previously the old chat
+// lingered until the new one returned, which felt laggy. Deliberately silent:
+// nothing is saved or announced, the following open handles both.
+function clearChat() {
+	openCounter++;
+	if (talkMode) dropOldSessionWork();
+	else stopHandsFree();
+	forgetSessionIfChanged();
+	try {
+		hideSuggest();
+	} catch (err) {} // tests extract this function on its own
+	chatLog = [];
+	clearActivity();
+	oldestMsgEl = null;
+	removeOlderPrompt();
+	chatArea.innerHTML = '';
+	activeSid = null;
+	syncBusyUi();
+}
+function startNewChat() {
+	openCounter++;
+	// Does NOT reset the server or touch running turns of other sessions; they keep
+	// going in the background and save themselves, reopen them from History. This
+	// only shows an empty pane for a new chat (the id is minted on send).
+	clearChatView();
+	try {
+		chatInput.focus();
+	} catch (err) {}
+}
+// older and hold are for chat-search-jump.js; hold() suspends pinning to the
+// bottom on open and following the end.
+window.NaotaSessions = {
+	open: loadSession,
+	new: startNewChat,
+	blank: clearChat,
+	brain() {
+		return currentBrainPath();
+	},
+	current: () => activeSid,
+	prefetch: warmSession,
+	prefetchMany: prefetchMany,
+	older: fetchOlderPage,
+	hold: () => {
+		pinStopAt = openCounter;
+		scrollCtl.setStuck(false);
+	},
+};
+// Tell other UI (the History sidebar in the chat workspace) that the session or
+// list changed. Speed: `reason` "open" means only the visible chat changed (a
+// switch) and no message was added, so listeners that count or list messages
+// (history list, unread and job counts) skip their network call.
+function announceSessions(why2) {
+	try {
+		const evt =
+			typeof CustomEvent === 'function'
+				? new CustomEvent('naota:sessions-changed', { detail: { reason: why2 || '' } })
+				: new Event('naota:sessions-changed');
+		window.dispatchEvent(evt);
+	} catch (err) {}
+}
 
-// Ảnh/file đính kèm hiện NGAY TRONG bong bóng tin của người dùng.
-//
-// Trước đây ô này trỏ vào `URL.createObjectURL(file)` - một URL chỉ sống trong tab đang mở,
-// và `clearAttachments()` thu hồi nó ngay sau khi gửi. Nên ảnh vừa gửi đã hỏng, F5 một cái
-// là mất hẳn (lịch sử chỉ lưu tên + loại), và cũng không bấm phóng to được. Nay ảnh trỏ vào
-// `/upload/raw` - chính file trong thư mục stage tạm trên máy chủ - nên xem lại được sau khi
-// tải lại trang, và bọc trong `a.nt-img-link` để dùng chung lightbox với mọi ảnh khác.
-//
-// Staging là chỗ trung chuyển, bị dọn sau vài ngày. Ảnh 404 KHÔNG được để trơ thành ô vỡ:
-// `vaAnhHong` đổi nó thành một khung nói thẳng là không xem lại được nữa.
-function attachHtml(attachments) {
-  if (!attachments || !attachments.length) return "";
-  return `<div class="msg-attach">` + attachments.map(a => {
-    const url = a.url || a.preview || "";
-    if (a.kind === "image" && url) {
-      const _u = escapeHtml(url), _t = escapeHtml(a.name || "");
-      return `<a class="nt-img-link att-img" href="${_u}" data-img-ten="${_t}"`
-        + ` target="_blank" rel="noopener" data-i18n-title="chat.att_zoom"`
-        + ` title="${escapeHtml(t("chat.att_zoom"))}">`
-        + `<img src="${_u}" alt="${_t}" loading="lazy"></a>`;
-    }
-    // Ảnh KHÔNG còn URL nào (tin cũ lưu từ bản trước, chỉ có tên + loại): nói thẳng là hết
-    // xem lại được, chứ đừng giả vờ nó là một file đính kèm bình thường.
-    if (a.kind === "image") return anhHetHan(a.name);
-    return `<span class="file-tag">${ic("file-text")} ${escapeHtml(a.name || "")}</span>`;
-  }).join("") + `</div>`;
+// Button row under a bubble (time + rewind / quote / copy). The real one lives
+// in chat-acts.js so node can test it; this is only a fallback while that file
+// has not loaded.
+function actsHtml(speaker, timeMs, resendable) {
+	return window.NaotaActs ? window.NaotaActs.actsHtml(speaker, timeMs, resendable) : '';
 }
-// `data-i18n*` đi KÈM chữ đã dịch sẵn, không thay nó: từ điển nạp bằng fetch nên tin dựng lại
-// lúc F5 có thể vẽ TRƯỚC khi từ điển về, và khi đó `t()` trả về chính cái khoá. Có thuộc tính
-// này thì lượt quét `applyDom()` lúc từ điển về sẽ chữa lại.
-function anhHetHan(ten) {
-  return `<span class="att-mat" data-i18n-title="chat.att_gone_hint"`
-    + ` title="${escapeHtml(t("chat.att_gone_hint"))}">`
-    + `${ic("image")}<span class="att-mat-ten">${escapeHtml(ten || "")}</span>`
-    + `<span class="att-mat-note" data-i18n="chat.att_gone">`
-    + `${escapeHtml(t("chat.att_gone"))}</span></span>`;
+// An image-only message has no text to resend. For a Naota message, the deciding
+// part is the QUESTION right above it, so look at the latest user message
+// already in the pane (appendToChat inserts in order, so it is present by now).
+function latestUserText() {
+	const userEls = chatArea.querySelectorAll('.msg-user');
+	const elm = userEls.length ? userEls[userEls.length - 1] : null;
+	return elm ? elm.dataset.text || '' : '';
 }
-// File tạm đã bị dọn -> ảnh 404. Thay thẻ <img> bằng khung "không còn xem lại được" thay vì
-// để trình duyệt vẽ ô ảnh vỡ (người dùng đọc ô vỡ thành "app hỏng", không thành "hết hạn").
-function vaAnhHong(root) {
-  if (!root) return;
-  root.querySelectorAll(".msg-attach img").forEach(img => {
-    img.addEventListener("error", () => {
-      const link = img.closest("a.att-img") || img;
-      const ten = img.getAttribute("alt") || "";
-      const tam = document.createElement("span");
-      tam.innerHTML = anhHetHan(ten);
-      if (link.parentNode) link.replaceWith(tam.firstElementChild || tam);
-    }, { once: true });
-  });
+// A missing ts means "now"; restored messages pass their real ts, or 0 for ones
+// saved before timestamps existed (hides the time). The prefixes below mark
+// blocks the dashboard itself puts in front of a message before sending (pinned
+// file, attached paths, the "[SKILL: " block from chat-slash.js, "[CUSTOMER
+// CHAT:" for a "Talk to the agent" turn from inbox_agent_chat.py). They instruct
+// the model and are hidden from the bubble. test_dinh_kem_khong_roi.js reads this
+// list from the source to run readAttachments under node. The Naota Gate block stays LAST because GATE_BLOCK takes it from the
+// end.
+const CONTEXT_BLOCKS = [
+	'[FILE ĐANG MỞ trong trình sửa của Naota:',
+	'[File đính kèm',
+	'[NGỮ CẢNH GIAO DIỆN:',
+	'[SKILL: ',
+	'[CHẾ ĐỘ KẾ HOẠCH:',
+	'[MỤC TIÊU:',
+	'[CUSTOMER CHAT:',
+	'[GỬI QUA NAOTA GATE:',
+];
+// messages an external AI (ChatGPT, Claude...) posts via Naota Gate begin with
+// "[GỬI QUA NAOTA GATE: <name>. ...]" (server/chat_bridge.py). Like other blocks
+// it is removed; this recovers the name so the bubble can show the sender.
+const GATE_BLOCK = CONTEXT_BLOCKS[CONTEXT_BLOCKS.length - 1]; // Naota Gate block, last entry in the list
+function gateSource(txt) {
+	const run = String(txt == null ? '' : txt).replace(/^\s+/, '');
+	if (!run.startsWith(GATE_BLOCK + ' ')) return '';
+	const msg = /^([^.\]\n]{1,40})/.exec(run.slice(GATE_BLOCK.length + 1));
+	return msg ? msg[1].trim() : '';
 }
 
-function appendUserMessage(text, attachments, ts, via) {
-  const nguon = via || nguonGate(text);
-  text = chuNguoiGo(text);
-  const div = document.createElement("div");
-  div.className = "msg msg-user";
-  div.dataset.text = text || "";   // giữ nguyên văn để tua lại đúng chữ gốc
-  const attHtml = attachHtml(attachments);
-  // Tin dài (>10 dòng hoặc >900 ký tự) thu gọn lại, bấm "Xem thêm" để mở (chat-acts.js, dùng chung với trang Nhóm)
-  const isLong = window.NaotaActs.isLongText(text);
-  const textHtml = text
-    ? `<div class="utext${isLong ? " clamped" : ""}">${window.NaotaQuote ? window.NaotaQuote.utextHtml(text, escapeHtml) : escapeHtml(text)}</div>` +
-      (isLong ? window.NaotaActs.clampButtonHtml(false) : "")
-    : "";
-  const nhanNguon = nguon ? `<div class="msg-via">${escapeHtml(window.t("chat.via_gate", { src: nguon }))}</div>` : "";
-  div.innerHTML = `${nhanNguon}<div class="bubble">${textHtml}${attHtml}</div>` +
-    actsHtml("user", ts === undefined ? Date.now() : ts, !!(text || "").trim());
-  if (nguon) div.classList.add("msg-gate");
-  vaAnhHong(div);
-  chatAppend(div); scrollBottom(true);
-  return div;   // Callers draw on it (the assistant's emoji chips, the voice receipt)
+// Recover exactly what the user typed by removing those blocks. Typing hands
+// clean text to `appendUserMessage`, but reopening a chat (F5, the list) builds
+// bubbles from the stored server text, which includes the blocks; the
+// pinned-file block is resent every turn, so without this long chats filled with
+// machine-only bubbles and identical rail marks. Stripping here, the single
+// entry point for user bubbles, also cleans `dataset.text` for its readers: the
+// marks rail, resend and edit-question (which used to resend the blocks plus a
+// new copy).
+function chuNguoiGo(txt) {
+	let str = String(txt == null ? '' : txt);
+	for (let pass2 = 0; pass2 < 4; pass2++) {
+		// pinned and attachment blocks may be nested
+		const run = str.replace(/^\s+/, '');
+		if (!CONTEXT_BLOCKS.some((keyName) => run.startsWith(keyName))) break;
+		const idx = run.indexOf(']\n\n');
+		if (idx < 0) break; // no closing marker: keep all, don't cut the question
+		str = run.slice(idx + 3);
+	}
+	return str;
 }
-// send more while Naota is working. The message is stored and shown at once; its small status line follows
-// what the server reports: read by the running turn, or waiting to run right after it.
-let _boSungSeq = 0;
-const _boSungEl = {};   // client_id or "s<steer_id>" -> the status line of that message
-// `goal`: a /goal runs in this chat, so the message joins the goal (server never runs it as its own turn).
-function guiBoSung(msg, atts, goal) {
-  const sid = savedSessionId;
-  const tep = (atts || []).filter(a => a.path);
-  let chu = String(msg || "");
-  if (tep.length) chu += (chu ? "\n\n" : "") + tep.map(a => "\uD83D\uDCCE " + a.path).join("\n");
-  if (!chu.trim() || !sid || !ws || ws.readyState !== WebSocket.OPEN) return false;
-  const cid = "bs" + (++_boSungSeq) + "-" + Date.now().toString(36);
-  chatInput.value = ""; chatInput.style.height = "auto";
-  if (tep.length) clearAttachments();
-  appendUserMessage(msg, tep);
-  const _ds = chatArea.querySelectorAll(".msg-user"), div = _ds[_ds.length - 1];
-  recordTurn("user", chu, tep);
-  if (div) {
-    div.classList.add("msg-steer");
-    const note = document.createElement("div");
-    note.className = "steer-note";
-    note.textContent = window.t("app.steer_sent");
-    div.appendChild(note);
-    _boSungEl[cid] = note;
-  }
-  ws.send(JSON.stringify({ action: "steer", session_id: sid, message: chu, client_id: cid, goal: !!goal }));
-  syncActiveUI();
-  return true;
+// The reverse of chuNguoiGo: recover the ATTACHMENT LIST from the "[File đính
+// kèm ...]" block sendMessage put at the start of the message. The server stores
+// only the sent text, not attachments separately, so this is the only way a
+// reopened chat still shows images and file cards. Each "- <stage path>" line is
+// one file; the name is the last path segment (both "/" and "\" accepted since
+// the server may run Windows). Images point to /upload/raw?name=<name>, the same
+// URL /upload returned at upload time, so they reopen exactly as sent; once the
+// stage is cleaned they fall into the usual "can no longer be viewed" frame.
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+function readAttachments(txt) {
+	const result2 = [];
+	let str = String(txt == null ? '' : txt);
+	for (let pass2 = 0; pass2 < 4; pass2++) {
+		const run = str.replace(/^\s+/, '');
+		if (!CONTEXT_BLOCKS.some((keyName) => run.startsWith(keyName))) break;
+		const idx = run.indexOf(']\n\n');
+		if (idx < 0) break;
+		const block = run.slice(0, idx);
+		if (block.startsWith('[File đính kèm')) {
+			block.split('\n').forEach((lineText) => {
+				const msg = /^- (.+)$/.exec(lineText.trim());
+				if (!msg) return;
+				const nameKey = msg[1].trim().split(/[\\/]/).pop();
+				if (!nameKey) return;
+				result2.push({
+					name: nameKey,
+					kind: IMAGE_EXT_RE.test(nameKey) ? 'image' : 'file',
+					url: '/upload/raw?name=' + encodeURIComponent(nameKey),
+				});
+			});
+		}
+		str = run.slice(idx + 3);
+	}
+	return result2;
 }
-function trangThaiBoSung(data) {
-  const ghi = (el, key) => { if (el) el.textContent = window.t(key); };
-  if (data.type === "steer_ack") {
-    const el = _boSungEl[data.client_id];
-    if (el && data.steer_id) _boSungEl["s" + data.steer_id] = el;
-    ghi(el, data.mode === "live" ? "app.steer_live" : data.mode === "goal" ? "app.steer_goal" : "app.steer_after");
-  } else {
-    // The running /goal round read the owner's message: its verdict now covers it (chat-lenh.js boSungDaDoc).
-    if (data.type === "steer_read") { try { if (window.NaotaLenh) window.NaotaLenh.boSungDaDoc(data.session_id); } catch (e) {} }
-    const key = data.type === "steer_read" ? "app.steer_read" : data.type === "steer_dropped" ? "app.steer_dropped" : "app.steer_turn";
-    (data.ids || []).forEach(id => ghi(_boSungEl["s" + id], key));
-    // A message that waited without a steer id (too many queued) is named by the client_id it was sent with.
-    (data.client_ids || []).forEach(c => ghi(_boSungEl[c], key));
-  }
-}
-// A message sent while Naota works was read by the running turn (steer_read). The step block and answer
-// bubble of that turn were drawn before the message, so the answer to it showed ABOVE it and the owner thought it had
-// not been done. The server stores that answer after the message, so move both below it, the same order
-// a reload shows. The activity chip stays last. chatAppend on a node already in the chat moves it, nothing is redrawn.
-function moveTurnBelow(t) {
-  [t.buocEl, t.bubble].forEach((el) => { if (el && el.isConnected) chatAppend(el); });
-  if (activityEl && activityEl.isConnected) chatAppend(activityEl);
-  scrollBottom();
-}
-// one automatic /goal round as a collapsible line with a Stop goal button (chat-lenh.js draws the
-// HTML). `live`: drawn while the goal runs, so the button works; restored rounds show it disabled.
-function appendGoalRound(round, live) {
-  const div = document.createElement("div");
-  div.className = "msg msg-goal-round";
-  const active = !!(live && window.NaotaLenh && window.NaotaLenh.dangCoMucTieu());
-  div.innerHTML = window.NaotaLenh.vongHtml(round, active);
-  const btn = div.querySelector(".goal-round-stop");
-  if (btn) btn.addEventListener("click", () => { if (window.NaotaLenh) window.NaotaLenh.dungMucTieu(); });
-  chatAppend(div); scrollBottom(true);
-  return div;
-}
-// brain (tuỳ chọn): brain của HỘI THOẠI chứa tin này. Bỏ trống = brain đang chọn (tin mới).
-// Truyền vào khi dựng lại tin CŨ, để ảnh trong tin phân giải theo đúng brain của nó thay vì
-// brain đang chọn - nếu không thì mở hội thoại cũ ở brain khác là ảnh 404 rồi biến thành ô xám.
-// plays the voice note of a reminder pushed into the open chat. A browser that blocks autoplay
-// leaves the player in place to press.
-function ringReminder(el, raw) {
-  if (!el || !/NAOTA_VIEC:[^>]*"kind":\s*"reminder"/.test(raw)) return;
-  const a = el.querySelector("audio.nt-audio");
-  if (!a) return;
-  try { const p = a.play(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* autoplay blocked */ }
-}
-// (incoming-call.js): "Naota calls you at a set time". Answer = press the mic, and the call's first line asks
-// Naota to read the reminder aloud. Already in a call: nothing rings, the message is in the chat.
-let _goiDenMoDau = "";
-function layMoDauGoiDen() { const s = _goiDenMoDau; _goiDenMoDau = ""; return s; }
-function goiDenTheoLich(raw) {
-  const IC = window.NaotaIncomingCall;
-  const c = IC ? IC.parse(raw) : null;
-  if (!c || handsFree) return false;
-  IC.show({ title: c.title, t: window.t, onAnswer: () => {
-    if (handsFree) return;
-    const moDau = IC.script(c, window.t);
-    if (voiceMode === "live") { _goiDenMoDau = moDau; voiceBtn.click(); }
-    else { voiceBtn.click(); if (handsFree) sendMessage(moDau); }
-  } });
-  return true;
-}
-function appendNaotaMessage(text, ts, brain) {
-  // Tin do việc nền đẩy về mang khối ẩn NAOTA_VIEC (chat-viec.js): bóc ra để vẽ thành THẺ việc
-  // (icon trạng thái, tên việc, nút mở trang Việc) thay cho bong bóng chữ trơn.
-  const tv = window.NaotaViec ? window.NaotaViec.tach(text) : { clean: text, viec: null };
-  // Thẻ mục tiêu (Resonance M4, chat-resonance.js): bóc khối NAOTA_RESONANCE rồi vẽ thẻ sống dưới bong bóng.
-  const tr = window.NaotaResonance ? window.NaotaResonance.tach(tv.clean) : { clean: tv.clean, cards: [] };
-  tv.clean = tr.clean;
-  // the "Đã nhớ · Hoàn tác" line (chat-nho.js): a pushed message with a NAOTA_NHO block is drawn as that line.
-  const tn = window.NaotaNho ? window.NaotaNho.tach(tv.clean) : { clean: tv.clean, nho: null };
-  tv.clean = tn.clean;
-  // the "Đã tạo · Hoàn tác" line for schedules, loops, partners, workflows and skills (chat-doi.js).
-  const td = window.NaotaDoi ? window.NaotaDoi.tach(tv.clean) : { clean: tv.clean, doi: null };
-  tv.clean = td.clean;
-  const div = document.createElement("div");
-  div.className = "msg msg-naota";
-  // Phiên bản ẢNH của tin này (xem markdownToHtml): tin cũ dựng lại dùng đúng mốc giờ của
-  // nó nên tải lại trang vẫn trúng cache; tin mới mang mốc giờ mới nên ảnh vừa sửa luôn tải lại.
-  div.dataset.anhV = String(ts === undefined ? Date.now() : (ts || ""));
-  div.innerHTML = `<div class="bubble">${markdownToHtml(tv.clean, brain, div.dataset.anhV)}</div>` +
-    actsHtml("naota", ts === undefined ? Date.now() : ts, !!lastUserText().trim());
-  if (tv.viec) window.NaotaViec.ve(div, tv.viec);
-  for (const c of tr.cards) window.NaotaResonance.ve(div, c);
-  if (tn.nho) window.NaotaNho.ve(div, tn.nho);
-  if (td.doi) window.NaotaDoi.ve(div, td.doi);
-  div.dataset.md = tv.clean || "";   // copy nội dung markdown, không chép marker việc nền
-  chatAppend(div); scrollBottom();
-  return div;
-}
-// Bong bóng LỖI. KHÔNG nhét icon vào appendNaotaMessage: hàm đó chạy nội dung qua
-// markdownToHtml, mà bộ render escape HTML - thẻ <svg> sẽ hiện thành chữ, và chữ nào
-// escape sẵn trước khi truyền vào thì bị escape lần hai (user đọc ra "&quot;" giữa
-// câu log). Nên phần chữ đi đúng đường markdown như mọi tin khác, icon gắn riêng vào
-// bong bóng bằng HTML thật.
-function appendNaotaError(text) {
-  const div = appendNaotaMessage(text);
-  const bubble = div.querySelector(".bubble");
-  if (bubble) bubble.insertAdjacentHTML("afterbegin", ic("triangle-alert", { cls: "ic-warn" }) + " ");
-  return div;
-}
-// Bong bóng trả lời của lệnh "/" hệ thống (chat-lenh.js). CỤC BỘ: không gửi cho model, không lưu
-// vào hội thoại - đóng tab là hết, như dòng kết quả của một lệnh trong terminal. Không có hàng
-// nút dưới bong bóng (gửi lại / sửa / copy) vì đó không phải một lượt trò chuyện.
-function appendLenhReply(md) {
-  const div = document.createElement("div");
-  div.className = "msg msg-naota msg-lenh";
-  div.innerHTML = `<div class="bubble">${markdownToHtml(String(md || ""))}</div>`;
-  div.dataset.md = String(md || "");
-  chatAppend(div); scrollBottom(true);
-  return div;
-}
-function createStreamingBubble() {
-  const div = document.createElement("div");
-  div.className = "msg msg-naota";
-  div.dataset.anhV = String(Date.now());   // giữ nguyên suốt lượt stream: ảnh không nạp lại mỗi khung
-  div.innerHTML = `<div class="bubble"></div>` +
-    actsHtml("naota", Date.now(), !!lastUserText().trim());
-  chatAppend(div); scrollBottom();
-  return div;
-}
-// anhV: "phiên bản" ảnh của bong bóng, gắn vào đường /files/raw của ảnh. Đã gặp:
-// AI sửa ảnh rồi GHI ĐÈ đúng đường dẫn cũ thì khung chat vẫn hiện ảnh cũ tới khi tải lại
-// trang, vì cùng một URL thì trình duyệt dùng lại ảnh đã nạp. Mỗi bong bóng một phiên bản là đủ:
-// tin mới luôn tải ảnh mới, còn tin cũ giữ URL cũ nên không tải lại vô cớ.
-function markdownToHtml(text, brain, anhV) {
-  // Render đầy đủ (markdown + tô màu code + artifact) nằm ở chat-render.js.
-  if (typeof window.mdToHtml === "function") return window.mdToHtml(text, brain, anhV ? { anhV: String(anhV) } : undefined);
-  // Fallback nếu chat-render.js chưa nạp: bộ render gọn cũ (không có artifact).
-  const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  const safeHref = (x) => /^(https?:\/\/|mailto:|\/)/i.test((x || "").trim()) ? x : "";
-  // 1) Tách & giữ code block ```...``` ra placeholder để không bị xử lý nhầm
-  const blocks = [];
-  text = text.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, (_, code) => {
-    blocks.push(`<div class="code-wrap"><button class="code-copy" type="button">⧉ Copy</button><pre class="code-block">${esc(code.replace(/\n$/, ""))}</pre></div>`);
-    return ` B${blocks.length - 1} `;
-  });
+window.NaotaChuNguoiGo = chuNguoiGo; // reused by console.js for chat previews
 
-  // 2) Bảng markdown |a|b| với dòng phân cách |---|
-  text = text.replace(
-    /(^\|.+\|[ \t]*\n\|[ \t:|-]+\|[ \t]*\n(?:\|.*\|[ \t]*\n?)*)/gm,
-    (tbl) => {
-      const rows = tbl.trim().split("\n").filter(r => r.trim());
-      const cells = r => r.replace(/^\||\|$/g, "").split("|").map(c => c.trim());
-      const head = cells(rows[0]);
-      const body = rows.slice(2).map(cells);
-      const th = head.map(c => `<th>${esc(c)}</th>`).join("");
-      const trs = body.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("");
-      return ` T${blocks.push(`<table class="md-table"><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table>`) - 1} `;
-    }
-  );
+// Attached images and files render INSIDE the user's bubble. They used to use
+// `URL.createObjectURL(file)`, a URL that lives only in the current tab and that
+// `dropAttachments()` revoked right after sending: the image broke immediately,
+// vanished on F5 (history kept only name and type) and could not be enlarged.
+// They now point at `/upload/raw`, the actual file in the server's temp stage
+// folder, so they survive a reload, and are wrapped in `a.nt-img-link` to share
+// the lightbox with all other images. Staging is a transit area cleared after a
+// few days; a 404 image must not stay a broken box, `patchBrokenImages` turns it into a
+// frame that says plainly it is gone.
+function attachmentsMarkup(attList) {
+	if (!attList || !attList.length) return '';
+	return (
+		`<div class="msg-attach">` +
+		attList
+			.map((item) => {
+				const link = item.url || item.preview || '';
+				if (item.kind === 'image' && link) {
+					const escapedUrl = escapeHtml(link),
+						viewedTurn = escapeHtml(item.name || '');
+					return (
+						`<a class="nt-img-link att-img" href="${escapedUrl}" data-img-ten="${viewedTurn}"` +
+						` target="_blank" rel="noopener" data-i18n-title="chat.att_zoom"` +
+						` title="${escapeHtml(t('chat.att_zoom'))}">` +
+						`<img src="${escapedUrl}" alt="${viewedTurn}" loading="lazy"></a>`
+					);
+				}
+				// An image with no URL at all (old message from an earlier build, only name and
+				// type): say it can't be viewed again rather than pretending it is a normal
+				// attachment.
+				if (item.kind === 'image') return isImageExpired(item.name);
+				return `<span class="file-tag">${ic('file-text')} ${escapeHtml(item.name || '')}</span>`;
+			})
+			.join('') +
+		`</div>`
+	);
+}
+// `data-i18n*` goes ALONGSIDE the already translated text, not in place of it:
+// the dictionary is fetched, so a message rebuilt on F5 may paint BEFORE it
+// arrives, and `t()` then returns the bare key. With this attribute, the
+// `applyDom()` pass that runs when the dictionary lands fixes it.
+function isImageExpired(nameKey) {
+	return (
+		`<span class="att-mat" data-i18n-title="chat.att_gone_hint"` +
+		` title="${escapeHtml(t('chat.att_gone_hint'))}">` +
+		`${ic('image')}<span class="att-mat-ten">${escapeHtml(nameKey || '')}</span>` +
+		`<span class="att-mat-note" data-i18n="chat.att_gone">` +
+		`${escapeHtml(t('chat.att_gone'))}</span></span>`
+	);
+}
+// The temp file was cleaned, so the image 404s. Swap the <img> for a "can no
+// longer be viewed" frame instead of letting the browser draw a broken image box
+// (users read that as "the app is broken", not "expired").
+function patchBrokenImages(rootEl) {
+	if (!rootEl) return;
+	rootEl.querySelectorAll('.msg-attach img').forEach((imgEl) => {
+		imgEl.addEventListener(
+			'error',
+			() => {
+				const linkEl = imgEl.closest('a.att-img') || imgEl;
+				const nameKey = imgEl.getAttribute('alt') || '';
+				const tempEl = document.createElement('span');
+				tempEl.innerHTML = isImageExpired(nameKey);
+				if (linkEl.parentNode) linkEl.replaceWith(tempEl.firstElementChild || tempEl);
+			},
+			{ once: true },
+		);
+	});
+}
 
-  // 2b) Ảnh + link: giữ qua placeholder (NUL) để URL không bị escape. Đường dẫn vault -> /files/raw.
-  const _fileUrl = (p) => `/files/raw?brain=${encodeURIComponent(brain || currentBrainPath())}&path=${encodeURIComponent((p || "").replace(/^\.?\//, ""))}`;
-  const _resolveSrc = (s) => { s = (s || "").trim(); return /^(https?:|data:|blob:|\/)/i.test(s) ? s : _fileUrl(s); };
-  const _imgHtml = (u, alt) => { const _h = safeHref(u); const _img = `<img class="chat-img" style="max-width:min(100%,440px);border-radius:8px;display:block;margin:6px 0;cursor:zoom-in" src="${esc(u)}" alt="${esc(alt || "")}" loading="lazy">`; return _h ? `<a href="${esc(_h)}" target="_blank" rel="noopener">${_img}</a>` : _img; };
-  text = text.replace(/!\[\[([^\]|]+?)(?:\|[^\]]*)?\]\]/g, (_m, name) => ` B${blocks.push(_imgHtml(_resolveSrc(name.trim()), name.trim())) - 1} `);
-  text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_m, alt, src) => ` B${blocks.push(_imgHtml(_resolveSrc(src), alt)) - 1} `);
-  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (_m, t, href) => { href = href.trim(); const u = /^(https?:|mailto:)/i.test(href) ? href : _resolveSrc(href); return ` B${blocks.push(`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`) - 1} `; });
+function appendUserMessage(txt, attList, timeMs, sourceVia) {
+	const source = sourceVia || gateSource(txt);
+	txt = chuNguoiGo(txt);
+	const elem = document.createElement('div');
+	elem.className = 'msg msg-user';
+	elem.dataset.text = txt || ''; // keep the original text so rewind is exact
+	const attMarkup = attachmentsMarkup(attList);
+	// Long messages (>10 lines or >900 chars) are collapsed behind "Xem thêm"
+	// (chat-acts.js, shared with the Team page)
+	const longText = window.NaotaActs.isLongText(txt);
+	const textMarkup = txt
+		? `<div class="utext${longText ? ' clamped' : ''}">${window.NaotaQuote ? window.NaotaQuote.utextHtml(txt, escapeHtml) : escapeHtml(txt)}</div>` +
+			(longText ? window.NaotaActs.clampButtonHtml(false) : '')
+		: '';
+	const sourceLabel = source
+		? `<div class="msg-via">${escapeHtml(window.t('chat.via_gate', { src: source }))}</div>`
+		: '';
+	elem.innerHTML =
+		`${sourceLabel}<div class="bubble">${textMarkup}${attMarkup}</div>` +
+		actsHtml('user', timeMs === undefined ? Date.now() : timeMs, !!(txt || '').trim());
+	if (source) elem.classList.add('msg-gate');
+	patchBrokenImages(elem);
+	appendToChat(elem);
+	stickToBottom(true);
+	return elem; // callers add to it (emoji chips, voice receipt)
+}
+// sending more while Naota works. The message is saved and shown right away; a
+// small status line tracks what the server reports: read by the running turn, or
+// queued to run right after it.
+let addonCounter = 0;
+const addonStatusEls = {}; // client_id or "s<steer_id>" -> its status line
+// `goal`: a /goal is running in this chat, so the message attaches to it (the
+// server never runs it as a separate turn).
+function sendAddon(note, files, goalInfo) {
+	const chatId = activeSid;
+	const fileAtts = (files || []).filter((item) => item.path);
+	let message = String(note || '');
+	if (fileAtts.length)
+		message +=
+			(message ? '\n\n' : '') + fileAtts.map((item) => '\uD83D\uDCCE ' + item.path).join('\n');
+	if (!message.trim() || !chatId || !chatSocket || chatSocket.readyState !== WebSocket.OPEN)
+		return false;
+	const clientId = 'bs' + ++addonCounter + '-' + Date.now().toString(36);
+	chatInput.value = '';
+	chatInput.style.height = 'auto';
+	if (fileAtts.length) dropAttachments();
+	appendUserMessage(note, fileAtts);
+	const userBubbles = chatArea.querySelectorAll('.msg-user'),
+		elem = userBubbles[userBubbles.length - 1];
+	logTurn('user', message, fileAtts);
+	if (elem) {
+		elem.classList.add('msg-steer');
+		const noteEl = document.createElement('div');
+		noteEl.className = 'steer-note';
+		noteEl.textContent = window.t('app.steer_sent');
+		elem.appendChild(noteEl);
+		addonStatusEls[clientId] = noteEl;
+	}
+	chatSocket.send(
+		JSON.stringify({
+			action: 'steer',
+			session_id: chatId,
+			message: message,
+			client_id: clientId,
+			goal: !!goalInfo,
+		}),
+	);
+	syncBusyUi();
+	return true;
+}
+function addonStatus(pkt) {
+	const saveLabel = (elm, labelKey) => {
+		if (elm) elm.textContent = window.t(labelKey);
+	};
+	if (pkt.type === 'steer_ack') {
+		const elm = addonStatusEls[pkt.client_id];
+		if (elm && pkt.steer_id) addonStatusEls['s' + pkt.steer_id] = elm;
+		saveLabel(
+			elm,
+			pkt.mode === 'live'
+				? 'app.steer_live'
+				: pkt.mode === 'goal'
+					? 'app.steer_goal'
+					: 'app.steer_after',
+		);
+	} else {
+		// The running /goal round has read the owner's message, so its verdict now
+		// includes it (chat-lenh.js boSungDaDoc).
+		if (pkt.type === 'steer_read') {
+			try {
+				if (window.NaotaLenh) window.NaotaLenh.boSungDaDoc(pkt.session_id);
+			} catch (err) {}
+		}
+		const labelKey =
+			pkt.type === 'steer_read'
+				? 'app.steer_read'
+				: pkt.type === 'steer_dropped'
+					? 'app.steer_dropped'
+					: 'app.steer_turn';
+		(pkt.ids || []).forEach((sessId) => saveLabel(addonStatusEls['s' + sessId], labelKey));
+		// A message that waited without a steer id (queue too full) is identified by the
+		// client_id it was sent with.
+		(pkt.client_ids || []).forEach((each) => saveLabel(addonStatusEls[each], labelKey));
+	}
+}
+// A message sent while Naota is working got read by the running turn
+// (steer_read). That turn's step block and answer bubble were painted before the
+// message, so the reply appeared ABOVE it and the owner assumed it was ignored.
+// The server saves the reply after the message, so move both under it, matching
+// what a reload shows. The activity chip stays at the bottom; appendToChat on a
+// node already present moves it without redrawing.
+function placeTurnLast(run) {
+	[run.buocEl, run.bubble].forEach((elm) => {
+		if (elm && elm.isConnected) appendToChat(elm);
+	});
+	if (activityNode && activityNode.isConnected) appendToChat(activityNode);
+	stickToBottom();
+}
+// renders one automatic /goal round as a collapsible line with a Stop goal
+// button (HTML from chat-lenh.js). `live`: painted while the goal runs so the
+// button is active; restored rounds show it disabled.
+function addGoalRound(roundInfo, isLive) {
+	const elem = document.createElement('div');
+	elem.className = 'msg msg-goal-round';
+	const busyNow = !!(isLive && window.NaotaLenh && window.NaotaLenh.dangCoMucTieu());
+	elem.innerHTML = window.NaotaLenh.vongHtml(roundInfo, busyNow);
+	const button = elem.querySelector('.goal-round-stop');
+	if (button)
+		button.addEventListener('click', () => {
+			if (window.NaotaLenh) window.NaotaLenh.dungMucTieu();
+		});
+	appendToChat(elem);
+	stickToBottom(true);
+	return elem;
+}
+// brain (optional): the brain of the CONVERSATION holding this message; empty
+// means the selected brain (new messages). Pass it when rebuilding OLD messages
+// so images resolve against their own brain rather than the selected one,
+// otherwise opening an old chat from another brain gives 404 images that become
+// grey boxes. Plays a reminder's voice note pushed into the open chat; if the
+// browser blocks autoplay the player stays for a manual press.
+function playReminder(elm, rawText) {
+	if (!elm || !/NAOTA_VIEC:[^>]*"kind":\s*"reminder"/.test(rawText)) return;
+	const item = elm.querySelector('audio.nt-audio');
+	if (!item) return;
+	try {
+		const prog = item.play();
+		if (prog && prog.catch) prog.catch(function () {});
+	} catch (err) {
+		// autoplay was blocked
+	}
+}
+// (incoming-call.js) handles "Naota calls you at a set time". Answering means
+// pressing the mic, and the call's first line asks Naota to read the reminder
+// out. If a call is already on, nothing rings and the message just lands in the
+// chat.
+let incomingOpener = '';
+function takeIncomingOpener() {
+	const str = incomingOpener;
+	incomingOpener = '';
+	return str;
+}
+function incomingFromReminder(rawText) {
+	const incomingCall = window.NaotaIncomingCall;
+	const each = incomingCall ? incomingCall.parse(rawText) : null;
+	if (!each || talkMode) return false;
+	incomingCall.show({
+		title: each.title,
+		t: window.t,
+		onAnswer: () => {
+			if (talkMode) return;
+			const opener = incomingCall.script(each, window.t);
+			if (callMode === 'live') {
+				incomingOpener = opener;
+				voiceBtn.click();
+			} else {
+				voiceBtn.click();
+				if (talkMode) sendMessage(opener);
+			}
+		},
+	});
+	return true;
+}
+function addAssistantMessage(txt, timeMs, brainPath) {
+	// Messages pushed by background jobs carry a hidden NAOTA_VIEC block
+	// (chat-viec.js): extract it and draw a job CARD (status icon, job name, button
+	// to the Tasks page) instead of a plain text bubble.
+	const taskInfo = window.NaotaViec ? window.NaotaViec.tach(txt) : { clean: txt, viec: null };
+	// Goal card (Resonance M4, chat-resonance.js): extract the NAOTA_RESONANCE block
+	// and draw a live card under the bubble.
+	const resonance = window.NaotaResonance
+		? window.NaotaResonance.tach(taskInfo.clean)
+		: { clean: taskInfo.clean, cards: [] };
+	taskInfo.clean = resonance.clean;
+	// the "Đã nhớ · Hoàn tác" line (chat-nho.js): a pushed message containing a
+	// NAOTA_NHO block is rendered as that line.
+	const noteInfo = window.NaotaNho
+		? window.NaotaNho.tach(taskInfo.clean)
+		: { clean: taskInfo.clean, nho: null };
+	taskInfo.clean = noteInfo.clean;
+	// the "Đã tạo · Hoàn tác" line (chat-doi.js) for schedules, loops, partners,
+	// workflows and skills.
+	const reminderInfo = window.NaotaDoi
+		? window.NaotaDoi.tach(taskInfo.clean)
+		: { clean: taskInfo.clean, doi: null };
+	taskInfo.clean = reminderInfo.clean;
+	const elem = document.createElement('div');
+	elem.className = 'msg msg-naota';
+	// IMAGE version for this message (see markdownToHtml): a rebuilt old message
+	// reuses its own timestamp so a reload still hits the cache, while a new one
+	// gets a new stamp so a freshly edited image always reloads.
+	elem.dataset.anhV = String(timeMs === undefined ? Date.now() : timeMs || '');
+	elem.innerHTML =
+		`<div class="bubble">${markdownToHtml(taskInfo.clean, brainPath, elem.dataset.anhV)}</div>` +
+		actsHtml('naota', timeMs === undefined ? Date.now() : timeMs, !!latestUserText().trim());
+	if (taskInfo.viec) window.NaotaViec.ve(elem, taskInfo.viec);
+	for (const each of resonance.cards) window.NaotaResonance.ve(elem, each);
+	if (noteInfo.nho) window.NaotaNho.ve(elem, noteInfo.nho);
+	if (reminderInfo.doi) window.NaotaDoi.ve(elem, reminderInfo.doi);
+	elem.dataset.md = taskInfo.clean || ''; // copy the markdown, minus the background-job marker
+	appendToChat(elem);
+	stickToBottom();
+	return elem;
+}
+// ERROR bubble. The icon must NOT go through addAssistantMessage: that runs
+// content via markdownToHtml, whose renderer escapes HTML, so an <svg> tag would
+// show as text and any pre-escaped text would be escaped twice (the user sees
+// "&quot;" mid log line). So the text takes the normal markdown path and the
+// icon is attached to the bubble as real HTML.
+function addErrorMessage(txt) {
+	const elem = addAssistantMessage(txt);
+	const bubbleEl = elem.querySelector('.bubble');
+	if (bubbleEl)
+		bubbleEl.insertAdjacentHTML('afterbegin', ic('triangle-alert', { cls: 'ic-warn' }) + ' ');
+	return elem;
+}
+// Reply bubble for a built-in "/" command (chat-lenh.js). LOCAL ONLY: never sent
+// to the model or saved in the chat, gone when the tab closes, like a terminal
+// command's output. No button row under it (resend / edit / copy) since it is
+// not a conversation turn.
+function addCommandReply(markdownText) {
+	const elem = document.createElement('div');
+	elem.className = 'msg msg-naota msg-lenh';
+	elem.innerHTML = `<div class="bubble">${markdownToHtml(String(markdownText || ''))}</div>`;
+	elem.dataset.md = String(markdownText || '');
+	appendToChat(elem);
+	stickToBottom(true);
+	return elem;
+}
+function makeStreamBubble() {
+	const elem = document.createElement('div');
+	elem.className = 'msg msg-naota';
+	elem.dataset.anhV = String(Date.now()); // fixed for the whole stream: no image reload per frame
+	elem.innerHTML =
+		`<div class="bubble"></div>` + actsHtml('naota', Date.now(), !!latestUserText().trim());
+	appendToChat(elem);
+	stickToBottom();
+	return elem;
+}
+// anhV: the bubble's image "version", appended to its /files/raw image paths.
+// Seen in practice: when the AI edits an image and OVERWRITES the same path, the
+// chat kept showing the old one until a page reload, because the browser reuses
+// an image for an identical URL. One version per bubble suffices: new messages
+// always fetch fresh images, old ones keep their URL and are not refetched
+// needlessly.
+function markdownToHtml(txt, brainPath, imageVersion) {
+	// The full renderer (markdown, code highlighting, artifacts) lives in
+	// chat-render.js.
+	if (typeof window.mdToHtml === 'function')
+		return window.mdToHtml(
+			txt,
+			brainPath,
+			imageVersion ? { anhV: String(imageVersion) } : undefined,
+		);
+	// Fallback while chat-render.js is not loaded: the older compact renderer (no
+	// artifacts).
+	const escapeText = (str) =>
+		str
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;')
+			.replace(/'/g, '&#39;');
+	const cleanHref = (other) =>
+		/^(https?:\/\/|mailto:|\/)/i.test((other || '').trim()) ? other : '';
+	// 1) Pull ``` code blocks out into placeholders so nothing else mangles them
+	const parts = [];
+	txt = txt.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, (whole, errCode) => {
+		parts.push(
+			`<div class="code-wrap"><button class="code-copy" type="button">⧉ Copy</button><pre class="code-block">${escapeText(errCode.replace(/\n$/, ''))}</pre></div>`,
+		);
+		return ` B${parts.length - 1} `;
+	});
 
-  // 3) Phần còn lại: escape rồi áp inline + list + heading
-  let html = esc(text)
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/`(.+?)`/g, "<code>$1</code>")
-    .replace(/^#{2,6} (.+)$/gm, "<h3>$1</h3>")
-    .replace(/^\s*[-*] (.+)$/gm, "<li>$1</li>")
-    .replace(/^\s*\d+[.)] (.+)$/gm, "<li>$1</li>")
-    .replace(/(<li>[\s\S]*?<\/li>\n?)+/g, m => `<ul>${m}</ul>`)
-    .replace(/\n{2,}/g, "<br><br>")
-    .replace(/\n/g, "<br>");
+	// 2) Markdown tables |a|b| with a |---| separator row
+	txt = txt.replace(/(^\|.+\|[ \t]*\n\|[ \t:|-]+\|[ \t]*\n(?:\|.*\|[ \t]*\n?)*)/gm, (table) => {
+		const tableRows = table
+			.trim()
+			.split('\n')
+			.filter((resp2) => resp2.trim());
+		const splitCells = (resp2) =>
+			resp2
+				.replace(/^\||\|$/g, '')
+				.split('|')
+				.map((each) => each.trim());
+		const headCells = splitCells(tableRows[0]);
+		const payload = tableRows.slice(2).map(splitCells);
+		const headMarkup = headCells.map((each) => `<th>${escapeText(each)}</th>`).join('');
+		const rowsMarkup = payload
+			.map((resp2) => `<tr>${resp2.map((each) => `<td>${escapeText(each)}</td>`).join('')}</tr>`)
+			.join('');
+		return ` T${parts.push(`<table class="md-table"><thead><tr>${headMarkup}</tr></thead><tbody>${rowsMarkup}</tbody></table>`) - 1} `;
+	});
 
-  // 4) Trả lại các block/table đã giữ
-  html = html.replace(/ [BT](\d+) (?:<br>)?/g, (_, i) => blocks[+i]);
-  return html;
+	// 2b) Images and links go through NUL placeholders so their URLs stay unescaped;
+	// vault paths become /files/raw.
+	const rawFileUrl = (prog) =>
+		`/files/raw?brain=${encodeURIComponent(brainPath || currentBrainPath())}&path=${encodeURIComponent((prog || '').replace(/^\.?\//, ''))}`;
+	const resolveImageSrc = (str) => {
+		str = (str || '').trim();
+		return /^(https?:|data:|blob:|\/)/i.test(str) ? str : rawFileUrl(str);
+	};
+	const imageTag = (entry, altText) => {
+		const safeLink = cleanHref(entry);
+		const imgMarkup = `<img class="chat-img" style="max-width:min(100%,440px);border-radius:8px;display:block;margin:6px 0;cursor:zoom-in" src="${escapeText(entry)}" alt="${escapeText(altText || '')}" loading="lazy">`;
+		return safeLink
+			? `<a href="${escapeText(safeLink)}" target="_blank" rel="noopener">${imgMarkup}</a>`
+			: imgMarkup;
+	};
+	txt = txt.replace(
+		/!\[\[([^\]|]+?)(?:\|[^\]]*)?\]\]/g,
+		(whole, tname) => ` B${parts.push(imageTag(resolveImageSrc(tname.trim()), tname.trim())) - 1} `,
+	);
+	txt = txt.replace(
+		/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g,
+		(whole, altText, source2) => ` B${parts.push(imageTag(resolveImageSrc(source2), altText)) - 1} `,
+	);
+	txt = txt.replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (whole, run, linkHref) => {
+		linkHref = linkHref.trim();
+		const entry = /^(https?:|mailto:)/i.test(linkHref) ? linkHref : resolveImageSrc(linkHref);
+		return ` B${parts.push(`<a href="${escapeText(entry)}" target="_blank" rel="noopener">${escapeText(run)}</a>`) - 1} `;
+	});
+
+	// 3) Everything else: escape, then apply inline, list and heading rules
+	let markup = escapeText(txt)
+		.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+		.replace(/`(.+?)`/g, '<code>$1</code>')
+		.replace(/^#{2,6} (.+)$/gm, '<h3>$1</h3>')
+		.replace(/^\s*[-*] (.+)$/gm, '<li>$1</li>')
+		.replace(/^\s*\d+[.)] (.+)$/gm, '<li>$1</li>')
+		.replace(/(<li>[\s\S]*?<\/li>\n?)+/g, (msg) => `<ul>${msg}</ul>`)
+		.replace(/\n{2,}/g, '<br><br>')
+		.replace(/\n/g, '<br>');
+
+	// 4) Put the saved blocks and tables back
+	markup = markup.replace(/ [BT](\d+) (?:<br>)?/g, (whole, idx) => parts[+idx]);
+	return markup;
 }
-function escapeHtml(t) { return t.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
-// ---- Chip hoạt động trong transcript (thay #toolBar cũ nằm ngoài #chatArea nên
-//      biến mất khi phóng to chat). Chip là 1 "bong bóng" 3 chấm nhún + dòng trạng thái
-//      + đồng hồ đếm giây, luôn nằm CUỐI khung chat, đi theo cả chế độ zoom. ----
-let activityEl = null, activityT0 = 0, activityTimer = null;
-// Thời lượng đọc được cho task dài: "45s" → "1m 56s" → "1h 30m 40s". Đã gặp:
-// việc nền chạy hàng chục phút mà đồng hồ đếm "1856s" thì không ai nhẩm ra là bao lâu.
-function fmtElapsed(s) {
-  if (s < 60) return s + "s";
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), giay = s % 60;
-  return (h ? h + "h " + m + "m " : m + "m ") + giay + "s";
+function escapeHtml(run) {
+	return run
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
 }
-// Chip hoạt động cuối khung chat. THAM SỐ LÀ HTML, không phải chữ thuần: nhiều chỗ
-// gọi kèm icon (Icons.msg) nên textContent sẽ in nguyên thẻ <svg ...> ra màn hình.
-// Chữ từ server BẮT BUỘC đi qua escapeHtml trước khi truyền vào đây.
-function showActivity(html) {
-  if (!activityEl) {
-    activityEl = document.createElement("div");
-    activityEl.className = "msg msg-activity";
-    activityEl.innerHTML =
-      '<div class="act-bubble"><span class="act-dots"><i></i><i></i><i></i></span>' +
-      '<span class="act-text"></span><span class="act-time"></span></div>';
-    activityT0 = Date.now();
-    activityTimer = setInterval(() => {
-      if (!activityEl) return;
-      const s = Math.floor((Date.now() - activityT0) / 1000);
-      // 3s đầu khỏi hiện số cho đỡ rối; câu chậm (CLI/MCP) thì thấy rõ đã đợi bao lâu
-      activityEl.querySelector(".act-time").textContent = s >= 3 ? fmtElapsed(s) : "";
-    }, 1000);
-  }
-  activityEl.querySelector(".act-text").innerHTML = html || window.t("app.act_processing");
-  chatAppend(activityEl);   // re-append → luôn dưới cùng (kể cả dưới bubble đang stream)
-  scrollBottom();
+// -- Activity chip inside the transcript. It replaces the old #toolBar, which
+// sat outside #chatArea and disappeared when the chat was maximised. The chip is
+// a "bubble" of three bouncing dots + status line + seconds counter, always LAST
+// in the chat and present in zoom mode too. --
+let activityNode = null,
+	activityStart = 0,
+	activityTick = null;
+// Readable durations for long tasks: "45s" -> "1m 56s" -> "1h 30m 40s". A
+// background job running tens of minutes showing "1856s" was impossible to read
+// at a glance.
+function formatElapsed(str) {
+	if (str < 60) return str + 's';
+	const hours = Math.floor(str / 3600),
+		msg = Math.floor((str % 3600) / 60),
+		secs = str % 60;
+	return (hours ? hours + 'h ' + msg + 'm ' : msg + 'm ') + secs + 's';
 }
-// Khoi tien trinh cua MOT luot: danh sach cong cu da goi, nam ngay tren bong bong tra loi.
-// Khac chip o tren: chip chi co mot dong (buoc moi ghi de buoc cu, het luot la xoa), con khoi
-// nay GIU lai du buoc va song qua F5. Luot khong goi cong cu nao thi khong dung khoi nao.
-function veKhoiBuoc(t, dangChay) {
-  if (!t || !window.NaotaSteps || !window.NaotaSteps.tomTat(t.buoc).hien) return null;
-  const moi = !t.buocEl;
-  t.buocEl = window.NaotaSteps.ve(t.buocEl, t.buoc, dangChay);
-  if (moi) { chatAppend(t.buocEl); scrollBottom(); }
-  return t.buocEl;
+// Activity chip at the bottom of the chat. The ARGUMENT IS HTML, not plain text:
+// several callers include an icon (Icons.msg), so textContent would print the
+// raw <svg ...> tag. Server text MUST be passed through escapeHtml first.
+function showActivity(markup) {
+	if (!activityNode) {
+		activityNode = document.createElement('div');
+		activityNode.className = 'msg msg-activity';
+		const dots = '<i></i>'.repeat(3);
+		activityNode.innerHTML = `<div class="act-bubble"><span class="act-dots">${dots}</span><span class="act-text"></span><span class="act-time"></span></div>`;
+		activityStart = Date.now();
+		activityTick = setInterval(() => {
+			if (!activityNode) return;
+			const waitedSec = Math.floor((Date.now() - activityStart) / 1000);
+			// Hide the number for the first 3s to reduce clutter; slow calls (CLI/MCP) then
+			// show how long they have waited
+			activityNode.querySelector('.act-time').textContent =
+				waitedSec >= 3 ? formatElapsed(waitedSec) : '';
+		}, 1000);
+	}
+	activityNode.querySelector('.act-text').innerHTML = markup || window.t('app.act_processing');
+	appendToChat(activityNode); // re-append keeps it last, even below a streaming bubble
+	stickToBottom();
 }
-function hideActivity() {
-  if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
-  if (activityEl && activityEl.parentNode) activityEl.parentNode.removeChild(activityEl);
-  activityEl = null;
+// Progress block for ONE turn: the list of tools called, placed just above the
+// answer bubble. Unlike the chip (a single line where each new step overwrites
+// the previous and which is removed at turn end), this block KEEPS every step
+// and survives F5. A turn with no tool calls gets no block.
+function drawSteps(run, isRunning) {
+	if (!run || !window.NaotaSteps || !window.NaotaSteps.tomTat(run.buoc).hien) return null;
+	const isNew = !run.buocEl;
+	run.buocEl = window.NaotaSteps.ve(run.buocEl, run.buoc, isRunning);
+	if (isNew) {
+		appendToChat(run.buocEl);
+		stickToBottom();
+	}
+	return run.buocEl;
 }
-// the socket came back (the phone had switched apps) and the open chat's turn is still running on the server.
-// The "connection lost" note had taken the activity chip and went away with it, and frames sent meanwhile never
-// arrived, so the chat showed no sign of life until the answer landed and looked stopped. Draw the turn again: its
-// chip, and the text the server has so far (from `hello`) in its bubble.
-function redrawRunningTurn() {
-  const sid = savedSessionId, t = sid ? turns[sid] : null;
-  if (!t || !t.running) return;
-  if (t.text) {
-    if (!(t.bubble && t.bubble.isConnected)) t.bubble = createStreamingBubble();
-    t.bubble.dataset.md = t.text;
-    if (!dangTheoLoi()) t.bubble.querySelector(".bubble").innerHTML = markdownToHtml(t.text, undefined, t.bubble.dataset.anhV);
-  }
-  if (!activityEl) showActivity(t.text ? Icons.msg("pen-line", window.t("app.act_writing")) : window.t("app.act_thinking"));
-  else chatAppend(activityEl);   // keep the chip under the bubble
-  scrollBottom();
+function clearActivity() {
+	if (activityTick) {
+		clearInterval(activityTick);
+		activityTick = null;
+	}
+	if (activityNode && activityNode.parentNode) activityNode.parentNode.removeChild(activityNode);
+	activityNode = null;
 }
-function setProcessing(s) { isProcessing = s; sendBtn.disabled = s || sendBtn.dataset.wsLock === "1"; }
-// workspace.js calls this after changing its lock, so send ends up disabled for the right reason.
-window.NaotaSyncActiveUI = syncActiveUI;
-// composer-dictate.js reports a mic problem with the same passing note.
-window.NaotaNoteFlash = ghiChuThoang;
-// the box is emptied or filled from many places (send, restore after a dropped connection, slash menu,
-// "ask again"...). Watching the value itself keeps the voice chat / send button right without touching each one.
-(function () {
-  if (typeof HTMLTextAreaElement === "undefined" || !(chatInput instanceof HTMLTextAreaElement)) return;
-  const d = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
-  if (!d || !d.get || !d.set) return;
-  Object.defineProperty(chatInput, "value", {
-    configurable: true,
-    get() { return d.get.call(this); },
-    set(v) { d.set.call(this, v); try { updateStopBtn(); } catch (e) {} },
-  });
+// the socket reconnected (the phone had switched apps) while the open chat's
+// turn is still running server side. The "connection lost" note had replaced the
+// activity chip and vanished with it, and frames sent in between were lost, so
+// the chat looked frozen until the answer arrived. Redraw the turn: its chip,
+// plus the text the server has so far (from `hello`) in its bubble.
+function repaintRunningTurn() {
+	const chatId = activeSid,
+		run = chatId ? turns[chatId] : null;
+	if (!run || !run.running) return;
+	if (run.text) {
+		if (!(run.bubble && run.bubble.isConnected)) run.bubble = makeStreamBubble();
+		run.bubble.dataset.md = run.text;
+		if (!followActive())
+			run.bubble.querySelector('.bubble').innerHTML = markdownToHtml(
+				run.text,
+				undefined,
+				run.bubble.dataset.anhV,
+			);
+	}
+	if (!activityNode)
+		showActivity(
+			run.text ? Icons.msg('pen-line', window.t('app.act_writing')) : window.t('app.act_thinking'),
+		);
+	else appendToChat(activityNode); // chip stays under the bubble
+	stickToBottom();
+}
+function markBusy(str) {
+	isBusyTurn = str;
+	sendBtn.disabled = str || sendBtn.dataset.wsLock === '1';
+}
+// called by workspace.js after it changes its lock, so send gets disabled for
+// the correct reason.
+window.NaotaSyncActiveUI = syncBusyUi;
+// composer-dictate.js uses the same transient note to report mic issues.
+window.NaotaNoteFlash = flashNote;
+// the input is cleared or filled from many places (send, restore after a dropped
+// connection, slash menu, "ask again"...). Observing the value directly keeps
+// the voice chat / send button correct without patching every caller.
+(() => {
+	if (typeof HTMLTextAreaElement === 'undefined' || !(chatInput instanceof HTMLTextAreaElement))
+		return;
+	const nativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+	if (!nativeValue || !nativeValue.get || !nativeValue.set) return;
+	Object.defineProperty(chatInput, 'value', {
+		configurable: true,
+		get() {
+			return nativeValue.get.call(this);
+		},
+		set(next) {
+			nativeValue.set.call(this, next);
+			try {
+				refreshStopBtn();
+			} catch (err) {}
+		},
+	});
 })();
-try { updateStopBtn(); } catch (e) {}   // first paint: an empty box shows voice chat, not send
+try {
+	refreshStopBtn();
+} catch (err) {} // first paint: empty input shows voice chat, not send
 
-// ============================================
-// Cuộn thông minh: chỉ tự cuộn khi user đang ở đáy; đang đọc lại phía trên thì
-// KHÔNG giật xuống - hiện nút "↓ Tin mới" (sticky trong khung chat) để nhảy xuống.
-// Nút được chèn lazy khi có tin đầu tiên → .transcript:empty::after vẫn hoạt động.
-// The logic (follow only at the end, the jump button and its "New messages" look, holding the follow while the mouse
-// is on a message) lives in chat-scroll.js, shared with the Team chat.
-// ============================================
-const newMsgBtn = document.createElement("button");
-newMsgBtn.id = "newMsgBtn"; newMsgBtn.type = "button";
+// == Smart scrolling == Auto-scroll only when the user is at the bottom; if they
+// are reading higher up, do NOT yank them down, show a "↓ Tin mới" button
+// (sticky in the chat) to jump instead. The button is inserted lazily on the
+// first message so .transcript:empty::after keeps working. The logic (follow
+// only at the end, the jump button and its "New messages" look, pausing the
+// follow while the mouse is over a message) is in chat-scroll.js, shared with
+// the Team chat.
+const newMsgButton = document.createElement('button');
+newMsgButton.id = 'newMsgBtn';
+newMsgButton.type = 'button';
 
-// _neoChenCu: lúc CHÈN NGƯỢC tin cũ (cuộn lên tải tiếp), mọi bong bóng dựng ra phải nằm
-// TRƯỚC tin cũ nhất đang hiện chứ không phải cuối khung. Đặt cái neo ở đây thay vì thêm
-// tham số cho appendUserMessage/appendNaotaMessage: hai hàm đó được gọi từ cả chục chỗ, thêm
-// tham số là mười chỗ phải nhớ truyền đúng.
-let _neoChenCu = null, _dangChenCu = false, _dangDungLoat = false;
-function chatAppend(el) {
-  // Performance: a bubble put in while a whole chat is built (opening it from History, F5) or while older
-  // messages load above does not play the fade-in. 30-60 bubbles animating at once each became their own compositor
-  // layer: traced at ~660 ms of layer work per chat switch on a 4x slowed CPU, more than layout and paint together.
-  // A message that arrives live still fades in.
-  if ((_dangDungLoat || _dangChenCu) && el && el.classList) el.classList.add("msg-tinh");
-  if (newMsgBtn.parentNode !== chatArea) chatArea.appendChild(newMsgBtn);
-  chatArea.insertBefore(el, _neoChenCu || newMsgBtn);
+// olderAnchor: when PREPENDING older messages (scrolling up to load more), every
+// bubble built must go BEFORE the oldest one shown, not at the end. Setting an
+// anchor here avoids adding a parameter to appendUserMessage/addAssistantMessage,
+// which are called from a dozen places that would all have to pass it correctly.
+let olderAnchor = null,
+	insertingOlder = false,
+	buildingBatch = false;
+function appendToChat(elm) {
+	// Speed: bubbles inserted while a whole chat is built (opening from History, F5)
+	// or while older messages load above skip the fade-in. With 30-60 bubbles
+	// animating together each got its own compositor layer, measured at ~660 ms of
+	// layer work per chat switch on a 4x slowed CPU, more than layout and paint
+	// combined. Live messages still fade in.
+	if ((buildingBatch || insertingOlder) && elm && elm.classList) elm.classList.add('msg-tinh');
+	if (newMsgButton.parentNode !== chatArea) chatArea.appendChild(newMsgButton);
+	chatArea.insertBefore(elm, olderAnchor || newMsgButton);
 }
-// Ngưỡng 90px: coi như "đang ở đáy" nên vẫn tự cuộn theo tin mới, và không hiện nút. Đang chèn ngược tin cũ
-// (_dangChenCu): appendUserMessage/appendNaotaMessage vẫn gọi scrollBottom theo thói quen, mà cuộn xuống đáy lúc này
-// là quăng người đọc khỏi chỗ họ đang đứng, nên chat-scroll.js không cuộn khi suspended() đúng.
-// _dangDungLoat: a whole chat is being built at once (opening it, F5). Each bubble used to scroll to the
-// bottom as it went in, and each of those scrolls made the browser lay out the whole chat again: 30 messages, 30
-// layouts. Profiled on a 30-message chat that was 90% of the time to open it. The builder scrolls once at the end.
-// Performance: Alpine watches the whole page and walks every node added anywhere, looking for x- directives.
-// Chat bubbles never carry one (they are built by hand here), yet opening a 30-message chat paid ~80 ms of that walk on a
-// 4x slowed CPU. Alpine skips mutations whose target carries this flag (its own documented escape hatch), so bubbles
-// going in or out of the chat area are no longer walked.
+// Within 90px of the end counts as "at the bottom": keep following and hide the
+// button. While older messages are prepended (insertingOlder) chat-scroll.js
+// ignores scroll requests via suspended(), so the reader keeps their place.
+// While a whole chat is built at once (buildingBatch, on open or F5) the builder
+// scrolls once at the end instead of once per bubble, which used to force a
+// relayout per message. The flag below is Alpine's documented opt-out:
+// hand-built bubbles have no x- directives, so Alpine skips walking them on
+// every insert (about 80 ms per 30-message open on a slowed CPU).
 chatArea._x_ignoreMutationObserver = true;
-// The flag above covers bubbles added to the chat area itself; what is written INTO a bubble after it went in is still
-// walked. Building a whole chat (or a page of older messages) runs inside Alpine.mutateDom, which pauses the watcher for
-// that synchronous call. No x- directive is ever built here, so nothing is missed.
-function ngoaiAlpine(fn) {
-  const A = window.Alpine;
-  return A && typeof A.mutateDom === "function" ? A.mutateDom(fn) : fn();
+// The flag above only covers bubbles added to the chat area itself; content
+// written INTO a bubble afterwards is still walked. Building a full chat (or a
+// page of older messages) runs inside Alpine.mutateDom, which pauses the
+// observer for that synchronous call. Nothing here ever builds an x- directive,
+// so nothing gets missed.
+function outsideAlpine(callback) {
+	const alpineLib = window.Alpine;
+	return alpineLib && typeof alpineLib.mutateDom === 'function'
+		? alpineLib.mutateDom(callback)
+		: callback();
 }
-const chatScroll = window.NaotaChatScroll.attach(chatArea, {
-  button: newMsgBtn, msg: ".msg", hold: ".msg-acts:hover, .jr-chat:hover", near: 90,
-  suspended: () => _dangChenCu || _dangDungLoat,
+const scrollCtl = window.NaotaChatScroll.attach(chatArea, {
+	button: newMsgButton,
+	msg: '.msg',
+	hold: '.msg-acts:hover, .jr-chat:hover',
+	near: 90,
+	suspended: () => insertingOlder || buildingBatch,
 });
-function scrollBottom(force) { chatScroll.toBottom(force); }
+function stickToBottom(forced) {
+	scrollCtl.toBottom(forced);
+}
 
-// Chữ stream về từng mẩu vài ký tự. Trước đây
-// MỖI mẩu dựng lại markdown của CẢ câu trả lời, thay innerHTML rồi cuộn: bài 8.000 ký tự là khoảng 2.700 lần, đo riêng
-// phần dựng chuỗi đã 1,6 giây CPU, cộng trình duyệt vẽ lại thì máy yếu đứng hình.
-// Giờ vẽ ngay mẩu đầu, sau đó gom: tối đa một lần mỗi 60-300 ms tuỳ độ dài bài. Chữ vẫn chảy đều, máy nhẹ hơn hàng trăm lần.
-const _VE_STREAM_MS = (n) => (n < 2000 ? 60 : n < 8000 ? 150 : 300);
-// 2026-11-10: and only the part still being written. Blocks that are finished (NaotaStreamCut in chat-render.js) are
-// rendered ONCE and stay in the bubble; each flush replaces just the nodes after a marker comment. Before, every flush
-// parsed the whole answer and rebuilt the whole bubble, so the browser laid out 20,000 characters again each time
-// (throttled phone: 43 long tasks for one long answer, none with this). The final `response` render still replaces
-// the bubble with one full render, so what stays on screen is exactly what it was before.
-function _streamFragment(html) {
-  const r = document.createRange();
-  r.selectNodeContents(document.body);
-  return r.createContextualFragment(html);
+// Streamed text arrives a few characters at a time. Previously EACH chunk
+// rebuilt the markdown of the WHOLE answer, replaced innerHTML and scrolled:
+// about 2,700 times for an 8,000 character reply, 1.6 s of CPU on string
+// building alone, plus repaints, which froze weak machines. Now the first chunk
+// paints at once, then updates are batched to at most one every 60-300 ms
+// depending on length. Text still flows smoothly at hundreds of times less cost.
+const streamPaintDelay = (num) => (num < 2000 ? 60 : num < 8000 ? 150 : 300);
+// Also, only the still-growing part is redrawn. Finished blocks (NaotaStreamCut
+// in chat-render.js) are rendered ONCE and kept in the bubble; each flush swaps
+// only the nodes after a marker comment. Previously every flush reparsed the
+// whole answer and rebuilt the bubble, so the browser relaid 20,000 characters
+// each time (a throttled phone logged 43 long tasks for one long reply, none
+// with this). The final `response` render still replaces the bubble with a full
+// render, so the end result on screen is unchanged.
+function fragmentFromHtml(markup) {
+	const resp2 = document.createRange();
+	resp2.selectNodeContents(document.body);
+	return resp2.createContextualFragment(markup);
 }
-function _veStreamNgay(t) {
-  t._veLuc = Date.now();
-  if (!t.bubble) return;
-  const b = t.bubble.querySelector(".bubble");
-  if (!b) return;
-  const text = t.text || "", anhV = t.bubble.dataset.anhV;
-  const cutOf = typeof window !== "undefined" ? window.NaotaStreamCut : null;
-  if (typeof cutOf !== "function") {     // chat-render.js not loaded: the old whole-bubble render
-    b.innerHTML = markdownToHtml(text, undefined, anhV);
-    if (t.bubble.isConnected) scrollBottom();
-    return;
-  }
-  let st = b._ntStream;
-  // Start over when the bubble was redrawn by someone else (the marker is gone) or the text is not the settled text
-  // plus more (a new turn reusing the bubble, a rewrite).
-  if (!st || st.mark.parentNode !== b || text.length < st.len || text.slice(0, st.len) !== st.src) {
-    b.textContent = "";
-    st = b._ntStream = { len: 0, src: "", mark: document.createComment("nt-stream-tail") };
-    b.appendChild(st.mark);
-  }
-  const cut = cutOf(text, st.len);
-  if (cut > st.len) {
-    b.insertBefore(_streamFragment(markdownToHtml(text.slice(st.len, cut), undefined, anhV)), st.mark);
-    st.len = cut;
-    st.src = text.slice(0, cut);
-  }
-  while (st.mark.nextSibling) b.removeChild(st.mark.nextSibling);
-  const tail = text.slice(st.len);
-  if (tail.trim()) b.appendChild(_streamFragment(markdownToHtml(tail, undefined, anhV)));
-  if (t.bubble.isConnected) scrollBottom();
+function paintStreamNow(run) {
+	run._veLuc = Date.now();
+	if (!run.bubble) return;
+	const node = run.bubble.querySelector('.bubble');
+	if (!node) return;
+	const txt = run.text || '',
+		imageVersion = run.bubble.dataset.anhV;
+	const findCut = typeof window !== 'undefined' ? window.NaotaStreamCut : null;
+	if (typeof findCut !== 'function') {
+		// no chat-render.js: fall back to whole-bubble rendering
+		node.innerHTML = markdownToHtml(txt, undefined, imageVersion);
+		if (run.bubble.isConnected) stickToBottom();
+		return;
+	}
+	let snap = node._ntStream;
+	// Restart if something else redrew the bubble (marker missing) or the text is
+	// not the settled part plus an extension (a new turn reusing the bubble, a
+	// rewrite).
+	if (
+		!snap ||
+		snap.mark.parentNode !== node ||
+		txt.length < snap.len ||
+		txt.slice(0, snap.len) !== snap.src
+	) {
+		node.textContent = '';
+		snap = node._ntStream = { len: 0, src: '', mark: document.createComment('nt-stream-tail') };
+		node.appendChild(snap.mark);
+	}
+	const cutPoint = findCut(txt, snap.len);
+	if (cutPoint > snap.len) {
+		node.insertBefore(
+			fragmentFromHtml(markdownToHtml(txt.slice(snap.len, cutPoint), undefined, imageVersion)),
+			snap.mark,
+		);
+		snap.len = cutPoint;
+		snap.src = txt.slice(0, cutPoint);
+	}
+	while (snap.mark.nextSibling) node.removeChild(snap.mark.nextSibling);
+	const rest = txt.slice(snap.len);
+	if (rest.trim())
+		node.appendChild(fragmentFromHtml(markdownToHtml(rest, undefined, imageVersion)));
+	if (run.bubble.isConnected) stickToBottom();
 }
-function henVeStream(t) {
-  if (!t || t._veHen) return;
-  const cho = _VE_STREAM_MS((t.text || "").length) - (Date.now() - (t._veLuc || 0));
-  if (cho <= 0) { _veStreamNgay(t); return; }
-  t._veHen = setTimeout(() => { t._veHen = 0; _veStreamNgay(t); }, cho);
+function scheduleStreamPaint(run) {
+	if (!run || run._veHen) return;
+	const waitMs = streamPaintDelay((run.text || '').length) - (Date.now() - (run._veLuc || 0));
+	if (waitMs <= 0) {
+		paintStreamNow(run);
+		return;
+	}
+	run._veHen = setTimeout(() => {
+		run._veHen = 0;
+		paintStreamNow(run);
+	}, waitMs);
 }
-function huyVeStream(t) { if (t && t._veHen) { clearTimeout(t._veHen); t._veHen = 0; } }
+function cancelStreamPaint(run) {
+	if (run && run._veHen) {
+		clearTimeout(run._veHen);
+		run._veHen = 0;
+	}
+}
 
-// ============================================
-// Copy code block / copy tin nhắn / xem thêm tin dài - event delegation
-// (bubble re-render liên tục khi stream nên KHÔNG gắn handler từng nút)
-// ============================================
-// Shared with the Team chat and the code block Copy button (chat-acts.js): clipboard API, textarea fallback on plain HTTP.
-function copyText(s) { return window.NaotaActs.copy(s); }
-function flashCopied(btn, label) {
-  const old = btn.textContent;
-  btn.innerHTML = ic("check", { cls: "ic-ok" }) + " " + window.t("app.copied");
-  setTimeout(() => { btn.textContent = label || old; }, 1200);
+// == Copy and expand actions == Copy code block / copy message / show more on
+// long messages, via event delegation (bubbles rerender constantly while
+// streaming, so no per-button handlers). Shared with the Team chat and the code
+// block Copy button (chat-acts.js): clipboard API, with a textarea fallback over
+// plain HTTP.
+function copyText(str) {
+	return window.NaotaActs.copy(str);
 }
-// Bấm một nút trong hàng .msg-acts. Tua lại lấy chữ GỐC của tin người dùng (dataset.text)
-// chứ không đọc lại DOM, vì tin dài đang thu gọn và tin Naota đã thành HTML.
-function runMsgAct(btn) {
-  const msgEl = btn.closest(".msg");
-  if (!msgEl) return;
-  const act = btn.dataset.act;
-  if (act === "quote") {
-    // Bôi đen một đoạn TRONG tin này thì trích đúng đoạn đó; không thì trích cả tin. Tin Naota lấy
-    // markdown gốc (dataset.md), không lấy chữ đã vẽ, để đoạn trích còn nguyên đậm, danh sách, link.
-    const chon = window.NaotaActs.selectedIn(msgEl);
-    const b = msgEl.querySelector(".bubble");
-    const ca = msgEl.classList.contains("msg-naota")
-      ? window.NaotaVisibleMarkdown(msgEl.dataset.md || (b ? b.innerText : ""))
-      : (window.NaotaQuote ? window.NaotaQuote.tach(msgEl.dataset.text || (b ? b.innerText : "")).rest
-                           : (msgEl.dataset.text || ""));
-    const text = (chon || ca || "").trim();
-    if (!text) return;
-    _quote = { text };
-    renderChips();
-    try { chatInput.focus(); } catch (e) {}
-    return;
-  }
-  if (act === "copy") {
-    const b = msgEl.querySelector(".bubble");
-    // Tin Naota giữ markdown gốc trong dataset.md: copy bản đó để bài viết dán sang
-    // CMS/website còn nguyên heading, đậm, link, bảng. Metadata ẩn chỉ có ở tin Naota;
-    // chữ người dùng phải giữ nguyên, kể cả khi họ thật sự gõ cú pháp HTML comment.
-    if (b) {
-      const value = msgEl.classList.contains("msg-naota")
-        ? window.NaotaVisibleMarkdown(msgEl.dataset.md || b.innerText)
-        : (msgEl.dataset.text || b.innerText);
-      copyText(value).then(() => flashCopied(btn, "⧉"));
-    }
-    return;
-  }
-  if (act === "pin") { doiGhim(msgEl, btn); return; }
-  if (act === "speak") { docThanhTieng(msgEl, btn); return; }
-  // Chi tin NGUOI DUNG mang nut tua lai, nen chu goc luon nam ngay tren chinh no.
-  // Truoc day con mot nhanh nguoc len tim tin nguoi dung gan nhat - do la duong cua nut "tra
-  // loi lai cau hoi phia tren" o tin Naota, da bo.
-  const text = msgEl.dataset.text || "";
-  if (!text) return;
-  if (act === "rewind") tuaLai(msgEl, text);
+function showCopied(button, labelText) {
+	const prevTurn = button.textContent;
+	button.innerHTML = ic('check', { cls: 'ic-ok' }) + ' ' + window.t('app.copied');
+	setTimeout(() => {
+		button.textContent = labelText || prevTurn;
+	}, 1200);
 }
-// pin an answer into the chat's table of contents (the marks rail lists pinned answers among the questions).
-// The bubble carries data-pinned="1"; the convo entry keeps `pinned` so a reload from local storage still shows it.
-// A pin changes an attribute, not the chat's children, so the rail is told with a "nt-pins" event on #chatArea.
-function datGhim(msgEl, on) {
-  if (!msgEl) return;
-  if (on) msgEl.dataset.pinned = "1"; else delete msgEl.dataset.pinned;
-  const b = msgEl.querySelector('.msg-act[data-act="pin"]');
-  if (b) {
-    b.classList.toggle("on", !!on);
-    b.title = window.t(on ? "cact.unpin" : "cact.pin");
-  }
-  try { chatArea.dispatchEvent(new CustomEvent("nt-pins")); } catch (e) {}
+// Handles a click in a .msg-acts row. Rewind uses the user's ORIGINAL text
+// (dataset.text) rather than reading the DOM, since long messages may be
+// collapsed and Naota messages are already HTML.
+function handleMsgAction(button) {
+	const msgNode = button.closest('.msg');
+	if (!msgNode) return;
+	const action = button.dataset.act;
+	if (action === 'quote') {
+		// If text inside this message is selected, quote just that; otherwise quote the
+		// whole message. For Naota messages use the source markdown (dataset.md) rather
+		// than rendered text, so bold, lists and links survive in the quote.
+		const selected = window.NaotaActs.selectedIn(msgNode);
+		const node = msgNode.querySelector('.bubble');
+		const roleLabel = msgNode.classList.contains('msg-naota')
+			? window.NaotaVisibleMarkdown(msgNode.dataset.md || (node ? node.innerText : ''))
+			: window.NaotaQuote
+				? window.NaotaQuote.tach(msgNode.dataset.text || (node ? node.innerText : '')).rest
+				: msgNode.dataset.text || '';
+		const txt = (selected || roleLabel || '').trim();
+		if (!txt) return;
+		quoteDraft = { text: txt };
+		drawChips();
+		try {
+			chatInput.focus();
+		} catch (err) {}
+		return;
+	}
+	if (action === 'copy') {
+		const node = msgNode.querySelector('.bubble');
+		// Naota messages keep their source markdown in dataset.md: copy that so a post
+		// pasted into a CMS or site keeps headings, bold, links and tables. Hidden
+		// metadata exists only on Naota messages; user text is copied verbatim, even if
+		// they actually typed HTML comment syntax.
+		if (node) {
+			const val = msgNode.classList.contains('msg-naota')
+				? window.NaotaVisibleMarkdown(msgNode.dataset.md || node.innerText)
+				: msgNode.dataset.text || node.innerText;
+			copyText(val).then(() => showCopied(button, '⧉'));
+		}
+		return;
+	}
+	if (action === 'pin') {
+		doiGhim(msgNode, button);
+		return;
+	}
+	if (action === 'speak') {
+		readAloud(msgNode, button);
+		return;
+	}
+	// Only USER messages have the rewind button, so the original text always sits on
+	// the message itself. An older branch walked up to find the nearest user
+	// message; that served the removed "answer the question above again" button on
+	// Naota messages.
+	const txt = msgNode.dataset.text || '';
+	if (!txt) return;
+	if (action === 'rewind') rewindFrom(msgNode, txt);
 }
-async function doiGhim(msgEl, btn) {
-  const mid = msgEl.dataset.mid, sid = msgEl.dataset.sid || savedSessionId;
-  if (!mid || !sid || btn.disabled) return;
-  const on = msgEl.dataset.pinned !== "1";
-  datGhim(msgEl, on);   // show it at once; put it back if the server says no
-  btn.disabled = true;
-  let ok = false, loi = "";
-  try {
-    const r = await fetch(`/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(mid)}/pin`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pinned: on }) });
-    const d = await r.json().catch(() => ({}));
-    ok = r.ok && d.ok; loi = d.error || "";
-  } catch (e) { loi = String(e); }
-  btn.disabled = false;
-  if (!ok) { datGhim(msgEl, !on); alert(loi || window.t("cact.pin_failed")); return; }
-  const entry = (msgEl._jr && msgEl._jr.entry) || convo.find(x => x && x.role === "naota" && String(x.mid) === String(mid));
-  if (entry) { entry.pinned = on; persistSession(); }
-  // The pin bar above the chat (chat-pins.js) reads the list again once the server has it.
-  try { chatArea.dispatchEvent(new CustomEvent("nt-pins-saved")); } catch (e) {}
+// pins an answer into the chat's table of contents (the marks rail shows pinned
+// answers among the questions). The bubble gets data-pinned="1" and the convo
+// entry stores `pinned`, so a reload from local storage still shows it. Pinning
+// changes an attribute, not the chat's children, so the rail is notified with an
+// "nt-pins" event on #chatArea.
+function setPinned(msgNode, enabled) {
+	if (!msgNode) return;
+	if (enabled) msgNode.dataset.pinned = '1';
+	else delete msgNode.dataset.pinned;
+	const node = msgNode.querySelector('.msg-act[data-act="pin"]');
+	if (node) {
+		node.classList.toggle('on', !!enabled);
+		node.title = window.t(enabled ? 'cact.unpin' : 'cact.pin');
+	}
+	try {
+		chatArea.dispatchEvent(new CustomEvent('nt-pins'));
+	} catch (err) {}
 }
-// What the pin bar above the chat (chat-pins.js) needs from here:
-// the open chat, its older messages (a tap on a pin not loaded yet pages back to it) and the pin mark on a bubble when
-// the bar unpins or moves a pin.
+async function doiGhim(msgNode, button) {
+	const msgId = msgNode.dataset.mid,
+		chatId = msgNode.dataset.sid || activeSid;
+	if (!msgId || !chatId || button.disabled) return;
+	const enabled = msgNode.dataset.pinned !== '1';
+	setPinned(msgNode, enabled); // show at once; revert if the server refuses
+	button.disabled = true;
+	let passed = false,
+		errorText = '';
+	try {
+		const resp2 = await fetch(
+			`/sessions/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(msgId)}/pin`,
+			{
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ pinned: enabled }),
+			},
+		);
+		const obj = await resp2.json().catch(() => ({}));
+		passed = resp2.ok && obj.ok;
+		errorText = obj.error || '';
+	} catch (err) {
+		errorText = String(err);
+	}
+	button.disabled = false;
+	if (!passed) {
+		setPinned(msgNode, !enabled);
+		alert(errorText || window.t('cact.pin_failed'));
+		return;
+	}
+	const record =
+		(msgNode._jr && msgNode._jr.entry) ||
+		chatLog.find((other) => other && other.role === 'naota' && String(other.mid) === String(msgId));
+	if (record) {
+		record.pinned = enabled;
+		saveSession();
+	}
+	// Once the server has it, the pin bar above the chat (chat-pins.js) rereads the
+	// list.
+	try {
+		chatArea.dispatchEvent(new CustomEvent('nt-pins-saved'));
+	} catch (err) {}
+}
+// Everything the pin bar above the chat (chat-pins.js) needs from here: the open
+// chat, its older messages (tapping a pin not yet loaded pages back to it) and a
+// bubble's pin mark when the bar unpins or moves a pin.
 window.NaotaChatPinHost = {
-  sid: () => savedSessionId,
-  hasOlder: () => !!(_tinCu && _tinCu.con && _tinCu.sid === savedSessionId),
-  busy: () => !!(_tinCu && _tinCu.dangTai),
-  loadOlder: () => taiTinCu(),
-  mark(mid, on) {
-    const el = [...chatArea.querySelectorAll(".msg-naota[data-mid]")].find(x => String(x.dataset.mid) === String(mid));
-    if (el) datGhim(el, on);
-    const entry = (el && el._jr && el._jr.entry) || convo.find(x => x && x.role === "naota" && String(x.mid) === String(mid));
-    if (entry) { entry.pinned = on; persistSession(); }
-  },
+	sid: () => activeSid,
+	hasOlder: () => !!(oldestMsgEl && oldestMsgEl.con && oldestMsgEl.sid === activeSid),
+	busy: () => !!(oldestMsgEl && oldestMsgEl.dangTai),
+	loadOlder: () => loadEarlierMsgs(),
+	mark(msgId, enabled) {
+		const elm = [...chatArea.querySelectorAll('.msg-naota[data-mid]')].find(
+			(other) => String(other.dataset.mid) === String(msgId),
+		);
+		if (elm) setPinned(elm, enabled);
+		const record =
+			(elm && elm._jr && elm._jr.entry) ||
+			chatLog.find(
+				(other) => other && other.role === 'naota' && String(other.mid) === String(msgId),
+			);
+		if (record) {
+			record.pinned = enabled;
+			saveSession();
+		}
+	},
 };
-// read one answer aloud, whatever the "read answers aloud" setting says (force). Pressing again while it is
-// still reading stops it. The button shows a stop square while that answer is being read.
-let _docTin = null;
-function docThanhTieng(msgEl, btn) {
-  // Same answer pressed again = stop, even before the first audio has arrived (isSpeaking() is still false then).
-  const dangDocTinNay = !!(_docTin && _docTin.el === msgEl);
-  voice.stopSpeaking();
-  if (_docTin) { clearInterval(_docTin.hen); veNutDoc(_docTin.btn, false); _docTin = null; }
-  if (dangDocTinNay) return;
-  const b = msgEl.querySelector(".bubble");
-  const text = window.NaotaVisibleMarkdown(msgEl.dataset.md || (b ? b.innerText : "")).trim();
-  if (!text) return;
-  voice.speak(text, { force: true });
-  veNutDoc(btn, true);
-  const cua = { el: msgEl, btn };
-  // Watch for the end: the voice queue has no per-request callback, so poll it. A grace period covers the moment
-  // before the first audio starts, when isSpeaking() is still false.
-  const batDau = Date.now();
-  cua.hen = setInterval(() => {
-    if (Date.now() - batDau < 4000 || voice.isSpeaking()) return;
-    clearInterval(cua.hen); veNutDoc(btn, false);
-    if (_docTin === cua) _docTin = null;
-  }, 500);
-  _docTin = cua;
+// reads a single answer aloud regardless of the "read answers aloud" setting
+// (force). Pressing again mid-reading stops it; while that answer is being read
+// the button shows a stop square.
+let readingMsg = null;
+function readAloud(msgNode, button) {
+	// Pressing the same answer again means stop, even before its first audio arrives
+	// (isSpeaking() is still false at that point).
+	const readingThis = !!(readingMsg && readingMsg.el === msgNode);
+	voice.stopSpeaking();
+	if (readingMsg) {
+		clearInterval(readingMsg.hen);
+		drawReadBtn(readingMsg.btn, false);
+		readingMsg = null;
+	}
+	if (readingThis) return;
+	const node = msgNode.querySelector('.bubble');
+	const txt = window
+		.NaotaVisibleMarkdown(msgNode.dataset.md || (node ? node.innerText : ''))
+		.trim();
+	if (!txt) return;
+	voice.speak(txt, { force: true });
+	drawReadBtn(button, true);
+	const owner = { el: msgNode, btn: button };
+	// Detect the end by polling, since the voice queue has no per-request callback.
+	// A grace period covers the gap before the first audio starts, while
+	// isSpeaking() is still false.
+	const startedAt = Date.now();
+	owner.hen = setInterval(() => {
+		if (Date.now() - startedAt < 4000 || voice.isSpeaking()) return;
+		clearInterval(owner.hen);
+		drawReadBtn(button, false);
+		if (readingMsg === owner) readingMsg = null;
+	}, 500);
+	readingMsg = owner;
 }
-function veNutDoc(btn, on) {
-  if (!btn) return;
-  btn.classList.toggle("on", !!on);
-  btn.title = window.t(on ? "cact.stop_speak" : "cact.speak");
-  btn.innerHTML = ic(on ? "square" : "volume-2");
+function drawReadBtn(button, enabled) {
+	if (!button) return;
+	button.classList.toggle('on', !!enabled);
+	button.title = window.t(enabled ? 'cact.stop_speak' : 'cact.speak');
+	button.innerHTML = ic(enabled ? 'square' : 'volume-2');
 }
-// Put a question back in the composer, NOT sent, so it can be edited first.
-function datVaoONhap(text) {
-  chatInput.value = text;
-  chatInput.style.height = "auto";
-  chatInput.style.height = Math.min(chatInput.scrollHeight, 200) + "px";
-  try { chatInput.focus(); chatInput.setSelectionRange(text.length, text.length); } catch (e) {}
+// Puts a question back in the composer UNSENT so it can be edited first.
+function putInComposer(txt) {
+	chatInput.value = txt;
+	chatInput.style.height = 'auto';
+	chatInput.style.height = Math.min(chatInput.scrollHeight, 200) + 'px';
+	try {
+		chatInput.focus();
+		chatInput.setSelectionRange(txt.length, txt.length);
+	} catch (err) {}
 }
-// Rewind. Delete this question and everything after it on the server (the engines'
-// threads too), redraw the chat from what is left, and put the question back in the composer: the conversation goes
-// on from there. It replaces "Send again" and "Edit": sending the restored question unchanged is the old resend.
-// Deleting cannot be undone, so it asks first, and it waits while Naota is answering (Stop first).
-async function tuaLai(msgEl, text) {
-  if (isProcessing) { alert(window.t("cact.rewind_busy")); return; }
-  const sid = savedSessionId;
-  if (!sid) { datVaoONhap(text); return; }
-  if (!confirm(window.t("cact.rewind_confirm"))) return;
-  // The bubble knows only the text, so the server finds the question by it, counted from the end: nth = how many
-  // later questions carry the same text.
-  const sau = [...chatArea.querySelectorAll(".msg-user")];
-  const nth = sau.slice(sau.indexOf(msgEl) + 1).filter(el => (el.dataset.text || "") === text).length;
-  const fd = new FormData();
-  fd.append("text", text);
-  fd.append("nth", String(nth));
-  let d = null;
-  try {
-    const r = await fetch(`/sessions/${encodeURIComponent(sid)}/rewind`, { method: "POST", body: fd });
-    d = await r.json();
-  } catch (e) { d = { error: String(e && e.message || e) }; }
-  if (!d || !d.ok) {
-    alert(d && d.ly_do === "dang_chay" ? window.t("cact.rewind_busy") : window.t("cact.rewind_fail") + ((d && d.error) || ""));
-    return;
-  }
-  if (savedSessionId === sid) await openStoredSession(sid);
-  datVaoONhap(text);
+// Rewind: delete this question and everything after it on the server (engine
+// threads included), redraw the chat from what remains, and place the question
+// back in the composer so the conversation continues from there. It replaces
+// "Send again" and "Edit": resending the restored question as is equals the old
+// resend. Deletion is permanent, so it confirms first, and it waits while Naota
+// is answering (press Stop first).
+async function rewindFrom(msgNode, txt) {
+	if (isBusyTurn) {
+		alert(window.t('cact.rewind_busy'));
+		return;
+	}
+	const chatId = activeSid;
+	if (!chatId) {
+		putInComposer(txt);
+		return;
+	}
+	if (!confirm(window.t('cact.rewind_confirm'))) return;
+	// The bubble only has the text, so the server locates the question by it,
+	// counting from the end: nth = number of later questions with identical text.
+	const after = [...chatArea.querySelectorAll('.msg-user')];
+	const nthIdx = after
+		.slice(after.indexOf(msgNode) + 1)
+		.filter((elm) => (elm.dataset.text || '') === txt).length;
+	const form = new FormData();
+	form.append('text', txt);
+	form.append('nth', String(nthIdx));
+	let obj = null;
+	try {
+		const resp2 = await fetch(`/sessions/${encodeURIComponent(chatId)}/rewind`, {
+			method: 'POST',
+			body: form,
+		});
+		obj = await resp2.json();
+	} catch (err) {
+		obj = { error: String((err && err.message) || err) };
+	}
+	if (!obj || !obj.ok) {
+		alert(
+			obj && obj.ly_do === 'dang_chay'
+				? window.t('cact.rewind_busy')
+				: window.t('cact.rewind_fail') + ((obj && obj.error) || ''),
+		);
+		return;
+	}
+	if (activeSid === chatId) await loadSession(chatId);
+	putInComposer(txt);
 }
-chatArea.addEventListener("click", (e) => {
-  const t = e.target;
-  const actBtn = t.closest && t.closest(".msg-act");
-  if (actBtn) { runMsgAct(actBtn); return; }
-  const quoted = t.closest && t.closest(".msg-user .uquote");
-  if (quoted) { jumpToQuoted(quoted); return; }
-  // The code block Copy button (chat-render.js) and "Show more" on a long message (chat-acts.js) are handled on the
-  // document, so they work in every chat container.
+chatArea.addEventListener('click', (ev) => {
+	const run = ev.target;
+	const actionBtn = run.closest && run.closest('.msg-act');
+	if (actionBtn) {
+		handleMsgAction(actionBtn);
+		return;
+	}
+	const quotedEl = run.closest && run.closest('.msg-user .uquote');
+	if (quotedEl) {
+		scrollToQuoted(quotedEl);
+		return;
+	}
+	// The code block Copy button (chat-render.js) and "Show more" on long messages
+	// (chat-acts.js) are handled at document level so they work in any chat
+	// container.
 });
-// Owner, 2026-11-14: a tap on the quote at the top of a sent message scrolls back to the exact words it quotes in the
-// answer above and marks them for a moment (quote-jump.js). Not on screen any more: older pages load until it is.
-function jumpToQuoted(qEl) {
-  const J = window.NaotaQuoteJump;
-  const msgEl = qEl.closest(".msg");
-  if (!J || !msgEl || J.selecting(qEl)) return;
-  const quote = window.NaotaQuote ? window.NaotaQuote.tach(msgEl.dataset.text || "").quote : "";
-  J.go({
-    quote: quote || qEl.textContent,
-    candidates: () => J.before(chatArea.querySelectorAll(".msg"), msgEl),
-    skip: ".uquote",
-    scroller: chatArea,
-    beforeScroll: () => chatScroll.setStuck(false),
-    loadOlder: loadOlderPage,
-    flashClass: "quote-flash",
-  });
+// Tapping the quote at the top of a sent message scrolls to the exact quoted
+// words in the answer above and highlights them briefly (quote-jump.js). If they
+// are no longer on screen, older pages load until they are.
+function scrollToQuoted(quoteEl) {
+	const quoteJump = window.NaotaQuoteJump;
+	const msgNode = quoteEl.closest('.msg');
+	if (!quoteJump || !msgNode || quoteJump.selecting(quoteEl)) return;
+	const quoteText = window.NaotaQuote
+		? window.NaotaQuote.tach(msgNode.dataset.text || '').quote
+		: '';
+	quoteJump.go({
+		quote: quoteText || quoteEl.textContent,
+		candidates: () => quoteJump.before(chatArea.querySelectorAll('.msg'), msgNode),
+		skip: '.uquote',
+		scroller: chatArea,
+		beforeScroll: () => scrollCtl.setStuck(false),
+		loadOlder: fetchOlderPage,
+		flashClass: 'quote-flash',
+	});
 }
-// One more page of older messages: true when some were added. A page already on its way (the list reached the top by
-// itself): give it a moment, then look again.
-async function loadOlderPage() {
-  const st = _tinCu;
-  if (!st || !st.con || st.sid !== savedSessionId) return false;
-  if (st.dangTai) { await new Promise(r => setTimeout(r, 500)); return true; }
-  const n = chatArea.querySelectorAll(".msg").length;
-  await taiTinCu();
-  return chatArea.querySelectorAll(".msg").length > n;
+// Loads one more page of older messages; returns true if any were added. If a
+// page is already in flight (the list hit the top on its own), wait briefly and
+// check again.
+async function fetchOlderPage() {
+	const snap = oldestMsgEl;
+	if (!snap || !snap.con || snap.sid !== activeSid) return false;
+	if (snap.dangTai) {
+		await new Promise((resp2) => setTimeout(resp2, 500));
+		return true;
+	}
+	const num = chatArea.querySelectorAll('.msg').length;
+	await loadEarlierMsgs();
+	return chatArea.querySelectorAll('.msg').length > num;
 }
-// The quote is a span with role="button": Enter and Space work on it like on a real button.
-chatArea.addEventListener("keydown", (e) => {
-  if (e.key !== "Enter" && e.key !== " ") return;
-  const quoted = e.target.closest && e.target.closest(".msg-user .uquote");
-  if (!quoted) return;
-  e.preventDefault();
-  jumpToQuoted(quoted);
+// The quote is a span with role="button", so Enter and Space activate it like a
+// real button.
+chatArea.addEventListener('keydown', (ev) => {
+	if (ev.key !== 'Enter' && ev.key !== ' ') return;
+	const quotedEl = ev.target.closest && ev.target.closest('.msg-user .uquote');
+	if (!quotedEl) return;
+	ev.preventDefault();
+	scrollToQuoted(quotedEl);
 });
-// Điện thoại không có hover: chạm vào tin để bật/tắt hàng nút của đúng tin đó.
-chatArea.addEventListener("click", (e) => {
-  try { if (!window.matchMedia("(hover: none)").matches) return; } catch (err) { return; }
-  if (!e.target.closest) return;
-  if (e.target.closest(".msg-acts")) return;   // bấm chính nút thì đừng đóng hàng nút
-  if (e.target.closest(".uquote")) return;     // a tap on the quote scrolls back to its source, it is not this toggle
-  if (e.target.closest(".jr-chat")) return;    // hàng reaction (T2) tự lo nút của nó
-  const msgEl = e.target.closest(".msg");
-  chatArea.querySelectorAll(".msg.acts-on").forEach(m => { if (m !== msgEl) m.classList.remove("acts-on"); });
-  if (msgEl) msgEl.classList.toggle("acts-on");
+// Phones have no hover: tapping a message toggles the button row of that
+// message.
+chatArea.addEventListener('click', (ev) => {
+	try {
+		if (!window.matchMedia('(hover: none)').matches) return;
+	} catch (failure) {
+		return;
+	}
+	if (!ev.target.closest) return;
+	if (ev.target.closest('.msg-acts')) return; // tapping a button itself must not close the row
+	if (ev.target.closest('.uquote')) return; // quote tap jumps to its source, not this toggle
+	if (ev.target.closest('.jr-chat')) return; // the reaction row (T2) handles its own buttons
+	const msgNode = ev.target.closest('.msg');
+	chatArea.querySelectorAll('.msg.acts-on').forEach((msg) => {
+		if (msg !== msgNode) msg.classList.remove('acts-on');
+	});
+	if (msgNode) msgNode.classList.toggle('acts-on');
 });
-// Sáu reaction trên câu trả lời (T2, chat-reactions.js): bấm, đổi, bỏ, nhấn giữ trên điện thoại. Đổi reaction thì
-// lưu lại convo để F5 còn đúng.
+// Six reactions on an answer (T2, chat-reactions.js): tap, change, remove,
+// long-press on phones. Changing a reaction saves the convo so F5 stays correct.
 try {
-  if (window.NaotaChatReactions) window.NaotaChatReactions.init({ root: chatArea, brain: currentBrainPath, onChange: persistSession });
-} catch (e) {}
-function compactToolLabel(toolName) {
-  const raw = String(toolName || "").trim();
-  let label = raw || "Tool", cat = "Tool";
-  // CLI đôi khi gửi NGUYÊN câu lệnh đang chạy thay vì tên tool. Không đưa command/path dài
-  // lên status bar: vừa rối, vừa làm min-content nới cả layout.
-  if (/^(?:\/(?:usr\/)?bin\/)?(?:ba|z|k)?sh(?:\s|$)/i.test(raw)
-      || /^(?:powershell|pwsh|cmd(?:\.exe)?)(?:\s|$)/i.test(raw)
-      || /(?:^|__)(?:shell|exec)_command$/i.test(raw)) {
-    return { label: "Terminal", cat: "Local" };
-  }
-  if (raw.includes("pos_")) { cat = "POS"; label = "Pancake POS"; }
-  else if (/facebook|fb_/i.test(raw)) { cat = "Ads"; label = "Facebook"; }
-  else if (/instagram|ig_/i.test(raw)) { cat = "Social"; label = "Instagram"; }
-  else if (/youtube|yt_/i.test(raw)) { cat = "Social"; label = "YouTube"; }
-  else if (/ga4|analytics/i.test(raw)) { cat = "Web"; label = "Analytics"; }
-  else if (/Read|Grep|Glob|vault/i.test(raw)) { cat = "Local"; label = "Files/Vault"; }
-  else if (raw.startsWith("mcp__")) {
-    const p = raw.split("__");
-    if (p.length >= 3) label = p[2].replace(/_/g, " ");
-    cat = "MCP";
-  }
-  if (label.length > 48) label = label.slice(0, 47) + "…";
-  return { label, cat };
+	if (window.NaotaChatReactions)
+		window.NaotaChatReactions.init({
+			root: chatArea,
+			brain: currentBrainPath,
+			onChange: saveSession,
+		});
+} catch (err) {}
+function shortToolLabel(tool) {
+	const rawText = String(tool || '').trim();
+	let labelText = rawText || 'Tool',
+		category = 'Tool';
+	// The CLI sometimes sends the WHOLE running command instead of the tool name.
+	// Keep long commands and paths off the status bar: they are noisy and
+	// min-content stretches the whole layout.
+	if (
+		/^(?:\/(?:usr\/)?bin\/)?(?:ba|z|k)?sh(?:\s|$)/i.test(rawText) ||
+		/^(?:powershell|pwsh|cmd(?:\.exe)?)(?:\s|$)/i.test(rawText) ||
+		/(?:^|__)(?:shell|exec)_command$/i.test(rawText)
+	) {
+		return { label: 'Terminal', cat: 'Local' };
+	}
+	if (rawText.includes('pos_')) {
+		category = 'POS';
+		labelText = 'Pancake POS';
+	} else if (/facebook|fb_/i.test(rawText)) {
+		category = 'Ads';
+		labelText = 'Facebook';
+	} else if (/instagram|ig_/i.test(rawText)) {
+		category = 'Social';
+		labelText = 'Instagram';
+	} else if (/youtube|yt_/i.test(rawText)) {
+		category = 'Social';
+		labelText = 'YouTube';
+	} else if (/ga4|analytics/i.test(rawText)) {
+		category = 'Web';
+		labelText = 'Analytics';
+	} else if (/Read|Grep|Glob|vault/i.test(rawText)) {
+		category = 'Local';
+		labelText = 'Files/Vault';
+	} else if (rawText.startsWith('mcp__')) {
+		const prog = rawText.split('__');
+		if (prog.length >= 3) labelText = prog[2].replace(/_/g, ' ');
+		category = 'MCP';
+	}
+	if (labelText.length > 48) labelText = labelText.slice(0, 47) + '…';
+	return { label: labelText, cat: category };
 }
 
-// ============================================
-// Knowledge graph (2D canvas)
-// ============================================
-const graphStats = document.getElementById("graphStats");
-// Node / link counts, shown in the graph's top-left corner. The last numbers
-// are kept so the text can be redrawn when the i18n dictionary arrives: on a freshly updated machine the graph often
-// loads BEFORE the dictionary, t() then returns the bare key (`app.graph_stats`) and it would stay stuck there.
-// An error (models.err) is an already joined string, so it is not kept.
-let _graphStatsCuoi = null;
-function veGraphStats(n, l) {
-  _graphStatsCuoi = { n: n, l: l };
-  graphStats.textContent = window.t("app.graph_stats", { n: n, l: l });
+// == Knowledge graph (2D canvas) ==
+const graphStats = document.getElementById('graphStats');
+// Node and link counts shown at the graph's top left. The last values are stored
+// so the text can be redrawn once the i18n dictionary arrives: on a freshly
+// updated machine the graph often loads BEFORE it, t() returns the raw key
+// (`app.graph_stats`) and it would stay that way. An error (models.err) is a
+// prebuilt string and is not stored.
+let lastGraphStats = null;
+function drawGraphStats(num, linkCount) {
+	lastGraphStats = { n: num, l: linkCount };
+	graphStats.textContent = window.t('app.graph_stats', { n: num, l: linkCount });
 }
-window.addEventListener("naota:i18n", () => {
-  if (_graphStatsCuoi) graphStats.textContent = window.t("app.graph_stats", _graphStatsCuoi);
+window.addEventListener('naota:i18n', () => {
+	if (lastGraphStats) graphStats.textContent = window.t('app.graph_stats', lastGraphStats);
 });
-const graphSource = document.getElementById("graphSource");
-let naotaGraph = null;
+const graphSource = document.getElementById('graphSource');
+let graphInstance = null;
 
-let _lib2dPromise = null;
-function _ensure2DLib() {               // force-graph + d3-force, self-hosted và không dùng WebGL
-  if (window.ForceGraph) return Promise.resolve();
-  if (_lib2dPromise) return _lib2dPromise;
-  _lib2dPromise = new Promise((resolve) => {
-    const s = document.createElement("script");
-    // self-host: unpkg đo được ~0.7s trên đường boot. `?v=` (2026-11-10): the release is in the file name, so the
-    // browser may keep it for good; without the key every start asked the server again before drawing the graph.
-    s.src = "/static/vendor/force-graph-1.51.4.min.js?v=1.51.4";
-    s.onload = resolve; s.onerror = resolve;
-    document.head.appendChild(s);
-  });
-  return _lib2dPromise;
+let lib2dLoading = null;
+function load2dLibrary() {
+	// force-graph + d3-force, self hosted, no WebGL
+	if (window.ForceGraph) return Promise.resolve();
+	if (lib2dLoading) return lib2dLoading;
+	lib2dLoading = new Promise((done) => {
+		const str = document.createElement('script');
+		// Self hosted: unpkg measured ~0.7s on the boot path. `?v=`: the version is part
+		// of the file name so the browser can cache it indefinitely; without the key
+		// every start revalidated with the server before drawing the graph.
+		str.src = '/static/vendor/force-graph-1.51.4.min.js?v=1.51.4';
+		str.onload = done;
+		str.onerror = done;
+		document.head.appendChild(str);
+	});
+	return lib2dLoading;
 }
 
-async function initGraph() {
-  const c2d = document.getElementById("graph2d");
-  if (c2d) c2d.style.display = "block";   // "" sẽ rơi về CSS #graph2d{display:none} → bị ẩn
-  await _ensure2DLib();
-  if (!window.ForceGraph) { graphStats.innerHTML = ic("triangle-alert", { cls: "ic-warn" }) + " " + window.t("app.graph_lib_err"); return; }
-  naotaGraph = new NaotaGraph(c2d);   // resize() gọi bên trong load()
-  await reloadGraph();
-  // mở app thẳng vào một trang quản lý (trang nhớ từ lần trước) thì console.js đã hỏi "có nên chạy đồ thị không"
-  // TRƯỚC khi đồ thị kịp dựng, nên đồ thị cứ vẽ 60 khung/giây sau lưng trang đó. Hỏi lại khi nó đã có.
-  try { if (window.NaotaRecomputeGraph) window.NaotaRecomputeGraph(); } catch (e) {}
+async function startGraph() {
+	const canvas2d = document.getElementById('graph2d');
+	if (canvas2d) canvas2d.style.display = 'block'; // "" falls back to CSS #graph2d{display:none}, hiding it
+	await load2dLibrary();
+	if (!window.ForceGraph) {
+		graphStats.innerHTML =
+			ic('triangle-alert', { cls: 'ic-warn' }) + ' ' + window.t('app.graph_lib_err');
+		return;
+	}
+	graphInstance = new NaotaGraph(canvas2d); // load() calls resize() internally
+	await rebuildGraph();
+	// when the app opens directly on a management page (remembered from last time),
+	// console.js asks "should the graph run?" BEFORE the graph exists, so it kept
+	// rendering 60 frames per second behind that page. Ask again now that it is
+	// there.
+	try {
+		if (window.NaotaRecomputeGraph) window.NaotaRecomputeGraph();
+	} catch (err) {}
 }
 
-// The brain graph is built when the home screen is FIRST IN VIEW, not at every start (2026-11-12). Opening the app on
-// Chat or Partners (the page remembered from the last visit) used to download the whole graph, load the graph library
-// and run its warm-up physics on the main thread for a screen nobody was looking at. Measured with 2,600 notes: a
-// 770 KB answer and one 255 ms block on a desktop, about a second on a phone, on every start. console.js tells which
-// page the app opened on (NaotaCockpit.firstPage) and calls veManChinh() on every later visit to the home screen.
-let _graphBuilding = null;
-function ensureGraph() {
-  if (!_graphBuilding) _graphBuilding = initGraph().then(connectGraphWatch).catch(connectGraphWatch);
-  return _graphBuilding;
+// The brain graph is built the FIRST time the home screen is in view, not on
+// every start. Opening the app on Chat or Partners (the page remembered from
+// last time) used to download the whole graph, load the library and run its
+// warm-up physics on the main thread for an unseen screen; with 2,600 notes that
+// was a 770 KB response and a 255 ms block on desktop, about a second on a
+// phone, every start. console.js reports the opening page
+// (NaotaCockpit.firstPage) and calls veManChinh() on each later visit to home.
+let graphBuildPromise = null;
+function graphReady() {
+	if (!graphBuildPromise) graphBuildPromise = startGraph().then(watchGraph).catch(watchGraph);
+	return graphBuildPromise;
 }
-// Safety net: console.js never reported the first page (a script error there) and the home screen is in view.
-function ensureGraphIfHome() { if (!_graphBuilding && _oManChinh()) ensureGraph(); }
+// Fallback: console.js never reported the first page (it hit a script error) and
+// the home screen is visible.
+function graphIfHome() {
+	if (!graphBuildPromise && mainPaneOpen()) graphReady();
+}
 
-// Click node trong graph → Naota mở & thao tác note đó trong vault
-window.onGraphNodeClick = (node) => {
-  if (!node || !node.path) return;
-  const brainRel = (node.path || "").split("/").slice(1).join("/") || node.path;   // bỏ đoạn gốc → path tương đối brain
-  if (typeof window.NaotaOpenNote === "function") window.NaotaOpenNote(brainRel);   // mở editor cây (WYSIWYG + công cụ)
-  else openNodePopup(node);   // dự phòng nếu editor cây chưa sẵn
+// Clicking a graph node makes Naota open and work on that note in the vault
+window.onGraphNodeClick = (graphNode) => {
+	if (!graphNode || !graphNode.path) return;
+	const relInBrain = (graphNode.path || '').split('/').slice(1).join('/') || graphNode.path; // drop the root segment -> brain relative path
+	if (typeof window.NaotaOpenNote === 'function')
+		window.NaotaOpenNote(relInBrain); // open the tree editor (WYSIWYG + tools)
+	else showNodePopup(graphNode); // fallback when the tree editor is not ready
 };
 
-// ============================================
-// Popup đọc / sửa 1 node của graph. Node.path = "<tên thư mục gốc>/<đường dẫn>"; bỏ đoạn gốc
-// để hợp path tương đối của /files. Đọc qua /files/read, lưu qua /files/write (như trang Tệp tin).
-// ============================================
-let _nodeModal = null;
-function _ensureNodeModal() {
-  if (_nodeModal) return _nodeModal;
-  const css = `
-    .node-modal{position:fixed;inset:0;z-index:600;display:none;align-items:center;justify-content:center;background:var(--scrim);backdrop-filter:blur(3px);padding:24px}
-    .node-modal.open{display:flex}
-    .node-card{width:min(820px,94vw);max-height:88vh;display:flex;flex-direction:column;background:var(--panel-solid);border:1px solid var(--border);border-radius:14px;box-shadow:0 24px 70px rgba(0,0,0,.6);overflow:hidden}
-    .node-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid var(--border)}
-    .node-title{font-family:var(--font);font-weight:700;font-size:16px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .node-actions{display:flex;align-items:center;gap:6px;flex:none}
-    .nm-btn{background:var(--surface-2);border:1px solid var(--border);color:var(--text2);border-radius:8px;padding:5px 11px;cursor:pointer;font-size:13px;text-decoration:none;display:inline-block;white-space:nowrap}
-    .nm-btn:hover{color:var(--accent-ink);border-color:var(--accent)}
-    .node-path{padding:6px 14px;font-size:12px;color:var(--text3);border-bottom:1px solid var(--border);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .node-body{flex:1 1 auto;min-height:0;display:flex}
-    .node-body textarea{width:100%;min-height:56vh;flex:1;background:var(--field-bg);color:var(--text);border:none;outline:none;padding:14px;font:14px/1.6 ui-monospace,Consolas,monospace;resize:none}
-    .node-msg{padding:22px;color:var(--text2);font-size:15px;line-height:1.6}`;
-  const st = document.createElement("style"); st.textContent = css; document.head.appendChild(st);
-  const m = document.createElement("div");
-  m.className = "node-modal"; m.id = "nodeModal";
-  m.innerHTML =
-    '<div class="node-card">' +
-      '<div class="node-head">' +
-        '<span class="node-title" id="nodeTitle"></span>' +
-        '<span class="node-actions">' +
-          '<a class="nm-btn" id="nodeOpenTab" target="_blank" rel="noopener">↗ ' + window.t("app.new_tab") + '</a>' +
-          '<button class="nm-btn" id="nodeSave" type="button">' + ic("save") + ' ' + window.t("common.save") + '</button>' +
-          '<button class="nm-btn" id="nodeCloseBtn" type="button">' + ic("x") + '</button>' +
-        '</span>' +
-      '</div>' +
-      '<div class="node-path" id="nodePath"></div>' +
-      '<div class="node-body" id="nodeBody"></div>' +
-    '</div>';
-  document.body.appendChild(m);
-  m.addEventListener("click", (e) => { if (e.target === m) closeNodePopup(); });
-  m.querySelector("#nodeCloseBtn").addEventListener("click", closeNodePopup);
-  _nodeModal = m;
-  return m;
+// == Graph node read/edit popup == Node.path is "<root folder name>/<path>"; the
+// root segment is dropped to match /files relative paths. Reads via /files/read,
+// saves via /files/write (same as the Files page).
+let nodeModalEl = null;
+function nodeModalOnce() {
+	if (nodeModalEl) return nodeModalEl;
+	const rules = [
+		'.node-modal { position: fixed; inset: 0; z-index: 600; display: none; align-items: center; justify-content: center; background: var(--scrim); backdrop-filter: blur(3px); padding: 24px }',
+		'.node-modal.open { display: flex }',
+		'.node-card { width: min(820px, 94vw); max-height: 88vh; display: flex; flex-direction: column; background: var(--panel-solid); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 24px 70px rgba(0, 0, 0, .6); overflow: hidden }',
+		'.node-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border) }',
+		'.node-title { font-family: var(--font); font-weight: 700; font-size: 16px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }',
+		'.node-actions { display: flex; align-items: center; gap: 6px; flex: none }',
+		'.nm-btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--text2); border-radius: 8px; padding: 5px 11px; cursor: pointer; font-size: 13px; text-decoration: none; display: inline-block; white-space: nowrap }',
+		'.nm-btn:hover { color: var(--accent-ink); border-color: var(--accent) }',
+		'.node-path { padding: 6px 14px; font-size: 12px; color: var(--text3); border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }',
+		'.node-body { flex: 1 1 auto; min-height: 0; display: flex }',
+		'.node-body textarea { width: 100%; min-height: 56vh; flex: 1; background: var(--field-bg); color: var(--text); border: none; outline: none; padding: 14px; font: 14px/1.6 ui-monospace, Consolas, monospace; resize: none }',
+		'.node-msg { padding: 22px; color: var(--text2); font-size: 15px; line-height: 1.6 }',
+	];
+	const sheet = document.createElement('style');
+	sheet.textContent = rules.join('\n');
+	document.head.appendChild(sheet);
+	const button = (id, inner) => `<button class="nm-btn" id="${id}" type="button">${inner}</button>`;
+	const modal = document.createElement('div');
+	modal.className = 'node-modal';
+	modal.id = 'nodeModal';
+	modal.innerHTML = [
+		'<div class="node-card"><div class="node-head">',
+		'<span class="node-title" id="nodeTitle"></span><span class="node-actions">',
+		`<a class="nm-btn" id="nodeOpenTab" target="_blank" rel="noopener">↗ ${window.t('app.new_tab')}</a>`,
+		button('nodeSave', `${ic('save')} ${window.t('common.save')}`),
+		button('nodeCloseBtn', ic('x')),
+		'</span></div>',
+		'<div class="node-path" id="nodePath"></div><div class="node-body" id="nodeBody"></div>',
+		'</div>',
+	].join('');
+	document.body.appendChild(modal);
+	modal.addEventListener('click', (ev) => {
+		if (ev.target === modal) hideNodePopup();
+	});
+	modal.querySelector('#nodeCloseBtn').addEventListener('click', hideNodePopup);
+	nodeModalEl = modal;
+	return modal;
 }
-function closeNodePopup() { if (_nodeModal) _nodeModal.classList.remove("open"); }
-async function openNodePopup(node) {
-  const m = _ensureNodeModal();
-  const brain = currentBrainPath();
-  const rel = (node.path || "").split("/").slice(1).join("/") || (node.path || "");
-  m.querySelector("#nodeTitle").textContent = node.label || rel || "Note";
-  m.querySelector("#nodePath").textContent = rel;
-  const rawUrl = `/files/raw?brain=${encodeURIComponent(brain)}&path=${encodeURIComponent(rel)}`;
-  m.querySelector("#nodeOpenTab").href = rawUrl;
-  const body = m.querySelector("#nodeBody");
-  const saveBtn = m.querySelector("#nodeSave");
-  saveBtn.style.display = "none";
-  body.innerHTML = `<div class="node-msg">${window.t("models.opening")}</div>`;
-  m.classList.add("open");
-  let d = {};
-  try { d = await (await fetch(`/files/read?brain=${encodeURIComponent(brain)}&path=${encodeURIComponent(rel)}`)).json(); }
-  catch (e) { body.innerHTML = `<div class="node-msg">${window.t("app.file_open_err")} ${escapeHtml(String((e && e.message) || e))}</div>`; return; }
-  if (!d || d.error || d.editable === false) {
-    body.innerHTML = `<div class="node-msg">${escapeHtml((d && d.error) || window.t("app.file_not_editable"))} · <a href="${rawUrl}" target="_blank" style="color:var(--accent-ink)">${window.t("app.open_in_new_tab")}</a></div>`;
-    return;
-  }
-  body.innerHTML = '<textarea id="nodeText" spellcheck="false"></textarea>';
-  body.querySelector("#nodeText").value = d.content || "";
-  saveBtn.style.display = "";
-  saveBtn.innerHTML = ic("save") + " " + window.t("common.save");
-  saveBtn.onclick = async () => {
-    saveBtn.textContent = window.t("settings.saving");
-    const fd = new FormData();
-    fd.append("brain", brain); fd.append("path", rel);
-    fd.append("content", body.querySelector("#nodeText").value);
-    let r = {};
-    try { r = await (await fetch("/files/write", { method: "POST", body: fd })).json(); } catch (e) { r = { error: (e && e.message) || window.t("app.err_low") }; }
-    saveBtn.innerHTML = (r && r.ok) ? ic("check", { cls: "ic-ok" }) + " " + window.t("proj.instr_saved") : ic("triangle-alert", { cls: "ic-warn" }) + " " + window.t("app.err_cap");
-    setTimeout(() => { saveBtn.innerHTML = ic("save") + " " + window.t("common.save"); }, 1600);
-  };
-  setTimeout(() => { try { body.querySelector("#nodeText").focus(); } catch (e) {} }, 30);
+function hideNodePopup() {
+	if (nodeModalEl) nodeModalEl.classList.remove('open');
 }
-async function reloadGraph() {
-  if (!naotaGraph) return;
-  graphStats.textContent = window.t("common.loading");
-  const val = graphSource.value;
-  const query = val.startsWith("path:")
-    ? `path=${encodeURIComponent(val.slice(5))}`
-    : `source=${val}`;
-  try {
-    const data = await naotaGraph.load(query);
-    const stats = data.stats || {};
-    veGraphStats(stats.total_notes, stats.total_links);
-    renderConceptLabels(data.categories || [], stats.total_notes || 0);
-  } catch (e) { _graphStatsCuoi = null; graphStats.textContent = window.t("models.err") + " " + e.message; }
+async function showNodePopup(graphNode) {
+	const msg = nodeModalOnce();
+	const brainPath = currentBrainPath();
+	const relPath = (graphNode.path || '').split('/').slice(1).join('/') || graphNode.path || '';
+	msg.querySelector('#nodeTitle').textContent = graphNode.label || relPath || 'Note';
+	msg.querySelector('#nodePath').textContent = relPath;
+	const fileUrl = `/files/raw?brain=${encodeURIComponent(brainPath)}&path=${encodeURIComponent(relPath)}`;
+	msg.querySelector('#nodeOpenTab').href = fileUrl;
+	const payload = msg.querySelector('#nodeBody');
+	const saveButton = msg.querySelector('#nodeSave');
+	saveButton.style.display = 'none';
+	payload.innerHTML = `<div class="node-msg">${window.t('models.opening')}</div>`;
+	msg.classList.add('open');
+	let obj = {};
+	try {
+		obj = await (
+			await fetch(
+				`/files/read?brain=${encodeURIComponent(brainPath)}&path=${encodeURIComponent(relPath)}`,
+			)
+		).json();
+	} catch (err) {
+		payload.innerHTML = `<div class="node-msg">${window.t('app.file_open_err')} ${escapeHtml(String((err && err.message) || err))}</div>`;
+		return;
+	}
+	if (!obj || obj.error || obj.editable === false) {
+		payload.innerHTML = `<div class="node-msg">${escapeHtml((obj && obj.error) || window.t('app.file_not_editable'))} · <a href="${fileUrl}" target="_blank" style="color:var(--accent-ink)">${window.t('app.open_in_new_tab')}</a></div>`;
+		return;
+	}
+	payload.innerHTML = '<textarea id="nodeText" spellcheck="false"></textarea>';
+	payload.querySelector('#nodeText').value = obj.content || '';
+	saveButton.style.display = '';
+	saveButton.innerHTML = ic('save') + ' ' + window.t('common.save');
+	saveButton.onclick = async () => {
+		saveButton.textContent = window.t('settings.saving');
+		const form = new FormData();
+		form.append('brain', brainPath);
+		form.append('path', relPath);
+		form.append('content', payload.querySelector('#nodeText').value);
+		let resp2 = {};
+		try {
+			resp2 = await (await fetch('/files/write', { method: 'POST', body: form })).json();
+		} catch (err) {
+			resp2 = { error: (err && err.message) || window.t('app.err_low') };
+		}
+		saveButton.innerHTML =
+			resp2 && resp2.ok
+				? ic('check', { cls: 'ic-ok' }) + ' ' + window.t('proj.instr_saved')
+				: ic('triangle-alert', { cls: 'ic-warn' }) + ' ' + window.t('app.err_cap');
+		setTimeout(() => {
+			saveButton.innerHTML = ic('save') + ' ' + window.t('common.save');
+		}, 1600);
+	};
+	setTimeout(() => {
+		try {
+			payload.querySelector('#nodeText').focus();
+		} catch (err) {}
+	}, 30);
 }
-// ---- Việc CHỈ THẤY ĐƯỢC ở màn chính: hoãn khi đang đứng ở trang quản lý ----
-// Đổi brain là đổi cả cockpit: đồ thị, số ký ức, số cộng sự, cờ cấu trúc vault. Nhưng bốn thứ
-// đó chỉ NHÌN THẤY ĐƯỢC ở màn chính. Chạy chúng trong lúc người dùng đang ở trang Cộng sự là
-// thiệt đôi đường: một lượt /graph nặng cộng /agents /skills /workflows lặp lại tranh chỗ với
-// chính trang đang mở (trình duyệt chỉ mở được 6 kết nối một lúc), rồi thư viện đồ thị quay
-// warmupTicks ĐỒNG BỘ trên toàn bộ node - màn hình đứng hình vài giây, trắng trơn. Đã gặp:
-// đổi bộ não ở trang Cộng sự thì "bị đen màn hình luôn, nó bị trắng tinh".
-// Hoãn lại; quay về màn chính mới chạy, và chỉ chạy một lần cho lần đổi gần nhất.
-let _cockpitCho = false;
-function _oManChinh() {
-  // Không biết đang ở trang nào (console.js chưa dựng xong) thì cứ chạy như cũ: thà làm thừa
-  // một lượt còn hơn treo vĩnh viễn số liệu của màn chính.
-  try { return !(window.NaotaNav && window.NaotaNav.active) || window.NaotaNav.active() === "home"; }
-  catch (e) { return true; }
+async function rebuildGraph() {
+	if (!graphInstance) return;
+	graphStats.textContent = window.t('common.loading');
+	const selectVal = graphSource.value;
+	const searchQuery = selectVal.startsWith('path:')
+		? `path=${encodeURIComponent(selectVal.slice(5))}`
+		: `source=${selectVal}`;
+	try {
+		const pkt = await graphInstance.load(searchQuery);
+		const statNums = pkt.stats || {};
+		drawGraphStats(statNums.total_notes, statNums.total_links);
+		drawConceptLabels(pkt.categories || [], statNums.total_notes || 0);
+	} catch (err) {
+		lastGraphStats = null;
+		graphStats.textContent = window.t('models.err') + ' ' + err.message;
+	}
 }
-function capNhatManChinh() {
-  if (!_oManChinh()) {
-    _cockpitCho = true;
-    // The counter now sits inside the graph, hidden on this page, but the old brain's numbers must never show for
-    // the new one when the user comes back: reset to a dash until the real count arrives.
-    graphStats.textContent = "-";
-    return;
-  }
-  _cockpitCho = false;
-  reloadGraph();
-  connectGraphWatch();   // theo dõi realtime trên nguồn mới
-  loadMemStats();   // bộ nhớ theo vault → đổi vault thì đổi số ký ức
-  loadBrainStats(); // agent/skill/workflow theo vault
-  checkVault();     // kiểm tra cấu trúc vault mới chọn
+// -- Work only VISIBLE on the home screen: deferred while a management page is
+// open -- A brain switch changes the whole cockpit: graph, memory count, partner
+// count, vault structure flag, all of which are only SEEN on home. Running them
+// while the user is on the Partners page hurts twice: a heavy /graph plus
+// repeated /agents /skills /workflows compete with the open page (the browser
+// allows only 6 connections at once), then the graph library runs warmupTicks
+// SYNCHRONOUSLY over every node, freezing the screen for seconds on a blank
+// white page. This was reported after switching brains on Partners. So defer;
+// run on return to home, once, for the latest switch only.
+let cockpitPending = false;
+function mainPaneOpen() {
+	// If the current page is unknown (console.js not built yet), run as before: one
+	// extra pass beats leaving the home screen numbers stuck forever.
+	try {
+		return !(window.NaotaNav && window.NaotaNav.active) || window.NaotaNav.active() === 'home';
+	} catch (err) {
+		return true;
+	}
 }
-// console.js gọi mỗi lần đổi trang: về tới màn chính thì trả nợ lần đổi brain đang hoãn.
-window.NaotaCockpit = { veManChinh() { ensureGraph(); if (_cockpitCho) capNhatManChinh(); },
-                        dangCho: () => _cockpitCho,
-                        // The page the app opened on (console.js boot). Only the home screen shows the graph.
-                        firstPage(id) { if (id === "home") ensureGraph(); } };
+function refreshMainPane() {
+	if (!mainPaneOpen()) {
+		cockpitPending = true;
+		// The counter lives inside the graph, which is hidden here, but the old brain's
+		// figures must never appear for the new brain on return: show a dash until the
+		// real count comes in.
+		graphStats.textContent = '-';
+		return;
+	}
+	cockpitPending = false;
+	rebuildGraph();
+	watchGraph(); // watch the new source in realtime
+	fetchMemoryStats(); // memory is per vault, so the count changes too
+	loadBrainStats(); // agents/skills/workflows are per vault
+	probeVault(); // check the newly chosen vault's structure
+}
+// Called by console.js on each page change: arriving on home pays off the
+// deferred brain switch.
+window.NaotaCockpit = {
+	veManChinh() {
+		graphReady();
+		if (cockpitPending) refreshMainPane();
+	},
+	dangCho: () => cockpitPending,
+	// The page the app booted on (console.js). Only home shows the graph.
+	firstPage(sessId) {
+		if (sessId === 'home') graphReady();
+	},
+};
 
-// Trang đang mở có MƯỢN khung chat và tự mở phiên của nó không (Cộng sự: phiên agent:<slug>
-// hay workflow:<slug>; Coding: phiên của repo). Phiên đó KHÔNG phải cuộc chính của brain.
-function _trangGiuKhungChat() {
-  try { return !!(window.NaotaNav && window.NaotaNav.giuKhungChat && window.NaotaNav.giuKhungChat()); }
-  catch (e) { return false; }
+// Whether the current page BORROWS the chat pane and opens its own session
+// (Partners: agent:<slug> or workflow:<slug>; Coding: the repo's session). That
+// session is NOT the brain's main conversation.
+function pageKeepsChat() {
+	try {
+		return !!(window.NaotaNav && window.NaotaNav.giuKhungChat && window.NaotaNav.giuKhungChat());
+	} catch (err) {
+		return false;
+	}
 }
-// Đổi brain → khung chat phải đổi theo brain (transcript giữ nguyên phiên
-// brain cũ, tưởng mất hội thoại, phải reload mới thấy). Nhớ phiên đang xem của TỪNG brain
-// TRONG TRANG (cố ý không persist - giữ luật boot "mỗi lần tải trang là hội thoại mới"):
-// sang brain lạ thì khung trắng, quay lại brain cũ thì mở lại đúng phiên đang xem từ server.
-let _lastBrain = currentBrainPath();
-const _viewByBrain = {};   // brain -> session id đang xem gần nhất trong phiên trang này
-graphSource.addEventListener("change", () => {
-  localStorage.setItem("naota.graphSource", graphSource.value);
-  const nb = currentBrainPath();
-  if (nb !== _lastBrain) {
-    // Trang Cộng sự (và Coding) tự dựng lại theo brain mới rồi tự mở phiên của nó. Nhớ phiên
-    // của nó vào _viewByBrain là lần sau quay lại brain này, trang Trò chuyện mở thẳng vào
-    // hội thoại của một trợ lý; còn khôi phục cuộc chính vào đây là ĐÈ lên đúng phiên trang
-    // kia vừa mở - đã gặp: "màn ở giữa khung chat hiển thị dữ liệu của hội thoại cũ".
-    // Ở đó chỉ xoá trắng, phần mở phiên để trang kia lo.
-    const muon = _trangGiuKhungChat();
-    if (savedSessionId && !muon) _viewByBrain[_lastBrain] = savedSessionId;
-    _lastBrain = nb;
-    tatRanhTay();                                          // a call belongs to the old brain: end it
-    resetChatView();                                       // xoá ngay khung của brain cũ
-    if (!muon && _viewByBrain[nb]) openStoredSession(_viewByBrain[nb]);   // brain quen → mở lại phiên đang dở
-  }
-  capNhatManChinh();
+// On a brain switch the chat must follow (otherwise the transcript kept the old
+// brain's session, looked lost and needed a reload). Remember the viewed session
+// of EACH brain within this page only (deliberately not persisted, keeping the
+// boot rule "every page load starts a new conversation"): an unseen brain gets a
+// blank pane, returning to a known one reopens that session from the server.
+let prevBrainPath = currentBrainPath();
+const lastViewedByBrain = {}; // brain -> last viewed session id in this page load
+graphSource.addEventListener('change', () => {
+	localStorage.setItem('naota.graphSource', graphSource.value);
+	const newBrain = currentBrainPath();
+	if (newBrain !== prevBrainPath) {
+		// Partners (and Coding) rebuild for the new brain and open their own session.
+		// Saving that session in lastViewedByBrain would make Chat later open straight into
+		// an assistant's conversation, and restoring the main one here would OVERWRITE
+		// the session that page just opened (seen: "the middle of the chat pane shows
+		// the old conversation's data"). So only blank the pane and let that page open
+		// its session.
+		const wantsChat = pageKeepsChat();
+		if (activeSid && !wantsChat) lastViewedByBrain[prevBrainPath] = activeSid;
+		prevBrainPath = newBrain;
+		stopHandsFree(); // the call belongs to the old brain: end it
+		clearChatView(); // blank the old brain's pane right away
+		if (!wantsChat && lastViewedByBrain[newBrain]) loadSession(lastViewedByBrain[newBrain]); // known brain: reopen its unfinished session
+	}
+	refreshMainPane();
 });
 
-// ============================================
-// Realtime graph watch - node mọc lên khi brain sinh note mới
-// ============================================
-let graphWs = null;
-let graphWatchReconnect = null;
-function connectGraphWatch() {
-  if (graphWs) { try { graphWs.onclose = null; graphWs.close(); } catch (e) {} graphWs = null; }
-  clearTimeout(graphWatchReconnect);
-  const val = graphSource.value;
-  const q = val.startsWith("path:")
-    ? `path=${encodeURIComponent(val.slice(5))}`
-    : `source=${encodeURIComponent(val)}`;
-  graphWs = new WebSocket(`${WS_ORIGIN}/ws/graph?${q}`);
-  graphWs.onmessage = (e) => {
-    let m; try { m = JSON.parse(e.data); } catch (_) { return; }
-    if (m.type !== "graph_add" || !naotaGraph) return;
-    const r = naotaGraph.addOrUpdate(m.node, m.linkTargets, m.isNew);
-    if (r && r.created) {
-      const s = naotaGraph.nodeStats();
-      veGraphStats(s.nodes, s.links);
-      // Nháy nhẹ nhãn để báo có note mới sinh ra
-      graphStats.classList.add("pulse");
-      setTimeout(() => graphStats.classList.remove("pulse"), 700);
-    }
-  };
-  graphWs.onclose = () => {
-    graphWatchReconnect = setTimeout(connectGraphWatch, 3000);
-  };
-  graphWs.onerror = () => { try { graphWs.close(); } catch (e) {} };
+// == Realtime graph watch: nodes appear as the brain creates notes ==
+let graphSocket = null;
+let graphRetryTimer = null;
+function watchGraph() {
+	if (graphSocket) {
+		try {
+			graphSocket.onclose = null;
+			graphSocket.close();
+		} catch (err) {}
+		graphSocket = null;
+	}
+	clearTimeout(graphRetryTimer);
+	const selectVal = graphSource.value;
+	const searchText = selectVal.startsWith('path:')
+		? `path=${encodeURIComponent(selectVal.slice(5))}`
+		: `source=${encodeURIComponent(selectVal)}`;
+	graphSocket = new WebSocket(`${SOCKET_ORIGIN}/ws/graph?${searchText}`);
+	graphSocket.onmessage = (ev) => {
+		let msg;
+		try {
+			msg = JSON.parse(ev.data);
+		} catch (ignored) {
+			return;
+		}
+		if (msg.type !== 'graph_add' || !graphInstance) return;
+		const resp2 = graphInstance.addOrUpdate(msg.node, msg.linkTargets, msg.isNew);
+		if (resp2 && resp2.created) {
+			const str = graphInstance.nodeStats();
+			drawGraphStats(str.nodes, str.links);
+			// Briefly pulse the label to signal a new note
+			graphStats.classList.add('pulse');
+			setTimeout(() => graphStats.classList.remove('pulse'), 700);
+		}
+	};
+	graphSocket.onclose = () => {
+		graphRetryTimer = setTimeout(watchGraph, 3000);
+	};
+	graphSocket.onerror = () => {
+		try {
+			graphSocket.close();
+		} catch (err) {}
+	};
 }
 
-// ============================================
-// Kiểm tra cấu trúc vault (Phase 1)
-// ============================================
-const vaultBanner = document.getElementById("vaultBanner");
-const vbText = document.getElementById("vbText");
-const vbInit = document.getElementById("vbInit");
+// == Vault structure check (Phase 1) ==
+const vaultBanner = document.getElementById('vaultBanner');
+const vbText = document.getElementById('vbText');
+const vaultInitBtn = document.getElementById('vbInit');
 
-async function checkVault() {
-  try {
-    const d = await (await fetch(`/vault/check?brain=${encodeURIComponent(currentBrainPath())}`)).json();
-    if (d.ok && d.missing === 0) {
-      vaultBanner.classList.remove("show");
-    } else {
-      const miss = d.items.filter(i => !i.present).map(i => i.label).join(", ");
-      vbText.textContent = d.ok
-        ? window.t("app.vault_ok_missing", { miss: miss })
-        : window.t("app.vault_bad", { miss: miss });
-      vaultBanner.classList.add("show");
-    }
-  } catch (e) {}
+async function probeVault() {
+	try {
+		const obj = await (
+			await fetch(`/vault/check?brain=${encodeURIComponent(currentBrainPath())}`)
+		).json();
+		if (obj.ok && obj.missing === 0) {
+			vaultBanner.classList.remove('show');
+		} else {
+			const missing = obj.items
+				.filter((idx) => !idx.present)
+				.map((idx) => idx.label)
+				.join(', ');
+			vbText.textContent = obj.ok
+				? window.t('app.vault_ok_missing', { miss: missing })
+				: window.t('app.vault_bad', { miss: missing });
+			vaultBanner.classList.add('show');
+		}
+	} catch (err) {}
 }
 
-vbInit.addEventListener("click", async () => {
-  vbInit.disabled = true;
-  const old = vbInit.textContent;
-  vbInit.textContent = window.t("app.creating");
-  try {
-    const fd = new FormData();
-    fd.append("brain", currentBrainPath());
-    const d = await (await fetch("/vault/init", { method: "POST", body: fd })).json();
-    if (d.ok) {
-      vbText.innerHTML = `${ic("check", { cls: "ic-ok" })} ${window.t("app.created")} ${escapeHtml((d.created || []).join(", ") || window.t("app.already_full"))}`;
-      vbInit.style.display = "none";
-      setTimeout(() => { vaultBanner.classList.remove("show"); vbInit.style.display = ""; checkVault(); }, 2500);
-    }
-  } catch (e) {}
-  vbInit.textContent = old;
-  vbInit.disabled = false;
+vaultInitBtn.addEventListener('click', async () => {
+	vaultInitBtn.disabled = true;
+	const prevTurn = vaultInitBtn.textContent;
+	vaultInitBtn.textContent = window.t('app.creating');
+	try {
+		const form = new FormData();
+		form.append('brain', currentBrainPath());
+		const obj = await (await fetch('/vault/init', { method: 'POST', body: form })).json();
+		if (obj.ok) {
+			vbText.innerHTML = `${ic('check', { cls: 'ic-ok' })} ${window.t('app.created')} ${escapeHtml((obj.created || []).join(', ') || window.t('app.already_full'))}`;
+			vaultInitBtn.style.display = 'none';
+			setTimeout(() => {
+				vaultBanner.classList.remove('show');
+				vaultInitBtn.style.display = '';
+				probeVault();
+			}, 2500);
+		}
+	} catch (err) {}
+	vaultInitBtn.textContent = prevTurn;
+	vaultInitBtn.disabled = false;
 });
 
-document.getElementById("vbClose").addEventListener("click", () => vaultBanner.classList.remove("show"));
+document
+	.getElementById('vbClose')
+	.addEventListener('click', () => vaultBanner.classList.remove('show'));
 
-// Đổi tông: bảng màu danh mục đổi theo, mà chữ "% Vault" đã gắn màu inline lúc dựng
-// nên phải tô lại, không thì nhãn giữ màu rực của tông tối và nhợt hẳn trên giấy.
-// graph.js bắn "naota-catcolors-change" SAU khi đã hoán bảng.
-window.addEventListener("naota-catcolors-change", function repaintConceptLabels() {
-  const map = window.__naotaCatMap || {};
-  document.querySelectorAll("#conceptLabels .concept-label").forEach(div => {
-    const fire = div.querySelector(".cl-fire");
-    const col = map[div.dataset.cat || ""];
-    if (fire && col) fire.style.color = col;
-  });
+// Theme change swaps the category palette, but the "% Vault" text got its color
+// inline at build time, so repaint it; otherwise labels keep the bright
+// dark-theme color and look washed out on the light theme. graph.js fires
+// "naota-catcolors-change" AFTER swapping the palette.
+window.addEventListener('naota-catcolors-change', function recolorConceptLabels() {
+	const colorMap = window.__naotaCatMap || {};
+	document.querySelectorAll('#conceptLabels .concept-label').forEach((elem) => {
+		const fireEl = elem.querySelector('.cl-fire');
+		const color = colorMap[elem.dataset.cat || ''];
+		if (fireEl && color) fireEl.style.color = color;
+	});
 });
 
-// Nhãn concept (HUD brain-region) quanh orb - số liệu THẬT
-//
-// Nhớ lại danh mục lần vẽ gần nhất để xoay ngang/dọc điện thoại còn rải lại được: số nhãn và
-// bán kính phụ thuộc BỀ NGANG khoang não, mà hàm này vốn chỉ chạy lúc nạp đồ thị.
-let _catsCache = null;
+// Concept labels (HUD brain regions) around the orb, using REAL numbers. Keep
+// the last drawn categories so rotating a phone can lay them out again: label
+// count and radius depend on the brain area's WIDTH, and this function otherwise
+// runs only when the graph loads.
+let categoriesCache = null;
 
-function renderConceptLabels(categories, total) {
-  const container = document.getElementById("conceptLabels");
-  container.innerHTML = "";
-  if (categories) _catsCache = { categories: categories, total: total };
-  if (!categories || !categories.length) return;
-  const denom = total || categories.reduce((s, c) => s + c.count, 0);
+function drawConceptLabels(cats, totalCount) {
+	const labelsBox = document.getElementById('conceptLabels');
+	labelsBox.innerHTML = '';
+	if (cats) categoriesCache = { categories: cats, total: totalCount };
+	if (!cats || !cats.length) return;
+	const denominator = totalCount || cats.reduce((str, each) => str + each.count, 0);
 
-  // Khoang não hẹp (điện thoại) chỉ cao khoảng 228px và rộng 390px. Rải đủ 8 nhãn cỡ desktop
-  // vào đó thì nhãn phủ kín khung, tên dài ("BRAIN DEFAULT") tràn hẳn ra ngoài mép phải, và
-  // đồ thị - thứ duy nhất đáng nhìn ở đây - bị dồn vào một cục giữa màn. Đã gặp
-  // đúng cảnh đó. Hẹp thì rải 4 nhãn ở bốn góc và kéo bán kính vào trong mép.
-  const host = container.parentElement;
-  const pw = (host && host.clientWidth) || window.innerWidth || 900;
-  const ph = (host && host.clientHeight) || 600;
-  const hep = pw < 620 || ph < 320;
-  const n = Math.min(categories.length, hep ? 4 : 8);
-  const rx = hep ? 33 : 40;
-  const ry = hep ? 34 : 32;
-  const cy = hep ? 44 : 45;
-  // Rải nhãn theo cung HỞ ĐÁY: chừa khe dưới-giữa cho "SẴN SÀNG" + dải số liệu
-  // → không bao giờ có nhãn nằm chính giữa-đáy đè lên chữ trạng thái.
-  const gap = ((hep ? 104 : 76) * Math.PI) / 180;   // khe trống ở đáy (hẹp thì chừa rộng hơn)
-  const sweep = Math.PI * 2 - gap;           // cung còn lại để rải nhãn
-  const start = Math.PI / 2 + gap / 2;       // bắt đầu ở đáy-trái, đi qua đỉnh tới đáy-phải
-  for (let i = 0; i < n; i++) {
-    const c = categories[i];
-    const frac = n === 1 ? 0.5 : i / (n - 1);
-    const angle = start + frac * sweep;
-    const x = 50 + Math.cos(angle) * rx;
-    const y = cy + Math.sin(angle) * ry;
-    const share = denom ? Math.round((c.count / denom) * 100) : 0;
-    const div = document.createElement("div");
-    div.className = "concept-label";
-    div.style.left = x + "%";
-    div.style.top = y + "%";
-    // Tô chữ "% Vault" đúng màu node của thư mục đó (lấy từ bảng màu danh mục của đồ thị) → dễ nhận màu nào của folder nào.
-    // Nhớ luôn catKey trên node để đổi tông còn tô lại được (xem repaintConceptLabels).
-    const catKey = c.name.replace(/^\d+\s*[-_.]\s*/, "").trim().toLowerCase();
-    const catCol = (window.__naotaCatMap || {})[catKey];
-    div.dataset.cat = catKey;
-    div.innerHTML = `<div class="cl-name">${escapeHtml(c.name.toUpperCase())}</div>` +
-      `<div class="cl-meta">${escapeHtml(window.t("app.cl_notes", { n: c.count }))} · <span class="cl-fire"${catCol ? ` style="color:${catCol}"` : ""}>${escapeHtml(window.t("app.cl_share", { p: share }))}</span></div>`;
-    // Bấm nhãn danh mục → rọi sáng đúng cụm đó trong đồ thị.
-    div.style.cursor = "pointer";
-    div.title = window.t("app.spotlight_cluster", { ten: c.name });
-    div.onclick = () => {
-      const g = window.__naotaGraph;
-      if (!g || typeof g.spotlightCategory !== "function") return;
-      const key = c.name.replace(/^\d+\s*[-_.]\s*/, "").trim().toLowerCase();
-      const on = g._catFilter === key;
-      g.spotlightCategory(on ? null : c.name);
-      container.querySelectorAll(".concept-label").forEach(d => d.classList.remove("cl-active"));
-      if (!on) div.classList.add("cl-active");
-    };
-    container.appendChild(div);
-    setTimeout(() => div.classList.add("show"), 120 + i * 110);
-  }
+	// On a phone the brain area is only about 228px tall and 390px wide. Placing all
+	// 8 desktop size labels there covered the frame, long names ("BRAIN DEFAULT")
+	// ran off the right edge, and the graph, the only thing worth seeing, got
+	// squeezed into a central lump; this actually happened. When narrow, place 4
+	// labels in the four corners and pull the radius inside the edges.
+	const hostEl = labelsBox.parentElement;
+	const hostW = (hostEl && hostEl.clientWidth) || window.innerWidth || 900;
+	const hostH = (hostEl && hostEl.clientHeight) || 600;
+	const narrow = hostW < 620 || hostH < 320;
+	const num = Math.min(cats.length, narrow ? 4 : 8);
+	const radX = narrow ? 33 : 40;
+	const radY = narrow ? 34 : 32;
+	const centerY = narrow ? 44 : 45;
+	// Lay labels on an arc OPEN AT THE BOTTOM, leaving a bottom center gap for "SẴN
+	// SÀNG" and the stats strip, so no label ever sits on top of the status text.
+	const gapAngle = ((narrow ? 104 : 76) * Math.PI) / 180; // bottom gap (wider when narrow)
+	const arcSpan = Math.PI * 2 - gapAngle; // remaining arc for the labels
+	const startAngle = Math.PI / 2 + gapAngle / 2; // from bottom left, over the top, to bottom right
+	for (let idx = 0; idx < num; idx++) {
+		const each = cats[idx];
+		const fraction = num === 1 ? 0.5 : idx / (num - 1);
+		const theta = startAngle + fraction * arcSpan;
+		const other = 50 + Math.cos(theta) * radX;
+		const posY = centerY + Math.sin(theta) * radY;
+		const sharePct = denominator ? Math.round((each.count / denominator) * 100) : 0;
+		const elem = document.createElement('div');
+		elem.className = 'concept-label';
+		elem.style.left = other + '%';
+		elem.style.top = posY + '%';
+		// Color the "% Vault" text with that folder's node color (from the graph's
+		// category palette) so each color maps visibly to a folder. Store categoryKey on the
+		// node too so a theme change can recolor it (see recolorConceptLabels).
+		const categoryKey = each.name
+			.replace(/^\d+\s*[-_.]\s*/, '')
+			.trim()
+			.toLowerCase();
+		const categoryColor = (window.__naotaCatMap || {})[categoryKey];
+		elem.dataset.cat = categoryKey;
+		elem.innerHTML =
+			`<div class="cl-name">${escapeHtml(each.name.toUpperCase())}</div>` +
+			`<div class="cl-meta">${escapeHtml(window.t('app.cl_notes', { n: each.count }))} · <span class="cl-fire"${categoryColor ? ` style="color:${categoryColor}"` : ''}>${escapeHtml(window.t('app.cl_share', { p: sharePct }))}</span></div>`;
+		// Clicking a category label highlights that cluster in the graph.
+		elem.style.cursor = 'pointer';
+		elem.title = window.t('app.spotlight_cluster', { ten: each.name });
+		elem.onclick = () => {
+			const graphApi = window.__naotaGraph;
+			if (!graphApi || typeof graphApi.spotlightCategory !== 'function') return;
+			const labelKey = each.name
+				.replace(/^\d+\s*[-_.]\s*/, '')
+				.trim()
+				.toLowerCase();
+			const enabled = graphApi._catFilter === labelKey;
+			graphApi.spotlightCategory(enabled ? null : each.name);
+			labelsBox
+				.querySelectorAll('.concept-label')
+				.forEach((obj) => obj.classList.remove('cl-active'));
+			if (!enabled) elem.classList.add('cl-active');
+		};
+		labelsBox.appendChild(elem);
+		setTimeout(() => elem.classList.add('show'), 120 + idx * 110);
+	}
 }
 
-// Xoay ngang/dọc điện thoại, hoặc bung/thu khoang não: số nhãn và bán kính đổi theo bề ngang
-// nên phải rải lại. Chống dội bằng debounce - resize bắn hàng chục lần mỗi giây.
-let _catsT = null;
-window.addEventListener("resize", () => {
-  if (_catsT) clearTimeout(_catsT);
-  _catsT = setTimeout(() => {
-    if (_catsCache) renderConceptLabels(_catsCache.categories, _catsCache.total);
-  }, 220);
+// Rotating the phone or expanding/collapsing the brain area changes the width,
+// so label count and radius must be recomputed. Debounced, since resize fires
+// dozens of times a second.
+let categoriesTimer = null;
+window.addEventListener('resize', () => {
+	if (categoriesTimer) clearTimeout(categoriesTimer);
+	categoriesTimer = setTimeout(() => {
+		if (categoriesCache) drawConceptLabels(categoriesCache.categories, categoriesCache.total);
+	}, 220);
 });
 
-// Brain folder tùy chọn - lưu localStorage, hiện trong dropdown.
-//
-// Thẻ <option> chỉ nhận CHỮ, không nhận SVG, nên đây là chỗ duy nhất trong
-// dashboard không dùng được icon. Phân biệt "thư mục ngoài" với brain thật bằng
-// <optgroup> - cách gốc của HTML, hiển thị đúng trên mọi máy và vẫn giữ trọn
-// thông tin mà trước đây icon thư mục đang mang.
-function loadCustomBrains() {
-  const brains = JSON.parse(localStorage.getItem("naota.brains") || "[]");
-  // Xóa nhóm + option cũ
-  const oldGrp = graphSource.querySelector('optgroup[data-custom-group]');
-  if (oldGrp) oldGrp.remove();
-  [...graphSource.querySelectorAll("option[data-custom]")].forEach(o => o.remove());
-  if (!brains.length) return;
-  const grp = document.createElement("optgroup");
-  grp.label = window.t("app.external_folder");
-  grp.dataset.customGroup = "1";
-  brains.forEach(b => {
-    const opt = document.createElement("option");
-    opt.value = "path:" + b.path;
-    opt.textContent = b.name;
-    opt.dataset.custom = "1";
-    grp.appendChild(opt);
-  });
-  graphSource.appendChild(grp);
+// Custom brain folders, saved in localStorage and listed in the dropdown. An
+// <option> accepts TEXT only, not SVG, so this is the one place in the dashboard
+// without icons. External folders are separated from real brains with
+// <optgroup>, plain HTML that renders correctly everywhere and keeps all the
+// meaning the old folder icon carried.
+function readCustomBrains() {
+	const brainList = JSON.parse(localStorage.getItem('naota.brains') || '[]');
+	// Remove the old group and options
+	const prevGroup = graphSource.querySelector('optgroup[data-custom-group]');
+	if (prevGroup) prevGroup.remove();
+	[...graphSource.querySelectorAll('option[data-custom]')].forEach((opt2) => opt2.remove());
+	if (!brainList.length) return;
+	const group = document.createElement('optgroup');
+	group.label = window.t('app.external_folder');
+	group.dataset.customGroup = '1';
+	brainList.forEach((node) => {
+		const optionEl = document.createElement('option');
+		optionEl.value = 'path:' + node.path;
+		optionEl.textContent = node.name;
+		optionEl.dataset.custom = '1';
+		group.appendChild(optionEl);
+	});
+	graphSource.appendChild(group);
 }
-function addCustomBrain(path) {
-  const brains = JSON.parse(localStorage.getItem("naota.brains") || "[]");
-  if (brains.some(b => b.path === path)) return;
-  const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
-  brains.push({ name, path });
-  localStorage.setItem("naota.brains", JSON.stringify(brains));
-  loadCustomBrains();
+function addCustomBrain(folderPath) {
+	const brainList = JSON.parse(localStorage.getItem('naota.brains') || '[]');
+	if (brainList.some((node) => node.path === folderPath)) return;
+	const tname =
+		folderPath
+			.replace(/[\\/]+$/, '')
+			.split(/[\\/]/)
+			.pop() || folderPath;
+	brainList.push({ name: tname, path: folderPath });
+	localStorage.setItem('naota.brains', JSON.stringify(brainList));
+	readCustomBrains();
 }
-loadCustomBrains();
-// Khôi phục folder đã chọn lần trước (mặc định: brain)
-(function restoreGraphSource() {
-  const saved = localStorage.getItem("naota.graphSource");
-  if (saved && [...graphSource.options].some(o => o.value === saved)) {
-    graphSource.value = saved;
-  } else if (saved && saved.startsWith("path:") && saved.length > 5) {
-    // A brain inside BRAINS_DIR: its option only arrives with GET /brains (brains-ui.js), after every page has already
-    // started. Falling back to Brain Default here sent the first requests of the open page to the wrong brain, and when
-    // /brains failed (the page opened while the server restarted after an update) the whole visit stayed there: the
-    // Teams page listed the other brain's teams and created new ones in it (user report). Select the saved
-    // brain under a provisional option instead; brains-ui.js swaps it for the real one, or falls back to Brain Default
-    // out loud when the brain no longer exists.
-    const dir = saved.slice(5);
-    const name = dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || dir;
-    const opt = document.createElement("option");
-    opt.value = saved;
-    opt.textContent = name;
-    opt.dataset.brain = "1";
-    opt.dataset.pending = "1";
-    opt.dataset.brainName = name;
-    opt.dataset.brainLabel = name;
-    const grp = graphSource.querySelector("optgroup");
-    if (grp) graphSource.insertBefore(opt, grp);
-    else graphSource.appendChild(opt);
-    graphSource.value = saved;
-  } else {
-    graphSource.value = "brain";
-  }
-  // The chat compares every later `change` with this: it must start from the brain really in use, not from the
-  // select's value before this restore (a later switch to Brain Default would otherwise keep the old brain's chat).
-  _lastBrain = currentBrainPath();
+readCustomBrains();
+// Restore the previously chosen folder (default: brain)
+(function loadGraphSource() {
+	const storedVal = localStorage.getItem('naota.graphSource');
+	if (storedVal && [...graphSource.options].some((opt2) => opt2.value === storedVal)) {
+		graphSource.value = storedVal;
+	} else if (storedVal && storedVal.startsWith('path:') && storedVal.length > 5) {
+		// A brain inside BRAINS_DIR: its option only appears after GET /brains
+		// (brains-ui.js), once every page has started. Falling back to Brain Default
+		// here sent the open page's first requests to the wrong brain, and if /brains
+		// failed (page opened during a server restart after an update) the whole visit
+		// stayed there: the Teams page listed another brain's teams and created new ones
+		// in it, as a user reported. Instead select the saved brain under a provisional
+		// option; brains-ui.js replaces it with the real one, or visibly falls back to
+		// Brain Default if the brain is gone.
+		const folder = storedVal.slice(5);
+		const tname =
+			folder
+				.replace(/[\\/]+$/, '')
+				.split(/[\\/]/)
+				.pop() || folder;
+		const optionEl = document.createElement('option');
+		optionEl.value = storedVal;
+		optionEl.textContent = tname;
+		optionEl.dataset.brain = '1';
+		optionEl.dataset.pending = '1';
+		optionEl.dataset.brainName = tname;
+		optionEl.dataset.brainLabel = tname;
+		const group = graphSource.querySelector('optgroup');
+		if (group) graphSource.insertBefore(optionEl, group);
+		else graphSource.appendChild(optionEl);
+		graphSource.value = storedVal;
+	} else {
+		graphSource.value = 'brain';
+	}
+	// Every later `change` is compared against this, so it must begin from the brain
+	// actually in use, not the select's value before this restore (otherwise a later
+	// switch to Brain Default would keep the previous brain's chat).
+	prevBrainPath = currentBrainPath();
 })();
 
-// ============================================
-// Folder picker modal
-// ============================================
-const folderModal = document.getElementById("folderModal");
-const fmList = document.getElementById("fmList");
-const fmPath = document.getElementById("fmPath");
-const fmHint = document.getElementById("fmHint");
-let fmCurrent = "";
+// == Folder picker modal ==
+const folderModal = document.getElementById('folderModal');
+const fmList = document.getElementById('fmList');
+const fmPath = document.getElementById('fmPath');
+const fmHint = document.getElementById('fmHint');
+let browsePath = '';
 
-async function fmBrowse(path) {
-  fmHint.textContent = window.t("common.loading");
-  try {
-    const res = await fetch(`/browse?path=${encodeURIComponent(path || "")}`);
-    const data = await res.json();
-    fmCurrent = data.path || "";
-    fmPath.textContent = fmCurrent || window.t("app.drives");
-    fmList.innerHTML = "";
-    if (data.parent !== null && data.parent !== undefined) {
-      const up = document.createElement("div");
-      up.className = "fm-row up";
-      up.innerHTML = `<span class="fm-name">${ic("arrow-up")} ${window.t("app.up_one_level")}</span>`;
-      up.onclick = () => fmBrowse(data.parent);
-      fmList.appendChild(up);
-    }
-    (data.dirs || []).forEach(d => {
-      const row = document.createElement("div");
-      row.className = "fm-row";
-      const mdBadge = d.md ? `<span class="fm-md">${d.md} .md</span>` : "";
-      row.innerHTML = `<span class="fm-name">${ic("folder")} ${escapeHtml(d.name)}</span>${mdBadge}`;
-      row.onclick = () => fmBrowse(d.path);
-      fmList.appendChild(row);
-    });
-    fmHint.textContent = data.here_md ? window.t("app.md_here", { count: Number(data.here_md) }) : (data.error || window.t("app.pick_notes_folder"));
-  } catch (e) {
-    fmHint.textContent = window.t("models.err") + " " + e.message;
-  }
+async function browseFolder(folderPath) {
+	fmHint.textContent = window.t('common.loading');
+	try {
+		const response = await fetch(`/browse?path=${encodeURIComponent(folderPath || '')}`);
+		const pkt = await response.json();
+		browsePath = pkt.path || '';
+		fmPath.textContent = browsePath || window.t('app.drives');
+		fmList.innerHTML = '';
+		if (pkt.parent !== null && pkt.parent !== undefined) {
+			const upper = document.createElement('div');
+			upper.className = 'fm-row up';
+			upper.innerHTML = `<span class="fm-name">${ic('arrow-up')} ${window.t('app.up_one_level')}</span>`;
+			upper.onclick = () => browseFolder(pkt.parent);
+			fmList.appendChild(upper);
+		}
+		(pkt.dirs || []).forEach((obj) => {
+			const rowEl = document.createElement('div');
+			rowEl.className = 'fm-row';
+			const mdTag = obj.md ? `<span class="fm-md">${obj.md} .md</span>` : '';
+			rowEl.innerHTML = `<span class="fm-name">${ic('folder')} ${escapeHtml(obj.name)}</span>${mdTag}`;
+			rowEl.onclick = () => browseFolder(obj.path);
+			fmList.appendChild(rowEl);
+		});
+		fmHint.textContent = pkt.here_md
+			? window.t('app.md_here', { count: Number(pkt.here_md) })
+			: pkt.error || window.t('app.pick_notes_folder');
+	} catch (err) {
+		fmHint.textContent = window.t('models.err') + ' ' + err.message;
+	}
 }
 
-document.getElementById("pickFolderBtn").addEventListener("click", () => {
-  folderModal.classList.add("open");
-  fmBrowse("");
+document.getElementById('pickFolderBtn').addEventListener('click', () => {
+	folderModal.classList.add('open');
+	browseFolder('');
 });
-document.getElementById("fmClose").addEventListener("click", () => folderModal.classList.remove("open"));
-folderModal.addEventListener("click", (e) => { if (e.target === folderModal) folderModal.classList.remove("open"); });
-document.getElementById("fmUse").addEventListener("click", () => {
-  if (!fmCurrent) return;
-  addCustomBrain(fmCurrent);
-  graphSource.value = "path:" + fmCurrent;
-  localStorage.setItem("naota.graphSource", graphSource.value);
-  folderModal.classList.remove("open");
-  // BÁO ĐỔI BRAIN như mọi đường khác, thay vì chỉ vẽ lại đồ thị. Gán thẳng `.value` không sinh
-  // sự kiện `change`, nên bản cũ đổi não mà khung chat vẫn giữ hội thoại của não trước, trang
-  // Cộng sự vẫn liệt kê trợ lý của não trước và cây thư mục vẫn là cây cũ - mọi thứ ăn theo
-  // brain đều nghe ô này.
-  graphSource.dispatchEvent(new Event("change"));
+document
+	.getElementById('fmClose')
+	.addEventListener('click', () => folderModal.classList.remove('open'));
+folderModal.addEventListener('click', (ev) => {
+	if (ev.target === folderModal) folderModal.classList.remove('open');
 });
-window.addEventListener("resize", () => { if (naotaGraph) naotaGraph.resize(); });
+document.getElementById('fmUse').addEventListener('click', () => {
+	if (!browsePath) return;
+	addCustomBrain(browsePath);
+	graphSource.value = 'path:' + browsePath;
+	localStorage.setItem('naota.graphSource', graphSource.value);
+	folderModal.classList.remove('open');
+	// ANNOUNCE THE BRAIN SWITCH like every other path, rather than just redrawing
+	// the graph. Setting `.value` directly fires no `change` event, so the old code
+	// switched brains while the chat kept the previous brain's conversation, the
+	// Partners page still listed its assistants and the file tree stayed stale;
+	// everything tied to the brain listens to this select.
+	graphSource.dispatchEvent(new Event('change'));
+});
+window.addEventListener('resize', () => {
+	if (graphInstance) graphInstance.resize();
+});
 
-let _stopBtnTick = 0;
-// How often the pump runs while nothing moves (2026-11-12). It used to ask for a frame on every frame, for good: 60
-// callbacks a second with nothing to do, and each of those frames also made the browser tick every CSS animation on
-// the page. With silence on both sides and no caption following a voice, six runs a second do the same job (the
-// stop button below was already updated six times a second); a level or a caption brings the per-frame rhythm back.
-const PUMP_IDLE_MS = 160;
-function pumpAudioLevel() {
-  let live = false;
-  // Only while there is a level to show or the last one is still fading out: with silence on both sides the graph
-  // has nothing to redraw.
-  const _lvl = voice.getLevel();
-  if (_lvl > 0) live = true;
-  if (naotaGraph && (_lvl > 0 || (naotaGraph.level || 0) > 0.001)) { naotaGraph.setLevel(_lvl); live = true; }
-  if (_theoLoi) live = true;
-  if (_theoLoi && (_stopBtnTick % 3) === 0) nhipTheoLoi();   // V3: chữ theo lời ~20 lần/giây
-  // Cập nhật hiển thị nút stop ~6 lần/giây (theo dõi cả lúc Naota đang đọc)
-  if (!live || (_stopBtnTick % 10) === 0) {
-    updateStopBtn();
-    // (Voice V1) orb do đạo diễn vẽ từ sự kiện thật: voice.js báo onSpeakEnd khi hết hàng đợi.
-    // Chốt an toàn: nếu giọng đã im mà đạo diễn còn tưởng đang nói (vd trình duyệt nuốt sự
-    // kiện ended), ép về đúng sự thật.
-    if (turn.speaking && !voice.isSpeaking() && !voice.isPaused()) runActions(turn.ttsEnd());
-    if (_cauChoLuot.length) guiCauChoLuot();   // lưới cho câu chờ lượt khi sự kiện loa bị nuốt
-  }
-  _stopBtnTick++;
-  if (live) requestAnimationFrame(pumpAudioLevel);
-  else setTimeout(pumpAudioLevel, PUMP_IDLE_MS);
+let stopBtnStamp = 0;
+// Pump interval when nothing is changing. Requesting a frame every frame meant
+// 60 idle callbacks per second, and each frame also forced the browser to
+// advance every CSS animation on the page. When both sides are silent and no
+// caption is tracking a voice, six passes a second are enough (the stop button
+// below already refreshed at that rate); any audio level or caption restores
+// per-frame updates.
+const LEVEL_IDLE_MS = 160;
+function pumpLevel() {
+	let isLive = false;
+	// Redraw only when a level is present or the previous one is still decaying;
+	// silence on both ends leaves the graph nothing to paint.
+	const micLevel = voice.getLevel();
+	if (micLevel > 0) isLive = true;
+	if (graphInstance && (micLevel > 0 || (graphInstance.level || 0) > 0.001)) {
+		graphInstance.setLevel(micLevel);
+		isLive = true;
+	}
+	if (followState) isLive = true;
+	if (followState && stopBtnStamp % 3 === 0) followTick(); // caption follows speech about 20x per second
+	// Refresh the stop button about 6 times a second, also while Naota is speaking.
+	if (!isLive || stopBtnStamp % 10 === 0) {
+		refreshStopBtn();
+		// The orb state comes from real events: voice.js fires onSpeakEnd once its queue
+		// drains. Safety net: if audio has gone quiet but the director still thinks
+		// speech is running (say the browser swallowed the ended event), force it back
+		// to the true state.
+		if (turnTaker.speaking && !voice.isSpeaking() && !voice.isPaused())
+			applyActions(turnTaker.ttsEnd());
+		if (fillerQueue.length) sendQueuedFiller(); // fallback for the waiting filler if audio events get lost
+	}
+	stopBtnStamp++;
+	if (isLive) requestAnimationFrame(pumpLevel);
+	else setTimeout(pumpLevel, LEVEL_IDLE_MS);
 }
-stopBtn.addEventListener("click", stopCurrent);
+stopBtn.addEventListener('click', stopTurn);
 
-// ============================================
-// Starfield nebula - nền vũ trụ, sáng theo nhịp giọng nói
-// ============================================
-let _thinkingActive = false;
+// == Starfield nebula background, brightening with the voice ==
+let thinkingOn = false;
 
-// Hai bảng màu nền não. Tông TỐI là vũ trụ: sao trắng cộng sáng trên nền đen.
-// Tông SÁNG là giấy: cùng bố cục (quầng giữa, lưới sàn, hạt rải) nhưng vẽ bằng
-// MỰC SẪM chồng thường lên giấy ngà. Không đảo màu được - "lighter" trên nền
-// trắng cho ra trắng bệt, còn sao trắng thì biến mất hẳn.
-const SKY_DARK = {
-  stars: ["#ffffff", "#c9b3ff", "#b8a3ff", "#d6c9ff"],
-  starOp: "lighter",          // cộng sáng: sao chồng nhau càng rực
-  starMax: 0.85,
-  haloIn: [140, 90, 230],     // quầng giữa - thở theo giọng nói
-  haloMid: [90, 60, 170],
-  haloOut: "rgba(8,6,20,0)",
-  haloBase: 0.10, haloGain: 0.12,
-  grid: [165, 115, 230], gridBase: 0.13, gridGain: 0.10,
-  ring: [70, 200, 255], ringGain: 1,
+// Two background palettes. Dark is space: white stars blended additively over
+// black. Light is paper: same layout (central halo, floor grid, scattered
+// specks) but drawn in dark ink with normal blending over ivory. Simply
+// inverting fails, since "lighter" on white turns everything flat white and
+// white stars vanish.
+const DARK_SKY = {
+	stars: ['#ffffff', '#c9b3ff', '#b8a3ff', '#d6c9ff'],
+	starOp: 'lighter', // additive: overlapping stars glow brighter
+	starMax: 0.85,
+	haloIn: [140, 90, 230], // central halo, pulses with the voice
+	haloMid: [90, 60, 170],
+	haloOut: 'rgba(8,6,20,0)',
+	haloBase: 0.1,
+	haloGain: 0.12,
+	grid: [165, 115, 230],
+	gridBase: 0.13,
+	gridGain: 0.1,
+	ring: [70, 200, 255],
+	ringGain: 1,
 };
-const SKY_LIGHT = {
-  // Hạt bụi giấy: xám tím và xám nâu, đủ sẫm để thấy mà không thành vết bẩn.
-  stars: ["#8e86a6", "#a79ab8", "#b9a99a", "#7e7694"],
-  starOp: "source-over",      // trên giấy phải chồng thường, không cộng sáng
-  starMax: 0.42,
-  haloIn: [124, 58, 237],
-  haloMid: [232, 93, 31],     // vành đào ấm ôm ngoài quầng lavender
-  haloOut: "rgba(255,255,255,0)",
-  haloBase: 0.05, haloGain: 0.07,
-  grid: [96, 74, 150], gridBase: 0.13, gridGain: 0.08,
-  ring: [20, 110, 160], ringGain: 1.5,
+const LIGHT_SKY = {
+	// Paper dust specks in muted violet-grey and brown-grey: dark enough to notice,
+	// light enough not to look like smudges.
+	stars: ['#8e86a6', '#a79ab8', '#b9a99a', '#7e7694'],
+	starOp: 'source-over', // paper needs normal blending, not additive
+	starMax: 0.42,
+	haloIn: [124, 58, 237],
+	haloMid: [232, 93, 31], // warm peach ring around the lavender halo
+	haloOut: 'rgba(255,255,255,0)',
+	haloBase: 0.05,
+	haloGain: 0.07,
+	grid: [96, 74, 150],
+	gridBase: 0.13,
+	gridGain: 0.08,
+	ring: [20, 110, 160],
+	ringGain: 1.5,
 };
 
-function initStarfield() {
-  const cv = document.getElementById("starfield");
-  if (!cv) return;
-  const ctx = cv.getContext("2d");
-  let stars = [];
-  let sky = SKY_DARK;
-  let cssW = 0, cssH = 0, dpr = 1, lastDraw = 0;
-  const STAR_IDLE_MS = 250;
-  const STAR_PARKED_MS = 400;   // look-again rhythm while parked, only where nothing can wake the loop (see wake)
-  let watchingSize = false;  // a ResizeObserver tells us when the panel changes size
-  let sizeDirty = true;      // the panel's size may have changed: measure once at the next draw
-  const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+function startStarfield() {
+	const canvas = document.getElementById('starfield');
+	if (!canvas) return;
+	const audioCtx = canvas.getContext('2d');
+	let starList = [];
+	let palette = DARK_SKY;
+	let widthPx = 0,
+		heightPx = 0,
+		pixelRatio = 1,
+		lastFrame = 0;
+	const STARS_IDLE_MS = 250;
+	const STARS_PARKED_MS = 400; // recheck interval while parked, only without a waker
+	let sizeWatch = false; // a ResizeObserver reports panel size changes
+	let needsMeasure = true; // size may be stale: remeasure on the next draw
+	const toRgba = (each, item) => `rgba(${each[0]},${each[1]},${each[2]},${item})`;
 
-  function paintStars() {
-    // Giữ nguyên vị trí/nhịp nháy, chỉ thay màu → đổi tông không làm nền "nhảy".
-    stars.forEach(s => { s.c = sky.stars[s.ci % sky.stars.length]; });
-  }
+	function drawStars() {
+		// Only colours change; position and twinkle phase stay, so switching theme does
+		// not make the sky jump.
+		starList.forEach((str) => {
+			str.c = palette.stars[str.ci % palette.stars.length];
+		});
+	}
 
-  function resize() {
-    const rect = cv.parentElement.getBoundingClientRect();
-    cssW = Math.round(rect.width);
-    cssH = Math.round(rect.height);
-    // Canvas cỡ CSS bị trình duyệt kéo giãn trên màn HiDPI → lưới, sao và quầng đều mờ.
-    // Giới hạn 1.5 để lấy lại độ nét mà không nhân 4-9 lần chi phí vẽ như DPR 2-3 nguyên bản.
-    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    cv.width = Math.max(1, Math.round(cssW * dpr));
-    cv.height = Math.max(1, Math.round(cssH * dpr));
-    cv.style.width = cssW + "px";
-    cv.style.height = cssH + "px";
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    // Ít sao + rải đều, mờ - không tạo cụm lạc
-    const count = Math.max(40, Math.floor((cssW * cssH) / 16000));
-    stars = Array.from({ length: count }, () => ({
-      x: Math.random() * cssW,
-      y: Math.random() * cssH,
-      r: Math.random() * 1.0 + 0.2,
-      tw: Math.random() * Math.PI * 2,
-      sp: Math.random() * 0.04 + 0.006,
-      ci: Math.floor(Math.random() * 4),
-      c: "#ffffff",
-    }));
-    paintStars();
-  }
-  resize();
-  window.addEventListener("resize", resize);
-  if (typeof ResizeObserver === "function") {
-    try { new ResizeObserver(() => { sizeDirty = true; }).observe(cv.parentElement); watchingSize = true; } catch (e) { /* measured each draw */ }
-  }
-  // Nghe thẳng sự kiện thay vì naotaTheme.on(): hàm này có thể chạy trước khi theme.js
-  // kịp dựng window.naotaTheme, khi đó đăng ký sẽ hụt im lặng và nền kẹt ở bảng tối.
-  function syncSky(light) { sky = light ? SKY_LIGHT : SKY_DARK; paintStars(); }
-  window.addEventListener("naota-theme-change", e => syncSky(!!(e && e.detail && e.detail.light)));
-  syncSky(document.documentElement.getAttribute("data-theme") === "light");
+	function fitCanvas() {
+		const box2 = canvas.parentElement.getBoundingClientRect();
+		widthPx = Math.round(box2.width);
+		heightPx = Math.round(box2.height);
+		// A CSS-sized canvas gets stretched on HiDPI screens, blurring grid, stars and
+		// halo. Capping the ratio at 1.5 restores sharpness without the 4x to 9x draw
+		// cost of a raw DPR of 2 or 3.
+		pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+		canvas.width = Math.max(1, Math.round(widthPx * pixelRatio));
+		canvas.height = Math.max(1, Math.round(heightPx * pixelRatio));
+		canvas.style.width = widthPx + 'px';
+		canvas.style.height = heightPx + 'px';
+		audioCtx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+		// A sparse, evenly spread, faint star field with no stray clusters.
+		const starCount = Math.max(40, Math.floor((widthPx * heightPx) / 16000));
+		starList = Array.from({ length: starCount }, () => ({
+			x: Math.random() * widthPx,
+			y: Math.random() * heightPx,
+			r: 0.2 + Math.random(),
+			tw: 2 * Math.PI * Math.random(),
+			sp: 0.006 + 0.04 * Math.random(),
+			ci: (Math.random() * 4) | 0,
+			c: '#ffffff',
+		}));
+		drawStars();
+	}
+	fitCanvas();
+	window.addEventListener('resize', fitCanvas);
+	if (typeof ResizeObserver === 'function') {
+		try {
+			new ResizeObserver(() => {
+				needsMeasure = true;
+			}).observe(canvas.parentElement);
+			sizeWatch = true;
+		} catch (err) {
+			// measured on every draw
+		}
+	}
+	// Listen for the event directly rather than through naotaTheme.on(): this can
+	// run before theme.js has created window.naotaTheme, and a registration made
+	// then fails silently, leaving the sky stuck on the dark palette.
+	function applySky(isLight) {
+		palette = isLight ? LIGHT_SKY : DARK_SKY;
+		drawStars();
+	}
+	window.addEventListener('naota-theme-change', (ev) =>
+		applySky(!!(ev && ev.detail && ev.detail.light)),
+	);
+	applySky(document.documentElement.getAttribute('data-theme') === 'light');
 
-  // Nobody can see the canvas: a hidden tab, or a management page in front of the home screen.
-  const isParked = () => document.hidden || document.body.classList.contains("in-console");
-  // While parked nothing is scheduled at all. The loop used to look again every STAR_PARKED_MS for as long
-  // as a management page stayed in front: a timer every 400 ms, for hours, to find the same answer. The only two things
-  // that can bring the canvas back into view now wake it: the tab becoming visible, and `in-console` leaving <body>.
-  // Without a MutationObserver the old look-again timer stays, so the canvas can never stay frozen.
-  let parkedAsleep = false, watchingPark = false;
-  const unpark = () => { if (parkedAsleep && !isParked()) { parkedAsleep = false; requestAnimationFrame(draw); } };
-  document.addEventListener("visibilitychange", unpark);
-  if (typeof MutationObserver === "function") {
-    try {
-      new MutationObserver(unpark).observe(document.body, { attributes: true, attributeFilter: ["class"] });
-      watchingPark = true;
-    } catch (e) { /* look again on a timer */ }
-  }
-  const wake = () => {
-    if (!isParked()) { requestAnimationFrame(draw); return; }
-    if (watchingPark) parkedAsleep = true;
-    else setTimeout(wake, STAR_PARKED_MS);
-  };
-  function draw(now) {
-    // một trang quản lý (Cộng sự, Cài đặt...) đang che màn chính thì nền sao không ai nhìn thấy; vẽ tiếp chỉ đốt
-    // CPU, và đo kích thước ở dưới còn ép trình duyệt tính lại bố cục mỗi lần. Khung cuối vẫn nằm trên canvas khi quay về.
-    const parked = isParked();
-    // Nền 2D từng tự dựng gradient + grid ở 60 FPS dù não đứng yên. 15 FPS lúc nghỉ vẫn
-    // đủ cho sao nhấp nháy chậm; khi có giọng/đang nghĩ nâng lên 30 FPS.
-    const lvl = parked ? 0 : voice.getLevel();
-    const active = !parked && (lvl > 0.01 || _thinkingActive);
-    // 2026-11-10: at rest the only thing that moves is the twinkle, and one twinkle takes 9 to 69 seconds. Drawing it 15
-    // times a second cost about half of the home screen's idle main-thread time on a throttled phone (measured: 228 ms
-    // busy per second, 77 with this canvas off). Four frames a second look the same; the twinkle below advances by
-    // elapsed time, so its tempo does not change with the frame rate. Voice or thinking still gets 30 frames.
-    const interval = active ? 33 : STAR_IDLE_MS;
-    const wait = now ? interval - (now - lastDraw) : 0;
-    // 2026-11-12: the next wake-up is a timer unless a voice or thinking needs every frame. This loop used to ask for
-    // a frame on every frame only to return at once (hidden tab, a management page in front, a draw not due yet): 60
-    // callbacks a second for at most four draws, and every one of those frames made the browser tick all the CSS
-    // animations on the page too. A timer may fire a little late; the twinkle advances by elapsed time, so it shows no
-    // difference. Coming back to the home screen draws on the next frame; the last frame stays on the canvas.
-    if (active) requestAnimationFrame(draw);
-    else if (parked) wake();
-    else setTimeout(wake, Math.max(16, wait > 0 ? wait : interval));
-    if (parked || wait > 0) return;
-    const dt = (now && lastDraw) ? Math.min(now - lastDraw, 1000) : (active ? 33 : 66);
-    lastDraw = now || 0;
-    // Tự đo lại kích thước (sửa lỗi nền dồn 1 góc khi layout chưa xong lúc boot). The size comes from a
-    // ResizeObserver where there is one; measuring here forced a layout on every draw.
-    if (sizeDirty) {
-      sizeDirty = !watchingSize;
-      const rect = cv.parentElement.getBoundingClientRect();
-      const pw = Math.round(rect.width), ph = Math.round(rect.height);
-      if (pw > 0 && (cssW !== pw || cssH !== ph)) resize();
-    }
-    if (!cssW) return;
-    // The twinkle used to advance one step per draw: one step per 66 ms at rest, per 33 ms with voice or thinking.
-    const twStep = dt / (active ? 33 : 66);
-    ctx.clearRect(0, 0, cssW, cssH);
+	// The canvas is out of sight: either the tab is hidden or a management page
+	// covers the home screen.
+	const parkedNow = () => document.hidden || document.body.classList.contains('in-console');
+	// When parked, nothing is scheduled. Previously the loop polled every
+	// STARS_PARKED_MS for as long as a management page was open, a 400 ms timer
+	// running for hours that always got the same result. Now only the two events
+	// that can reveal the canvas wake it: the tab turning visible and `in-console`
+	// being removed from <body>. If MutationObserver is unavailable the polling
+	// timer remains, so the canvas can never freeze for good.
+	let sleeping = false,
+		parkWatch = false;
+	const wakeUp = () => {
+		if (sleeping && !parkedNow()) {
+			sleeping = false;
+			requestAnimationFrame(drawFn);
+		}
+	};
+	document.addEventListener('visibilitychange', wakeUp);
+	if (typeof MutationObserver === 'function') {
+		try {
+			new MutationObserver(wakeUp).observe(document.body, {
+				attributes: true,
+				attributeFilter: ['class'],
+			});
+			parkWatch = true;
+		} catch (err) {
+			// poll again via a timer
+		}
+	}
+	const wakeFn = () => {
+		if (!parkedNow()) {
+			requestAnimationFrame(drawFn);
+			return;
+		}
+		if (parkWatch) sleeping = true;
+		else setTimeout(wakeFn, STARS_PARKED_MS);
+	};
+	function drawFn(nowTs) {
+		// When a management page (Partners, Settings...) covers the main screen nobody
+		// sees the starfield; drawing just burns CPU, and the size measurement below
+		// would force a layout each time. The last frame remains on the canvas for when
+		// the user comes back.
+		const isAway = parkedNow();
+		// The 2D background once rebuilt its gradient and grid at 60 FPS even with the
+		// brain idle. Slow twinkling looks fine at 15 FPS at rest; voice or thinking
+		// raises it to 30 FPS.
+		const level = isAway ? 0 : voice.getLevel();
+		const busyNow = !isAway && (level > 0.01 || thinkingOn);
+		// At rest only the twinkle moves, and one twinkle cycle lasts 9 to 69 seconds.
+		// Painting it 15 times a second used roughly half of the home screen's idle
+		// main-thread time on a throttled phone (228 ms busy per second, 77 with the
+		// canvas disabled). Four frames a second look identical, and the twinkle is
+		// driven by elapsed time so its speed ignores frame rate. Voice or thinking
+		// still runs at 30 frames.
+		const frameGap = busyNow ? 33 : STARS_IDLE_MS;
+		const delayLeft = nowTs ? frameGap - (nowTs - lastFrame) : 0;
+		// Schedule the next wake with a timer unless voice or thinking needs every
+		// frame. The loop used to request a frame each frame only to bail out (hidden
+		// tab, management page in front, draw not due): 60 callbacks a second for four
+		// draws at most, each also making the browser step every CSS animation. A late
+		// timer is harmless because twinkle uses elapsed time. Returning to the home
+		// screen paints on the next frame, and the previous frame stays visible
+		// meanwhile.
+		if (busyNow) requestAnimationFrame(drawFn);
+		else if (isAway) wakeFn();
+		else setTimeout(wakeFn, Math.max(16, delayLeft > 0 ? delayLeft : frameGap));
+		if (isAway || delayLeft > 0) return;
+		const deltaMs = nowTs && lastFrame ? Math.min(nowTs - lastFrame, 1000) : busyNow ? 33 : 66;
+		lastFrame = nowTs || 0;
+		// Remeasure the size here, which fixes the background bunching into one corner
+		// when layout is not settled at boot. A ResizeObserver supplies the size where
+		// supported, since measuring here forced a layout per draw.
+		if (needsMeasure) {
+			needsMeasure = !sizeWatch;
+			const box2 = canvas.parentElement.getBoundingClientRect();
+			const hostW = Math.round(box2.width),
+				hostH = Math.round(box2.height);
+			if (hostW > 0 && (widthPx !== hostW || heightPx !== hostH)) fitCanvas();
+		}
+		if (!widthPx) return;
+		// Twinkle once moved one step per draw: every 66 ms at rest, every 33 ms during
+		// voice or thinking.
+		const twinkleStep = deltaMs / (busyNow ? 33 : 66);
+		audioCtx.clearRect(0, 0, widthPx, heightPx);
 
-    // Quầng ở TRUNG TÂM - phồng nhẹ theo giọng
-    const cx = cssW / 2, cy = cssH / 2;
-    const rr = Math.min(cssW, cssH) * (0.6 + lvl * 0.15);
-    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rr);
-    const a = sky.haloBase + lvl * sky.haloGain;
-    g.addColorStop(0, rgba(sky.haloIn, a));
-    g.addColorStop(0.5, rgba(sky.haloMid, a * 0.4));
-    g.addColorStop(1, sky.haloOut);
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, cssW, cssH);
+		// Halo at the CENTER, swelling slightly with the voice.
+		const centerX = widthPx / 2,
+			centerY = heightPx / 2;
+		const radius = Math.min(widthPx, heightPx) * (0.6 + level * 0.15);
+		const graphApi = audioCtx.createRadialGradient(centerX, centerY, 0, centerX, centerY, radius);
+		const item = palette.haloBase + level * palette.haloGain;
+		graphApi.addColorStop(0, toRgba(palette.haloIn, item));
+		graphApi.addColorStop(0.5, toRgba(palette.haloMid, item * 0.4));
+		graphApi.addColorStop(1, palette.haloOut);
+		audioCtx.fillStyle = graphApi;
+		audioCtx.fillRect(0, 0, widthPx, heightPx);
 
-    // Grid floor phối cảnh (HUD command center) - đáy màn hình.
-    // Khoang não thấp (điện thoại: ~228px) thì 28% cuối là 64px sàn lưới đè lên đúng chỗ đồ
-    // thị cần. Panel càng thấp thì đẩy chân trời càng xuống - vẫn còn cảm giác chiều sâu,
-    // nhưng không cướp chỗ của thứ người dùng thật sự muốn nhìn.
-    const horizonY = cssH * (cssH < 320 ? 0.86 : 0.72);
-    const vpX = cssW / 2;
-    ctx.strokeStyle = rgba(sky.grid, sky.gridBase + lvl * sky.gridGain);
-    ctx.lineWidth = 1;
-    const cols = 18;
-    for (let i = 0; i <= cols; i++) {
-      const fx = (i / cols) * cssW;
-      ctx.beginPath(); ctx.moveTo(fx, cssH); ctx.lineTo(vpX, horizonY); ctx.stroke();
-    }
-    const rows = 9;
-    for (let j = 1; j <= rows; j++) {
-      const t = j / rows;
-      const y = horizonY + (cssH - horizonY) * (t * t);
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cssW, y); ctx.stroke();
-    }
+		// Perspective floor grid (HUD command center look) along the bottom. In a short
+		// brain panel (about 228px on phones) the last 28% would be 64px of grid
+		// covering exactly where the graph sits. So the shorter the panel, the lower the
+		// horizon: some depth survives without stealing room from what the user actually
+		// wants to see.
+		const horizon = heightPx * (heightPx < 320 ? 0.86 : 0.72);
+		const vanishX = widthPx / 2;
+		audioCtx.strokeStyle = toRgba(palette.grid, palette.gridBase + level * palette.gridGain);
+		audioCtx.lineWidth = 1;
+		const columns = 18;
+		for (let idx = 0; idx <= columns; idx++) {
+			const posX = (idx / columns) * widthPx;
+			audioCtx.beginPath();
+			audioCtx.moveTo(posX, heightPx);
+			audioCtx.lineTo(vanishX, horizon);
+			audioCtx.stroke();
+		}
+		const tableRows = 9;
+		for (let row = 1; row <= tableRows; row++) {
+			const run = row / tableRows;
+			const posY = horizon + (heightPx - horizon) * (run * run);
+			audioCtx.beginPath();
+			audioCtx.moveTo(0, posY);
+			audioCtx.lineTo(widthPx, posY);
+			audioCtx.stroke();
+		}
 
-    // Sóng nơron khi đang suy nghĩ - vòng lan toả CHẬM, dịu (bỏ tia nhấp nháy cho đỡ rối)
-    if (_thinkingActive) {
-      const now = Date.now();
-      const ringCount = 2;
-      for (let i = 0; i < ringCount; i++) {
-        const phase = ((now / 1700) + i / ringCount) % 1;
-        const r = phase * Math.min(cssW, cssH) * 0.5;
-        const alpha = (1 - phase) * 0.15 * sky.ringGain;
-        ctx.strokeStyle = rgba(sky.ring, alpha);
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
+		// Neural ripple while thinking: slow, soft expanding rings (the flickering rays
+		// were removed as too busy).
+		if (thinkingOn) {
+			const nowTs = Date.now();
+			const RINGS = 2;
+			for (let idx = 0; idx < RINGS; idx++) {
+				const ringPhase = (nowTs / 1700 + idx / RINGS) % 1;
+				const resp2 = ringPhase * Math.min(widthPx, heightPx) * 0.5;
+				const opacity = (1 - ringPhase) * 0.15 * palette.ringGain;
+				audioCtx.strokeStyle = toRgba(palette.ring, opacity);
+				audioCtx.lineWidth = 1.4;
+				audioCtx.beginPath();
+				audioCtx.arc(centerX, centerY, resp2, 0, Math.PI * 2);
+				audioCtx.stroke();
+			}
+		}
 
-    // Sao mờ rải đều (tông sáng: hạt bụi giấy)
-    ctx.globalCompositeOperation = sky.starOp;
-    stars.forEach(s => {
-      s.tw += s.sp * twStep;
-      const tw = (Math.sin(s.tw) * 0.35 + 0.45) * (1 + lvl * 0.6);
-      ctx.globalAlpha = Math.min(sky.starMax, tw);
-      ctx.fillStyle = s.c;
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-      ctx.fill();
-    });
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = "source-over";
-  }
-  draw();
+		// Faint evenly spread stars (paper dust specks in the light theme).
+		audioCtx.globalCompositeOperation = palette.starOp;
+		starList.forEach((str) => {
+			str.tw += str.sp * twinkleStep;
+			const twinkle = (Math.sin(str.tw) * 0.35 + 0.45) * (1 + level * 0.6);
+			audioCtx.globalAlpha = Math.min(palette.starMax, twinkle);
+			audioCtx.fillStyle = str.c;
+			audioCtx.beginPath();
+			audioCtx.arc(str.x, str.y, str.r, 0, Math.PI * 2);
+			audioCtx.fill();
+		});
+		audioCtx.globalAlpha = 1;
+		audioCtx.globalCompositeOperation = 'source-over';
+	}
+	drawFn();
 }
 
-// ============================================
-// Bộ nhớ dài hạn / Tự học
-// ============================================
-const learnBtn = document.getElementById("learnBtn");
-const memResult = document.getElementById("memResult");
-const memCount = document.getElementById("memCount");
-const autoLearnToggle = document.getElementById("autoLearnToggle");
+// == Long-term memory / self-learning ==
+const learnButton = document.getElementById('learnBtn');
+const memResult = document.getElementById('memResult');
+const memCount = document.getElementById('memCount');
+const learnAutoBox = document.getElementById('autoLearnToggle');
 
-let reflecting = false;
-let turnsSinceReflect = 0;
-const AUTO_LEARN_EVERY = 6;   // tự học sau mỗi 6 lượt hội thoại
+let isReflecting = false;
+let turnsSinceLearn = 0;
+const LEARN_EVERY_TURNS = 6; // self-learn every 6 chat turns
 
-// Khôi phục cài đặt tự học
-let autoLearn = localStorage.getItem("naota.autoLearn") !== "off";
-if (autoLearnToggle) {
-  autoLearnToggle.checked = autoLearn;
-  autoLearnToggle.addEventListener("change", () => {
-    autoLearn = autoLearnToggle.checked;
-    localStorage.setItem("naota.autoLearn", autoLearn ? "on" : "off");
-  });
+// Restore the saved self-learning setting.
+let learnAuto = localStorage.getItem('naota.autoLearn') !== 'off';
+if (learnAutoBox) {
+	learnAutoBox.checked = learnAuto;
+	learnAutoBox.addEventListener('change', () => {
+		learnAuto = learnAutoBox.checked;
+		localStorage.setItem('naota.autoLearn', learnAuto ? 'on' : 'off');
+	});
 }
 
-async function loadMemStats() {
-  if (!memCount) return;   // panel học cũ đã gỡ khỏi index.html (thay bằng trang Tự học)
-  try {
-    const d = await (await fetch(`/memory/stats?brain=${encodeURIComponent(currentBrainPath())}`)).json();
-    memCount.textContent = d.facts ?? 0;
-  } catch (e) {}
+async function fetchMemoryStats() {
+	if (!memCount) return; // old learn panel removed from index.html (see Self-learn page)
+	try {
+		const obj = await (
+			await fetch(`/memory/stats?brain=${encodeURIComponent(currentBrainPath())}`)
+		).json();
+		memCount.textContent = obj.facts ?? 0;
+	} catch (err) {}
 }
 
-// ============================================
-// Lớp Agentic - số agent / skill / workflow ở đáy graph
-// ============================================
-function _setStat(id, n) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  const prev = parseInt(el.textContent, 10);
-  el.textContent = n;
-  if (!isNaN(prev) && n > prev) {   // có cái mới → nảy số
-    el.classList.remove("bump"); void el.offsetWidth; el.classList.add("bump");
-  }
+// == Agentic layer: agent / skill / workflow counts under the graph ==
+function setStatValue(sessId, num) {
+	const elm = document.getElementById(sessId);
+	if (!elm) return;
+	const before2 = parseInt(elm.textContent, 10);
+	elm.textContent = num;
+	if (!isNaN(before2) && num > before2) {
+		// something new arrived: bump the number
+		elm.classList.remove('bump');
+		void elm.offsetWidth;
+		elm.classList.add('bump');
+	}
 }
 async function loadBrainStats() {
-  const b = encodeURIComponent(currentBrainPath());
-  try {
-    const [a, s, w] = await Promise.all([
-      // prompt=0: only the length is used here, and the full list carries every assistant's system prompt (measured
-      // 75 KB gzipped against 4 KB). Same address as the "/" menu and the + menu, so fetch-gop.js can share it.
-      fetch(`/agents?prompt=0&brain=${b}`).then(r => r.json()).catch(() => ({})),
-      fetch(`/skills?brain=${b}`).then(r => r.json()).catch(() => ({})),
-      fetch(`/workflows?brain=${b}`).then(r => r.json()).catch(() => ({})),
-    ]);
-    _setStat("statAgents", (a.agents || []).length);
-    _setStat("statSkills", (s.skills || []).length);
-    _setStat("statWorkflows", (w.workflows || []).length);
-  } catch (e) {}
+	const node = encodeURIComponent(currentBrainPath());
+	try {
+		const [item, str, watcher] = await Promise.all([
+			// prompt=0: only the count matters here, and the full list includes every
+			// assistant's system prompt (75 KB gzipped versus 4 KB). It matches the URL used
+			// by the "/" and + menus, so fetch-gop.js can serve one request to all.
+			fetch(`/agents?prompt=0&brain=${node}`)
+				.then((resp2) => resp2.json())
+				.catch(() => ({})),
+			fetch(`/skills?brain=${node}`)
+				.then((resp2) => resp2.json())
+				.catch(() => ({})),
+			fetch(`/workflows?brain=${node}`)
+				.then((resp2) => resp2.json())
+				.catch(() => ({})),
+		]);
+		setStatValue('statAgents', (item.agents || []).length);
+		setStatValue('statSkills', (str.skills || []).length);
+		setStatValue('statWorkflows', (watcher.workflows || []).length);
+	} catch (err) {}
 }
-window.loadBrainStats = loadBrainStats;   // Studio gọi lại sau khi tạo/xoá
+window.loadBrainStats = loadBrainStats; // called by Studio after create or delete
 
-// window.openStudio = go to a page that Studio used to hold. Here since studio.js became a lazy
-// file: the Studio button in the header and the count strip below must work from the first second. The pages
-// "agents" and "workflows" are gone, both merged into the partners page, and old buttons still pass the old names.
-const STUDIO_OLD_PAGES = { agents: "workspace", workflows: "workspace" };
-window.openStudio = (tab) => {
-  const id = STUDIO_OLD_PAGES[tab] || tab || "workspace";
-  if (window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go(id);
-  else if (window.Alpine) Alpine.store("nav").go(id);
+// window.openStudio opens a page Studio used to host. It lives here because
+// studio.js loads lazily, yet the header Studio button and the counts strip
+// below must work immediately. The "agents" and "workflows" pages no longer
+// exist; both were folded into the partners page, and older buttons still send
+// those names.
+const STUDIO_LEGACY = { agents: 'workspace', workflows: 'workspace' };
+window.openStudio = (tabName) => {
+	const sessId = STUDIO_LEGACY[tabName] || tabName || 'workspace';
+	if (window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go(sessId);
+	else if (window.Alpine) Alpine.store('nav').go(sessId);
 };
-const _studioOpenBtn = document.getElementById("studioOpenBtn");
-if (_studioOpenBtn) _studioOpenBtn.addEventListener("click", () => window.openStudio("workspace"));
-document.querySelectorAll(".bstat").forEach(btn =>
-  btn.addEventListener("click", () => {
-    if (window.openStudio) window.openStudio(btn.dataset.tab);
-  }));
+const studioLaunchBtn = document.getElementById('studioOpenBtn');
+if (studioLaunchBtn)
+	studioLaunchBtn.addEventListener('click', () => window.openStudio('workspace'));
+document.querySelectorAll('.bstat').forEach((button) =>
+	button.addEventListener('click', () => {
+		if (window.openStudio) window.openStudio(button.dataset.tab);
+	}),
+);
 
-async function doReflect(auto) {
-  if (reflecting) return;
-  reflecting = true;
-  turnsSinceReflect = 0;
-  if (!auto && learnBtn) { learnBtn.disabled = true; learnBtn.innerHTML = ic("brain") + " " + window.t("app.learning"); }
-  if (memResult) memResult.innerHTML = auto ? ic("brain") + " " + window.t("app.learning_bg") : window.t("app.learning_msg");
-  try {
-    const fd = new FormData();
-    fd.append("brain", currentBrainPath());
-    const d = await (await fetch("/reflect", { method: "POST", body: fd })).json();
-    if (d.ok) {
-      if (memResult) memResult.innerHTML = (auto ? ic("brain") + " " + window.t("app.selflearn_prefix") + " " : "") + escapeHtml(d.summary || window.t("app.learned_done"));
-      if (d.facts != null && memCount) memCount.textContent = d.facts;
-    } else {
-      if (memResult) memResult.innerHTML = ic("triangle-alert", { cls: "ic-warn" }) + " " + escapeHtml(d.error || window.t("app.learn_failed"));
-    }
-  } catch (e) {
-    if (memResult) memResult.innerHTML = ic("triangle-alert", { cls: "ic-warn" }) + " " + window.t("app.err_net");
-  } finally {
-    reflecting = false;
-    if (!auto && learnBtn) { learnBtn.innerHTML = ic("brain") + " " + window.t("app.learn_from_convo"); learnBtn.disabled = false; }
-  }
+async function runReflection(isAuto) {
+	if (isReflecting) return;
+	isReflecting = true;
+	turnsSinceLearn = 0;
+	if (!isAuto && learnButton) {
+		learnButton.disabled = true;
+		learnButton.innerHTML = ic('brain') + ' ' + window.t('app.learning');
+	}
+	if (memResult)
+		memResult.innerHTML = isAuto
+			? ic('brain') + ' ' + window.t('app.learning_bg')
+			: window.t('app.learning_msg');
+	try {
+		const form = new FormData();
+		form.append('brain', currentBrainPath());
+		const obj = await (await fetch('/reflect', { method: 'POST', body: form })).json();
+		if (obj.ok) {
+			if (memResult)
+				memResult.innerHTML =
+					(isAuto ? ic('brain') + ' ' + window.t('app.selflearn_prefix') + ' ' : '') +
+					escapeHtml(obj.summary || window.t('app.learned_done'));
+			if (obj.facts != null && memCount) memCount.textContent = obj.facts;
+		} else {
+			if (memResult)
+				memResult.innerHTML =
+					ic('triangle-alert', { cls: 'ic-warn' }) +
+					' ' +
+					escapeHtml(obj.error || window.t('app.learn_failed'));
+		}
+	} catch (err) {
+		if (memResult)
+			memResult.innerHTML =
+				ic('triangle-alert', { cls: 'ic-warn' }) + ' ' + window.t('app.err_net');
+	} finally {
+		isReflecting = false;
+		if (!isAuto && learnButton) {
+			learnButton.innerHTML = ic('brain') + ' ' + window.t('app.learn_from_convo');
+			learnButton.disabled = false;
+		}
+	}
 }
 
-// Panel học cũ đã gỡ khỏi index.html → learnBtn có thể null (trang Tự học + engine learn.py thay thế)
-if (learnBtn) learnBtn.addEventListener("click", () => doReflect(false));
+// learnBtn may be null: the old learn panel left index.html, replaced by the
+// Self-learn page and the learn.py engine.
+if (learnButton) learnButton.addEventListener('click', () => runReflection(false));
 
-// Tự học định kỳ trong phiên dài - gọi sau mỗi N lượt.
-// Chỉ chạy khi panel cũ còn tồn tại; không có panel = đã chuyển sang engine tự học
-// server-side (learn.py enqueue theo lượt) → không spawn /reflect ngầm nữa.
-function maybeAutoLearn() {
-  if (!learnBtn) return;
-  turnsSinceReflect++;
-  if (autoLearn && !reflecting && turnsSinceReflect >= AUTO_LEARN_EVERY) {
-    doReflect(true);
-  }
+// Periodic self-learning during long sessions, called every N turns. It runs
+// only if the old panel still exists; without it, learning happens server-side
+// (learn.py queues per turn), so no hidden /reflect is spawned anymore.
+function autoLearnIfDue() {
+	if (!learnButton) return;
+	turnsSinceLearn++;
+	if (learnAuto && !isReflecting && turnsSinceLearn >= LEARN_EVERY_TURNS) {
+		runReflection(true);
+	}
 }
 
-// ============================================
-// File đính kèm → lưu vào Sources
-// ============================================
-let pendingAttachments = [];
-// Đoạn đang trích dẫn (chat-quote.js): {text}. Gửi tin kế tiếp thì nó đi kèm ở đầu tin rồi tự xoá.
-let _quote = null;
-const attachBar = document.getElementById("attachBar");
-const fileInput = document.getElementById("fileInput");
-const dropOverlay = document.getElementById("dropOverlay");
+// == File attachments -> saved into Sources ==
+let queuedFiles = [];
+// The passage being quoted (chat-quote.js): {text}. It rides at the top of the
+// next message sent, then clears itself.
+let quoteDraft = null;
+const attachBar = document.getElementById('attachBar');
+const filePicker = document.getElementById('fileInput');
+const dropOverlay = document.getElementById('dropOverlay');
 
-// ---- File đang mở trong trình sửa, GHIM vào khung chat ----
-// Khác đính kèm ở hai điểm: (1) không mất sau khi gửi - nó là "file đầu vào" của cả cuộc
-// trò chuyện, mở file nào thì làm việc trên file đó; (2) không upload gì cả, chỉ trỏ tới
-// file có sẵn trong brain. Mở file khác thì thay chỗ, bấm nút đóng trên chip thì bỏ ghim.
-let pinnedNote = null;      // {name, rel, abs, brain}
-const PIN_KEY = "naota.pinnedNote";
+// ---- The note open in the editor, PINNED to the chat box ---- It differs from
+// an attachment in two ways: (1) it survives sending, acting as the input file
+// for the whole conversation, so whatever file is open is the one being worked
+// on; (2) nothing is uploaded, it just points to a file already in the brain.
+// Opening another file replaces it; the chip's close button unpins it.
+let pinnedDoc = null; // {name, rel, abs, brain}
+const PINNED_NOTE_KEY = 'naota.pinnedNote';
 
-function _pinSave() {
-  try {
-    if (pinnedNote) localStorage.setItem(PIN_KEY, JSON.stringify(pinnedNote));
-    else localStorage.removeItem(PIN_KEY);
-  } catch (e) {}
+function storePinState() {
+	try {
+		if (pinnedDoc) localStorage.setItem(PINNED_NOTE_KEY, JSON.stringify(pinnedDoc));
+		else localStorage.removeItem(PINNED_NOTE_KEY);
+	} catch (err) {}
 }
-function _pinRestore() {
-  try {
-    const raw = localStorage.getItem(PIN_KEY);
-    const p = raw ? JSON.parse(raw) : null;
-    // Ghim của brain khác là ghim lạc - file không nằm trong brain đang mở nữa.
-    if (p && p.abs && p.brain === currentBrainPath()) pinnedNote = p;
-  } catch (e) {}
-}
-
-// Dòng nhắc ngay dưới các chip (vd "có file chưa tải lên được"). Tự xoá ở lần gỡ file hay
-// tải file mới kế tiếp.
-let attachNote = "";
-function renderChips() {
-  try { updateStopBtn(); } catch (e) {}   // an attachment turns voice chat into send
-  attachBar.classList.toggle("has-items", pendingAttachments.length > 0 || !!pinnedNote || !!attachNote || !!_quote);
-  attachBar.innerHTML = "";
-  if (_quote && window.NaotaQuote) {
-    const chip = document.createElement("div");
-    chip.className = "attach-chip quote-chip";
-    chip.title = _quote.text.slice(0, 600);
-    chip.innerHTML = `<div class="chip-ico">${ic("quote")}</div>`
-      + `<div class="chip-info"><span class="chip-name">${escapeHtml(window.NaotaQuote.xemTruoc(_quote.text))}</span>`
-      + `<span class="chip-meta">${escapeHtml(window.t("app.quote_meta"))}</span></div>`
-      + `<button class="chip-x" data-unquote="1" title="${escapeHtml(window.t("app.quote_remove"))}"`
-      + ` aria-label="${escapeHtml(window.t("app.quote_remove"))}">${ic("x")}</button>`;
-    attachBar.appendChild(chip);
-  }
-  if (pinnedNote) {
-    const chip = document.createElement("div");
-    chip.className = "attach-chip pinned";
-    chip.setAttribute("role", "button");
-    chip.tabIndex = 0;
-    chip.title = `${pinnedNote.abs}\n${window.t("app.pin_title")}`;
-    chip.innerHTML = `<div class="chip-ico">${ic("file-text")}</div>`
-      + `<div class="chip-info"><span class="chip-name">${escapeHtml(pinnedNote.name)}</span>`
-      + `<span class="chip-meta">${window.t("app.pin_meta")}</span></div>`
-      + `<span class="chip-edit" aria-hidden="true">${ic("pen-line")}</span>`
-      + `<button class="chip-x" data-unpin="1" title="${window.t("app.unpin_file")}">${ic("x")}</button>`;
-    // Bấm vào chip = quay lại đúng chỗ đang sửa. Nút X nằm trong chip nên phải loại nó ra,
-    // không thì bỏ ghim xong lại mở file vừa bỏ ra.
-    chip.addEventListener("click", (e) => {
-      if (e.target.closest && e.target.closest(".chip-x")) return;
-      reopenPinnedNote();
-    });
-    chip.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault();
-      reopenPinnedNote();
-    });
-    attachBar.appendChild(chip);
-  }
-  pendingAttachments.forEach((a, i) => {
-    const chip = document.createElement("div");
-    chip.className = "attach-chip" + (a.uploading ? " uploading" : "") + (a.loi ? " loi" : "");
-    // Ảnh vừa dán/chọn cũng phải BẤM PHÓNG TO được ngay ở thanh đính kèm - trước đây ô này
-    // là ảnh chết, muốn xem cho rõ phải gửi đi rồi mở lại. Ưu tiên URL trên máy chủ (tải xong),
-    // lúc còn đang tải thì tạm dùng blob để không phải chờ mới thấy hình.
-    const _tUrl = a.kind === "image" ? (a.url || a.preview || "") : "";
-    const thumb = _tUrl
-      ? `<a class="nt-img-link chip-thumb" href="${escapeHtml(_tUrl)}"`
-        + ` data-img-ten="${escapeHtml(a.name || "")}" target="_blank"`
-        + ` rel="noopener" data-i18n-title="chat.att_zoom"`
-        + ` title="${escapeHtml(t("chat.att_zoom"))}">`
-        + `<img src="${escapeHtml(_tUrl)}" alt=""></a>`
-      : `<div class="chip-ico">${a.uploading ? ic("loader", { cls: "ic-spin" }) : ic("file-text")}</div>`;
-    const meta = a.uploading
-      ? (a.statusText || window.t("app.att_processing"))
-      : (a.statusText ? a.statusText : (fmtSize(a.size) + (a.folder ? ` → ${escapeHtml(a.folder)}` : "")));
-    const _nutTaiLai = (a.loi && a.file && !a.uploading)
-      ? `<button class="chip-retry" data-i="${i}" title="${escapeHtml(window.t("app.att_retry"))}" aria-label="${escapeHtml(window.t("app.att_retry"))}">${ic("rotate-cw")}</button>`
-      : "";
-    chip.innerHTML = `${thumb}<div class="chip-info"><span class="chip-name">${escapeHtml(a.name)}</span><span class="chip-meta">${meta}</span></div>${_nutTaiLai}<button class="chip-x" data-i="${i}">${ic("x")}</button>`;
-    attachBar.appendChild(chip);
-  });
-  if (attachNote) {
-    const note = document.createElement("div");
-    note.className = "attach-note";
-    note.textContent = attachNote;
-    attachBar.appendChild(note);
-  }
-  attachBar.querySelectorAll(".chip-retry").forEach(b =>
-    b.addEventListener("click", () => taiLaiDinhKem(+b.dataset.i)));
-  attachBar.querySelectorAll(".chip-x").forEach(b =>
-    b.addEventListener("click", () => {
-      if (b.dataset.unquote) { _quote = null; renderChips(); }
-      else if (b.dataset.unpin) NaotaPin.clear();
-      else removeAttachment(+b.dataset.i);
-    }));
+function restorePinState() {
+	try {
+		const rawText = localStorage.getItem(PINNED_NOTE_KEY);
+		const prog = rawText ? JSON.parse(rawText) : null;
+		// A pin from another brain is stray: its file is no longer inside the brain that
+		// is open.
+		if (prog && prog.abs && prog.brain === currentBrainPath()) pinnedDoc = prog;
+	} catch (err) {}
 }
 
-// Bấm chip ghim = quay lại chỉnh sửa chính file đó. Ba đường, thử theo thứ tự:
-//   1. Trình sửa ĐÍNH của console.js (NaotaOpenNoteAt) - cùng cái mở ra lúc đầu, có cây vault
-//      bên cạnh; nó tự biết file đang mở sẵn thì chỉ đưa mắt về chứ không nạp lại (giữ chữ
-//      đang gõ dở). Trả false khi màn hẹp hoặc chưa nạp xong console.js.
-//   2. Khung sửa bung giữa màn (file-editor.js) - đường lui cho điện thoại.
-//   3. Trang Tệp tin - cùng đường mà link file trong chat vẫn đi.
-// pinnedNote.rel là path theo TRẦN DUYỆT (openNote ghim lại đúng cái nó nhận); cả (2) và (3)
-// đều nhận path trần lẫn path gốc brain nên không phải gọt gì thêm.
-function reopenPinnedNote() {
-  if (!pinnedNote || !pinnedNote.rel) return;
-  const rel = pinnedNote.rel;
-  try {
-    if (typeof window.NaotaOpenNoteAt === "function" && window.NaotaOpenNoteAt(rel, pinnedNote.name)) return;
-  } catch (e) {}
-  if (typeof window.NaotaEditFile === "function") { window.NaotaEditFile(rel); return; }
-  if (typeof window.NaotaOpenFiles === "function") window.NaotaOpenFiles(rel);
+// Hint line right under the chips (e.g. "a file failed to upload"). Cleared on
+// the next file removal or new upload.
+let attachmentNote = '';
+function drawChips() {
+	try {
+		refreshStopBtn();
+	} catch (err) {} // attaching switches voice chat to send
+	attachBar.classList.toggle(
+		'has-items',
+		queuedFiles.length > 0 || !!pinnedDoc || !!attachmentNote || !!quoteDraft,
+	);
+	attachBar.innerHTML = '';
+	if (quoteDraft && window.NaotaQuote) {
+		const chipEl = document.createElement('div');
+		chipEl.className = 'attach-chip quote-chip';
+		chipEl.title = quoteDraft.text.slice(0, 600);
+		chipEl.innerHTML =
+			`<div class="chip-ico">${ic('quote')}</div>` +
+			`<div class="chip-info"><span class="chip-name">${escapeHtml(window.NaotaQuote.xemTruoc(quoteDraft.text))}</span>` +
+			`<span class="chip-meta">${escapeHtml(window.t('app.quote_meta'))}</span></div>` +
+			`<button class="chip-x" data-unquote="1" title="${escapeHtml(window.t('app.quote_remove'))}"` +
+			` aria-label="${escapeHtml(window.t('app.quote_remove'))}">${ic('x')}</button>`;
+		attachBar.appendChild(chipEl);
+	}
+	if (pinnedDoc) {
+		const chipEl = document.createElement('div');
+		chipEl.className = 'attach-chip pinned';
+		chipEl.setAttribute('role', 'button');
+		chipEl.tabIndex = 0;
+		chipEl.title = `${pinnedDoc.abs}\n${window.t('app.pin_title')}`;
+		chipEl.innerHTML =
+			`<div class="chip-ico">${ic('file-text')}</div>` +
+			`<div class="chip-info"><span class="chip-name">${escapeHtml(pinnedDoc.name)}</span>` +
+			`<span class="chip-meta">${window.t('app.pin_meta')}</span></div>` +
+			`<span class="chip-edit" aria-hidden="true">${ic('pen-line')}</span>` +
+			`<button class="chip-x" data-unpin="1" title="${window.t('app.unpin_file')}">${ic('x')}</button>`;
+		// Clicking the chip goes back to the spot being edited. The X button sits inside
+		// the chip and must be excluded, otherwise unpinning would immediately reopen
+		// the file just dropped.
+		chipEl.addEventListener('click', (ev) => {
+			if (ev.target.closest && ev.target.closest('.chip-x')) return;
+			reopenPinnedDoc();
+		});
+		chipEl.addEventListener('keydown', (ev) => {
+			if (ev.key !== 'Enter' && ev.key !== ' ') return;
+			ev.preventDefault();
+			reopenPinnedDoc();
+		});
+		attachBar.appendChild(chipEl);
+	}
+	queuedFiles.forEach((item, idx) => {
+		const chipEl = document.createElement('div');
+		chipEl.className =
+			'attach-chip' + (item.uploading ? ' uploading' : '') + (item.loi ? ' loi' : '');
+		// A freshly pasted or picked image must be ZOOMABLE straight from the attachment
+		// bar; it used to be a static thumbnail you had to send and reopen to view
+		// properly. Prefer the server URL once uploaded, and fall back to the blob
+		// during upload so the picture shows without waiting.
+		const thumbUrl = item.kind === 'image' ? item.url || item.preview || '' : '';
+		const thumbMarkup = thumbUrl
+			? `<a class="nt-img-link chip-thumb" href="${escapeHtml(thumbUrl)}"` +
+				` data-img-ten="${escapeHtml(item.name || '')}" target="_blank"` +
+				` rel="noopener" data-i18n-title="chat.att_zoom"` +
+				` title="${escapeHtml(t('chat.att_zoom'))}">` +
+				`<img src="${escapeHtml(thumbUrl)}" alt=""></a>`
+			: `<div class="chip-ico">${item.uploading ? ic('loader', { cls: 'ic-spin' }) : ic('file-text')}</div>`;
+		const metaText = item.uploading
+			? item.statusText || window.t('app.att_processing')
+			: item.statusText
+				? item.statusText
+				: fmtSize(item.size) + (item.folder ? ` → ${escapeHtml(item.folder)}` : '');
+		const reloadBtnMarkup =
+			item.loi && item.file && !item.uploading
+				? `<button class="chip-retry" data-i="${idx}" title="${escapeHtml(window.t('app.att_retry'))}" aria-label="${escapeHtml(window.t('app.att_retry'))}">${ic('rotate-cw')}</button>`
+				: '';
+		chipEl.innerHTML = `${thumbMarkup}<div class="chip-info"><span class="chip-name">${escapeHtml(item.name)}</span><span class="chip-meta">${metaText}</span></div>${reloadBtnMarkup}<button class="chip-x" data-i="${idx}">${ic('x')}</button>`;
+		attachBar.appendChild(chipEl);
+	});
+	if (attachmentNote) {
+		const noteEl = document.createElement('div');
+		noteEl.className = 'attach-note';
+		noteEl.textContent = attachmentNote;
+		attachBar.appendChild(noteEl);
+	}
+	attachBar
+		.querySelectorAll('.chip-retry')
+		.forEach((node) => node.addEventListener('click', () => retryAttachment(+node.dataset.i)));
+	attachBar.querySelectorAll('.chip-x').forEach((node) =>
+		node.addEventListener('click', () => {
+			if (node.dataset.unquote) {
+				quoteDraft = null;
+				drawChips();
+			} else if (node.dataset.unpin) NaotaPin.clear();
+			else dropAttachment(+node.dataset.i);
+		}),
+	);
 }
 
-// API cho console.js (trình sửa note) gọi khi mở/đóng file.
+// Clicking the pinned chip returns to editing that file. Three routes, tried in
+// order: 1. The DOCKED editor in console.js (NaotaOpenNoteAt), the same one used
+// initially, with the vault tree beside it; if the file is already open it just
+// brings it into view without reloading, keeping unsaved typing. It returns
+// false on narrow screens or before console.js has loaded. 2. The centered
+// pop-up editor (file-editor.js), the phone fallback. 3. The Files page, the
+// route that file links in chat already use. pinnedNote.rel is a BROWSE-relative
+// path (openNote pins exactly what it was given), and routes 2 and 3 accept both
+// bare and brain-rooted paths, so no trimming is needed.
+function reopenPinnedDoc() {
+	if (!pinnedDoc || !pinnedDoc.rel) return;
+	const relPath = pinnedDoc.rel;
+	try {
+		if (
+			typeof window.NaotaOpenNoteAt === 'function' &&
+			window.NaotaOpenNoteAt(relPath, pinnedDoc.name)
+		)
+			return;
+	} catch (err) {}
+	if (typeof window.NaotaEditFile === 'function') {
+		window.NaotaEditFile(relPath);
+		return;
+	}
+	if (typeof window.NaotaOpenFiles === 'function') window.NaotaOpenFiles(relPath);
+}
+
+// API that console.js (the note editor) calls when opening or closing a file.
 const NaotaPin = {
-  get() { return pinnedNote; },
-  set(note) {
-    if (!note || !note.abs) return;
-    pinnedNote = { name: note.name || note.rel || "", rel: note.rel || "",
-                   abs: note.abs, brain: currentBrainPath() };
-    _pinSave(); renderChips();
-  },
-  clear() { pinnedNote = null; _pinSave(); renderChips(); },
+	get() {
+		return pinnedDoc;
+	},
+	set(noteEl) {
+		if (!noteEl || !noteEl.abs) return;
+		pinnedDoc = {
+			name: noteEl.name || noteEl.rel || '',
+			rel: noteEl.rel || '',
+			abs: noteEl.abs,
+			brain: currentBrainPath(),
+		};
+		storePinState();
+		drawChips();
+	},
+	clear() {
+		pinnedDoc = null;
+		storePinState();
+		drawChips();
+	},
 };
 window.NaotaPin = NaotaPin;
-function fmtSize(b) {
-  if (b < 1024) return b + " B";
-  if (b < 1048576) return (b / 1024).toFixed(0) + " KB";
-  return (b / 1048576).toFixed(1) + " MB";
+function fmtSize(node) {
+	if (node < 1024) return node + ' B';
+	if (node < 1048576) return (node / 1024).toFixed(0) + ' KB';
+	return (node / 1048576).toFixed(1) + ' MB';
 }
-function removeAttachment(i) {
-  const a = pendingAttachments[i];
-  if (a && a.preview) URL.revokeObjectURL(a.preview);
-  pendingAttachments.splice(i, 1);
-  attachNote = "";
-  renderChips();
+function dropAttachment(idx) {
+	const item = queuedFiles[idx];
+	if (item && item.preview) URL.revokeObjectURL(item.preview);
+	queuedFiles.splice(idx, 1);
+	attachmentNote = '';
+	drawChips();
 }
-function clearAttachments() {
-  pendingAttachments.forEach(a => { if (a.preview) URL.revokeObjectURL(a.preview); });
-  pendingAttachments = [];
-  attachNote = "";
-  renderChips();
-}
-
-// Tải file lên khung chat. Đã gặp: "thi thoảng gửi ảnh hoặc file lên nó cứ
-// bị quay mãi", không biết do máy chủ hay do mạng nhà mình. Bản cũ dùng một `fetch` trơn: chip
-// chỉ ghi "đang tải..." không có số nào, kết nối chết giữa đường (Wi-Fi chuyển sóng, proxy giữ
-// kết nối cũ đã đứt) thì cứ quay đủ 3 phút mới chịu báo lỗi, và báo xong thì phải gỡ ra đính lại.
-// Nay:
-//   1. Chip hiện PHẦN TRĂM đã gửi, và tách hẳn hai khúc: "đang gửi 45%" (việc của mạng) với
-//      "máy chủ đang lưu" (việc của máy chủ). Nhìn là biết kẹt ở đâu.
-//   2. Canh KẸT thay cho trần cứng 3 phút: file to trên mạng chậm vẫn đi hết miễn còn nhích;
-//      còn đứng im NaotaUpload.STALL_MS không nhích byte nào thì cắt và TỰ THỬ LẠI (tối đa TAI_THU_LAI lần).
-//   3. Hỏng hẳn thì chip có nút tải lại, bấm là gửi lại đúng file đó, không phải chọn lại.
-// The XHR with progress and the stall watch live in chat-upload.js (NaotaUpload.send, shared with the Team chat); errors
-// carry `kind`: "stall" (network stopped mid way), "server" (sent but no answer), "net" (dropped), "client" (browser).
-const TAI_THU_LAI = window.NaotaUpload.RETRIES;   // automatic retries after a stall or a dropped connection
-function guiUpload(fd, onTien, opt) { return window.NaotaUpload.send(fd, onTien, opt); }
-
-async function uploadFile(file, att) {
-  const isImg = file.type.startsWith("image/");
-  let _xong = null;
-  const moi = !att;
-  if (moi) {
-    att = {
-      name: file.name || "paste.png",
-      kind: isImg ? "image" : "file",
-      preview: isImg ? URL.createObjectURL(file) : null,
-      path: null, size: file.size, sources: null, attachments: null,
-    };
-  }
-  // Giữ lại chính File để nút "tải lại" trên chip gửi lại được mà không phải chọn lại.
-  att.file = file;
-  // File rỗng (0 byte): tải lên chỉ ra một lỗi khó hiểu ở máy chủ. Báo ngay trên chip, nói cách
-  // khác để đưa ảnh vào (ảnh kéo thả trên iPhone có lúc tới tay trình duyệt là rỗng).
-  if (!file.size) {
-    att.uploading = false; att.loi = true; att.statusText = window.t("app.att_empty");
-    att.xong = Promise.resolve();
-    if (moi) pendingAttachments.push(att);
-    renderChips();
-    return;
-  }
-  att.uploading = true; att.loi = false; att.statusText = window.t("app.att_uploading");
-  // Lời hứa "tải xong" (thành hay hỏng đều xong) để sendMessage đợi được thay vì gửi thiếu.
-  att.xong = new Promise(r => { _xong = r; });
-  if (moi) pendingAttachments.push(att);
-  attachNote = "";
-  renderChips();
-  try {
-    await _taiLen(file, att);
-  } finally {
-    att.uploading = false;
-    renderChips();
-    if (_xong) _xong();
-  }
-}
-function _mb(b) { return (b / 1048576).toFixed(1).replace(/\.0$/, ""); }
-async function _taiLen(file, att) {
-  // Chỉ STAGE để Naota đọc - KHÔNG tự convert/lưu. Lưu Sources chỉ khi user yêu cầu.
-  let ve = 0;
-  const onTien = (daGui, tong) => {
-    if (daGui < 0) att.statusText = window.t("app.att_saving");
-    else {
-      const pct = tong ? Math.min(99, Math.floor(daGui * 100 / tong)) : 0;
-      att.statusText = tong >= 1048576
-        ? window.t("app.att_progress_mb", { pct, done: _mb(daGui), total: _mb(tong) })
-        : window.t("app.att_progress", { pct });
-    }
-    // progress nổ dày đặc; vẽ lại chip tối đa 4 lần/giây là đủ mắt thấy nhích.
-    const bay = Date.now();
-    if (daGui < 0 || bay - ve > 250) { ve = bay; renderChips(); }
-  };
-  for (let lan = 0; ; lan++) {
-    const fd = new FormData();
-    fd.append("file", file, att.name);
-    fd.append("brain", currentBrainPath());
-    let resp;
-    try {
-      resp = await guiUpload(fd, onTien);
-    } catch (e) {
-      const kind = (e && e.kind) || (e && e.name === "TypeError" ? "client" : "net");
-      if (kind === "client") {
-        try { console.error("[upload] browser-side error:", e); } catch (_e) {}
-        att.loi = true;
-        att.statusText = window.t("app.att_client_err", { msg: String((e && (e.detail || e.message)) || e).slice(0, 80) });
-        return;
-      }
-      // Mạng đứng/đứt thì tự thử lại (máy chủ có lưu dở cũng vô hại: mỗi lần là một tên
-      // file tạm riêng). Máy chủ im sau khi đã nhận đủ thì KHÔNG thử lại vòng vòng.
-      if (kind !== "server" && lan < TAI_THU_LAI) {
-        att.statusText = window.t("app.att_retrying", { n: lan + 2 });
-        renderChips();
-        await new Promise(r => setTimeout(r, 1500 * (lan + 1)));
-        continue;
-      }
-      att.loi = true;
-      att.statusText = kind === "server" ? window.t("app.att_server_slow")
-        : kind === "stall" ? window.t("app.att_stalled") : window.t("app.err_net_low");
-      return;
-    }
-    if (resp.status < 200 || resp.status >= 300) {
-      att.loi = true;
-      att.statusText = window.t("app.att_server_err", { code: resp.status });
-      return;
-    }
-    let up = null;
-    try { up = JSON.parse(resp.text); } catch (e) {}
-    if (!up || !up.ok) {
-      att.loi = true;
-      att.statusText = up && up.error ? (window.t("app.err_low") + ": " + up.error) : window.t("app.att_upload_err");
-      return;
-    }
-    att.path = up.staged; att.name = up.name; att.size = up.size; att.kind = up.kind;
-    att.url = up.url || "";   // đường xem lại trên máy chủ (bong bóng chat dùng, không phải blob)
-    att.sources = up.sources; att.attachments = up.attachments;
-    att.statusText = "";
-    return;
-  }
-}
-function taiLaiDinhKem(i) {
-  const a = pendingAttachments[i];
-  if (!a || a.uploading || !a.file) return;
-  uploadFile(a.file, a);
+function dropAttachments() {
+	queuedFiles.forEach((item) => {
+		if (item.preview) URL.revokeObjectURL(item.preview);
+	});
+	queuedFiles = [];
+	attachmentNote = '';
+	drawChips();
 }
 
-const attachBtn = document.getElementById("attachBtn");
-if (attachBtn) attachBtn.addEventListener("click", () => fileInput.click());
-fileInput.addEventListener("change", () => {
-  [...fileInput.files].forEach(f => uploadFile(f));
-  fileInput.value = "";
+// Chat file upload. The chip shows the percent sent and tells the two phases
+// apart ("sending 45%" is the network, "server saving" is the server), so a
+// stuck upload points at its cause. A stall watch replaces a fixed 3-minute cap:
+// large files on slow links finish while bytes keep flowing, and
+// NaotaUpload.STALL_MS with no progress aborts and retries up to the limit.
+// After the last failure the chip offers a retry that resends the same file. The
+// XHR and stall logic live in chat-upload.js (NaotaUpload.send, shared with Team
+// chat); errors carry `kind`: "stall", "server", "net" or "client".
+const UPLOAD_RETRIES = window.NaotaUpload.RETRIES; // auto-retries after a stall or dropped connection
+function guiUpload(form, onProgress, optionEl) {
+	return window.NaotaUpload.send(form, onProgress, optionEl);
+}
+
+async function sendFile(upFile, attEntry) {
+	const isImage = upFile.type.startsWith('image/');
+	let doneCb = null;
+	const isNew = !attEntry;
+	if (isNew) {
+		attEntry = {
+			name: upFile.name || 'paste.png',
+			kind: isImage ? 'image' : 'file',
+			preview: isImage ? URL.createObjectURL(upFile) : null,
+			path: null,
+			size: upFile.size,
+			sources: null,
+			attachments: null,
+		};
+	}
+	// Keep the File object itself so the chip's retry button can resend without
+	// picking it again.
+	attEntry.file = upFile;
+	// Empty (0-byte) file: uploading only yields a cryptic server error. Flag it on
+	// the chip at once and suggest another way to add the image (images dragged on
+	// iPhone sometimes reach the browser empty).
+	if (!upFile.size) {
+		attEntry.uploading = false;
+		attEntry.loi = true;
+		attEntry.statusText = window.t('app.att_empty');
+		attEntry.xong = Promise.resolve();
+		if (isNew) queuedFiles.push(attEntry);
+		drawChips();
+		return;
+	}
+	attEntry.uploading = true;
+	attEntry.loi = false;
+	attEntry.statusText = window.t('app.att_uploading');
+	// An "upload finished" promise (resolved on success or failure) so sendMessage
+	// can wait instead of sending without the file.
+	attEntry.xong = new Promise((resp2) => {
+		doneCb = resp2;
+	});
+	if (isNew) queuedFiles.push(attEntry);
+	attachmentNote = '';
+	drawChips();
+	try {
+		await sendUploadRequest(upFile, attEntry);
+	} finally {
+		attEntry.uploading = false;
+		drawChips();
+		if (doneCb) doneCb();
+	}
+}
+function toMegabytes(node) {
+	return (node / 1048576).toFixed(1).replace(/\.0$/, '');
+}
+async function sendUploadRequest(upFile, attEntry) {
+	// Only STAGE the file for Naota to read; no automatic convert or save. Saving to
+	// Sources happens only on user request.
+	let painted = 0;
+	const onProgress = (sentBytes, totalBytes) => {
+		if (sentBytes < 0) attEntry.statusText = window.t('app.att_saving');
+		else {
+			const percent = totalBytes ? Math.min(99, Math.floor((sentBytes * 100) / totalBytes)) : 0;
+			attEntry.statusText =
+				totalBytes >= 1048576
+					? window.t('app.att_progress_mb', {
+							pct: percent,
+							done: toMegabytes(sentBytes),
+							total: toMegabytes(totalBytes),
+						})
+					: window.t('app.att_progress', { pct: percent });
+		}
+		// Progress events fire densely; repainting the chip at most 4 times per second
+		// is enough to show movement.
+		const nowMs = Date.now();
+		if (sentBytes < 0 || nowMs - painted > 250) {
+			painted = nowMs;
+			drawChips();
+		}
+	};
+	for (let attempt = 0; ; attempt++) {
+		const form = new FormData();
+		form.append('file', upFile, attEntry.name);
+		form.append('brain', currentBrainPath());
+		let reply;
+		try {
+			reply = await guiUpload(form, onProgress);
+		} catch (err) {
+			const noticeKind = (err && err.kind) || (err && err.name === 'TypeError' ? 'client' : 'net');
+			if (noticeKind === 'client') {
+				try {
+					console.error('[upload] browser-side error:', err);
+				} catch (ignoredErr) {}
+				attEntry.loi = true;
+				attEntry.statusText = window.t('app.att_client_err', {
+					msg: String((err && (err.detail || err.message)) || err).slice(0, 80),
+				});
+				return;
+			}
+			// Retry automatically when the network stalls or drops (a partial save on the
+			// server is harmless since each attempt uses its own temp filename). If the
+			// server goes silent after receiving everything, do NOT keep retrying.
+			if (noticeKind !== 'server' && attempt < UPLOAD_RETRIES) {
+				attEntry.statusText = window.t('app.att_retrying', { n: attempt + 2 });
+				drawChips();
+				await new Promise((resp2) => setTimeout(resp2, 1500 * (attempt + 1)));
+				continue;
+			}
+			attEntry.loi = true;
+			attEntry.statusText =
+				noticeKind === 'server'
+					? window.t('app.att_server_slow')
+					: noticeKind === 'stall'
+						? window.t('app.att_stalled')
+						: window.t('app.err_net_low');
+			return;
+		}
+		if (reply.status < 200 || reply.status >= 300) {
+			attEntry.loi = true;
+			attEntry.statusText = window.t('app.att_server_err', { code: reply.status });
+			return;
+		}
+		let upper = null;
+		try {
+			upper = JSON.parse(reply.text);
+		} catch (err) {}
+		if (!upper || !upper.ok) {
+			attEntry.loi = true;
+			attEntry.statusText =
+				upper && upper.error
+					? window.t('app.err_low') + ': ' + upper.error
+					: window.t('app.att_upload_err');
+			return;
+		}
+		attEntry.path = upper.staged;
+		attEntry.name = upper.name;
+		attEntry.size = upper.size;
+		attEntry.kind = upper.kind;
+		attEntry.url = upper.url || ''; // server URL for viewing again (used by bubbles, not blob)
+		attEntry.sources = upper.sources;
+		attEntry.attachments = upper.attachments;
+		attEntry.statusText = '';
+		return;
+	}
+}
+function retryAttachment(idx) {
+	const item = queuedFiles[idx];
+	if (!item || item.uploading || !item.file) return;
+	sendFile(item.file, item);
+}
+
+const attachBtn = document.getElementById('attachBtn');
+if (attachBtn) attachBtn.addEventListener('click', () => filePicker.click());
+filePicker.addEventListener('change', () => {
+	[...filePicker.files].forEach((fileObj) => sendFile(fileObj));
+	filePicker.value = '';
 });
 
-// The composer "+" menu (composer-plus.js) shares the upload path and the attachment list.
+// The composer "+" menu (composer-plus.js) uses the same upload path and
+// attachment list.
 window.NaotaAttach = {
-  pick: () => fileInput.click(),
-  upload: (f) => uploadFile(f),
-  addBrainFile: (it) => {
-    if (!it || !it.path || pendingAttachments.some(a => a.path === it.path)) return;
-    pendingAttachments.push({ name: it.name, kind: it.kind || "file", preview: null, url: it.url || null, path: it.path,
-      size: it.size || 0, sources: null, attachments: null, uploading: false, loi: false, xong: Promise.resolve() });
-    renderChips();
-  },
-  note: (s) => { attachNote = String(s || ""); renderChips(); },
+	pick: () => filePicker.click(),
+	upload: (fileObj) => sendFile(fileObj),
+	addBrainFile: (row) => {
+		if (!row || !row.path || queuedFiles.some((item) => item.path === row.path)) return;
+		queuedFiles.push({
+			name: row.name,
+			kind: row.kind || 'file',
+			preview: null,
+			url: row.url || null,
+			path: row.path,
+			size: row.size || 0,
+			sources: null,
+			attachments: null,
+			uploading: false,
+			loi: false,
+			xong: Promise.resolve(),
+		});
+		drawChips();
+	},
+	note: (str) => {
+		attachmentNote = String(str || '');
+		drawChips();
+	},
 };
 
-// A pasted picture becomes an attachment. Words paste as usual; past 12,000 characters or 150 lines chat-paste.js
-// asks: paste, attach as .txt, or cancel.
-function pasteAsTxt(text) {
-  uploadFile(window.NaotaPaste.textFile(text));
+// Pasting an image adds it as an attachment. Text pastes normally; above 12,000
+// characters or 150 lines chat-paste.js offers: paste, attach as .txt, or
+// cancel.
+function pasteAsTextFile(txt) {
+	sendFile(window.NaotaPaste.textFile(txt));
 }
-// Files go to the main chat only while it shows (Naota screen, or a page with body.on-chat).
-function mainChatOnScreen() {
-  const page = nguCanhTrang();
-  return !page || page === "home" || document.body.classList.contains("on-chat");
+// Files only go to the main chat while it is visible (Naota screen, or a page
+// with body.on-chat).
+function chatIsVisible() {
+	const pageCtx = pageContext();
+	return !pageCtx || pageCtx === 'home' || document.body.classList.contains('on-chat');
 }
-document.addEventListener("paste", (e) => {
-  if (e.defaultPrevented || !mainChatOnScreen()) return;
-  const items = e.clipboardData?.items;
-  if (!items) return;
-  for (const it of items) {
-    if (it.kind === "file") {
-      const f = it.getAsFile();
-      if (f) { chupFile(f).then(uploadFile); e.preventDefault(); }   // chép ngay, như lúc thả
-    }
-  }
-  // Chỉ ô chat. Các ô khác (form Kết nối, đặt tên brain...) giữ Ctrl+V bình thường.
-  if (e.defaultPrevented || e.target !== chatInput) return;
-  const paste = window.NaotaPaste;
-  const txt = e.clipboardData.getData("text/plain") || "";
-  if (!paste || !paste.isLong(txt)) return;   // chữ vừa phải: để trình duyệt tự dán, Ctrl+Z vẫn chạy
-  e.preventDefault();
-  const range = { start: chatInput.selectionStart, end: chatInput.selectionEnd };
-  paste.offer(txt, (value) => paste.insertAt(chatInput, range, value), pasteAsTxt);
+document.addEventListener('paste', (ev) => {
+	if (ev.defaultPrevented || !chatIsVisible()) return;
+	const clipItems = ev.clipboardData?.items;
+	if (!clipItems) return;
+	for (const row of clipItems) {
+		if (row.kind === 'file') {
+			const fileObj = row.getAsFile();
+			if (fileObj) {
+				snapshotFile(fileObj).then(sendFile);
+				ev.preventDefault();
+			} // copy immediately, same as on drop
+		}
+	}
+	// Chat box only. Other fields (Connections form, brain naming...) keep ordinary
+	// Ctrl+V.
+	if (ev.defaultPrevented || ev.target !== chatInput) return;
+	const pasteApi = window.NaotaPaste;
+	const pastedText = ev.clipboardData.getData('text/plain') || '';
+	if (!pasteApi || !pasteApi.isLong(pastedText)) return; // moderate text: let the browser paste so Ctrl+Z works
+	ev.preventDefault();
+	const selRange = { start: chatInput.selectionStart, end: chatInput.selectionEnd };
+	pasteApi.offer(pastedText, (val) => pasteApi.insertAt(chatInput, selRange, val), pasteAsTextFile);
 });
 
-// Drag and drop. A box with its own drop zone (project drawer, Teams, a customer reply) is marked [data-localdrop]:
-// its file stays there.
-const inLocalDrop = (e) => !!(e.target && e.target.closest && e.target.closest("[data-localdrop]"));
-let dragDepth = 0;
-window.addEventListener("dragenter", (e) => {
-  if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) {
-    dragDepth++; if (!inLocalDrop(e) && mainChatOnScreen()) dropOverlay.classList.add("show");
-  }
+// Drag and drop. Boxes with their own drop target (project drawer, Teams, a
+// customer reply) carry [data-localdrop], and files dropped there stay there.
+const isLocalDrop = (ev) =>
+	!!(ev.target && ev.target.closest && ev.target.closest('[data-localdrop]'));
+let dragNesting = 0;
+window.addEventListener('dragenter', (ev) => {
+	if (ev.dataTransfer && [...ev.dataTransfer.types].includes('Files')) {
+		dragNesting++;
+		if (!isLocalDrop(ev) && chatIsVisible()) dropOverlay.classList.add('show');
+	}
 });
-// dragover fires all the time, so it toggles the overlay.
-window.addEventListener("dragover", (e) => {
-  e.preventDefault();
-  if (inLocalDrop(e) || !mainChatOnScreen()) dropOverlay.classList.remove("show");
-  else if (dragDepth > 0) dropOverlay.classList.add("show");
+// dragover fires continuously, so it drives the overlay toggle.
+window.addEventListener('dragover', (ev) => {
+	ev.preventDefault();
+	if (isLocalDrop(ev) || !chatIsVisible()) dropOverlay.classList.remove('show');
+	else if (dragNesting > 0) dropOverlay.classList.add('show');
 });
-window.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; dropOverlay.classList.remove("show"); } });
-// Capture: a drop a local zone stops never bubbles here, and the overlay would stick.
-window.addEventListener("drop", () => { dragDepth = 0; dropOverlay.classList.remove("show"); }, true);
-window.addEventListener("drop", (e) => {
-  if (inLocalDrop(e)) return;   // that zone took it
-  e.preventDefault();           // or the browser opens the file in place of Naota
-  if (!mainChatOnScreen()) return;
-  // chupFile runs inside the event, before any await (see the function).
-  if (e.dataTransfer?.files) [...e.dataTransfer.files].map(chupFile).forEach(p => p.then(f => uploadFile(f)));
+window.addEventListener('dragleave', () => {
+	if (--dragNesting <= 0) {
+		dragNesting = 0;
+		dropOverlay.classList.remove('show');
+	}
 });
-// Chép dữ liệu file NGAY lúc thả hay dán. iPhone chỉ cho đọc file kéo thả (ảnh vừa chụp
-// kéo từ góc màn hình) trong lúc sự kiện đang chạy; tải lên thì đọc SAU đó, lúc quyền đã hết, nên
-// người dùng thấy ảnh hiện trên chip mà gửi thì hỏng. Lệnh đọc phải BẮT ĐẦU đồng bộ trong sự kiện;
-// đọc được thì gói lại thành File mới mang bản sao, không đọc được thì trả file gốc như cũ.
-function chupFile(f) {
-  let doc;
-  try { doc = f.arrayBuffer(); } catch (err) { return Promise.resolve(f); }
-  return Promise.resolve(doc).then((buf) => (buf && buf.byteLength
-    ? new File([buf], f.name || "anh-keo-tha.png", { type: f.type || "application/octet-stream", lastModified: f.lastModified || Date.now() })
-    : f)).catch(() => f);
+// Capture phase: a drop stopped by a local zone never bubbles up here, which
+// would leave the overlay stuck.
+window.addEventListener(
+	'drop',
+	() => {
+		dragNesting = 0;
+		dropOverlay.classList.remove('show');
+	},
+	true,
+);
+window.addEventListener('drop', (ev) => {
+	if (isLocalDrop(ev)) return; // the local zone handled it
+	ev.preventDefault(); // otherwise the browser opens the file over Naota
+	if (!chatIsVisible()) return;
+	// snapshotFile runs inside the event handler, before any await (see that function).
+	if (ev.dataTransfer?.files)
+		[...ev.dataTransfer.files]
+			.map(snapshotFile)
+			.forEach((prog) => prog.then((fileObj) => sendFile(fileObj)));
+});
+// Copy the file's data AT the moment of drop or paste. iPhone allows reading a
+// dragged file (say a fresh screenshot dragged from the screen corner) only
+// while the event is running; the upload reads it LATER, after access has
+// lapsed, so the chip shows the image yet sending fails. The read must START
+// synchronously inside the event; if it succeeds, wrap the copy in a new File,
+// otherwise return the original file as before.
+function snapshotFile(fileObj) {
+	let docText;
+	try {
+		docText = fileObj.arrayBuffer();
+	} catch (failure) {
+		return Promise.resolve(fileObj);
+	}
+	return Promise.resolve(docText)
+		.then((samples) =>
+			samples && samples.byteLength
+				? new File([samples], fileObj.name || 'anh-keo-tha.png', {
+						type: fileObj.type || 'application/octet-stream',
+						lastModified: fileObj.lastModified || Date.now(),
+					})
+				: fileObj,
+		)
+		.catch(() => fileObj);
 }
 
-// ============================================
-// Events
-// ============================================
-// How tall the chat box may grow, measured when asked so a resized window still gets the right limit.
-function chatInputCap() {
-  return document.body.classList.contains("on-chat") ? Math.round(window.innerHeight * 0.4) : 200;
+// == Events == Maximum height the chat box may reach, computed on demand so a
+// resized window still gets the right limit.
+function capChatInput() {
+	return document.body.classList.contains('on-chat') ? Math.round(window.innerHeight * 0.4) : 200;
 }
-chatInput.addEventListener("input", () => {
-  // the send button shows up next to Stop once there is text; and in place of voice chat.
-  if (isProcessing) syncActiveUI(); else updateStopBtn();
-  chatInput.style.height = "auto";
-  // Ô nhập NỞ THEO CHỮ như claude.ai : xuống dòng là thấy toàn bộ văn
-  // bản, không phải cuộn trong một ô 3 dòng. Trần ở trang Trò chuyện là 40% màn hình
-  // (đo lúc gõ nên đổi cỡ cửa sổ vẫn đúng); màn chính ô nhập nằm trong cột phải hẹp hơn
-  // nên trần 200px, quá nữa mới cuộn trong ô. CSS chỉ giữ lưới đỡ 45vh, không chặn nữa.
-  chatInput.style.height = Math.min(chatInput.scrollHeight, chatInputCap()) + "px";
-  sendTypingHint();
-  try { if (chatSuggest) chatSuggest.onInput(); } catch (e) {}
+chatInput.addEventListener('input', () => {
+	// With text present the send button appears beside Stop, replacing voice chat.
+	if (isBusyTurn) syncBusyUi();
+	else refreshStopBtn();
+	chatInput.style.height = 'auto';
+	// The input GROWS WITH ITS TEXT like claude.ai: a new line reveals the whole
+	// message instead of scrolling inside a 3-line box. On the Chat page the cap is
+	// 40% of the screen (measured while typing, so resizing stays correct); on the
+	// main screen the input sits in a narrower right column, so it caps at 200px and
+	// scrolls beyond that. CSS keeps only a 45vh safety net and no longer limits it.
+	chatInput.style.height = Math.min(chatInput.scrollHeight, capChatInput()) + 'px';
+	notifyTyping();
+	try {
+		if (suggestCtl) suggestCtl.onInput();
+	} catch (err) {}
 });
-// tell the server the owner started typing, at most once every 20 s per conversation, so it can reopen this
-// conversation's engine process before the message lands (warm_pool.prewarm). Nothing is sent while a turn runs.
-let _typingHintAt = 0, _typingHintSid = "";
-function sendTypingHint() {
-  // A hint, not a message: with no open socket there is simply nothing to warm.
-  const sid = savedSessionId, now = Date.now();
-  const open = !!ws && ws.readyState === WebSocket.OPEN;
-  const due = sid !== _typingHintSid || now - _typingHintAt >= 20000;
-  if (sid && open && due && !isProcessing && chatInput.value.trim()) {
-    _typingHintAt = now; _typingHintSid = sid;
-    try { ws.send(JSON.stringify({ action: "typing", session_id: sid })); } catch (e) {}
-  }
+// Notify the server that the owner began typing, no more than once per 20 s per
+// conversation, so it can reopen that conversation's engine process before the
+// message arrives (warm_pool.prewarm). Nothing is sent during a running turn.
+let typingHintSentAt = 0,
+	typingHintFor = '';
+function notifyTyping() {
+	// Just a hint, not a message: without an open socket there is nothing to warm
+	// up.
+	const chatId = activeSid,
+		nowTs = Date.now();
+	const isOpen = !!chatSocket && chatSocket.readyState === WebSocket.OPEN;
+	const isDue = chatId !== typingHintFor || nowTs - typingHintSentAt >= 20000;
+	if (chatId && isOpen && isDue && !isBusyTurn && chatInput.value.trim()) {
+		typingHintSentAt = nowTs;
+		typingHintFor = chatId;
+		try {
+			chatSocket.send(JSON.stringify({ action: 'typing', session_id: chatId }));
+		} catch (err) {}
+	}
 }
-// Enter sends on a computer; an IME composition and a touch screen (Enter = new line) never send. The rules live in
-// chat-acts.js (NaotaActs.enterSends) so the Team chat follows the same ones.
-const chatInputComposing = window.NaotaActs.trackComposition(chatInput);
-// the likely next message shows grey in the empty box once Naota answers; Tab (or the ">" after it)
-// fills it in. It stays while the owner types along it, Right Arrow takes one word, and a draft
-// that goes another way is finished after a short pause. Shared with the Team chat (chat-suggest.js).
-const chatSuggest = window.NaotaSuggest ? window.NaotaSuggest.attach({
-  input: () => chatInput,
-  composing: () => chatInputComposing(),
-  maxHeight: () => chatInputCap(),
-  // Dictation and a voice call write into the box themselves: no guessing over them.
-  quiet: () => handsFreeActive() || !!document.querySelector("#hudVoice.dictating"),
-}) : null;
-function dropSuggest() { try { if (chatSuggest) chatSuggest.clear(); } catch (e) {} }
-chatInput.addEventListener("keydown", (e) => {
-  if (chatSuggest && chatSuggest.onKeydown(e)) return;
-  if (window.NaotaActs.enterSends(e, chatInputComposing())) { e.preventDefault(); sendMessage(); }
+// Enter sends on desktop; during IME composition or on touch screens (Enter =
+// newline) it never sends. The logic lives in chat-acts.js
+// (NaotaActs.enterSends) so Team chat behaves the same.
+const imeState = window.NaotaActs.trackComposition(chatInput);
+// After Naota replies, a predicted next message appears grey in the empty box;
+// Tab (or the ">" next to it) accepts it. It persists while the owner types
+// matching text, Right Arrow takes one word, and a draft that diverges is
+// completed after a brief pause. Shared with Team chat (chat-suggest.js).
+const suggestCtl = window.NaotaSuggest
+	? window.NaotaSuggest.attach({
+			input: () => chatInput,
+			composing: () => imeState(),
+			maxHeight: () => capChatInput(),
+			// Dictation and voice calls type into the box themselves, so no suggestions over
+			// them.
+			quiet: () => handsFreeActive() || !!document.querySelector('#hudVoice.dictating'),
+		})
+	: null;
+function hideSuggest() {
+	try {
+		if (suggestCtl) suggestCtl.clear();
+	} catch (err) {}
+}
+chatInput.addEventListener('keydown', (ev) => {
+	if (suggestCtl && suggestCtl.onKeydown(ev)) return;
+	if (window.NaotaActs.enterSends(ev, imeState())) {
+		ev.preventDefault();
+		sendMessage();
+	}
 });
-sendBtn.addEventListener("click", () => sendMessage());
+sendBtn.addEventListener('click', () => sendMessage());
 
-// Chế độ luôn nghe (hands-free): bấm 1 lần → nghe liên tục đến khi bấm lại
-let handsFree = false;
+// Always-listening (hands-free) mode: one press listens continuously until
+// pressed again.
+let talkMode = false;
 
-// Tắt rảnh tay từ chỗ KHÔNG phải cú bấm của người dùng (mic hỏng). Gom về một hàm vì trạng
-// thái này nằm ở ba nơi - biến, lớp CSS của nút, và công tắc loa - và bỏ sót một nơi thì giao
-// diện nói dối: nút vẫn sáng "đang nghe" trong khi không có gì đang nghe cả.
-function tatRanhTay() {
-  adaptive.cancel(); adaptiveContinuation="";
-  adaptiveOutbox.clear();
-  attention.stop(); _liveWaitingWake = false; _liveBusyUntil = 0;
-  _liveToolCount = 0;
-  liveWake.cancelListening();
-  _sendEpoch++;
-  clearTimeout(_tinChoTimer); _tinChoTimer = null; _tinChoLuot = null;
-  _cauChoLuot = []; _cauChoOpts = null;   // cúp máy thì bỏ câu đang chờ lượt
-  clearTimeout(_tinDutMangTimer); _tinDutMangTimer = null; _tinDutMang = [];
-  _choTaiLen = null; _tuGiong = false;
-  handsFree = false;
-  voice.handsFree = false;        // thôi rình ngắt lời ngay, đừng đợi vòng 500 ms
-  voiceBtn.classList.remove("handsfree");
-  // Gọi điện: cúp máy thì ẩn thanh gọi, nút mic về lại "gọi", và lần gọi sau thử lại
-  // đường chính (chuyenSangCoBan chỉ đổi chế độ cho MỘT cuộc gọi).
-  // Bọc try: vài test bóc riêng hàm này ra chạy, ở đó không có thanh gọi.
-  try {
-    _callMuted = false; voice.muted = false;
-    _callSid = null;
-    if (callBar) callBar.hide();
-    voiceBtn.classList.remove("in-call");
-    voiceBtn.title = window.t("bar.mic");
-    voiceBtn.setAttribute("aria-label", window.t("bar.mic"));
-    if (_callInfo && _callInfo.voice_mode) datCheDoGiong(_callInfo.voice_mode);
-    // Cúp máy: thôi đo âm lượng lúc chờ và trả màn hình về tự tắt như thường.
-    tatNgheAmLuong();
-    if (window.NaotaScreenAwake) window.NaotaScreenAwake.release();
-    if (_liveSom) { clearTimeout(_liveSom.henHuy); _liveSom = null; }   // phiên nối sớm (tatLive đóng nó)
-    _cuocGoiDaNoi = false;   // cuộc gọi sau lại được chuyển đường Cơ bản nếu Live không mở
-  } catch (e) {}
-  voice.cancelListening();
-  voice.stopSpeaking();
-  tatLive();
-  // Hang-up: tatLive only suspends the Live audio so the call can reopen after the wait; let it go now.
-  try { if (window.NaotaVoiceLive && window.NaotaVoiceLive.release) window.NaotaVoiceLive.release(); } catch (e) {}
-  runActions(turn.micOff());
-  updateVoiceFocus();
-  try { if (window.NaotaTts) window.NaotaTts.set(false); } catch (e) {}
-  try { updateStopBtn(); } catch (e) {}   // tests lift this function out alone
+// Leave hands-free from something OTHER than a user press (a broken mic).
+// Centralised because the state lives in three places, the variable, the
+// button's CSS class, and the speaker switch, and missing one makes the UI lie:
+// the button still glows "listening" while nothing is listening.
+function stopHandsFree() {
+	adaptUi.cancel();
+	adaptiveCarry = '';
+	adaptivePending.clear();
+	listenGate.stop();
+	liveAwaitingWake = false;
+	liveBusyTill = 0;
+	liveToolCalls = 0;
+	wakeVoice.cancelListening();
+	sendGeneration++;
+	clearTimeout(fillerTimer);
+	fillerTimer = null;
+	queuedFiller = null;
+	fillerQueue = [];
+	fillerOpts = null; // hanging up drops the pending filler line
+	clearTimeout(offlineQueueTimer);
+	offlineQueueTimer = null;
+	offlineQueue = [];
+	uploadWait = null;
+	fromVoice = false;
+	talkMode = false;
+	voice.handsFree = false; // stop barge-in watch now, skip the 500 ms loop
+	voiceBtn.classList.remove('handsfree');
+	// Call: hanging up hides the call bar, resets the mic button to "call", and
+	// makes the next call try the main route again (fallBackToStandard switches mode
+	// for ONE call only). Wrapped in try because some tests extract this function
+	// alone, without a call bar.
+	try {
+		callMicMuted = false;
+		voice.muted = false;
+		callSessionId = null;
+		if (callStrip) callStrip.hide();
+		voiceBtn.classList.remove('in-call');
+		voiceBtn.title = window.t('bar.mic');
+		voiceBtn.setAttribute('aria-label', window.t('bar.mic'));
+		if (callState && callState.voice_mode) setVoiceMode(callState.voice_mode);
+		// On hang-up, stop the waiting-time level meter and let the screen auto-lock
+		// normally again.
+		stopLevelWatch();
+		if (window.NaotaScreenAwake) window.NaotaScreenAwake.release();
+		if (earlyLiveSession) {
+			clearTimeout(earlyLiveSession.henHuy);
+			earlyLiveSession = null;
+		} // early-connected session (stopLive closes it)
+		callConnected = false; // next call may fall back to Basic if Live won't open
+	} catch (err) {}
+	voice.cancelListening();
+	voice.stopSpeaking();
+	stopLive();
+	// Hang-up: stopLive only pauses Live audio so the call can resume after the wait;
+	// release it now.
+	try {
+		if (window.NaotaVoiceLive && window.NaotaVoiceLive.release) window.NaotaVoiceLive.release();
+	} catch (err) {}
+	applyActions(turnTaker.micOff());
+	refreshVoiceFocus();
+	try {
+		if (window.NaotaTts) window.NaotaTts.set(false);
+	} catch (err) {}
+	try {
+		refreshStopBtn();
+	} catch (err) {} // tests run this function on its own
 }
 
-// Câu báo lỗi mic. Nói ĐÚNG nguyên nhân, vì ba nguyên nhân cần ba hành động khác hẳn nhau và
-// câu chung "hãy cấp quyền" là lời khuyên KHÔNG LÀM ĐƯỢC với hai trong ba trường hợp.
-function alertMic(err) {
-  if (err === "not-allowed") {
-    // Trang không chạy ở ngữ cảnh bảo mật thì trình duyệt chặn thẳng, và KHÔNG hề hỏi quyền.
-    // Bảo họ "cấp quyền" lúc này là chỉ họ đi tìm một cái nút không tồn tại. Hay gặp khi mở
-    // Naota qua địa chỉ LAN hoặc tên miền chưa có HTTPS.
-    if (!window.isSecureContext) {
-      alert(window.t("app.mic_insecure") + "\n" + "\n"
-        + window.t("app.mic_insecure_fix"));
-    } else {
-      alert(window.t("app.mic_denied") + "\n" + "\n"
-        + window.t("app.mic_denied_fix"));
-    }
-  } else if (err === "audio-capture") {
-    // Trước đây lỗi này im lặng hoàn toàn: mic không bao giờ chạy mà không ai nói vì sao.
-    alert(window.t("app.mic_none") + "\n" + "\n"
-      + window.t("app.mic_none_fix"));
-  } else if (err === "service-not-allowed") {
-    alert(window.t("app.mic_service_blocked") + "\n" + "\n"
-      + window.t("app.mic_service_blocked_fix"));
-  } else if (err === "not-supported") {
-    alert(window.t("app.mic_unsupported"));
-  }
-  // Lỗi khác (mạng, start-failed…) KHÔNG hiện hộp thoại: chúng thoáng qua và tự thử lại được,
-  // còn hộp thoại thì chặn cứng cả trang.
+// Mic error message. Name the ACTUAL cause, since the three causes need very
+// different fixes and a blanket "grant permission" is advice that cannot work in
+// two of the three cases.
+function warnMicError(failure) {
+	if (failure === 'not-allowed') {
+		// Outside a secure context the browser blocks the mic outright and never asks
+		// for permission. Telling users to "grant access" sends them hunting for a
+		// button that does not exist. Common when Naota is opened via a LAN address or a
+		// domain without HTTPS.
+		if (!window.isSecureContext) {
+			alert(window.t('app.mic_insecure') + '\n' + '\n' + window.t('app.mic_insecure_fix'));
+		} else {
+			alert(window.t('app.mic_denied') + '\n' + '\n' + window.t('app.mic_denied_fix'));
+		}
+	} else if (failure === 'audio-capture') {
+		// This error used to be fully silent: the mic never worked and nothing explained
+		// why.
+		alert(window.t('app.mic_none') + '\n' + '\n' + window.t('app.mic_none_fix'));
+	} else if (failure === 'service-not-allowed') {
+		alert(
+			window.t('app.mic_service_blocked') + '\n' + '\n' + window.t('app.mic_service_blocked_fix'),
+		);
+	} else if (failure === 'not-supported') {
+		alert(window.t('app.mic_unsupported'));
+	}
+	// Other errors (network, start-failed...) get NO dialog: they are transient and
+	// retry on their own, whereas a dialog blocks the whole page.
 }
-voiceBtn.addEventListener("click", () => {
-  if (voiceMode !== "live" && !voice.isSupported()) { alert(window.t("app.voice_unsupported")); return; }
-  handsFree = !handsFree;
-  if (handsFree) attention.start();
-  voiceBtn.classList.toggle("handsfree", handsFree);
-  updateStopBtn();
-  if (handsFree) {
-    // Bấm mic là GỌI: hiện thanh gọi, nút mic thành Cúp máy.
-    _callMuted = false;
-    _callSid = savedSessionId || null;
-    voiceBtn.classList.add("in-call");
-    voiceBtn.title = window.t("call.hangup");
-    voiceBtn.setAttribute("aria-label", window.t("call.hangup"));
-    if (callBar) { callBar.show(tenDuongGoi()); capNhatThanhGoi(); }
-    // Giữ màn hình sáng suốt cuộc gọi: điện thoại khoá màn hình là trình duyệt cắt mic.
-    try { if (window.NaotaScreenAwake) window.NaotaScreenAwake.hold(); } catch (e) {}
-  }
-  voice.handsFree = handsFree && voiceMode !== "live";   // bật ngay, không đợi vòng 500 ms
-  // Loa đi theo mic : bật nghe là muốn NÓI CHUYỆN bằng giọng, nên
-  // Naota phải đáp bằng giọng; tắt nghe là quay về gõ chữ, Naota im. Điện thoại từng không
-  // có chỗ nào bật loa cả, nên gộp vào mic là một nút lo cả hai chiều.
-  try { if (window.NaotaTts) window.NaotaTts.set(handsFree); } catch (e) {}
-  // Voice V2 bậc Live: nút mic mở phiên nghe nói thẳng thay cho Web Speech + TTS.
-  if (voiceMode === "live") {
-    // unlock the call's audio inside this press, so a session reopened later without one (after the wait)
-    // still hears and sounds on an iPhone (voice-live.js unlock).
-    if (handsFree) { try { if (window.NaotaVoiceLive && window.NaotaVoiceLive.unlock) window.NaotaVoiceLive.unlock(); } catch (e) {} }
-    // a call answered from the incoming-call card opens with its reminder line (goiDenTheoLich).
-    if (handsFree) batLive(layMoDauGoiDen());
-    else tatRanhTay();
-    return;
-  }
-  if (handsFree) {
-    adaptive.start();
-    voice.startListening();
-  } else {
-    tatRanhTay();
-  }
+voiceBtn.addEventListener('click', () => {
+	if (callMode !== 'live' && !voice.isSupported()) {
+		alert(window.t('app.voice_unsupported'));
+		return;
+	}
+	talkMode = !talkMode;
+	if (talkMode) listenGate.start();
+	voiceBtn.classList.toggle('handsfree', talkMode);
+	refreshStopBtn();
+	if (talkMode) {
+		// Pressing the mic starts a CALL: the call bar appears and the mic button
+		// becomes Hang up.
+		callMicMuted = false;
+		callSessionId = activeSid || null;
+		voiceBtn.classList.add('in-call');
+		voiceBtn.title = window.t('call.hangup');
+		voiceBtn.setAttribute('aria-label', window.t('call.hangup'));
+		if (callStrip) {
+			callStrip.show(callRouteName());
+			refreshCallBar();
+		}
+		// Keep the screen awake during the call: when a phone locks, the browser cuts
+		// the mic.
+		try {
+			if (window.NaotaScreenAwake) window.NaotaScreenAwake.hold();
+		} catch (err) {}
+	}
+	voice.handsFree = talkMode && callMode !== 'live'; // enable now, skip the 500 ms loop
+	// Speaker follows the mic: turning listening on means a voice conversation, so
+	// Naota answers aloud; turning it off returns to typing and Naota stays silent.
+	// Phones had no other speaker toggle, so one mic button covers both directions.
+	try {
+		if (window.NaotaTts) window.NaotaTts.set(talkMode);
+	} catch (err) {}
+	// Live tier: the mic button opens a direct speech session in place of Web Speech
+	// + TTS.
+	if (callMode === 'live') {
+		// Unlock call audio during this press, so a session reopened later without a
+		// press (after the wait) can still hear and play on iPhone (voice-live.js
+		// unlock).
+		if (talkMode) {
+			try {
+				if (window.NaotaVoiceLive && window.NaotaVoiceLive.unlock) window.NaotaVoiceLive.unlock();
+			} catch (err) {}
+		}
+		// a call taken from the incoming-call card starts with its reminder line
+		// (incomingFromReminder).
+		if (talkMode) startLive(takeIncomingOpener());
+		else stopHandsFree();
+		return;
+	}
+	if (talkMode) {
+		adaptUi.start();
+		voice.startListening();
+	} else {
+		stopHandsFree();
+	}
 });
 
-// ---- Micro: máy tự lo, không còn ô cài đặt (voice-call-spec mục 5) ----
-// Im lặng bao lâu thì gửi: mặc định 1,2 giây; máy nào đã chọn mức khác ở bản cũ thì giữ mức đó
-// (giá trị cũ vẫn dùng tiếp). Ngắt lời Naota bằng giọng: LUÔN bật, vì gọi điện mà không chen
-// ngang được là cuộc gọi một chiều; khoá cũ naota.bargeIn = "0" không còn ô nào để bật lại nên
-// không đọc nữa.
-(function () {
-  const ep = parseInt(localStorage.getItem("naota.endpoint") || "1200", 10);
-  turn.opts.minDelay = [500, 800, 1200].includes(ep) ? ep : 1200;
-  voice.bargeEnabled = true;
+// ---- Microphone: handled automatically, no settings field (voice-call-spec
+// section 5) ---- Silence before sending defaults to 1.2 seconds; a device that
+// chose another value in an older version keeps it (the old value still
+// applies). Voice barge-in on Naota is ALWAYS on, since a call you cannot
+// interrupt is one-way; the old key naota.bargeIn = "0" has no field to
+// re-enable it, so it is ignored.
+(() => {
+	const endpointMs = parseInt(localStorage.getItem('naota.endpoint') || '1200', 10);
+	turnTaker.opts.minDelay = [500, 800, 1200].includes(endpointMs) ? endpointMs : 1200;
+	voice.bargeEnabled = true;
 })();
 
-// Tự nghe lại khi rảnh (không đang xử lý, không đang nói) - giữ mic sống ở hands-free
+// Resume listening when idle (not processing, not speaking) to keep the mic
+// alive in hands-free.
 setInterval(() => {
-  // Cờ rảnh tay cho voice.js: NGẮT LỜI chỉ được rình khi người dùng đang thật sự nói chuyện
-  // bằng giọng. Đồng bộ ở đây chứ không rải theo từng chỗ bật/tắt rảnh tay (nút mic, Esc,
-  // mic hỏng, phiên Live đóng - năm nơi), vì sót một nơi là ngắt lời hoặc chết câm hoặc rình
-  // cả lúc người ta đã quay về gõ chữ. Vòng này chạy hai lần mỗi giây nên lệch không đáng kể.
-  tickVoiceFocus();
-  voice.handsFree = handsFree && voiceMode !== "live" && !attention.waiting();
-  // `micHong()` là chốt thứ hai (chốt thứ nhất là tatRanhTay() trong onError). Giữ cả hai vì
-  // vòng này chạy hai lần mỗi giây: sót một nhịp là một hộp thoại nữa đập vào mặt người dùng.
-  //
-  // KHÔNG còn đòi `!isProcessing`: trong lúc Naota đang nghĩ, người ta vẫn phải nói chen vào
-  // hay nói thêm ngữ cảnh được, y như nói chuyện với người thật. Chốt cũ đóng mic suốt thời
-  // gian xử lý (có khi vài chục giây) nên nói vào chỗ trống, không ai nghe (đã gặp
-  // thực tế). Tin nói lúc ấy đi qua sendMessage: nó dừng lượt cũ rồi gửi lại câu mới, và tin
-  // đầu đã nằm trong kho phiên nên model vẫn thấy đủ ngữ cảnh.
-  if (handsFree && voiceMode !== "live" && !voice.isListening && (!voice.isSpeaking() || voice._awaitingFirstAudio)
-      && !voice.isTranscribing && adaptive.canListen()
-      && !(voice.micHong && voice.micHong())) {
-    voice.startListening(true, !!voice._awaitingFirstAudio);   // giữ audio đang tải cho tới khi có chữ mới
-  }
+	// Hands-free flag for voice.js: barge-in should only be watched while the user
+	// is genuinely talking by voice. It is synced here rather than at each place
+	// hands-free toggles (mic button, Esc, mic failure, Live session closing: five
+	// spots), because missing one causes false interrupts, dead silence, or
+	// listening after the user went back to typing. This loop runs twice a second,
+	// so drift is negligible.
+	voiceFocusTick();
+	voice.handsFree = talkMode && callMode !== 'live' && !listenGate.waiting();
+	// `micHong()` is the second guard (the first is stopHandsFree() in onError). Both
+	// stay because this loop runs twice a second, and one missed tick means another
+	// dialog in the user's face. The `!isBusyTurn` requirement is gone: while
+	// Naota is thinking, people must still be able to interject or add context, as
+	// with a real person. The old guard shut the mic for the whole processing time
+	// (sometimes tens of seconds), so speech went unheard, which happened in
+	// practice. A message spoken then goes through sendMessage, which stops the old
+	// turn and resends with the new line; the first message is already in the
+	// session store, so the model keeps full context.
+	if (
+		talkMode &&
+		callMode !== 'live' &&
+		!voice.isListening &&
+		(!voice.isSpeaking() || voice._awaitingFirstAudio) &&
+		!voice.isTranscribing &&
+		adaptUi.canListen() &&
+		!(voice.micHong && voice.micHong())
+	) {
+		voice.startListening(true, !!voice._awaitingFirstAudio); // keep loading audio until new text arrives
+	}
 }, 500);
 
-document.getElementById("voiceFocusResume").addEventListener("click", () => {
-  // A press: unlock the Live audio again before the session reopens (voice-live.js unlock).
-  try { if (voiceMode === "live" && window.NaotaVoiceLive && window.NaotaVoiceLive.unlock) window.NaotaVoiceLive.unlock(); } catch (e) {}
-  resumeVoiceFocus();
+document.getElementById('voiceFocusResume').addEventListener('click', () => {
+	// On a press, unlock Live audio again before the session reopens (voice-live.js
+	// unlock).
+	try {
+		if (callMode === 'live' && window.NaotaVoiceLive && window.NaotaVoiceLive.unlock)
+			window.NaotaVoiceLive.unlock();
+	} catch (err) {}
+	continueVoiceFocus();
 });
 
-// Phím Space KHÔNG còn mở mic : bấm mic là gọi, Esc là cúp. Bỏ để
-// không ai lỡ chạm Space mà mở mic, và không còn kiểu bộ đàm song song với kiểu gọi điện.
-document.addEventListener("keydown", (e) => {
-  if (e.code === "Escape") {
-    // Esc chỉ thoát chế độ rảnh tay + tắt mic + đóng popup node nếu đang mở. KHÔNG còn dừng câu
-    // trả lời hay ngắt Naota đang nói (đã bỏ theo yêu cầu - đã có nút bật/tắt tiếng và nút Dừng).
-    tatRanhTay();
-    try { if (window.NaotaTts) window.NaotaTts.set(false); } catch (e2) {}   // Esc = thoát nói chuyện bằng giọng
-    if (typeof closeNodePopup === "function") closeNodePopup();
-  }
+// Space no longer opens the mic: the mic button calls and Esc hangs up. Removed
+// so a stray Space press cannot start listening, and so a walkie-talkie mode
+// does not coexist with the call mode.
+document.addEventListener('keydown', (ev) => {
+	if (ev.code === 'Escape') {
+		// Esc only leaves hands-free, turns off the mic, and closes the node popup if
+		// open. It no longer stops the reply or interrupts Naota speaking (removed on
+		// request, since mute and Stop buttons exist).
+		stopHandsFree();
+		try {
+			if (window.NaotaTts) window.NaotaTts.set(false);
+		} catch (err2) {} // Esc = leave voice conversation
+		if (typeof hideNodePopup === 'function') hideNodePopup();
+	}
 });
 
-// Reset
-document.getElementById("resetBtn").addEventListener("click", () => {
-  tatRanhTay();
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ action: "reset" }));
-  chatArea.innerHTML = "";
-  convo = []; savedSessionId = null;   // xoá phiên đã lưu (số liệu giữ nguyên)
-  persistSession();
+// Reset button.
+document.getElementById('resetBtn').addEventListener('click', () => {
+	stopHandsFree();
+	if (chatSocket && chatSocket.readyState === WebSocket.OPEN)
+		chatSocket.send(JSON.stringify({ action: 'reset' }));
+	chatArea.innerHTML = '';
+	chatLog = [];
+	activeSid = null; // forget the saved session (stats kept)
+	saveSession();
 });
 
-// ---- Chọn giọng / tốc độ / ngôn ngữ nghe ----
-// bảy thẻ radio giọng + thanh trượt tốc độ + hai thẻ ngôn ngữ nghe đổi hết thành ô
-// chọn, và popover nổi (di sản từ hồi bộ chọn nằm trên thanh tiêu đề) đã gỡ - mọi thứ nay
-// nằm thẳng trong trang Cài đặt. KHOÁ localStorage giữ nguyên nên không ai bị reset.
-const voiceSel = document.getElementById("voiceSel");
-const rateSel = document.getElementById("rateSel");
-const savedVoice = localStorage.getItem("naota.voice") || "en-US-EmmaMultilingualNeural";
-const savedRate = parseFloat(localStorage.getItem("naota.rate") || "1.10");
-// Ngôn ngữ NGHE theo ngôn ngữ giao diện (bỏ ô "Ngôn ngữ nghe"): en thì en-US, còn lại
-// vi-VN. Câu Việt xen tiếng Anh đã có tai nghe lại (voice_ear) lo, không cần chọn tay nữa.
-function recLangTheoGiaoDien() {
-  try { return (window.NaotaI18n && window.NaotaI18n.lang() === "en") ? "en-US" : "vi-VN"; } catch (e) { return "vi-VN"; }
+// ---- Voice / speed / listening language pickers ---- The seven voice radio
+// cards, the speed slider and the two listening-language cards became select
+// boxes, and the floating popover (a leftover from when the picker lived in the
+// title bar) is gone; everything now sits directly in Settings. The localStorage
+// keys are unchanged, so nobody gets reset.
+const voiceSel = document.getElementById('voiceSel');
+const rateSelect = document.getElementById('rateSel');
+const storedVoice = localStorage.getItem('naota.voice') || 'en-US-EmmaMultilingualNeural';
+const storedRate = parseFloat(localStorage.getItem('naota.rate') || '1.10');
+// Listening language follows the UI language (the "Listening language" field is
+// gone): en -> en-US, anything else -> vi-VN. Vietnamese mixed with English is
+// already handled by the re-listening ear (voice_ear), so no manual choice is
+// needed.
+function speechLangForUi() {
+	try {
+		return window.NaotaI18n && window.NaotaI18n.lang() === 'en' ? 'en-US' : 'vi-VN';
+	} catch (err) {
+		return 'vi-VN';
+	}
 }
-function rateToPct(r) { const p = ((r - 1) * 100).toFixed(0); return (p >= 0 ? "+" : "") + p + "%"; }
-// Gán value cho <select> mà giá trị đó không có trong danh sách thì select về RỖNG (ô trắng,
-// không lỗi, không ai biết). Nên mọi chỗ gán đều phải có đường lùi.
-function _chonHoacDau(sel, val) {
-  if (!sel) return val;
-  sel.value = val;
-  if (!sel.value) sel.selectedIndex = 0;
-  return sel.value;
+function rateAsPercent(resp2) {
+	const prog = ((resp2 - 1) * 100).toFixed(0);
+	return (prog >= 0 ? '+' : '') + prog + '%';
 }
-const voiceNow = _chonHoacDau(voiceSel, savedVoice);
-const recNow = recLangTheoGiaoDien();
-// Tốc độ: thanh trượt cũ đẻ ra giá trị bất kỳ (1,37×) còn ô chọn chỉ có 5 mức, nên phải NÉO
-// về mức gần nhất thay vì bỏ trống ô.
-let rateNow = savedRate;
-if (rateSel) {
-  let gan = null;
-  Array.from(rateSel.options).forEach(o => {
-    const x = parseFloat(o.value);
-    if (gan === null || Math.abs(x - savedRate) < Math.abs(gan - savedRate)) gan = x;
-  });
-  if (gan !== null) { rateNow = gan; rateSel.value = gan.toFixed(2); }
+// Assigning a <select> a value missing from its options silently blanks it
+// (empty box, no error, nobody notices). Every assignment therefore needs a
+// fallback.
+function pickOrFirst(selection, selectVal) {
+	if (!selection) return selectVal;
+	selection.value = selectVal;
+	if (!selection.value) selection.selectedIndex = 0;
+	return selection.value;
 }
-voice.setVoice(voiceNow); voice.setRate(rateToPct(rateNow)); voice.setRecognitionLang(recNow);
-if (voiceSel) voiceSel.addEventListener("change", () => {
-  voice.setVoice(voiceSel.value); localStorage.setItem("naota.voice", voiceSel.value);
-});
-if (rateSel) rateSel.addEventListener("change", () => {
-  const r = parseFloat(rateSel.value);
-  voice.setRate(rateToPct(r)); localStorage.setItem("naota.rate", r.toString());
-});
-window.addEventListener("naota:i18n", () => {
-  const lang = recLangTheoGiaoDien();
-  if (lang === voice.lang && !voice.langAuto) return;
-  tatRanhTay();
-  voice.setRecognitionLang(lang);
-});
-// Nút "Nghe thử" của thẻ Giọng nói (console.js renderVoiceCard) khi đường gọi là Cơ bản: đọc một
-// câu bằng giọng đang chọn. force: nghe thử là hành động chủ động, phải kêu kể cả khi loa đang tắt.
-window.NaotaVoiceSample = () => voice.speak(window.t("app.voice_sample"), { force: true });
-// Loa đi theo cuộc gọi: bấm mic là gọi (bật loa), cúp máy là tắt (quick-settings.js giữ trạng thái).
-// Công tắc "Đọc trả lời bằng giọng" ở Cài đặt đã bỏ vì trùng với nút mic.
-
-// Resume AudioContext khi user tương tác lần đầu (để analyser pulse hoạt động)
-function resumeAudio() {
-  try { voice._ensureCtx(); } catch (e) {}
+const currentVoice = pickOrFirst(voiceSel, storedVoice);
+const speechLang = speechLangForUi();
+// Speed: the old slider produced arbitrary values (1.37x) while the select has
+// only 5 steps, so SNAP to the nearest step rather than leaving the box blank.
+let currentRate = storedRate;
+if (rateSelect) {
+	let nearest = null;
+	Array.from(rateSelect.options).forEach((opt2) => {
+		const other = parseFloat(opt2.value);
+		if (nearest === null || Math.abs(other - storedRate) < Math.abs(nearest - storedRate))
+			nearest = other;
+	});
+	if (nearest !== null) {
+		currentRate = nearest;
+		rateSelect.value = nearest.toFixed(2);
+	}
 }
-document.addEventListener("click", resumeAudio, { once: true });
-document.addEventListener("keydown", resumeAudio, { once: true });
+voice.setVoice(currentVoice);
+voice.setRate(rateAsPercent(currentRate));
+voice.setRecognitionLang(speechLang);
+if (voiceSel)
+	voiceSel.addEventListener('change', () => {
+		voice.setVoice(voiceSel.value);
+		localStorage.setItem('naota.voice', voiceSel.value);
+	});
+if (rateSelect)
+	rateSelect.addEventListener('change', () => {
+		const resp2 = parseFloat(rateSelect.value);
+		voice.setRate(rateAsPercent(resp2));
+		localStorage.setItem('naota.rate', resp2.toString());
+	});
+window.addEventListener('naota:i18n', () => {
+	const langCode = speechLangForUi();
+	if (langCode === voice.lang && !voice.langAuto) return;
+	stopHandsFree();
+	voice.setRecognitionLang(langCode);
+});
+// "Try it" button on the Voice card (console.js renderVoiceCard) on the Basic
+// call route: reads one sentence in the chosen voice. force: a preview is an
+// explicit action, so it plays even with the speaker off.
+window.NaotaVoiceSample = () => voice.speak(window.t('app.voice_sample'), { force: true });
+// Speaker tracks the call: pressing the mic calls (speaker on), hanging up turns
+// it off (quick-settings.js keeps state). The "Read replies aloud" switch in
+// Settings was dropped as a duplicate of the mic button. Resume the AudioContext
+// on the first user interaction so the analyser pulse works.
+function wakeAudio() {
+	try {
+		voice._ensureCtx();
+	} catch (err) {}
+}
+document.addEventListener('click', wakeAudio, { once: true });
+document.addEventListener('keydown', wakeAudio, { once: true });
 
-
-// Nhãn hiển thị cho TỪNG provider. Trước đây chỉ có hai nhánh openrouter-hoặc-CLI, nên chọn
-// Groq/Gemini/OpenAI đều bị dán nhãn "CLI" - vừa sai, vừa phạm đúng luật trong CLAUDE.md là
-// phải trả lời ĐÚNG engine đang chạy.
+// Display label for EACH provider. There used to be only two branches,
+// openrouter or CLI, so Groq/Gemini/OpenAI all showed "CLI", which is wrong and
+// breaks the CLAUDE.md rule of naming the engine actually running.
 const ENGINE_LABEL = {
-  "anthropic-cli": "Claude Code", "openai-oauth": "ChatGPT", "openrouter": "OpenRouter",
-  "openai": "OpenAI", "anthropic-api": "Anthropic", "gemini": "Gemini", "groq": "Groq",
-  "deepseek": "DeepSeek", "ollama": "Ollama",
-  // Hai engine CLI gói thuê bao. Nhãn phải TÁCH khỏi nhà cung cấp API cùng tên: khác đường
-  // và khác hoá đơn (gói đã trả, so với API key trả theo lượt gọi).
-  "grok-cli": "Grok Build", "antigravity-cli": "Antigravity",
-  // A gateway the owner points Naota at: the label says which wire format, not who serves it.
-  "openai-compat": "OpenAI Compatible", "anthropic-compat": "Anthropic Compatible",
+	'anthropic-cli': 'Claude Code',
+	'openai-oauth': 'ChatGPT',
+	'openrouter': 'OpenRouter',
+	'openai': 'OpenAI',
+	'anthropic-api': 'Anthropic',
+	'gemini': 'Gemini',
+	'groq': 'Groq',
+	'deepseek': 'DeepSeek',
+	'ollama': 'Ollama',
+	// The two subscription-plan CLI engines. Their labels must stay distinct from
+	// the API provider of the same name: different route and different billing (a
+	// paid plan versus a per-call API key).
+	'grok-cli': 'Grok Build',
+	'antigravity-cli': 'Antigravity',
+	// An owner-configured gateway: the label names the wire format, not the vendor
+	// behind it.
+	'openai-compat': 'OpenAI Compatible',
+	'anthropic-compat': 'Anthropic Compatible',
 };
-// Một dòng nhỏ dưới câu trả lời: lượt này chạy BẰNG GÌ, ở chế độ nào, và tốn bao nhiêu
-// token vào. Trước đây chuyện này hoàn toàn vô hình - chỉ lộ ra khi nhà cung cấp báo vượt hạn
-// mức, tức là đã muộn. Thấy được thì người dùng tự biết mức vừa bật có ăn thật hay không.
-// Tên NÓI ĐÚNG NÓ LÀM GÌ, không phải nó cũ hay mới. "Đường cũ" là góc nhìn của người viết
-// code; với người dùng đó là chế độ gửi đủ mọi thứ, an toàn nhất, và đúng là thứ họ chọn khi
-// bấm "Tắt" - gọi nó là "cũ" vừa nghe như đang xin lỗi, vừa làm người ta tưởng máy đang hỏng.
-// Tên ở đây khớp tên nút bên trang Mức dùng để nhìn một dòng là biết mình đang ở đâu.
-//
-// Engine+model đứng ĐẦU dòng này. Trước đây nó là một badge riêng ở đầu khung hội
-// thoại, và badge ấy có hai vấn đề: nó chiếm chỗ để lặp lại thứ thanh model ngay dưới ô chat
-// đã nói, và nó chỉ nói về LƯỢT CUỐI - cuộn ngược lên một hội thoại từng đổi model, hay từng
-// bị đẩy sang model dự phòng lúc model chính quá tải, thì badge nói sai về mọi tin phía trên.
-// Gắn vào TỪNG TIN thì mỗi tin tự khai đúng bộ não đã sinh ra nó, và đầu khung được trả lại.
-const CTX_PATH_LABEL = {
-  legacy: "app.ctx_legacy", sources: "app.ctx_sources", fast: "app.ctx_fast",
-  readonly: "app.ctx_readonly", orchestrator: "app.ctx_orchestrator", write: "app.ctx_write",
-  workflow: "app.ctx_workflow",
-  // Bot chuyên trách vốn nhẹ hơn cả mức Siêu tiết kiệm (không CLAUDE.md, không MEMORY.md,
-  // không đặc tả tool) nên nó có tên riêng - gộp vào "Đầy đủ" là nói ngược hẳn sự thật.
-  bot: "app.ctx_bot",
+// Footer line under each reply: engine, model, mode and input tokens of that
+// turn, so users can see whether the mode they picked pays off before any quota
+// warning. Labels say what each mode does and match the buttons on the Usage
+// page; "send everything" is what "Off" selects and is the safest. Engine and
+// model sit on every message rather than in one chat-wide badge, so a chat that
+// changed models or fell back to a backup still credits each answer to the brain
+// that wrote it.
+const CONTEXT_PATH_LABELS = {
+	legacy: 'app.ctx_legacy',
+	sources: 'app.ctx_sources',
+	fast: 'app.ctx_fast',
+	readonly: 'app.ctx_readonly',
+	orchestrator: 'app.ctx_orchestrator',
+	write: 'app.ctx_write',
+	workflow: 'app.ctx_workflow',
+	// A dedicated bot is lighter even than Ultra-saving mode (no CLAUDE.md, no
+	// MEMORY.md, no tool specs), so it has its own name; lumping it under "Full"
+	// would state the reverse of the truth.
+	bot: 'app.ctx_bot',
 };
-function _renderCtxLine(msgEl, data) {
-  // Có engine mà chưa có ctx_path thì VẪN vẽ: hai thứ đến từ hai chỗ khác nhau trong payload,
-  // và bỏ cả dòng chỉ vì thiếu một nửa là mất luôn nửa đang có.
-  if (!msgEl || !data || !(data.ctx_path || data.engine)) return;
-  const cu = data.ctx_path === "legacy";
-  const old = msgEl.querySelector(".msg-ctx");
-  if (old) old.remove();
-  const el = document.createElement("div");
-  // Lớp "saved" (tô khác) chỉ có nghĩa khi BIẾT lượt này đi đường tiết kiệm. Không có ctx_path
-  // thì đừng đoán - gắn bừa là nói dối bằng màu sắc.
-  el.className = "msg-ctx" + (data.ctx_path && !cu ? " saved" : "");
-  // Bấm vào là sang trang Mức dùng, nơi có khối chọn mức ngay đầu trang - thấy chế độ đang
-  // chạy mà không biết chỉnh ở đâu thì thông tin đó cũng chỉ để bực mình.
-  el.dataset.usageGoto = "usage";
-  const phan = [];
-  if (data.engine) {
-    // Tên model cắt ngắn cho vừa dòng; tên đầy đủ nằm ở tooltip bên dưới.
-    phan.push((ENGINE_LABEL[data.engine] || data.engine)
-              + (data.model ? " · " + _shortModel(data.model) : ""));
-  }
-  if (data.ctx_path) phan.push(CTX_PATH_LABEL[data.ctx_path] ? window.t(CTX_PATH_LABEL[data.ctx_path]) : data.ctx_path);
-  // no token count on the line any more ; the Usage page has the numbers.
-  el.textContent = phan.join(" · ");
-  const chuThich = [];
-  if (data.engine) {
-    chuThich.push(window.t("app.ctx_engine", { model: data.model ? ": " + data.model : "" }));
-  }
-  if (data.ctx_path) {
-    chuThich.push(cu ? window.t("app.ctx_hint_full")
-                     : window.t("app.ctx_hint_saving"));
-  }
-  el.title = chuThich.join("\n");
-  msgEl.appendChild(el);
+function drawContextLine(msgNode, pkt) {
+	// Draw even when there is an engine but no ctx_path: the two come from different
+	// parts of the payload, and dropping the whole line for one missing half throws
+	// away the half we have.
+	if (!msgNode || !pkt || !(pkt.ctx_path || pkt.engine)) return;
+	const existing = pkt.ctx_path === 'legacy';
+	const prevTurn = msgNode.querySelector('.msg-ctx');
+	if (prevTurn) prevTurn.remove();
+	const elm = document.createElement('div');
+	// The "saved" class (distinct styling) only means something when the turn is
+	// KNOWN to have used the saving path. Without ctx_path, do not guess; tagging it
+	// anyway lies through colour.
+	elm.className = 'msg-ctx' + (pkt.ctx_path && !existing ? ' saved' : '');
+	// Clicking opens the Usage page, whose level selector sits at the top; showing
+	// the active mode without saying where to change it would only frustrate.
+	elm.dataset.usageGoto = 'usage';
+	const segments = [];
+	if (pkt.engine) {
+		// Model name shortened to fit the line; the full name lives in the tooltip
+		// below.
+		segments.push(
+			(ENGINE_LABEL[pkt.engine] || pkt.engine) +
+				(pkt.model ? ' · ' + shortModelName(pkt.model) : ''),
+		);
+	}
+	if (pkt.ctx_path)
+		segments.push(
+			CONTEXT_PATH_LABELS[pkt.ctx_path]
+				? window.t(CONTEXT_PATH_LABELS[pkt.ctx_path])
+				: pkt.ctx_path,
+		);
+	// Token counts no longer appear on the line; the Usage page has the figures.
+	elm.textContent = segments.join(' · ');
+	const notes = [];
+	if (pkt.engine) {
+		notes.push(window.t('app.ctx_engine', { model: pkt.model ? ': ' + pkt.model : '' }));
+	}
+	if (pkt.ctx_path) {
+		notes.push(existing ? window.t('app.ctx_hint_full') : window.t('app.ctx_hint_saving'));
+	}
+	elm.title = notes.join('\n');
+	msgNode.appendChild(elm);
 }
 
-async function refreshTgStatus() {
-  const el = document.getElementById("setTgStatus");
-  if (!el) return;
-  try {
-    const s = await (await fetch("/telegram/status")).json();
-    if (!s.enabled) el.innerHTML = ic("circle", { cls: "ic-fill ic-dim" }) + " " + window.t("settings.tag_off");
-    else if (!s.token_set) el.innerHTML = ic("triangle-alert", { cls: "ic-warn" }) + " " + window.t("app.tg_no_token");
-    else el.innerHTML = s.running ? ic("circle", { cls: "ic-fill ic-ok" }) + " " + window.t("kanban.st_running") + (s.chat_id ? " " + window.t("app.tg_only_chat") + " " + s.chat_id : " " + window.t("app.tg_everyone")) : ic("loader") + " " + window.t("app.tg_not_running");
-    // Menu lệnh "/" đặt hụt: bot vẫn chạy nên mọi thứ ở trên vẫn xanh, chỉ là gõ "/" trong
-    // Telegram không sổ ra danh sách lệnh. Không nói ra thì không ai đoán được vì sao.
-    if (s.loi_menu_lenh) el.innerHTML += '<div class="set-note">' + ic("triangle-alert", { cls: "ic-warn" }) + " " + escapeHtml(s.loi_menu_lenh) + "</div>";
-  } catch (e) { el.textContent = ""; }
+async function updateTelegramStatus() {
+	const elm = document.getElementById('setTgStatus');
+	if (!elm) return;
+	try {
+		const str = await (await fetch('/telegram/status')).json();
+		if (!str.enabled)
+			elm.innerHTML = ic('circle', { cls: 'ic-fill ic-dim' }) + ' ' + window.t('settings.tag_off');
+		else if (!str.token_set)
+			elm.innerHTML = ic('triangle-alert', { cls: 'ic-warn' }) + ' ' + window.t('app.tg_no_token');
+		else
+			elm.innerHTML = str.running
+				? ic('circle', { cls: 'ic-fill ic-ok' }) +
+					' ' +
+					window.t('kanban.st_running') +
+					(str.chat_id
+						? ' ' + window.t('app.tg_only_chat') + ' ' + str.chat_id
+						: ' ' + window.t('app.tg_everyone'))
+				: ic('loader') + ' ' + window.t('app.tg_not_running');
+		// The "/" command menu failed to set: the bot still runs so everything above
+		// stays green, but typing "/" in Telegram shows no command list. Without saying
+		// so, nobody could guess why.
+		if (str.loi_menu_lenh)
+			elm.innerHTML +=
+				'<div class="set-note">' +
+				ic('triangle-alert', { cls: 'ic-warn' }) +
+				' ' +
+				escapeHtml(str.loi_menu_lenh) +
+				'</div>';
+	} catch (err) {
+		elm.textContent = '';
+	}
 }
 
-
-// ============================================
-// Mức dùng (token Naota tự đo, đa nhà cung cấp) - panel sidebar
-// ============================================
-const _PROV_LABEL = { cli: "Claude Code", codex: "ChatGPT", openrouter: "OpenRouter", openai: "OpenAI", "anthropic-api": "Anthropic", gemini: "Gemini", groq: "Groq", deepseek: "DeepSeek" };
-function _fmtTok(n) {
-  n = +n || 0;
-  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M";
-  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
-  return "" + n;
+// == Usage (tokens Naota measures itself, multi-provider): sidebar panel ==
+const PROVIDER_NAMES = {
+	cli: 'Claude Code',
+	codex: 'ChatGPT',
+	openrouter: 'OpenRouter',
+	openai: 'OpenAI',
+	'anthropic-api': 'Anthropic',
+	gemini: 'Gemini',
+	groq: 'Groq',
+	deepseek: 'DeepSeek',
+};
+function formatTokens(num) {
+	num = +num || 0;
+	if (num >= 1e6) return (num / 1e6).toFixed(num >= 1e7 ? 0 : 1) + 'M';
+	if (num >= 1e3) return (num / 1e3).toFixed(num >= 1e4 ? 0 : 1) + 'k';
+	return '' + num;
 }
-function _shortModel(m) { return (m || "").split("/").pop().replace(/^(claude-|gpt-)/, "").slice(0, 22); }
-async function refreshUsage() {
-  const el = document.getElementById("usagePanel"); if (!el) return;
-  let d; try { d = await (await fetch("/usage")).json(); } catch (e) { return; }
-  // Hôm nay chưa có lượt nào → hiện TỔNG tích luỹ để không trống trơn.
-  let src = d.today, scope = window.t("app.usage_today");
-  if ((!src || !(src.items || []).length) && d.all_time && (d.all_time.items || []).length) { src = d.all_time; scope = window.t("app.usage_alltime"); }
-  const items = (src && src.items) || [];
-  const tot = (src && src.total) || { in: 0, out: 0, cost: 0 };
-  const row = (nameHtml, tok, extra) => `<div style="display:flex;justify-content:space-between;gap:6px;font-size:11px;padding:1px 0;${extra || ""}"><span style="color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${nameHtml}</span><span style="color:#7aa2ff;white-space:nowrap;font-variant-numeric:tabular-nums">${tok}</span></div>`;
-  let html;
-  if (!items.length) {
-    html = `<div class="mcp-item dim">${window.t("app.usage_none_today")}</div>`;
-  } else {
-    html = items.map(i => {
-      const lbl = _PROV_LABEL[i.provider] || escapeHtml(i.provider);
-      const cost = i.cost > 0 ? ` · $${i.cost.toFixed(i.cost < 0.01 ? 4 : 2)}` : "";
-      const nm = `${escapeHtml(lbl)} <span class="dim">${escapeHtml(_shortModel(i.model))}</span>`;
-      return row(nm, `${_fmtTok(i.in)}↑ ${_fmtTok(i.out)}↓${cost}`);
-    }).join("");
-    html += row(`<b>${window.t("app.usage_total")} ${scope}</b>`, `<b>${_fmtTok(tot.in)}↑ ${_fmtTok(tot.out)}↓${tot.cost > 0 ? " · $" + tot.cost.toFixed(2) : ""}</b>`, "border-top:1px solid var(--hairline);margin-top:2px;padding-top:3px");
-  }
-  html += await _usageSavingRow();
-  if (d.openrouter && d.openrouter.remaining != null) {
-    html += row(window.t("app.or_remaining"), `$${(+d.openrouter.remaining).toFixed(2)}`, "margin-top:4px;color:var(--green)");
-  }
-  el.innerHTML = html;
+function shortModelName(msg) {
+	return (msg || '')
+		.split('/')
+		.pop()
+		.replace(/^(claude-|gpt-)/, '')
+		.slice(0, 22);
+}
+async function updateUsage() {
+	const elm = document.getElementById('usagePanel');
+	if (!elm) return;
+	let obj;
+	try {
+		obj = await (await fetch('/usage')).json();
+	} catch (err) {
+		return;
+	}
+	// No turns yet today -> show the cumulative TOTAL rather than an empty panel.
+	let source2 = obj.today,
+		scopeLabel = window.t('app.usage_today');
+	if (
+		(!source2 || !(source2.items || []).length) &&
+		obj.all_time &&
+		(obj.all_time.items || []).length
+	) {
+		source2 = obj.all_time;
+		scopeLabel = window.t('app.usage_alltime');
+	}
+	const clipItems = (source2 && source2.items) || [];
+	const totals = (source2 && source2.total) || { in: 0, out: 0, cost: 0 };
+	const rowEl = (nameMarkup, tokens, extraInfo) =>
+		`<div style="display:flex;justify-content:space-between;gap:6px;font-size:11px;padding:1px 0;${extraInfo || ''}"><span style="color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${nameMarkup}</span><span style="color:#7aa2ff;white-space:nowrap;font-variant-numeric:tabular-nums">${tokens}</span></div>`;
+	let markup;
+	if (!clipItems.length) {
+		markup = `<div class="mcp-item dim">${window.t('app.usage_none_today')}</div>`;
+	} else {
+		markup = clipItems
+			.map((idx) => {
+				const providerLabel = PROVIDER_NAMES[idx.provider] || escapeHtml(idx.provider);
+				const costText = idx.cost > 0 ? ` · $${idx.cost.toFixed(idx.cost < 0.01 ? 4 : 2)}` : '';
+				const modelMarkup = `${escapeHtml(providerLabel)} <span class="dim">${escapeHtml(shortModelName(idx.model))}</span>`;
+				return rowEl(modelMarkup, `${formatTokens(idx.in)}↑ ${formatTokens(idx.out)}↓${costText}`);
+			})
+			.join('');
+		markup += rowEl(
+			`<b>${window.t('app.usage_total')} ${scopeLabel}</b>`,
+			`<b>${formatTokens(totals.in)}↑ ${formatTokens(totals.out)}↓${totals.cost > 0 ? ' · $' + totals.cost.toFixed(2) : ''}</b>`,
+			'border-top:1px solid var(--hairline);margin-top:2px;padding-top:3px',
+		);
+	}
+	markup += await buildSavingRow();
+	if (obj.openrouter && obj.openrouter.remaining != null) {
+		markup += rowEl(
+			window.t('app.or_remaining'),
+			`$${(+obj.openrouter.remaining).toFixed(2)}`,
+			'margin-top:4px;color:var(--green)',
+		);
+	}
+	elm.innerHTML = markup;
 }
 
-// Một dòng "đang tiết kiệm bao nhiêu" ngay dưới bảng Mức dùng.
-//
-// Vì sao đặt ở đây: panel này trả lời "tiêu bao nhiêu", nhưng con số đó vô nghĩa nếu không
-// biết mình đang ở mức nào. Người dùng nhìn thấy 40k token mà không biết đáng lẽ là 400k, hay
-// đáng lẽ chỉ 4k. Ghép hai thứ lại thì một liếc mắt là đủ hiểu.
-//
-// Cache 60 giây: refreshUsage chạy sau MỖI lượt chat, mà /runtime/muc phải dựng lại prompt
-// thật để ước lượng - gọi mỗi lượt là tự bắt mình trả giá cho cái panel đo giá.
-let _savingCache = { at: 0, html: "" };
-async function _usageSavingRow() {
-  const now = Date.now();
-  if (now - _savingCache.at < 60000) return _savingCache.html;
-  let d;
-  try { d = await (await fetch("/runtime/muc")).json(); }
-  catch (e) { return _savingCache.html; }
-  const ten = ((d.danh_sach || []).find(p => p.id === d.muc) || {}).nhan
-    || (d.muc === "custom" ? window.t("app.saving_custom") : "?");
-  const dod = d.do_duoc || {};
-  const uoc = ((d.uoc_tinh || {}).muc || {})[d.muc] || {};
-  // Ưu tiên số ĐO ĐƯỢC; chưa đủ dữ liệu thì mới dùng ước lượng, và nói rõ là ước lượng.
-  let phu;
-  if (dod.du_du_lieu) phu = window.t("app.saving_measured", { p: dod.phan_tram });
-  else if (d.muc === "off") phu = window.t("app.saving_off");
-  else if (uoc.phan_tram) phu = window.t("app.saving_est", { p: uoc.phan_tram });
-  else phu = window.t("app.saving_unknown");
-  const html = `<div style="display:flex;justify-content:space-between;gap:6px;font-size:11px;padding:3px 0 0;margin-top:3px;border-top:1px solid var(--hairline);cursor:pointer" data-usage-goto="usage" title="${window.t("app.open_usage_page")}">`
-    + `<span style="color:var(--text2)">${window.t("app.saving_label")} <b>${escapeHtml(ten)}</b></span>`
-    + `<span style="color:#7aa2ff;white-space:nowrap">${escapeHtml(phu)}</span></div>`;
-  _savingCache = { at: now, html };
-  return html;
+// One line under the Usage table saying how much is being saved. Why here: the
+// panel answers "how much was spent", but that figure means nothing without
+// knowing the current level. Seeing 40k tokens tells you little unless you know
+// it would otherwise be 400k, or should be only 4k; pairing them makes it clear
+// at a glance. Cached for 60 seconds: updateUsage runs after EVERY chat turn,
+// and /runtime/muc must rebuild the real prompt to estimate, so calling it each
+// turn would make the cost panel itself costly.
+let savingRowCache = { at: 0, html: '' };
+async function buildSavingRow() {
+	const nowTs = Date.now();
+	if (nowTs - savingRowCache.at < 60000) return savingRowCache.html;
+	let obj;
+	try {
+		obj = await (await fetch('/runtime/muc')).json();
+	} catch (err) {
+		return savingRowCache.html;
+	}
+	const nameKey =
+		((obj.danh_sach || []).find((prog) => prog.id === obj.muc) || {}).nhan ||
+		(obj.muc === 'custom' ? window.t('app.saving_custom') : '?');
+	const achieved = obj.do_duoc || {};
+	const estimate = ((obj.uoc_tinh || {}).muc || {})[obj.muc] || {};
+	// Prefer MEASURED figures; use an estimate only when data is insufficient, and
+	// label it as an estimate.
+	let extraNote;
+	if (achieved.du_du_lieu) extraNote = window.t('app.saving_measured', { p: achieved.phan_tram });
+	else if (obj.muc === 'off') extraNote = window.t('app.saving_off');
+	else if (estimate.phan_tram) extraNote = window.t('app.saving_est', { p: estimate.phan_tram });
+	else extraNote = window.t('app.saving_unknown');
+	const markup =
+		`<div style="display:flex;justify-content:space-between;gap:6px;font-size:11px;padding:3px 0 0;margin-top:3px;border-top:1px solid var(--hairline);cursor:pointer" data-usage-goto="usage" title="${window.t('app.open_usage_page')}">` +
+		`<span style="color:var(--text2)">${window.t('app.saving_label')} <b>${escapeHtml(nameKey)}</b></span>` +
+		`<span style="color:#7aa2ff;white-space:nowrap">${escapeHtml(extraNote)}</span></div>`;
+	savingRowCache = { at: nowTs, html: markup };
+	return markup;
 }
 
-// Bấm vào dòng đó thì sang thẳng trang Mức dùng - đỡ phải đi tìm trong rail.
-document.addEventListener("click", (e) => {
-  const hit = e.target && e.target.closest && e.target.closest("[data-usage-goto]");
-  if (!hit) return;
-  try { window.Alpine.store("nav").go(hit.dataset.usageGoto); } catch (err) {}
+// Clicking that line jumps straight to the Usage page, no hunting in the rail.
+document.addEventListener('click', (ev) => {
+	const gotoEl = ev.target && ev.target.closest && ev.target.closest('[data-usage-goto]');
+	if (!gotoEl) return;
+	try {
+		window.Alpine.store('nav').go(gotoEl.dataset.usageGoto);
+	} catch (failure) {}
 });
 
-// Nút thu nhỏ / mở to hộp MỨC DÙNG (nhớ trạng thái qua localStorage).
-(function initUsageToggle() {
-  const box = document.getElementById("usageFloat"), btn = document.getElementById("usageToggle");
-  if (!box || !btn) return;
-  const apply = (col) => { box.classList.toggle("collapsed", col); btn.textContent = col ? "▸" : "▾"; };
-  apply(localStorage.getItem("naota.usageCollapsed") === "1");
-  btn.onclick = () => {
-    const col = !box.classList.contains("collapsed");
-    apply(col);
-    try { localStorage.setItem("naota.usageCollapsed", col ? "1" : "0"); } catch (e) {}
-  };
+// Collapse / expand button for the USAGE box (state remembered in localStorage).
+(function wireUsageToggle() {
+	const panel = document.getElementById('usageFloat'),
+		button = document.getElementById('usageToggle');
+	if (!panel || !button) return;
+	const applyColor = (color) => {
+		panel.classList.toggle('collapsed', color);
+		button.textContent = color ? '▸' : '▾';
+	};
+	applyColor(localStorage.getItem('naota.usageCollapsed') === '1');
+	button.onclick = () => {
+		const color = !panel.classList.contains('collapsed');
+		applyColor(color);
+		try {
+			localStorage.setItem('naota.usageCollapsed', color ? '1' : '0');
+		} catch (err) {}
+	};
 })();
 
-// ============================================
-// Auth (đăng nhập) + Settings
-// ============================================
-const authOverlay = document.getElementById("authOverlay");
-const settingsOverlay = document.getElementById("settingsOverlay");
-let _settingsCache = null;
+// == Auth (sign-in) + Settings ==
+const authOverlay = document.getElementById('authOverlay');
+const settingsOverlay = document.getElementById('settingsOverlay');
+let settingsSnapshot = null;
 
-async function initAuth() {
-  try {
-    const s = await (await fetch("/auth/status")).json();
-    if (s.auth_required && !s.authed) {
-      authOverlay.classList.add("open");   // chặn cho tới khi đăng nhập
-    }
-  } catch (e) {}
+async function setupAuthPanel() {
+	try {
+		const str = await (await fetch('/auth/status')).json();
+		if (str.auth_required && !str.authed) {
+			authOverlay.classList.add('open'); // block until signed in
+		}
+	} catch (err) {}
 }
 
-// Gọi /auth/status với vài lần thử lại - app "Thêm vào màn hình chính" trên iPhone khởi
-// động NGUỘI mỗi lần mở lại (tiến trình mạng mới tinh, không như tab Safari giữ ấm), nên
-// lần gọi đầu hay timeout/lỗi trong lúc mạng chưa kịp lên. Trả về null (KHÔNG PHẢI {})
-// khi hỏi mãi vẫn không được, để bên gọi phân biệt "chưa rõ" với "chắc chắn chưa đăng nhập".
-async function _fetchAuthStatus(retries = 3, delayMs = 500) {
-  for (let i = 0; i < retries; i++) {
-    try {
-      const r = await fetch("/auth/status");
-      if (r.ok) return await r.json();
-    } catch (e) {}
-    if (i < retries - 1) await new Promise((res) => setTimeout(res, delayMs));
-  }
-  return null;
+// Call /auth/status with a few retries: the iPhone "Add to Home Screen" app
+// cold-starts on every reopen (a brand new network process, unlike a warm Safari
+// tab), so the first call often times out or fails before the network is ready.
+// Returns null (NOT {}) when every attempt fails, so the caller can tell
+// "unknown" apart from "definitely signed out".
+async function fetchAuthState(attempts = 3, waitMs2 = 500) {
+	for (let idx = 0; idx < attempts; idx++) {
+		try {
+			const resp2 = await fetch('/auth/status');
+			if (resp2.ok) return await resp2.json();
+		} catch (err) {}
+		if (idx < attempts - 1) await new Promise((response) => setTimeout(response, waitMs2));
+	}
+	return null;
 }
 
-// Cổng đăng nhập THỐNG NHẤT (thay initSetup+initAuth ở boot):
-// - đã đăng nhập (hoặc local không bắt buộc) → onboarding tùy chọn.
-// - public/đã đặt mật khẩu mà CHƯA có tài khoản → ÉP wizard tạo tài khoản (mật khẩu bắt buộc).
-// - đã có tài khoản mà chưa đăng nhập → màn đăng nhập.
-let _wizardMandatory = false;
-async function initAuthGate() {
-  const s = await _fetchAuthStatus();
-  // null = hỏi server thất bại hẳn (mất mạng thật) - ĐỪNG ép màn đăng nhập lên trong lúc
-  // cookie phiên rất có thể vẫn còn hợp lệ, chỉ là chưa hỏi được. Cứ để nguyên UI, mọi lệnh
-  // gọi API thật sự (chat, file...) tự lộ ra nếu phiên đã hết hạn thật.
-  if (!s) return;
-  if (s.authed) { _authedThisPage = true; initSetup(); return; }
-  if (s.needs_setup && s.setup_locked) {
-    // The owner's password went missing (owner incident 2026-11-22): the server refuses a new account from here, so
-    // show the sign-in page with the way back instead of a form anyone could have filled in. One short line stays out;
-    // the steps to get back in fold into the (i) button (docs/quy-uoc-dev.md, "Chữ giải thích gập vào nút (i)").
-    authOverlay.classList.add("open");
-    const err = document.getElementById("authErr");
-    if (err) {
-      const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-      err.innerHTML = esc(window.t("app.setup_locked")) + (window.NaotaInfo
-        ? " " + window.NaotaInfo.pair(esc(window.t("app.setup_locked_how")), window.t("info.more")) : "");
-    }
-    return;
-  }
-  if (s.needs_setup) {
-    _wizardMandatory = !!s.require_login;
-    const wz = document.getElementById("setupWizard");
-    if (!wz) { authOverlay.classList.add("open"); return; }
-    if (_wizardMandatory) {
-      // A public server REQUIRES the admin account. Say so where the fields are, in normal ink,
-      // instead of "(recommended) ... leave blank" at the top and a red line below the button
-      // that reads like an error and is only seen after scrolling. Swapping the i18n key, not
-      // just the text, keeps the right wording when the language changes.
-      const swap = (el, attr, key) => {
-        if (!el) return;
-        el.setAttribute(attr, key);
-        if (attr === "data-i18n-ph") el.placeholder = window.t(key); else el.textContent = window.t(key);
-      };
-      swap(wz.querySelector('[data-i18n="wz.s2_rec"]'), "data-i18n", "wz.s2_req");
-      swap(wz.querySelector('[data-i18n="wz.pass_note"]'), "data-i18n", "app.wz_mandatory");
-      const pass = document.getElementById("wzPass");
-      if (pass) { pass.required = true; swap(pass, "data-i18n-ph", "wz.pass_ph_req"); }
-      const pass2 = document.getElementById("wzPass2");
-      if (pass2) pass2.required = true;
-    }
-    wz.classList.add("open");
-  } else {
-    authOverlay.classList.add("open");
-  }
+// UNIFIED sign-in gate (replaces runSetupWizard+setupAuthPanel at boot): - signed in (or
+// local with no requirement) -> optional onboarding. - public or password set
+// but NO account yet -> FORCE the account wizard (password required). - account
+// exists but not signed in -> sign-in screen.
+let wizardRequired = false;
+async function setupAuthGate() {
+	const str = await fetchAuthState();
+	// null = the server query failed outright (real network loss). Do NOT push the
+	// sign-in screen while the session cookie is quite likely still valid and simply
+	// unconfirmed. Leave the UI as is; any real API call (chat, files...) will
+	// expose an actually expired session.
+	if (!str) return;
+	if (str.authed) {
+		signedInHere = true;
+		runSetupWizard();
+		return;
+	}
+	if (str.needs_setup && str.setup_locked) {
+		// The owner's password was lost: the server will not create a new account from
+		// here, so show the sign-in page with the recovery path rather than a form
+		// anyone could fill. One brief line stays visible; the steps to regain access
+		// fold into the (i) button (docs/quy-uoc-dev.md, "Chữ giải thích gập vào nút
+		// (i)").
+		authOverlay.classList.add('open');
+		const failure = document.getElementById('authErr');
+		if (failure) {
+			const escapeText = (str) =>
+				String(str).replace(
+					/[&<>"']/g,
+					(each) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[each],
+				);
+			failure.innerHTML =
+				escapeText(window.t('app.setup_locked')) +
+				(window.NaotaInfo
+					? ' ' +
+						window.NaotaInfo.pair(
+							escapeText(window.t('app.setup_locked_how')),
+							window.t('info.more'),
+						)
+					: '');
+		}
+		return;
+	}
+	if (str.needs_setup) {
+		wizardRequired = !!str.require_login;
+		const wizardEl = document.getElementById('setupWizard');
+		if (!wizardEl) {
+			authOverlay.classList.add('open');
+			return;
+		}
+		if (wizardRequired) {
+			// A public server MUST have the admin account. State that beside the fields in
+			// normal text, not as "(recommended) ... leave blank" up top plus a red line
+			// under the button that looks like an error and only shows after scrolling.
+			// Swapping the i18n key rather than just the text keeps the wording right when
+			// the language changes.
+			const swapText = (elm, attrName, labelKey) => {
+				if (!elm) return;
+				elm.setAttribute(attrName, labelKey);
+				if (attrName === 'data-i18n-ph') elm.placeholder = window.t(labelKey);
+				else elm.textContent = window.t(labelKey);
+			};
+			swapText(wizardEl.querySelector('[data-i18n="wz.s2_rec"]'), 'data-i18n', 'wz.s2_req');
+			swapText(
+				wizardEl.querySelector('[data-i18n="wz.pass_note"]'),
+				'data-i18n',
+				'app.wz_mandatory',
+			);
+			const passEl = document.getElementById('wzPass');
+			if (passEl) {
+				passEl.required = true;
+				swapText(passEl, 'data-i18n-ph', 'wz.pass_ph_req');
+			}
+			const passAgainEl = document.getElementById('wzPass2');
+			if (passAgainEl) passAgainEl.required = true;
+		}
+		wizardEl.classList.add('open');
+	} else {
+		authOverlay.classList.add('open');
+	}
 }
-document.getElementById("authSubmit").addEventListener("click", async () => {
-  const codeWrap = document.getElementById("authCodeWrap");
-  const codeInp = document.getElementById("authCode");
-  const fd = new FormData();
-  fd.append("username", document.getElementById("authUser").value.trim());
-  fd.append("password", document.getElementById("authPass").value);
-  if (codeInp && codeInp.value.trim()) fd.append("code", codeInp.value.trim());
-  const keep = document.getElementById("authRemember");
-  fd.append("remember", keep && !keep.checked ? "0" : "1");
-  const err = document.getElementById("authErr"); err.textContent = "";
-  try {
-    const r = await fetch("/auth/login", { method: "POST", body: fd });
-    const d = await r.json();
-    if (d.ok) {
-      // The server accepted the password. If the browser did not keep the session cookie, a
-      // reload shows this same empty form again with no error, which reads as "the right
-      // password does not work" . Check before reloading.
-      const s = await _fetchAuthStatus(2, 300);
-      if (s && s.authed === false) { err.textContent = window.t("app.login_cookie_lost"); return; }
-      location.reload(); return;
-    }
-    // needs_2fa = mật khẩu ĐÚNG rồi, chỉ còn thiếu mã. Hiện ô mã và đưa con trỏ vào đó luôn,
-    // đừng bắt người ta tự nhận ra là có thêm một ô mới xuất hiện bên dưới.
-    if (d.needs_2fa && codeWrap) {
-      codeWrap.style.display = "";
-      if (codeInp) { codeInp.value = ""; codeInp.focus(); }
-    }
-    err.textContent = d.error || window.t("app.login_failed");
-  } catch (e) { err.textContent = window.t("app.err_net"); }
+document.getElementById('authSubmit').addEventListener('click', async () => {
+	const codeBox = document.getElementById('authCodeWrap');
+	const codeInput = document.getElementById('authCode');
+	const form = new FormData();
+	form.append('username', document.getElementById('authUser').value.trim());
+	form.append('password', document.getElementById('authPass').value);
+	if (codeInput && codeInput.value.trim()) form.append('code', codeInput.value.trim());
+	const rememberBox = document.getElementById('authRemember');
+	form.append('remember', rememberBox && !rememberBox.checked ? '0' : '1');
+	const failure = document.getElementById('authErr');
+	failure.textContent = '';
+	try {
+		const resp2 = await fetch('/auth/login', { method: 'POST', body: form });
+		const obj = await resp2.json();
+		if (obj.ok) {
+			// The server accepted the password. If the browser dropped the session cookie,
+			// reloading would show the same blank form with no error, which looks like "the
+			// correct password fails". Verify before reloading.
+			const str = await fetchAuthState(2, 300);
+			if (str && str.authed === false) {
+				failure.textContent = window.t('app.login_cookie_lost');
+				return;
+			}
+			location.reload();
+			return;
+		}
+		// needs_2fa = the password is CORRECT and only the code is missing. Reveal the
+		// code field and focus it right away, rather than leaving users to notice a new
+		// field appeared below.
+		if (obj.needs_2fa && codeBox) {
+			codeBox.style.display = '';
+			if (codeInput) {
+				codeInput.value = '';
+				codeInput.focus();
+			}
+		}
+		failure.textContent = obj.error || window.t('app.login_failed');
+	} catch (err) {
+		failure.textContent = window.t('app.err_net');
+	}
 });
-// "Keep me signed in" box: this device remembers the last choice, so a borrowed device someone unticked once stays
-// unticked next time. Only the tick is stored, never a name or password.
+// "Keep me signed in" checkbox: the device remembers the last choice, so on a
+// borrowed device unticked once it stays unticked. Only the checkbox state is
+// stored, never a name or password.
 (() => {
-  const box = document.getElementById("authRemember");
-  if (!box) return;
-  try { if (localStorage.getItem("naota.rememberLogin") === "0") box.checked = false; } catch (e) {}
-  box.addEventListener("change", () => {
-    try { localStorage.setItem("naota.rememberLogin", box.checked ? "1" : "0"); } catch (e) {}
-  });
+	const panel = document.getElementById('authRemember');
+	if (!panel) return;
+	try {
+		if (localStorage.getItem('naota.rememberLogin') === '0') panel.checked = false;
+	} catch (err) {}
+	panel.addEventListener('change', () => {
+		try {
+			localStorage.setItem('naota.rememberLogin', panel.checked ? '1' : '0');
+		} catch (err) {}
+	});
 })();
-// Eye button: lets the user check what they typed (a Hostinger customer could not tell a typo
-// from a wrong env password). Focus stays in the field so Enter still signs in.
+// Eye button: shows what was typed (a Hostinger customer could not tell a typo
+// from a wrong env password). Focus remains in the field so Enter still submits.
 (() => {
-  const eye = document.getElementById("authPassEye"), inp = document.getElementById("authPass");
-  if (!eye || !inp) return;
-  eye.addEventListener("mousedown", (e) => e.preventDefault());
-  eye.addEventListener("click", () => {
-    const show = inp.type === "password";
-    inp.type = show ? "text" : "password";
-    eye.setAttribute("aria-pressed", show ? "true" : "false");
-  });
+	const eyeBtn = document.getElementById('authPassEye'),
+		passInput = document.getElementById('authPass');
+	if (!eyeBtn || !passInput) return;
+	eyeBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+	eyeBtn.addEventListener('click', () => {
+		const reveal = passInput.type === 'password';
+		passInput.type = reveal ? 'text' : 'password';
+		eyeBtn.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+	});
 })();
-// Welcome wizard: one eye state for the two password boxes, so both can be read side by side to compare.
+// Welcome wizard: a single eye toggle for both password fields, so they can be
+// compared side by side.
 (() => {
-  const boxes = ["wzPass", "wzPass2"].map((id) => document.getElementById(id)).filter(Boolean);
-  const eyes = Array.from(document.querySelectorAll("#setupWizard .wz-pw-eye"));
-  if (!boxes.length || !eyes.length) return;
-  eyes.forEach((eye) => {
-    eye.addEventListener("mousedown", (e) => e.preventDefault());
-    eye.addEventListener("click", () => {
-      const show = boxes[0].type === "password";
-      boxes.forEach((b) => { b.type = show ? "text" : "password"; });
-      eyes.forEach((b) => b.setAttribute("aria-pressed", show ? "true" : "false"));
-    });
-  });
-  // Typing again clears the "do not match" line, so it never sits there after the fix.
-  boxes.forEach((b) => b.addEventListener("input", () => {
-    const err = document.getElementById("wzErr");
-    if (err && err.textContent === window.t("app.pw_mismatch")) err.textContent = "";
-  }));
+	const pwInputs = ['wzPass', 'wzPass2']
+		.map((sessId) => document.getElementById(sessId))
+		.filter(Boolean);
+	const eyeBtns = Array.from(document.querySelectorAll('#setupWizard .wz-pw-eye'));
+	if (!pwInputs.length || !eyeBtns.length) return;
+	eyeBtns.forEach((eyeBtn) => {
+		eyeBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+		eyeBtn.addEventListener('click', () => {
+			const reveal = pwInputs[0].type === 'password';
+			pwInputs.forEach((node) => {
+				node.type = reveal ? 'text' : 'password';
+			});
+			eyeBtns.forEach((node) => node.setAttribute('aria-pressed', reveal ? 'true' : 'false'));
+		});
+	});
+	// Typing again removes the "do not match" message so it does not linger after
+	// the fix.
+	pwInputs.forEach((node) =>
+		node.addEventListener('input', () => {
+			const failure = document.getElementById('wzErr');
+			if (failure && failure.textContent === window.t('app.pw_mismatch')) failure.textContent = '';
+		}),
+	);
 })();
-["authPass", "authCode"].forEach((id) => {
-  const el = document.getElementById(id);
-  if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") document.getElementById("authSubmit").click(); });
+['authPass', 'authCode'].forEach((sessId) => {
+	const elm = document.getElementById(sessId);
+	if (elm)
+		elm.addEventListener('keydown', (ev) => {
+			if (ev.key === 'Enter') document.getElementById('authSubmit').click();
+		});
 });
 
-// ---- Settings ----
-// Ô "Model Claude (khi dùng CLI)" nạp danh sách từ server thay vì ba lựa chọn ghi cứng trong
-// index.html. Ghi cứng là một cái bẫy im lặng: dòng model mới (Fable) không có trong ô, mà
-// gán `select.value` một giá trị không có option thì trình duyệt lặng lẽ nhả về "" - tức mở
-// Cài đặt rồi bấm Lưu là model đang chạy bị đổi về Mặc định mà không ai nói gì.
-async function loadClaudeModels(cur) {
-  const sel = document.getElementById("setClaudeModel");
-  if (!sel) return;
-  let ids = [];
-  try {
-    const d = await (await fetch("/provider/models?provider=anthropic-cli")).json();
-    ids = d.models || [];
-  } catch (e) {}
-  if (cur && ids.indexOf(cur) < 0) ids.unshift(cur);   // model đang chạy luôn phải có mặt
-  const nhan = (id) => id.charAt(0).toUpperCase() + id.slice(1);
-  sel.innerHTML = '<option value="">' + window.t("common.default") + '</option>'
-    + ids.map((id) => `<option value="${id}">${nhan(id)}</option>`).join("");
-  sel.value = cur || "";
+// ---- Settings ---- The "Claude model (when using CLI)" field loads its list
+// from the server instead of three options hard-coded in index.html. Hard-coding
+// was a silent trap: a new model line (Fable) was missing, and setting
+// `select.value` to an absent option quietly yields "", so opening Settings and
+// clicking Save reset the running model to Default with no warning.
+async function loadClaudeModels(current) {
+	const selection = document.getElementById('setClaudeModel');
+	if (!selection) return;
+	let idList = [];
+	try {
+		const obj = await (await fetch('/provider/models?provider=anthropic-cli')).json();
+		idList = obj.models || [];
+	} catch (err) {}
+	if (current && idList.indexOf(current) < 0) idList.unshift(current); // the running model must always be listed
+	const titleCase = (sessId) => sessId.charAt(0).toUpperCase() + sessId.slice(1);
+	selection.innerHTML =
+		'<option value="">' +
+		window.t('common.default') +
+		'</option>' +
+		idList.map((sessId) => `<option value="${sessId}">${titleCase(sessId)}</option>`).join('');
+	selection.value = current || '';
 }
 
-async function openSettings() {
-  settingsOverlay.classList.add("open");
-  try {
-    const s = await (await fetch("/settings")).json();
-    _settingsCache = s;
-    document.getElementById("setWsName").value = s.workspace_name || "";
-    document.getElementById("setEngine").value = (s.model && s.model.engine) || "cli";
-    await loadClaudeModels((s.model && s.model.claude_model) || "");
-    loadOrModels((s.model && s.model.openrouter_model) || "");
-    document.getElementById("setKeyHint").textContent = (s.model && s.model.openrouter_key_set) ? window.t("app.saved_paren", { v: s.model.openrouter_key }) : window.t("app.none_paren");
-    document.getElementById("setTgEnabled").checked = !!(s.telegram && s.telegram.enabled);
-    document.getElementById("setTgChat").value = (s.telegram && s.telegram.chat_id) || "";
-    document.getElementById("setTgHint").textContent = (s.telegram && s.telegram.token_set) ? window.t("app.saved_paren", { v: s.telegram.token }) : window.t("app.none_paren");
-    refreshTgStatus();
-    await refreshAuthRow();
-  } catch (e) {}
+async function showSettings() {
+	settingsOverlay.classList.add('open');
+	try {
+		const str = await (await fetch('/settings')).json();
+		settingsSnapshot = str;
+		document.getElementById('setWsName').value = str.workspace_name || '';
+		document.getElementById('setEngine').value = (str.model && str.model.engine) || 'cli';
+		await loadClaudeModels((str.model && str.model.claude_model) || '');
+		fetchOrModels((str.model && str.model.openrouter_model) || '');
+		document.getElementById('setKeyHint').textContent =
+			str.model && str.model.openrouter_key_set
+				? window.t('app.saved_paren', { v: str.model.openrouter_key })
+				: window.t('app.none_paren');
+		document.getElementById('setTgEnabled').checked = !!(str.telegram && str.telegram.enabled);
+		document.getElementById('setTgChat').value = (str.telegram && str.telegram.chat_id) || '';
+		document.getElementById('setTgHint').textContent =
+			str.telegram && str.telegram.token_set
+				? window.t('app.saved_paren', { v: str.telegram.token })
+				: window.t('app.none_paren');
+		updateTelegramStatus();
+		await reloadAuthRow();
+	} catch (err) {}
 }
-// Đổ trạng thái tài khoản vào khối #quickSet. Đọc /auth/status chứ không dựa vào _settingsCache:
-// khối này còn được NHÚNG sang trang Cài đặt của console (console.js renderSettings) mà đường đó
-// KHÔNG đi qua openSettings(), nên cache rỗng - và cache rỗng thì nút Lưu tưởng là "chưa có tài
-// khoản" rồi đi nhầm sang /auth/setup, nhận 400 "Đã có tài khoản". Đó đúng là lỗi bấm-Lưu-không-ăn.
-async function refreshAuthRow() {
-  const st = document.getElementById("setAuthState");
-  if (!st) return false;
-  let a = {};
-  try { a = await (await fetch("/auth/status")).json(); } catch (e) { return false; }
-  const co = !a.needs_setup;
-  st.innerHTML = co
-    ? ic("check", { cls: "ic-ok" }) + " " + window.t("app.pw_set")
-    : ic("triangle-alert", { cls: "ic-warn" }) + " " + window.t("app.pw_unset");
-  const u = document.getElementById("setAuthUser");
-  if (u && a.username) u.value = a.username;
-  const cur = document.getElementById("setAuthCur");
-  const curLbl = document.getElementById("setAuthCurLbl");
-  if (cur) { cur.hidden = !co; if (!co) cur.value = ""; }
-  if (curLbl) curLbl.hidden = !co;
-  const p = document.getElementById("setAuthPass");
-  if (p) p.placeholder = co ? window.t("app.pw_ph_change") : window.t("app.pw_ph_set");
-  // The server refuses to turn off login on a public server, so do not offer it there.
-  const off = document.getElementById("disableAuthBtn");
-  if (off) off.hidden = !co || !!a.require_login;
-  return co;
+// Fill the #quickSet block with account status. Read /auth/status rather than
+// settingsSnapshot: the block is also EMBEDDED in the console Settings page
+// (console.js renderSettings), which skips showSettings(), so the cache is empty
+// there, and an empty cache makes Save think there is no account, call
+// /auth/setup by mistake, and get 400 "account already exists". That was the
+// Save-does-nothing bug.
+async function reloadAuthRow() {
+	const snap = document.getElementById('setAuthState');
+	if (!snap) return false;
+	let item = {};
+	try {
+		item = await (await fetch('/auth/status')).json();
+	} catch (err) {
+		return false;
+	}
+	const ready = !item.needs_setup;
+	snap.innerHTML = ready
+		? ic('check', { cls: 'ic-ok' }) + ' ' + window.t('app.pw_set')
+		: ic('triangle-alert', { cls: 'ic-warn' }) + ' ' + window.t('app.pw_unset');
+	const entry = document.getElementById('setAuthUser');
+	if (entry && item.username) entry.value = item.username;
+	const current = document.getElementById('setAuthCur');
+	const currentLabel = document.getElementById('setAuthCurLbl');
+	if (current) {
+		current.hidden = !ready;
+		if (!ready) current.value = '';
+	}
+	if (currentLabel) currentLabel.hidden = !ready;
+	const prog = document.getElementById('setAuthPass');
+	if (prog) prog.placeholder = ready ? window.t('app.pw_ph_change') : window.t('app.pw_ph_set');
+	// The server will not disable login on a public server, so do not offer the
+	// option there.
+	const disableBtn = document.getElementById('disableAuthBtn');
+	if (disableBtn) disableBtn.hidden = !ready || !!item.require_login;
+	return ready;
 }
-window.__naotaRefreshAuthRow = refreshAuthRow;
+window.__naotaRefreshAuthRow = reloadAuthRow;
 
-// Turn off login (security report C2): the server wants the current password and, with
-// 2FA on, a code. Shared by both account surfaces (this settings block and console.js renderAccount).
-// Returns {ok, error}; ok=false with no error means the user cancelled.
-async function disableLogin(password) {
-  if (!password) return { ok: false, error: window.t("app.pw_need_cur") };
-  if (!confirm(window.t("app.disable_auth_confirm"))) return { ok: false };
-  const send = async (code) => {
-    const fd = new FormData();
-    fd.append("password", password);
-    if (code) fd.append("code", code);
-    return (await fetch("/auth/disable", { method: "POST", body: fd })).json();
-  };
-  try {
-    let r = await send("");
-    if (!r.ok && r.needs_2fa) {
-      const code = (prompt(window.t("app.disable_auth_code")) || "").trim();
-      if (!code) return { ok: false };
-      r = await send(code);
-    }
-    return r.ok ? { ok: true } : { ok: false, error: r.error || window.t("app.err_low") };
-  } catch (e) { return { ok: false, error: window.t("app.err_net_low") }; }
+// Disable login (security report C2): the server requires the current password,
+// plus a code when 2FA is on. Used by both account screens (this settings block
+// and console.js renderAccount). Returns {ok, error}; ok=false without an error
+// means the user cancelled.
+async function turnOffLogin(pwd) {
+	if (!pwd) return { ok: false, error: window.t('app.pw_need_cur') };
+	if (!confirm(window.t('app.disable_auth_confirm'))) return { ok: false };
+	const submitCode = async (errCode) => {
+		const form = new FormData();
+		form.append('password', pwd);
+		if (errCode) form.append('code', errCode);
+		return (await fetch('/auth/disable', { method: 'POST', body: form })).json();
+	};
+	try {
+		let resp2 = await submitCode('');
+		if (!resp2.ok && resp2.needs_2fa) {
+			const errCode = (prompt(window.t('app.disable_auth_code')) || '').trim();
+			if (!errCode) return { ok: false };
+			resp2 = await submitCode(errCode);
+		}
+		return resp2.ok ? { ok: true } : { ok: false, error: resp2.error || window.t('app.err_low') };
+	} catch (err) {
+		return { ok: false, error: window.t('app.err_net_low') };
+	}
 }
-window.__naotaDisableLogin = disableLogin;
-function _saveSetting(section, dataObj, btn) {
-  const fd = new FormData();
-  fd.append("section", section);
-  fd.append("data", JSON.stringify(dataObj));
-  const old = btn.textContent; btn.disabled = true; btn.textContent = window.t("settings.saving");
-  return fetch("/settings", { method: "POST", body: fd }).then(r => r.json()).then(d => {
-    btn.innerHTML = d.ok ? ic("check", { cls: "ic-ok" }) + " " + window.t("proj.instr_saved") : (ic("triangle-alert", { cls: "ic-warn" }) + " " + escapeHtml(d.error || window.t("app.err_low")));
-    setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 1500);
-    return d;
-  }).catch(() => { btn.textContent = old; btn.disabled = false; });
+window.__naotaDisableLogin = turnOffLogin;
+function postSetting(part, values, button) {
+	const form = new FormData();
+	form.append('section', part);
+	form.append('data', JSON.stringify(values));
+	const prevTurn = button.textContent;
+	button.disabled = true;
+	button.textContent = window.t('settings.saving');
+	return fetch('/settings', { method: 'POST', body: form })
+		.then((resp2) => resp2.json())
+		.then((obj) => {
+			button.innerHTML = obj.ok
+				? ic('check', { cls: 'ic-ok' }) + ' ' + window.t('proj.instr_saved')
+				: ic('triangle-alert', { cls: 'ic-warn' }) +
+					' ' +
+					escapeHtml(obj.error || window.t('app.err_low'));
+			setTimeout(() => {
+				button.textContent = prevTurn;
+				button.disabled = false;
+			}, 1500);
+			return obj;
+		})
+		.catch(() => {
+			button.textContent = prevTurn;
+			button.disabled = false;
+		});
 }
-if (document.getElementById("settingsBtn")) {
-  document.getElementById("settingsBtn").addEventListener("click", openSettings);
-  document.getElementById("settingsClose").addEventListener("click", () => settingsOverlay.classList.remove("open"));
-  settingsOverlay.addEventListener("click", (e) => { if (e.target === settingsOverlay) settingsOverlay.classList.remove("open"); });
+if (document.getElementById('settingsBtn')) {
+	document.getElementById('settingsBtn').addEventListener('click', showSettings);
+	document
+		.getElementById('settingsClose')
+		.addEventListener('click', () => settingsOverlay.classList.remove('open'));
+	settingsOverlay.addEventListener('click', (ev) => {
+		if (ev.target === settingsOverlay) settingsOverlay.classList.remove('open');
+	});
 
-  document.getElementById("saveGeneral").addEventListener("click", (e) => {
-    _saveSetting("general", { workspace_name: document.getElementById("setWsName").value.trim() }, e.target)
-      .then(() => { const wn = document.getElementById("workspaceName"); if (wn) wn.textContent = document.getElementById("setWsName").value.trim() || "NAOTA"; });
-  });
-  document.getElementById("saveModel").addEventListener("click", (e) => {
-    const sel = document.getElementById("setOrModelSel");
-    const orModel = (sel.value === "__custom__") ? document.getElementById("setOrModel").value.trim() : sel.value;
-    const d = { engine: document.getElementById("setEngine").value, claude_model: document.getElementById("setClaudeModel").value, openrouter_model: orModel };
-    const k = document.getElementById("setOrKey").value.trim(); if (k) d.openrouter_key = k;
-    _saveSetting("model", d, e.target).then(() => { document.getElementById("setOrKey").value = ""; openSettings(); });
-  });
-  // Dropdown model OpenRouter: chọn custom → hiện ô nhập tay
-  document.getElementById("setOrModelSel").addEventListener("change", (e) => {
-    document.getElementById("setOrModel").style.display = (e.target.value === "__custom__") ? "block" : "none";
-  });
-  document.getElementById("loadModelsBtn").addEventListener("click", (e) => {
-    e.preventDefault();
-    const cur = document.getElementById("setOrModelSel").value;
-    loadOrModels(cur === "__custom__" ? document.getElementById("setOrModel").value.trim() : cur, true);
-  });
-  document.getElementById("saveTelegram").addEventListener("click", (e) => {
-    document.getElementById("setTgEnabled").checked = true;   // "Lưu & bật" = luôn bật
-    const d = { enabled: true, chat_id: document.getElementById("setTgChat").value.trim() };
-    const t = document.getElementById("setTgToken").value.trim(); if (t) d.token = t;
-    _saveSetting("telegram", d, e.target).then(() => { document.getElementById("setTgToken").value = ""; setTimeout(() => { openSettings(); refreshTgStatus(); }, 600); });
-  });
-  // Toggle bật/tắt tức thì (off → dừng bot, on → chạy lại)
-  document.getElementById("setTgEnabled").addEventListener("change", async (ev) => {
-    const fd = new FormData(); fd.append("section", "telegram"); fd.append("data", JSON.stringify({ enabled: ev.target.checked }));
-    try { await fetch("/settings", { method: "POST", body: fd }); } catch (e) {}
-    setTimeout(refreshTgStatus, 600);
-  });
-  document.getElementById("testTelegram").addEventListener("click", async (e) => {
-    const btn = e.target; btn.disabled = true; const old = btn.textContent; btn.textContent = window.t("app.sending");
-    try {
-      const r = await (await fetch("/telegram/test", { method: "POST" })).json();
-      btn.innerHTML = r.ok
-        ? (r.total > 1 ? `${ic("check", { cls: "ic-ok" })} ${window.t("app.tg_sent_n", { sent: Number(r.sent) || 0, total: Number(r.total) || 0 })}` + (r.error ? " " + window.t("app.tg_has_err") : "") : ic("check", { cls: "ic-ok" }) + " " + window.t("app.tg_sent"))
-        : (ic("triangle-alert", { cls: "ic-warn" }) + " " + escapeHtml(r.error || window.t("app.err_low")));
-    } catch (e) { btn.innerHTML = ic("triangle-alert", { cls: "ic-warn" }) + " " + window.t("app.err_net_low"); }
-    setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 2500);
-  });
-  document.getElementById("savePassword").addEventListener("click", async (e) => {
-    const user = document.getElementById("setAuthUser").value.trim();
-    const pass = document.getElementById("setAuthPass").value;
-    // the new password is typed twice, so one typo cannot lock the owner out.
-    const pass2El = document.getElementById("setAuthPass2");
-    const pass2 = pass2El ? pass2El.value : pass;
-    const curEl = document.getElementById("setAuthCur");
-    const btn = e.target; const old = btn.textContent;
-    const bao = (ok, msg) => {
-      btn.innerHTML = (ok ? ic("check", { cls: "ic-ok" }) : ic("triangle-alert", { cls: "ic-warn" })) + " " + escapeHtml(msg);
-      btn.disabled = false;
-      setTimeout(() => { btn.textContent = old; }, 3000);
-    };
-    // Hỏi trạng thái TƯƠI ngay lúc bấm. Trang Cài đặt của console nhúng khối này mà không gọi
-    // openSettings(), nên tin vào _settingsCache là đi nhầm nhánh và bấm Lưu không ăn.
-    let hasPw = false;
-    try { hasPw = !(await (await fetch("/auth/status")).json()).needs_setup; }
-    catch (err) { bao(false, window.t("app.auth_status_err")); return; }
-    btn.disabled = true; btn.textContent = window.t("settings.saving");
-    if (!hasPw) {
-      // Lần đầu đặt mật khẩu → /auth/setup (cấp cookie luôn)
-      if (!pass || pass.length < 8) { bao(false, window.t("app.pw_min8")); return; }
-      if (pass !== pass2) { bao(false, window.t("app.pw_mismatch")); return; }
-      const fd = new FormData(); fd.append("username", user || "admin"); fd.append("password", pass);
-      try {
-        const d = await (await fetch("/auth/setup", { method: "POST", body: fd })).json();
-        bao(!!d.ok, d.ok ? window.t("app.pw_set_ok") : (d.error || window.t("app.err_low")));
-        if (d.ok) { document.getElementById("setAuthPass").value = ""; if (pass2El) pass2El.value = ""; openSettings(); }
-      } catch (err) { bao(false, window.t("app.err_net_low")); }
-      return;
-    }
-    // Đã có tài khoản → ĐỔI qua /auth/password (đòi mật khẩu hiện tại). /auth/setup là đường
-    // lần-đầu, gọi nó ở đây chỉ nhận về "Đã có tài khoản - hãy đăng nhập".
-    const cur = curEl ? curEl.value : "";
-    if (!cur) { bao(false, window.t("app.pw_need_cur")); return; }
-    if (pass && pass.length < 8) { bao(false, window.t("app.pw_new_min8")); return; }
-    if (pass !== pass2) { bao(false, window.t("app.pw_mismatch")); return; }
-    if (!pass && !user) { bao(false, window.t("app.nothing_changed")); return; }
-    const fd = new FormData();
-    fd.append("current_password", cur); fd.append("username", user);
-    if (pass) fd.append("password", pass);
-    try {
-      const d = await (await fetch("/auth/password", { method: "POST", body: fd })).json();
-      bao(!!d.ok, d.ok ? (pass ? window.t("app.pw_changed") : window.t("app.user_changed")) : (d.error || window.t("app.err_low")));
-      if (d.ok) {
-        document.getElementById("setAuthPass").value = "";
-        if (pass2El) pass2El.value = "";
-        if (curEl) curEl.value = "";
-        refreshAuthRow();
-      }
-    } catch (err) { bao(false, window.t("app.err_net_low")); }
-  });
-  document.getElementById("logoutBtn").addEventListener("click", async () => {
-    await fetch("/auth/logout", { method: "POST" }); location.reload();
-  });
-  document.getElementById("disableAuthBtn").addEventListener("click", async (e) => {
-    const curEl = document.getElementById("setAuthCur");
-    const btn = e.target; const old = btn.textContent;
-    const r = await disableLogin(curEl ? curEl.value : "");
-    if (r.ok) { location.reload(); return; }
-    if (!r.error) return;
-    btn.innerHTML = ic("triangle-alert", { cls: "ic-warn" }) + " " + escapeHtml(r.error);
-    setTimeout(() => { btn.textContent = old; }, 4000);
-  });
+	document.getElementById('saveGeneral').addEventListener('click', (ev) => {
+		postSetting(
+			'general',
+			{ workspace_name: document.getElementById('setWsName').value.trim() },
+			ev.target,
+		).then(() => {
+			const wsNameEl = document.getElementById('workspaceName');
+			if (wsNameEl)
+				wsNameEl.textContent = document.getElementById('setWsName').value.trim() || 'NAOTA';
+		});
+	});
+	document.getElementById('saveModel').addEventListener('click', (ev) => {
+		const selection = document.getElementById('setOrModelSel');
+		const orModelId =
+			selection.value === '__custom__'
+				? document.getElementById('setOrModel').value.trim()
+				: selection.value;
+		const obj = {
+			engine: document.getElementById('setEngine').value,
+			claude_model: document.getElementById('setClaudeModel').value,
+			openrouter_model: orModelId,
+		};
+		const keyName = document.getElementById('setOrKey').value.trim();
+		if (keyName) obj.openrouter_key = keyName;
+		postSetting('model', obj, ev.target).then(() => {
+			document.getElementById('setOrKey').value = '';
+			showSettings();
+		});
+	});
+	// OpenRouter model dropdown: picking custom reveals a manual input field.
+	document.getElementById('setOrModelSel').addEventListener('change', (ev) => {
+		document.getElementById('setOrModel').style.display =
+			ev.target.value === '__custom__' ? 'block' : 'none';
+	});
+	document.getElementById('loadModelsBtn').addEventListener('click', (ev) => {
+		ev.preventDefault();
+		const current = document.getElementById('setOrModelSel').value;
+		fetchOrModels(
+			current === '__custom__' ? document.getElementById('setOrModel').value.trim() : current,
+			true,
+		);
+	});
+	document.getElementById('saveTelegram').addEventListener('click', (ev) => {
+		document.getElementById('setTgEnabled').checked = true; // "Save & enable" always enables
+		const obj = { enabled: true, chat_id: document.getElementById('setTgChat').value.trim() };
+		const run = document.getElementById('setTgToken').value.trim();
+		if (run) obj.token = run;
+		postSetting('telegram', obj, ev.target).then(() => {
+			document.getElementById('setTgToken').value = '';
+			setTimeout(() => {
+				showSettings();
+				updateTelegramStatus();
+			}, 600);
+		});
+	});
+	// Instant on/off toggle (off stops the bot, on starts it again).
+	document.getElementById('setTgEnabled').addEventListener('change', async (evt) => {
+		const form = new FormData();
+		form.append('section', 'telegram');
+		form.append('data', JSON.stringify({ enabled: evt.target.checked }));
+		try {
+			await fetch('/settings', { method: 'POST', body: form });
+		} catch (err) {}
+		setTimeout(updateTelegramStatus, 600);
+	});
+	document.getElementById('testTelegram').addEventListener('click', async (ev) => {
+		const button = ev.target;
+		button.disabled = true;
+		const prevTurn = button.textContent;
+		button.textContent = window.t('app.sending');
+		try {
+			const resp2 = await (await fetch('/telegram/test', { method: 'POST' })).json();
+			button.innerHTML = resp2.ok
+				? resp2.total > 1
+					? `${ic('check', { cls: 'ic-ok' })} ${window.t('app.tg_sent_n', { sent: Number(resp2.sent) || 0, total: Number(resp2.total) || 0 })}` +
+						(resp2.error ? ' ' + window.t('app.tg_has_err') : '')
+					: ic('check', { cls: 'ic-ok' }) + ' ' + window.t('app.tg_sent')
+				: ic('triangle-alert', { cls: 'ic-warn' }) +
+					' ' +
+					escapeHtml(resp2.error || window.t('app.err_low'));
+		} catch (err) {
+			button.innerHTML =
+				ic('triangle-alert', { cls: 'ic-warn' }) + ' ' + window.t('app.err_net_low');
+		}
+		setTimeout(() => {
+			button.textContent = prevTurn;
+			button.disabled = false;
+		}, 2500);
+	});
+	document.getElementById('savePassword').addEventListener('click', async (ev) => {
+		const userName = document.getElementById('setAuthUser').value.trim();
+		const passEl = document.getElementById('setAuthPass').value;
+		// The new password is entered twice so a single typo cannot lock the owner out.
+		const confirmEl = document.getElementById('setAuthPass2');
+		const passAgainEl = confirmEl ? confirmEl.value : passEl;
+		const currentEl = document.getElementById('setAuthCur');
+		const button = ev.target;
+		const prevTurn = button.textContent;
+		const report = (passed, note) => {
+			button.innerHTML =
+				(passed ? ic('check', { cls: 'ic-ok' }) : ic('triangle-alert', { cls: 'ic-warn' })) +
+				' ' +
+				escapeHtml(note);
+			button.disabled = false;
+			setTimeout(() => {
+				button.textContent = prevTurn;
+			}, 3000);
+		};
+		// Fetch FRESH status at click time. The console Settings page embeds this block
+		// without calling showSettings(), so trusting settingsSnapshot takes the wrong
+		// branch and Save does nothing.
+		let hasPassword = false;
+		try {
+			hasPassword = !(await (await fetch('/auth/status')).json()).needs_setup;
+		} catch (failure) {
+			report(false, window.t('app.auth_status_err'));
+			return;
+		}
+		button.disabled = true;
+		button.textContent = window.t('settings.saving');
+		if (!hasPassword) {
+			// First-time password -> /auth/setup (which also issues the cookie).
+			if (!passEl || passEl.length < 8) {
+				report(false, window.t('app.pw_min8'));
+				return;
+			}
+			if (passEl !== passAgainEl) {
+				report(false, window.t('app.pw_mismatch'));
+				return;
+			}
+			const form = new FormData();
+			form.append('username', userName || 'admin');
+			form.append('password', passEl);
+			try {
+				const obj = await (await fetch('/auth/setup', { method: 'POST', body: form })).json();
+				report(!!obj.ok, obj.ok ? window.t('app.pw_set_ok') : obj.error || window.t('app.err_low'));
+				if (obj.ok) {
+					document.getElementById('setAuthPass').value = '';
+					if (confirmEl) confirmEl.value = '';
+					showSettings();
+				}
+			} catch (failure) {
+				report(false, window.t('app.err_net_low'));
+			}
+			return;
+		}
+		// Account already exists -> CHANGE it via /auth/password (requires the current
+		// password). /auth/setup is the first-time path; calling it here only returns
+		// "account already exists, please sign in".
+		const current = currentEl ? currentEl.value : '';
+		if (!current) {
+			report(false, window.t('app.pw_need_cur'));
+			return;
+		}
+		if (passEl && passEl.length < 8) {
+			report(false, window.t('app.pw_new_min8'));
+			return;
+		}
+		if (passEl !== passAgainEl) {
+			report(false, window.t('app.pw_mismatch'));
+			return;
+		}
+		if (!passEl && !userName) {
+			report(false, window.t('app.nothing_changed'));
+			return;
+		}
+		const form = new FormData();
+		form.append('current_password', current);
+		form.append('username', userName);
+		if (passEl) form.append('password', passEl);
+		try {
+			const obj = await (await fetch('/auth/password', { method: 'POST', body: form })).json();
+			report(
+				!!obj.ok,
+				obj.ok
+					? passEl
+						? window.t('app.pw_changed')
+						: window.t('app.user_changed')
+					: obj.error || window.t('app.err_low'),
+			);
+			if (obj.ok) {
+				document.getElementById('setAuthPass').value = '';
+				if (confirmEl) confirmEl.value = '';
+				if (currentEl) currentEl.value = '';
+				reloadAuthRow();
+			}
+		} catch (failure) {
+			report(false, window.t('app.err_net_low'));
+		}
+	});
+	document.getElementById('logoutBtn').addEventListener('click', async () => {
+		await fetch('/auth/logout', { method: 'POST' });
+		location.reload();
+	});
+	document.getElementById('disableAuthBtn').addEventListener('click', async (ev) => {
+		const currentEl = document.getElementById('setAuthCur');
+		const button = ev.target;
+		const prevTurn = button.textContent;
+		const resp2 = await turnOffLogin(currentEl ? currentEl.value : '');
+		if (resp2.ok) {
+			location.reload();
+			return;
+		}
+		if (!resp2.error) return;
+		button.innerHTML = ic('triangle-alert', { cls: 'ic-warn' }) + ' ' + escapeHtml(resp2.error);
+		setTimeout(() => {
+			button.textContent = prevTurn;
+		}, 4000);
+	});
 }
-// Lối thoát khi quên mật khẩu (trên màn đăng nhập)
-if (document.getElementById("authForgot")) {
-  document.getElementById("authForgot").addEventListener("click", () => {
-    const r = document.getElementById("authResetInfo");
-    r.style.display = r.style.display === "none" ? "block" : "none";
-  });
+// Escape route for a forgotten password (on the sign-in screen).
+if (document.getElementById('authForgot')) {
+	document.getElementById('authForgot').addEventListener('click', () => {
+		const resp2 = document.getElementById('authResetInfo');
+		resp2.style.display = resp2.style.display === 'none' ? 'block' : 'none';
+	});
 }
 
-// ---- OpenRouter: tải danh sách model động ----
-let _orModelsLoaded = false;
-async function loadOrModels(saved, force) {
-  const sel = document.getElementById("setOrModelSel");
-  const input = document.getElementById("setOrModel");
-  if (!sel) return;
-  if (!_orModelsLoaded || force) {
-    sel.innerHTML = `<option value="__custom__">${window.t("app.or_custom_model")}</option><option disabled>${window.t("models.mp_loading_tag")}</option>`;
-    try {
-      const d = await (await fetch("/openrouter/models")).json();
-      sel.innerHTML = `<option value="__custom__">${window.t("app.or_custom_model")}</option>`;
-      (d.models || []).forEach(m => {
-        const o = document.createElement("option");
-        o.value = m.id; o.textContent = m.id;
-        sel.appendChild(o);
-      });
-      _orModelsLoaded = (d.models || []).length > 0;
-    } catch (e) {
-      sel.innerHTML = `<option value="__custom__">${window.t("app.or_custom_model")}</option>`;
-    }
-  }
-  // Chọn model đã lưu nếu có trong list, ngược lại dùng custom
-  if (saved && [...sel.options].some(o => o.value === saved)) {
-    sel.value = saved; input.style.display = "none";
-  } else if (saved) {
-    sel.value = "__custom__"; input.value = saved; input.style.display = "block";
-  } else {
-    sel.value = "__custom__"; input.style.display = "block";
-  }
+// ---- OpenRouter: load the model list dynamically ----
+let orModelsReady = false;
+async function fetchOrModels(storedVal, forced) {
+	const selection = document.getElementById('setOrModelSel');
+	const modelInput = document.getElementById('setOrModel');
+	if (!selection) return;
+	if (!orModelsReady || forced) {
+		selection.innerHTML = `<option value="__custom__">${window.t('app.or_custom_model')}</option><option disabled>${window.t('models.mp_loading_tag')}</option>`;
+		try {
+			const obj = await (await fetch('/openrouter/models')).json();
+			selection.innerHTML = `<option value="__custom__">${window.t('app.or_custom_model')}</option>`;
+			(obj.models || []).forEach((msg) => {
+				const opt2 = document.createElement('option');
+				opt2.value = msg.id;
+				opt2.textContent = msg.id;
+				selection.appendChild(opt2);
+			});
+			orModelsReady = (obj.models || []).length > 0;
+		} catch (err) {
+			selection.innerHTML = `<option value="__custom__">${window.t('app.or_custom_model')}</option>`;
+		}
+	}
+	// Select the saved model if it is in the list, otherwise use custom.
+	if (storedVal && [...selection.options].some((opt2) => opt2.value === storedVal)) {
+		selection.value = storedVal;
+		modelInput.style.display = 'none';
+	} else if (storedVal) {
+		selection.value = '__custom__';
+		modelInput.value = storedVal;
+		modelInput.style.display = 'block';
+	} else {
+		selection.value = '__custom__';
+		modelInput.style.display = 'block';
+	}
 }
 
-// ---- Bộ cài đặt lần đầu ----
-function _fd(obj) { const f = new FormData(); Object.entries(obj).forEach(([k, v]) => f.append(k, v)); return f; }
-async function initSetup() {
-  try {
-    const s = await (await fetch("/settings")).json();
-    // Đã setup, đã có tài khoản, hoặc bị chặn auth (đang ở màn đăng nhập) → không hiện wizard
-    if (s.setup_done || (s.auth && s.auth.has_password) || s.auth_required) return false;
-    document.getElementById("wzWsName").value = s.workspace_name || "";
-    document.getElementById("setupWizard").classList.add("open");
-    return true;
-  } catch (e) { return false; }
+// ---- First-run setup ----
+function formFromObject(frame) {
+	const fileObj = new FormData();
+	Object.entries(frame).forEach(([keyName, val2]) => fileObj.append(keyName, val2));
+	return fileObj;
 }
-if (document.getElementById("wzFinish")) {
-  document.getElementById("wzFinish").addEventListener("click", async () => {
-    const err = document.getElementById("wzErr"); err.textContent = "";
-    const ws = document.getElementById("wzWsName").value.trim();
-    const user = document.getElementById("wzUser").value.trim();
-    const pass = document.getElementById("wzPass").value;
-    const prov = (document.querySelector('input[name="wzprov"]:checked') || {}).value || "anthropic-cli";
-    const btn = document.getElementById("wzFinish"); btn.disabled = true; btn.textContent = window.t("settings.saving");
-    // Ô mã thiết lập nằm ở mục 2, còn nút bấm và dòng báo lỗi nằm tít dưới đáy. Bỏ trống rồi
-    // bấm thì người dùng chỉ thấy một dòng đỏ ở đáy, không thấy ô nào đang trống - có người
-    // còn không biết là CÓ một ô như vậy. Nên khi lỗi phải KÉO MÀN HÌNH tới đúng ô đó.
-    const _soiOTrong = (o, cau) => {
-      err.textContent = cau;
-      btn.disabled = false; btn.textContent = window.t("app.wz_start");
-      if (o) { try { o.scrollIntoView({ block: "center", behavior: "smooth" }); o.focus(); } catch (e) {} }
-    };
-    if (_wizardMandatory && !pass) {
-      return _soiOTrong(document.getElementById("wzPass"),
-                        window.t("app.wz_pw_required"));
-    }
-    // 2026-11-11 (owner): the password is typed twice. Checked before anything is sent, so a typo never becomes the
-    // password of a fresh install. A password left empty on purpose (personal machine) needs both boxes empty.
-    const pass2El = document.getElementById("wzPass2");
-    if (pass2El && pass !== pass2El.value) {
-      return _soiOTrong(pass ? pass2El : document.getElementById("wzPass"), window.t("app.pw_mismatch"));
-    }
-    try {
-      if (pass) {
-        const d = await (await fetch("/auth/setup", { method: "POST", body: _fd({ username: user || "admin", password: pass }) })).json();
-        // Mã thiết lập đã bỏ: lần đầu chỉ cần tên + mật khẩu. Lỗi còn lại là mật
-        // khẩu (quá ngắn...) nên kéo về đúng ô mật khẩu.
-        if (!d.ok) { return _soiOTrong(document.getElementById("wzPass"), d.error || window.t("app.wz_pw_err")); }
-      }
-      // Timezone: what "today" means for every report and reminder from the first chat on. Saved after the account so the
-      // call is authorised. Not a stop: the account already exists by now, and a refusal (a name the server's tz database
-      // lacks, which the browser list makes very unlikely) leaves the default, still changeable in Settings.
-      const tzSel = document.getElementById("wzTz");
-      if (tzSel && tzSel.value) {
-        await fetch("/settings", { method: "POST", body: _fd({ section: "locale", data: JSON.stringify({ tz: tzSel.value }) }) });
-      }
-      await fetch("/settings", { method: "POST", body: _fd({ section: "general", data: JSON.stringify({ workspace_name: ws, setup_done: true }) }) });
-      const _PM = { "anthropic-cli": "sonnet", "openai-oauth": "gpt-5.5", "openrouter": "openai/gpt-4o-mini" };
-      const _mp = { main: { provider: prov, model: _PM[prov] || "sonnet" } };
-      const _ork = (document.getElementById("wzOrKeyInput") || {}).value;
-      if (prov === "openrouter" && _ork && _ork.trim()) _mp.openrouter_key = _ork.trim();
-      await fetch("/settings", { method: "POST", body: _fd({ section: "model", data: JSON.stringify(_mp) }) });
-      location.reload();
-    } catch (e) { err.textContent = window.t("app.err_net"); btn.disabled = false; btn.textContent = window.t("app.wz_start"); }
-  });
+async function runSetupWizard() {
+	try {
+		const str = await (await fetch('/settings')).json();
+		// Setup already done, an account exists, or auth is blocking (sign-in screen
+		// showing) -> skip the wizard.
+		if (str.setup_done || (str.auth && str.auth.has_password) || str.auth_required) return false;
+		document.getElementById('wzWsName').value = str.workspace_name || '';
+		document.getElementById('setupWizard').classList.add('open');
+		return true;
+	} catch (err) {
+		return false;
+	}
+}
+if (document.getElementById('wzFinish')) {
+	document.getElementById('wzFinish').addEventListener('click', async () => {
+		const failure = document.getElementById('wzErr');
+		failure.textContent = '';
+		const chatSocket = document.getElementById('wzWsName').value.trim();
+		const userName = document.getElementById('wzUser').value.trim();
+		const passEl = document.getElementById('wzPass').value;
+		const provider =
+			(document.querySelector('input[name="wzprov"]:checked') || {}).value || 'anthropic-cli';
+		const button = document.getElementById('wzFinish');
+		button.disabled = true;
+		button.textContent = window.t('settings.saving');
+		// The setup code field is in section 2 while the button and error line are far
+		// below. Clicking with it empty showed only a red line at the bottom, not which
+		// field was blank, and some users did not even know the field existed. So on
+		// error, SCROLL to that exact field.
+		const probeEmptyAnswer = (opt2, sentence) => {
+			failure.textContent = sentence;
+			button.disabled = false;
+			button.textContent = window.t('app.wz_start');
+			if (opt2) {
+				try {
+					opt2.scrollIntoView({ block: 'center', behavior: 'smooth' });
+					opt2.focus();
+				} catch (err) {}
+			}
+		};
+		if (wizardRequired && !passEl) {
+			return probeEmptyAnswer(document.getElementById('wzPass'), window.t('app.wz_pw_required'));
+		}
+		// The password is entered twice and compared before anything is sent, so a typo
+		// never becomes the password of a new install. A deliberately blank password
+		// (personal machine) requires both fields blank.
+		const confirmEl = document.getElementById('wzPass2');
+		if (confirmEl && passEl !== confirmEl.value) {
+			return probeEmptyAnswer(
+				passEl ? confirmEl : document.getElementById('wzPass'),
+				window.t('app.pw_mismatch'),
+			);
+		}
+		try {
+			if (passEl) {
+				const obj = await (
+					await fetch('/auth/setup', {
+						method: 'POST',
+						body: formFromObject({ username: userName || 'admin', password: passEl }),
+					})
+				).json();
+				// The setup code is gone: first run needs only a name and password. Any
+				// remaining error concerns the password (too short...), so scroll back to the
+				// password field.
+				if (!obj.ok) {
+					return probeEmptyAnswer(
+						document.getElementById('wzPass'),
+						obj.error || window.t('app.wz_pw_err'),
+					);
+				}
+			}
+			// Timezone: defines "today" for every report and reminder from the first chat
+			// onward. Saved after the account so the request is authorised. Not blocking:
+			// the account exists by this point, and a rejection (a name missing from the
+			// server's tz database, very unlikely given the browser list) keeps the default,
+			// which Settings can still change.
+			const tzSelect = document.getElementById('wzTz');
+			if (tzSelect && tzSelect.value) {
+				await fetch('/settings', {
+					method: 'POST',
+					body: formFromObject({ section: 'locale', data: JSON.stringify({ tz: tzSelect.value }) }),
+				});
+			}
+			await fetch('/settings', {
+				method: 'POST',
+				body: formFromObject({
+					section: 'general',
+					data: JSON.stringify({ workspace_name: chatSocket, setup_done: true }),
+				}),
+			});
+			const PROVIDER_DEFAULT_MODEL = {
+				'anthropic-cli': 'sonnet',
+				'openai-oauth': 'gpt-5.5',
+				'openrouter': 'openai/gpt-4o-mini',
+			};
+			const modelPrefs = {
+				main: { provider: provider, model: PROVIDER_DEFAULT_MODEL[provider] || 'sonnet' },
+			};
+			const orKeyValue = (document.getElementById('wzOrKeyInput') || {}).value;
+			if (provider === 'openrouter' && orKeyValue && orKeyValue.trim())
+				modelPrefs.openrouter_key = orKeyValue.trim();
+			await fetch('/settings', {
+				method: 'POST',
+				body: formFromObject({ section: 'model', data: JSON.stringify(modelPrefs) }),
+			});
+			location.reload();
+		} catch (err) {
+			failure.textContent = window.t('app.err_net');
+			button.disabled = false;
+			button.textContent = window.t('app.wz_start');
+		}
+	});
 }
 
-// Wizard - timezone. Starts on the browser's own timezone, which is right for almost everyone installing on
-// their own computer; on a VPS the server clock is usually UTC, which is exactly why this asks the browser and not the server.
-(function () {
-  const sel = document.getElementById("wzTz");
-  if (!sel || !window.NaotaTz) return;
-  const now = document.getElementById("wzTzNow");
-  function showNow() {
-    if (now) now.textContent = sel.value ? window.t("tz.now_there").replace("{time}", NaotaTz.nowIn(sel.value)) : "";
-  }
-  function fill() {
-    const keep = sel.value || NaotaTz.detect() || "Asia/Ho_Chi_Minh";
-    sel.innerHTML = NaotaTz.options(keep);
-    sel.value = keep;
-    showNow();
-  }
-  sel.addEventListener("change", showNow);
-  // 2026-11-12: the list is built when the wizard opens, not on every start of the app. Building it asks the browser
-  // for the clock of some 420 timezones (measured: about 100 ms on a desktop, several times that on a phone), and it
-  // ran at each start and again when the dictionary arrived, for a wizard an installed Naota never shows again.
-  const wz = document.getElementById("setupWizard");
-  const shown = () => !!(wz && wz.classList.contains("open"));
-  let filled = false;
-  function fillIfShown() { if (shown()) { filled = true; fill(); } }
-  fillIfShown();
-  if (wz && typeof MutationObserver === "function") {
-    new MutationObserver(() => { if (!filled) fillIfShown(); }).observe(wz, { attributes: true, attributeFilter: ["class"] });
-  }
-  window.addEventListener("naota:i18n", () => { if (filled) fill(); });
+// Wizard timezone step. Defaults to the browser's timezone, correct for nearly
+// everyone installing on their own computer; on a VPS the server clock is
+// usually UTC, which is precisely why the browser is asked instead of the
+// server.
+(() => {
+	const selection = document.getElementById('wzTz');
+	if (!selection || !window.NaotaTz) return;
+	const nowTs = document.getElementById('wzTzNow');
+	function showImmediately() {
+		if (nowTs)
+			nowTs.textContent = selection.value
+				? window.t('tz.now_there').replace('{time}', NaotaTz.nowIn(selection.value))
+				: '';
+	}
+	function fillFields() {
+		const rememberBox = selection.value || NaotaTz.detect() || 'Asia/Ho_Chi_Minh';
+		selection.innerHTML = NaotaTz.options(rememberBox);
+		selection.value = rememberBox;
+		showImmediately();
+	}
+	selection.addEventListener('change', showImmediately);
+	// Build the list when the wizard opens, not at every app start. Building it
+	// queries the browser for the clock of about 420 timezones (roughly 100 ms on
+	// desktop, several times more on a phone), and it used to run at each start and
+	// again when the dictionary loaded, for a wizard an installed Naota never shows
+	// again.
+	const wizardEl = document.getElementById('setupWizard');
+	const isShown = () => !!(wizardEl && wizardEl.classList.contains('open'));
+	let wasFilled = false;
+	function fillWhenShown() {
+		if (isShown()) {
+			wasFilled = true;
+			fillFields();
+		}
+	}
+	fillWhenShown();
+	if (wizardEl && typeof MutationObserver === 'function') {
+		new MutationObserver(() => {
+			if (!wasFilled) fillWhenShown();
+		}).observe(wizardEl, { attributes: true, attributeFilter: ['class'] });
+	}
+	window.addEventListener('naota:i18n', () => {
+		if (wasFilled) fillFields();
+	});
 })();
 
-// Wizard - chọn nhà cung cấp (card radio) + hiện ô key OpenRouter + gợi ý cách kết nối
-(function () {
-  const cards = document.querySelectorAll("#wzProv .wz-card");
-  if (!cards.length) return;
-  const orKey = document.getElementById("wzOrKey");
-  const hint = document.getElementById("wzProvHint");
-  const HINTS = {
-    "anthropic-cli": () => window.t("app.wz_hint_cli_1") + "<b>" + window.t("page.models.label") + "</b>" + window.t("app.wz_hint_cli_2"),
-    "openai-oauth": () => window.t("app.wz_hint_gpt_1") + "<b>" + window.t("page.models.label") + "</b>" + window.t("app.wz_hint_gpt_2"),
-    "openrouter": () => window.t("app.wz_hint_or_1") + "<a href='https://openrouter.ai/keys' target='_blank' style='color:var(--link-ink)'>openrouter.ai/keys</a>" + window.t("app.wz_hint_or_2"),
-  };
-  function pick(prov) {
-    cards.forEach(c => c.classList.toggle("sel", c.dataset.prov === prov));
-    const r = document.querySelector('input[name="wzprov"][value="' + prov + '"]'); if (r) r.checked = true;
-    if (orKey) orKey.style.display = prov === "openrouter" ? "" : "none";
-    if (hint) hint.innerHTML = HINTS[prov] ? HINTS[prov]() : "";
-  }
-  cards.forEach(c => c.addEventListener("click", () => pick(c.dataset.prov)));
-  pick("anthropic-cli");
-  window.addEventListener("naota:i18n", () => {
-    const da = document.querySelector('input[name="wzprov"]:checked');
-    pick((da && da.value) || "anthropic-cli");
-  });
+// Wizard: provider choice (radio cards), showing the OpenRouter key field and
+// connection tips.
+(() => {
+	const providerCards = document.querySelectorAll('#wzProv .wz-card');
+	if (!providerCards.length) return;
+	const orKeyBox = document.getElementById('wzOrKey');
+	const hintEl = document.getElementById('wzProvHint');
+	const PROVIDER_HINTS = {
+		'anthropic-cli': () =>
+			window.t('app.wz_hint_cli_1') +
+			'<b>' +
+			window.t('page.models.label') +
+			'</b>' +
+			window.t('app.wz_hint_cli_2'),
+		'openai-oauth': () =>
+			window.t('app.wz_hint_gpt_1') +
+			'<b>' +
+			window.t('page.models.label') +
+			'</b>' +
+			window.t('app.wz_hint_gpt_2'),
+		'openrouter': () =>
+			window.t('app.wz_hint_or_1') +
+			"<a href='https://openrouter.ai/keys' target='_blank' style='color:var(--link-ink)'>openrouter.ai/keys</a>" +
+			window.t('app.wz_hint_or_2'),
+	};
+	function choose(provider) {
+		providerCards.forEach((each) => each.classList.toggle('sel', each.dataset.prov === provider));
+		const resp2 = document.querySelector('input[name="wzprov"][value="' + provider + '"]');
+		if (resp2) resp2.checked = true;
+		if (orKeyBox) orKeyBox.style.display = provider === 'openrouter' ? '' : 'none';
+		if (hintEl) hintEl.innerHTML = PROVIDER_HINTS[provider] ? PROVIDER_HINTS[provider]() : '';
+	}
+	providerCards.forEach((each) => each.addEventListener('click', () => choose(each.dataset.prov)));
+	choose('anthropic-cli');
+	window.addEventListener('naota:i18n', () => {
+		const checkedInput = document.querySelector('input[name="wzprov"]:checked');
+		choose((checkedInput && checkedInput.value) || 'anthropic-cli');
+	});
 })();
 
-// ============================================
-// Boot
-// ============================================
-initAuthGate();
-refreshUsage();
-connect();
-initStarfield();
-setTimeout(ensureGraphIfHome, 4000);   // the graph itself starts from NaotaCockpit.firstPage / veManChinh
-pumpAudioLevel();
-loadMemStats();
+// == Boot ==
+setupAuthGate();
+updateUsage();
+dialSocket();
+startStarfield();
+setTimeout(graphIfHome, 4000); // graph starts from NaotaCockpit.firstPage / veManChinh
+pumpLevel();
+fetchMemoryStats();
 loadBrainStats();
-checkVault();
-// Mặc định: tải lại trang (hoặc mở thêm tab) thì VÀO LẠI ĐÚNG HỘI THOẠI ĐANG DỞ.
-// từng đổi thành luôn mở khung trống; dùng thật thì mỗi lần F5 lại mất mạch chuyện
-// đang nói, phải vào Lịch sử bấm lại. Muốn khung trống thì bấm nút + (hội thoại mới).
-// Khôi phục lấy từ localStorage nên hiện tức thì, giữ nguyên cả ảnh đính kèm lẫn chip chọn
-// đáp án - thứ mà tải lại từ server (/sessions) không có. savedSessionId sống lại theo, nên
-// lượt đang chạy nền của phiên này vẫn stream tiếp vào đúng khung sau khi tải lại.
-restoreSession();
-// File ghim sống qua F5 luôn - tải lại trang mà mất file đang làm việc thì đúng cái phiền
-// mà khôi phục hội thoại ở trên sinh ra để tránh.
-_pinRestore();
-renderChips();
+probeVault();
+// By default, reloading the page (or opening another tab) RETURNS TO THE
+// CONVERSATION IN PROGRESS. It briefly always opened an empty chat, but in real
+// use every F5 lost the thread and you had to reopen it from History. Press +
+// (new conversation) for an empty chat. Restoration reads localStorage so it
+// appears instantly, keeping attached images and answer-choice chips, which
+// reloading from the server (/sessions) does not provide. activeSid is
+// revived too, so a background turn for this session keeps streaming into the
+// right panel after reload.
+reloadSession();
+// The pinned file also survives F5: losing the working file on reload is exactly
+// the annoyance the conversation restore above exists to prevent.
+restorePinState();
+drawChips();
 
-// ============================================
-// "Mở như app" (cài PWA) - desktop lẫn Android, không chỉ mobile.
-// Chrome/Edge bắn beforeinstallprompt khi manifest đủ điều kiện cài (icon PNG vuông có
-// sizes - xem manifest.json). Giữ event lại rồi hiện nút trên thanh trạng thái; bấm nút
-// mới bung hộp cài của trình duyệt. Safari/Firefox không có event → nút không hiện,
-// iOS vẫn đi đường Share → Thêm vào màn hình chính như cũ.
-// ============================================
+// == "Open as app" (PWA install), on desktop and Android, not only mobile ==
+// Chrome/Edge fire beforeinstallprompt once the manifest qualifies (square PNG
+// icon with sizes, see manifest.json). Hold the event and show a button in the
+// status bar; only a click opens the browser's install dialog. Safari/Firefox
+// lack the event so the button stays hidden, and iOS still uses Share -> Add to
+// Home Screen.
 (() => {
-  const btn = document.getElementById("installAppBtn");
-  if (!btn) return;
-  let deferredPrompt = null;
-  const daLaApp = () => {
-    try {
-      return window.matchMedia("(display-mode: standalone)").matches
-        || window.navigator.standalone === true;   // iOS standalone cũ
-    } catch (e) { return false; }
-  };
-  window.addEventListener("beforeinstallprompt", (e) => {
-    e.preventDefault();   // chặn mini-infobar tự bung trên Android, để nút của mình chủ động
-    deferredPrompt = e;
-    if (!daLaApp()) btn.hidden = false;
-  });
-  btn.addEventListener("click", async () => {
-    if (!deferredPrompt) return;
-    deferredPrompt.prompt();
-    try { await deferredPrompt.userChoice; } catch (e) {}
-    deferredPrompt = null;
-    btn.hidden = true;   // từ chối thì trình duyệt sẽ bắn lại event ở phiên sau, nút tự hiện lại
-  });
-  window.addEventListener("appinstalled", () => { deferredPrompt = null; btn.hidden = true; });
-  // Mở cho install-nudge.js dùng chung ĐÚNG một event beforeinstallprompt này. Trình duyệt
-  // chỉ bắn nó MỘT lần mỗi phiên và chỉ dùng lại được một lần, nên hai nơi cùng bắt là một
-  // nơi mất - phải đi qua cùng một chỗ giữ.
-  window.NaotaInstall = {
-    daLaApp: daLaApp,
-    coHopCai: () => !!deferredPrompt,
-    moHopCai: async () => {
-      if (!deferredPrompt) return false;
-      deferredPrompt.prompt();
-      let ket = null;
-      try { ket = await deferredPrompt.userChoice; } catch (e) {}
-      deferredPrompt = null;
-      btn.hidden = true;
-      return !!(ket && ket.outcome === "accepted");
-    },
-  };
+	const button = document.getElementById('installAppBtn');
+	if (!button) return;
+	let installPrompt = null;
+	const isInstalled = () => {
+		try {
+			return (
+				window.matchMedia('(display-mode: standalone)').matches ||
+				window.navigator.standalone === true
+			); // legacy iOS standalone
+		} catch (err) {
+			return false;
+		}
+	};
+	window.addEventListener('beforeinstallprompt', (ev) => {
+		ev.preventDefault(); // suppress Android mini-infobar, our button decides
+		installPrompt = ev;
+		if (!isInstalled()) button.hidden = false;
+	});
+	button.addEventListener('click', async () => {
+		if (!installPrompt) return;
+		installPrompt.prompt();
+		try {
+			await installPrompt.userChoice;
+		} catch (err) {}
+		installPrompt = null;
+		button.hidden = true; // if declined, browser re-fires next session, button returns
+	});
+	window.addEventListener('appinstalled', () => {
+		installPrompt = null;
+		button.hidden = true;
+	});
+	// Exposed so install-nudge.js shares this SAME beforeinstallprompt event. The
+	// browser fires it only ONCE per session and it can be used only once, so two
+	// separate listeners means one loses out; both must go through a single holder.
+	window.NaotaInstall = {
+		daLaApp: isInstalled,
+		coHopCai: () => !!installPrompt,
+		async moHopCai() {
+			if (!installPrompt) return false;
+			installPrompt.prompt();
+			let result = null;
+			try {
+				result = await installPrompt.userChoice;
+			} catch (err) {}
+			installPrompt = null;
+			button.hidden = true;
+			return !!(result && result.outcome === 'accepted');
+		},
+	};
 })();

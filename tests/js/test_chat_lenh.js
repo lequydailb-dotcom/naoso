@@ -153,7 +153,7 @@ const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'),
   check('Python: GOAL_MARK = [MỤC TIÊU:', py.includes('GOAL_MARK = "[MỤC TIÊU:"'));
   check(
     'app.js: bong bóng gỡ được khối /plan và /goal',
-    app.includes('"[CHẾ ĐỘ KẾ HOẠCH:"') && app.includes('"[MỤC TIÊU:"'),
+    app.includes("'[CHẾ ĐỘ KẾ HOẠCH:'") && app.includes("'[MỤC TIÊU:'"),
   );
   check(
     'sessions.py: tên hội thoại bóc được khối /plan và /goal',

@@ -22,6 +22,7 @@ lần vẽ trang), và hỏi hỏng thì trả lại bản nhớ kèm `stale` th
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import re
 import os
 import subprocess
 import sys
@@ -147,12 +148,13 @@ _vi_i18n = (ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8')
 check(
     "CANARY: thẻ vẽ RIÊNG trạng thái chưa kiểm được, không gộp vào 'chưa đăng nhập'",
     'd.unknown' in _console
-    and 't("models.st_unknown")' in _console
+    and re.search(r't\([\'"]models\.st_unknown[\'"]\)', _console)
     and 'Chưa kiểm được trạng thái' in _vi_i18n,
 )
 check(
     'và nói thẳng là KHÔNG có nghĩa bị đăng xuất',
-    't("models.cli_unk2")' in _console and 'Không có nghĩa là bạn bị' in _vi_i18n,
+    re.search(r't\([\'"]models\.cli_unk2[\'"]\)', _console)
+    and 'Không có nghĩa là bạn bị' in _vi_i18n,
 )
 check(
     'nút Kiểm tra lại ép hỏi lại CLI chứ không đọc bản nhớ',

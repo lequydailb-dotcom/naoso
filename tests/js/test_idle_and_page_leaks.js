@@ -28,31 +28,31 @@ const con = D('console.js'),
   studio = D('studio.js');
 
 // ───────── the drawer helper no longer leaks the page ─────────
-const neo = (con.match(/function _neoCotTrai\(page, sideEl, slot\)[\s\S]*?\n  \}/) || [''])[0];
+const neo = (con.match(/function _neoCotTrai\(page, \w+, \w+\)[\s\S]*?\n\t\}/) || [''])[0];
 check('found _neoCotTrai', neo.length > 200);
 check(
   'it adds no listener of its own on a MediaQueryList (the browser keeps those, and the page with them)',
   !/matchMedia\([^)]*\)\.addEventListener/.test(neo) && !/\.addListener\(/.test(neo),
 );
 check('it asks for the one shared listener instead', /_watchNarrowOnce\(\);/.test(neo));
-const watch = (con.match(/function _watchNarrowOnce\(\)[\s\S]*?\n  \}/) || [''])[0];
+const watch = (con.match(/function _watchNarrowOnce\(\)[\s\S]*?\n\t\}/) || [''])[0];
 check(
   'the shared listener is added once',
   /if \(_narrowWatchOn\) return;\n\s*_narrowWatchOn = true;/.test(watch),
 );
 check(
   'and it holds no page: it looks the open drawers up when the width changes',
-  /document\.querySelectorAll\('\[data-cot-trai-da-neo="1"\]\.side-open'\)\.forEach\(\(p\) => p\.classList\.remove\("side-open"\)\)/.test(
+  /document\s*\.querySelectorAll\('\[data-cot-trai-da-neo="1"\]\.side-open'\)\s*\.forEach\(\((\w+)\) => \1\.classList\.remove\(['"]side-open['"]\)\)/.test(
     watch,
   ) && !/\bpage\b/.test(watch),
 );
 check(
   'every page that uses the helper is marked for that lookup',
-  /page\.dataset\.cotTraiDaNeo = "1";/.test(neo),
+  /page\.dataset\.cotTraiDaNeo = ['"]1['"];/.test(neo),
 );
 check(
   'the wide-screen clean-up still happens only when the screen stops being narrow',
-  /if \(e\.matches\) return;/.test(watch),
+  /if \((\w+)\.matches\) return;/.test(watch),
 );
 
 // The agent form's two document listeners leave together.
@@ -68,35 +68,35 @@ check(
 );
 
 // ───────── no frame is asked for while nothing moves ─────────
-const pump = (app.match(/function pumpAudioLevel\(\) \{[\s\S]*?\n\}/) || [''])[0];
-check('found pumpAudioLevel', pump.length > 200);
+const pump = (app.match(/function pumpLevel\(\) \{[\s\S]*?\n\}/) || [''])[0];
+check('found pumpLevel (was pumpAudioLevel)', pump.length > 200);
 check(
   'the voice pump asks for a frame only while a level or a caption is live, a timer otherwise',
-  /if \(live\) requestAnimationFrame\(pumpAudioLevel\);\n\s*else setTimeout\(pumpAudioLevel, PUMP_IDLE_MS\);/.test(
+  /if \(isLive\) requestAnimationFrame\(pumpLevel\);\n\s*else setTimeout\(pumpLevel, LEVEL_IDLE_MS\);/.test(
     pump,
   ) && (pump.match(/requestAnimationFrame\(/g) || []).length === 1,
 );
 check(
   'a voice level or a caption following a voice makes it live',
-  /if \(_lvl > 0\) live = true;/.test(pump) && /if \(_theoLoi\) live = true;/.test(pump),
+  /if \(micLevel > 0\) isLive = true;/.test(pump) && /if \(followState\) isLive = true;/.test(pump),
 );
 check(
   'the stop button keeps its six updates a second in both rhythms',
-  /const PUMP_IDLE_MS = 160;/.test(app) &&
-    /if \(!live \|\| \(_stopBtnTick % 10\) === 0\) \{\n\s*updateStopBtn\(\);/.test(pump),
+  /const LEVEL_IDLE_MS = 160;/.test(app) &&
+    /if \(!isLive \|\| stopBtnStamp % 10 === 0\) \{\n\s*refreshStopBtn\(\);/.test(pump),
 );
 const star = app.slice(
-  app.indexOf('function initStarfield()'),
-  app.indexOf('// Bộ nhớ dài hạn / Tự học'),
+  app.indexOf('function startStarfield()'),
+  app.indexOf('// == Long-term memory / self-learning =='),
 );
 check(
   'the starfield asks for a frame directly only with a voice or thinking',
-  /if \(active\) requestAnimationFrame\(draw\);\n\s*else if \(parked\) wake\(\);\n\s*else setTimeout\(wake, /.test(
+  /if \(busyNow\) requestAnimationFrame\(drawFn\);\n\s*else if \(isAway\) wakeFn\(\);\n\s*else setTimeout\(wakeFn, /.test(
     star,
   ) &&
-    // the direct one, the one inside wake() and the one that ends a park
-    (star.match(/requestAnimationFrame\(draw\)/g) || []).length === 3 &&
-    /const wake = \(\) => \{\n\s*if \(!isParked\(\)\) \{ requestAnimationFrame\(draw\); return; \}/.test(
+    // the direct one, the one inside wakeFn() and the one that ends a park
+    (star.match(/requestAnimationFrame\(drawFn\)/g) || []).length === 3 &&
+    /const wakeFn = \(\) => \{\n\s*if \(!parkedNow\(\)\) \{\s*requestAnimationFrame\(drawFn\);\s*return;\s*\}/.test(
       star,
     ),
 );
@@ -104,57 +104,59 @@ check(
 // long as it stayed parked. It now schedules nothing and is woken by the two things that can end a park.
 check(
   'a parked starfield schedules nothing where it can be woken; the look-again timer is only the fallback',
-  /if \(watchingPark\) parkedAsleep = true;\n\s*else setTimeout\(wake, STAR_PARKED_MS\);/.test(
+  /if \(parkWatch\) sleeping = true;\n\s*else setTimeout\(wakeFn, STARS_PARKED_MS\);/.test(
     star,
-  ) && (star.match(/setTimeout\(wake, STAR_PARKED_MS\)/g) || []).length === 1,
+  ) && (star.match(/setTimeout\(wakeFn, STARS_PARKED_MS\)/g) || []).length === 1,
 );
 check(
   'the tab coming back and in-console leaving <body> both end a park',
-  /document\.addEventListener\("visibilitychange", unpark\);/.test(star) &&
-    /new MutationObserver\(unpark\)\.observe\(document\.body, \{ attributes: true, attributeFilter: \["class"\] \}\);\n\s*watchingPark = true;/.test(
+  /document\.addEventListener\('visibilitychange', wakeUp\);/.test(star) &&
+    /new MutationObserver\(wakeUp\)\.observe\(document\.body, \{\s*attributes: true,\s*attributeFilter: \['class'\],?\s*\}\);\n\s*parkWatch = true;/.test(
       star,
     ),
 );
 check(
   'ending a park starts exactly one loop, and only when the canvas is really back in view',
-  /const unpark = \(\) => \{ if \(parkedAsleep && !isParked\(\)\) \{ parkedAsleep = false; requestAnimationFrame\(draw\); \} \};/.test(
+  /const wakeUp = \(\) => \{\s*if \(sleeping && !parkedNow\(\)\) \{\s*sleeping = false;\s*requestAnimationFrame\(drawFn\);\s*\}\s*\};/.test(
     star,
   ),
 );
 
 // ───────── the brain graph waits for the home screen ─────────
-const boot = app.slice(app.lastIndexOf('// Boot\n'));
+const boot = app.slice(app.lastIndexOf('// == Boot ==\n'));
 check(
   'starting the app no longer builds the graph by itself',
-  !/\binitGraph\(\)/.test(boot) && !/\bensureGraph\(\);/.test(boot),
+  app.lastIndexOf('// == Boot ==\n') > 0 &&
+    !/\bstartGraph\(\)/.test(boot) &&
+    !/\bgraphReady\(\);/.test(boot),
 );
 check(
   'the graph is built once, on demand',
-  /function ensureGraph\(\) \{\n\s*if \(!_graphBuilding\) _graphBuilding = initGraph\(\)\.then\(connectGraphWatch\)\.catch\(connectGraphWatch\);/.test(
+  /function graphReady\(\) \{\n\s*if \(!graphBuildPromise\) graphBuildPromise = startGraph\(\)\.then\(watchGraph\)\.catch\(watchGraph\);/.test(
     app,
   ),
 );
 check(
   'the home screen asks for it: on the first page and on every later visit',
-  /veManChinh\(\) \{ ensureGraph\(\); if \(_cockpitCho\) capNhatManChinh\(\); \}/.test(app) &&
-    /firstPage\(id\) \{ if \(id === "home"\) ensureGraph\(\); \}/.test(app),
+  /veManChinh\(\) \{\s*graphReady\(\);\s*if \(cockpitPending\) refreshMainPane\(\);\s*\}/.test(app) &&
+    /firstPage\(sessId\) \{\s*if \(sessId === 'home'\) graphReady\(\);\s*\}/.test(app),
 );
 check(
   'console.js reports the page the app opened on, right after choosing it',
-  /khoiPhucTrang\(\);\n[\s\S]{0,900}window\.NaotaCockpit\.firstPage\(Alpine\.store\("nav"\)\.active\)/.test(
+  /khoiPhucTrang\(\);\n[\s\S]{0,900}window\.NaotaCockpit\.firstPage\(Alpine\.store\(['"]nav['"]\)\.active\)/.test(
     con,
   ),
 );
 check(
   'a safety net builds it anyway when console.js never reported and the home screen is in view',
-  /setTimeout\(ensureGraphIfHome, 4000\);/.test(boot) &&
-    /function ensureGraphIfHome\(\) \{ if \(!_graphBuilding && _oManChinh\(\)\) ensureGraph\(\); \}/.test(
+  /setTimeout\(graphIfHome, 4000\);/.test(boot) &&
+    /function graphIfHome\(\) \{\s*if \(!graphBuildPromise && mainPaneOpen\(\)\) graphReady\(\);\s*\}/.test(
       app,
     ),
 );
 check(
   'console.js still calls veManChinh whenever the home screen comes into view',
-  /if \(active === "home"\) \{ try \{ if \(window\.NaotaCockpit\) window\.NaotaCockpit\.veManChinh\(\); \} catch \(e\) \{\} \}/.test(
+  /if \((\w+) === ['"]home['"]\) \{\s*try \{\s*if \(window\.NaotaCockpit\) window\.NaotaCockpit\.veManChinh\(\);\s*\} catch (?:\(\w+\) )?\{\}\s*\}/.test(
     con,
   ),
 );

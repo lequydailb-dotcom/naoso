@@ -209,7 +209,7 @@ check(
 // Extract the function from console.js and run it, not just match its text: this decides what
 // the note on disk looks like, and a text match cannot prove it produces the right characters.
 function extractReplacement(ruleName) {
-  const i = CON.indexOf('_td.addRule("' + ruleName + '"');
+  const i = CON.indexOf("_td.addRule('" + ruleName + "'");
   if (i < 0) return null;
   const j = CON.indexOf('replacement:', i);
   const k = CON.indexOf('{', CON.indexOf('=>', j));
@@ -222,7 +222,9 @@ function extractReplacement(ruleName) {
       if (!depth) break;
     }
   }
-  return eval('(function (c, n) ' + CON.slice(k, e + 1) + ')');
+  // the rule's own parameter list, whatever its names
+  const params = CON.slice(CON.indexOf('(', j), CON.indexOf('=>', j)).trim();
+  return eval('(function ' + params + ' ' + CON.slice(k, e + 1) + ')');
 }
 const saveImage = extractReplacement('wikiimg');
 check('extracted the image save function', typeof saveImage === 'function');

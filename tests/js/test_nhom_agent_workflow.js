@@ -225,7 +225,7 @@ check(
 );
 check(
   'gom nhóm trợ lý vẫn còn NGUYÊN ở cột trái (thanh nhóm + menu Chuyển sang nhóm)',
-  WS.includes('id="wsGroup"') && /nutMenu\("folder", t\("ws\.move_group"\)/.test(WS),
+  WS.includes('id="wsGroup"') && /menuButton\('folder', t\('ws\.move_group'\)/.test(WS),
 );
 
 // ---- Bẫy mất chữ trong form Workflow ----

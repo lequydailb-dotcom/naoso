@@ -3,7 +3,7 @@
        node tests/js/test_deep_link_conv.js
 
    A report listing customers who wait for an answer should carry a button that opens that
-   customer's chat. Runs console.js's deepLinkConv, chat-render.js's link rule and conversations.js's moTu. */
+   customer's chat. Runs console.js's deepLinkConv, chat-render.js's link rule and conversations.js's openFrom. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
@@ -25,11 +25,15 @@ const check = (name, cond, extra) => {
 };
 const cut = (src, head) => {
   const a = src.indexOf(head);
-  return a < 0 ? '' : src.slice(a, src.indexOf('\n  }\n', a) + 4);
+  if (a < 0) return '';
+  // ends at the first closing brace back at the head's own indentation
+  const ind = src.slice(src.lastIndexOf('\n', a) + 1, a).match(/^\s*/)[0] + head.match(/^\s*/)[0];
+  const end = '\n' + ind + '}\n';
+  return src.slice(a, src.indexOf(end, a) + end.length);
 };
 
 (async () => {
-  const fnSrc = cut(CONSOLE, '  function deepLinkConv(hash) {');
+  const fnSrc = cut(CONSOLE, '\tfunction deepLinkConv(');
   check('console.js has deepLinkConv', !!fnSrc);
   const ctx = {};
   vm.createContext(ctx);
@@ -51,8 +55,8 @@ const cut = (src, head) => {
 
   // runDeepLink hands a #ht= link to openConvLink
   const bootSrc = CONSOLE.slice(CONSOLE.indexOf('function boot()'));
-  const rdStart = bootSrc.indexOf('    let deepHashDone = null;');
-  const rdSrc = bootSrc.slice(rdStart, bootSrc.indexOf('\n    };\n', rdStart) + 7);
+  const rdStart = bootSrc.indexOf('\t\tlet deepHashDone = null;');
+  const rdSrc = bootSrc.slice(rdStart, bootSrc.indexOf('\n\t\t};\n', rdStart) + 5);
   const calls = [];
   const rctx = {
     location: { hash: '#ht=77' },
@@ -73,7 +77,7 @@ const cut = (src, head) => {
   // chat-render.js turns [text](#ht=id) into an in-app link, and only for a plain number
   check(
     'chat-render renders #ht= as a nt-ht link',
-    /class="nt-ht" href="#ht=' \+ ht\[1\]/.test(RENDER),
+    /class="nt-ht" href="#ht=\$\{inboxMatch\[1\]\}"/.test(RENDER),
   );
   check(
     'chat-render click opens it through NaotaOpenConv',
@@ -81,18 +85,18 @@ const cut = (src, head) => {
   );
   check('console.js exposes NaotaOpenConv', /window\.NaotaOpenConv = openConvLink/.test(CONSOLE));
 
-  // conversations.js moTu with conv: selects that chat and clears the filters
-  const moSrc = cut(CONV, '  function moTu(opts) {');
+  // conversations.js openFrom with conv: selects that chat and clears the filters
+  const moSrc = cut(CONV, '\tfunction openFrom(options) {');
   const c2 = {
-    _cho: null,
+    _pendingOpen: null,
     _chon: 0,
     _msgs: [1],
     _conv: {},
-    _dauVetTin: 'x',
-    _vetMeta: 'x',
+    _threadSig: 'x',
+    _headSig: 'x',
     _tab: '',
     TABS: ['inbox', 'bot'],
-    chuanTab: (x) => x,
+    normalizeTab: (x) => x,
     _host: null,
     document: { body: { contains: () => false } },
     went: '',
@@ -107,13 +111,13 @@ const cut = (src, head) => {
   c2.window = { Alpine: c2.Alpine };
   vm.createContext(c2);
   vm.runInContext(
-    "var _cho=this._cho,_chon=0,_msgs=[1],_conv={},_dauVetTin='x',_vetMeta='x',_tab='',_host=null;" +
+    "var _pendingOpen=this._pendingOpen,_chon=0,_msgs=[1],_conv={},_threadSig='x',_headSig='x',_tab='',_host=null;" +
       moSrc +
-      "\nmoTu({tab:'inbox', conv: 42}); this.r = {chon:_chon, cho:_cho, msgs:_msgs.length, conv:_conv, tab:_tab};",
+      "\nopenFrom({tab:'inbox', conv: 42}); this.r = {chon:_chon, cho:_pendingOpen, msgs:_msgs.length, conv:_conv, tab:_tab};",
     c2,
   );
   check(
-    'CANARY: moTu opens that conversation with no filter left',
+    'CANARY: openFrom opens that conversation with no filter left',
     c2.r.chon === 42 &&
       JSON.stringify(c2.r.cho) === '{}' &&
       c2.r.msgs === 0 &&

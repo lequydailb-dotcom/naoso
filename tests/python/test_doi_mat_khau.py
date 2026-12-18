@@ -181,16 +181,20 @@ _console = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 _app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 _html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
 
-check('trang Tài khoản gọi /auth/password', '"/auth/password"' in _console)
+check(
+    'trang Tài khoản gọi /auth/password',
+    '"/auth/password"' in _console or "'/auth/password'" in _console,
+)
 check('và có ô nhập mật khẩu hiện tại', 'id="acCur"' in _console)
-check('khối tài khoản trong trang Cài đặt cũng gọi /auth/password', '"/auth/password"' in _app)
+check('khối tài khoản trong trang Cài đặt cũng gọi /auth/password', "'/auth/password'" in _app)
 check('index.html có ô mật khẩu hiện tại cho khối đó', 'id="setAuthCur"' in _html)
 
 # Khối #quickSet được NHÚNG sang trang Cài đặt của console mà không đi qua openSettings(), nên
 # _settingsCache rỗng ở đó. Đọc trạng thái từ cache là đi nhầm nhánh "đặt lần đầu" -> 400 câm.
 check(
     'CANARY: nút Lưu đọc trạng thái TƯƠI, không tin _settingsCache',
-    '_settingsCache && _settingsCache.auth' not in _app,
+    '_settingsCache && _settingsCache.auth' not in _app
+    and 'settingsSnapshot && settingsSnapshot.auth' not in _app,
 )
 check(
     'console.js gọi hàm đổ trạng thái tài khoản khi mở trang Cài đặt',

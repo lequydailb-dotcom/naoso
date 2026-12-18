@@ -89,14 +89,16 @@ check('nowIn gives HH:MM', /^\d{2}:\d{2}$/.test(Tz.nowIn('Asia/Ho_Chi_Minh')));
 }
 {
   const app = fs.readFileSync(path.join(ROOT, 'dashboard', 'app.js'), 'utf8');
-  const i = app.indexOf('const sel = document.getElementById("wzTz");');
+  const i = app.indexOf("const selection = document.getElementById('wzTz');");
   const blk = app.slice(i, app.indexOf('})();', i));
   check(
     'the first-run wizard builds its timezone list only when the wizard is on screen, not on every start',
     i > 0 &&
-      /function fillIfShown\(\) \{ if \(shown\(\)\) \{ filled = true; fill\(\); \} \}/.test(blk) &&
-      !/\n  fill\(\);\n/.test(blk) &&
-      /addEventListener\("naota:i18n", \(\) => \{ if \(filled\) fill\(\); \}\)/.test(blk),
+      /function fillWhenShown\(\) \{\s*if \(isShown\(\)\) \{\s*wasFilled = true;\s*fillFields\(\);\s*\}\s*\}/.test(
+        blk,
+      ) &&
+      !/\n\tfillFields\(\);\n/.test(blk) &&
+      /addEventListener\('naota:i18n', \(\) => \{\s*if \(wasFilled\) fillFields\(\);\s*\}\)/.test(blk),
   );
 }
 

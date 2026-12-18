@@ -35,7 +35,7 @@ const fakeFetch = (url) => {
 const load = new Function(
   'fetch',
   'currentBrainPath',
-  '_setStat',
+  'setStatValue',
   SRC + '\nreturn loadBrainStats;',
 )(
   fakeFetch,
@@ -93,7 +93,7 @@ const load = new Function(
   const failing = new Function(
     'fetch',
     'currentBrainPath',
-    '_setStat',
+    'setStatValue',
     SRC + '\nreturn loadBrainStats;',
   )(
     (url) => (url.startsWith('/agents') ? Promise.reject(new Error('offline')) : fakeFetch(url)),

@@ -22,6 +22,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import importlib.util
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -884,63 +885,72 @@ ui = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
 css = (ROOT / 'dashboard' / 'style.css').read_text(encoding='utf-8')
 check(
     'the project drawer has a learned tab, between instructions and documents',
-    'k: "learned"' in ui and 'tabLearned, tabDocs]' in ui,
+    "const tabLearned = tab('learned', 'brain', 'proj.tab_learned'," in ui
+    and "return [tab('instr', 'scroll-text', 'proj.tab_instr', 0), tabLearned, tabDocs];" in ui,
 )
 check(
     'a plain chat drawer does not get it, and shows only the documents tab',
-    'if (pdLaCuoc() || pdLaAgent()) return [tabDocs];' in ui,
+    'if (inChatMode() || inAssistantMode()) return [tabDocs];' in ui,
 )
 # 2026-11-16: an assistant has its own Learned tab (its lessons, tests/python/test_agent_learned.py).
 check(
     'an assistant drawer gets its own Learned tab, after the documents',
-    'if (laHocTroLy()) return [tabDocs, { k: "learned"' in ui,
+    "if (showsAssistantLessons())\n\t\t\treturn [tabDocs, tab('learned', 'brain', 'proj.tab_learned', lessonCount())];"
+    in ui,
 )
 check(
     'the tab counts follow the tab list',
-    'tabsHienTai().map(function (t) { return t.n || ""; })' in ui,
+    "const counts = drawerTabs().map((tab) => tab.n || '');" in ui,
 )
-check('notes are escaped when drawn', 'esc(n.text)' in ui and 'esc(o.desc)' in ui)
+check(
+    'notes are escaped when drawn',
+    'escapeHtml(note.text)' in ui and 'escapeHtml(spec.desc)' in ui,
+)
 check(
     'the long explanation sits behind the (i) button',
-    'info.btn(pdT("info.more"))' in ui and 'proj.learned_info' in ui,
+    "infoKit.btn(phrase('info.more'))" in ui and 'proj.learned_info' in ui,
 )
 check(
     'file and link rows show the description and let the owner write it, in a project and an assistant',
     'pd-row-desc' in ui
-    and 'var descOk = pdCheDo === "project" || pdCheDo === "agent";' in ui
-    and 'pdPost("/describe"' in ui,
+    and 'const descOk = !chatMode;' in ui
+    and "postAsset('/describe'" in ui,
 )
 
 # Owner, 13/11/2026: "gom File & Link vào 1 chỗ để tiết kiệm diện tích", "chỉ cần có biểu tượng riêng để phân biệt
 # file, link, folder là được".
 check(
     'files, folders and links share ONE tab: no separate link tab, pane or form is left',
-    'k: "links"' not in ui
+    "'links', " not in ui.split('function drawerTabs')[1].split('\n\t}')[0]
     and 'function paneLink' not in ui
     and 'function dsLinkHtml' not in ui
+    and 'function linkPaneHtml' not in ui
     and 'data-pane="links"' not in ui
     and 'pdFormLink' not in ui,
 )
 check(
     "each row's icon tells file, folder and link apart",
-    'icon: dir ? "folder" : f.image ? "image" : icoFile(f.name || f.path)' in ui
-    and 'kind: "link", ten: l.label || l.url, icon: "link"' in ui,
+    "icon: isDir ? 'folder' : file.image ? 'image' : fileIconName(file.name || file.path)," in ui
+    and "kind: 'link',\n\t\t\t\tten: link.label || link.url,\n\t\t\t\ticon: 'link'," in ui,
 )
 check(
     'a link is one of three ways into the one add form',
-    'data-mode="link"' in ui and 'noiFormLink(pane);' in ui,
+    "modeButton('link', ic('link'), 'proj.mode_link')" in ui
+    and 'data-mode="${mode}"' in ui
+    and 'wireLinkForm(paneEl);' in ui,
 )
 check(
     'each row says what it is, so the row buttons act on the right list',
-    'data-kind="' in ui and 'var laFile = row.dataset.kind !== "link";' in ui,
+    'data-kind="' in ui and "const isFile = rowEl.dataset.kind !== 'link';" in ui,
 )
 check(
     'a drawer with a single tab hides the tab bar',
-    'host.style.display = ds.length > 1 ? "" : "none";' in ui,
+    "hostEl.style.display = tabs.length > 1 ? '' : 'none';" in ui,
 )
 check(
     'an old link to the links tab lands on the documents tab',
-    '(tab === "files" || tab === "links") ? "files"' in ui,
+    "const TAB_ALIASES = { files: 'files', links: 'files', learned: 'learned' };" in ui
+    and "drawerTab = TAB_ALIASES[tab] || (inChatMode() ? 'files' : 'instr');" in ui,
 )
 import json as _json  # noqa: E402
 
@@ -968,13 +978,13 @@ ccss = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
 # 19/11/2026: the line sits under the name, inside the row's name column (`.tm-as-main`), and the pencil follows it.
 check(
     "the team panel shows each document's line and a pencil to write it",
-    'descLine(f) + "</span>" + descBtn(f, "file")' in tm
-    and 'descLine(l) + "</span>" + descBtn(l, "link")' in tm
-    and 'if (d.infoDesc) return describeDoc(' in tm
-    and 'assetPost("/describe", f)' in tm
+    re.search(r"describeLine\(fileObj\) \+\s*'</span>' \+\s*describeBtn\(fileObj, 'file'\)", tm)
+    and re.search(r"describeLine\(ln\) \+\s*'</span>' \+\s*describeBtn\(ln, 'link'\)", tm)
+    and 'if (data.infoDesc) return explainDoc(' in tm
+    and "postAsset('/describe', fileObj)" in tm
     and '.tm-info-desc' in ccss,
 )
-check('the team panel escapes the line', 'esc(x.description)' in tm)
+check('the team panel escapes the line', 'escapeHtml(it.description)' in tm)
 
 print()
 if fails:

@@ -41,7 +41,7 @@ check(
 );
 check(
   'tasks.js plays through the shared switch',
-  /function sfx\(kind\) \{ try \{ if \(window\.NaotaSound\) window\.NaotaSound\.play\(kind\)/.test(
+  /function playSound\(kind\) \{\s*try \{\s*if \(window\.NaotaSound\) window\.NaotaSound\.play\(kind\)/.test(
     src,
   ) && !/AudioContext/.test(src),
 );
@@ -76,25 +76,28 @@ check(
 );
 
 const reward = src.slice(
-  src.indexOf('async function checkWithReward'),
-  src.indexOf('// ---- sounds'),
+  src.indexOf('async function tickWithReward'),
+  src.indexOf('function playSound('),
 );
 check(
   'ticking a task plays tick, a priority plays star',
-  /sfx\(star \? "star" : "tick"\)/.test(reward),
+  /playSound\(star \? 'star' : 'tick'\)/.test(reward),
 );
-const habit = src.slice(src.indexOf('case "check": case "uncheck": {'), src.indexOf('case "run":'));
+const habit = src.slice(
+  src.indexOf('async function tickActions('),
+  src.indexOf('async function naotaJobActions('),
+);
 check(
   'ticking a habit lights it, a frozen one thaws',
-  /sfx\(hk\.frozen \? "thaw" : "lit"\)/.test(habit),
+  /playSound\(habitKey\.frozen \? 'thaw' : 'lit'\)/.test(habit),
 );
 check(
   'ice shards on thaw, embers on light',
-  /burst\([^)]*hk\.frozen \? "ice" : "fire"\)/.test(habit),
+  /sparkBurst\([^)]*habitKey\.frozen \? 'ice' : 'fire',?\s*\)/.test(habit),
 );
 check(
   'celebrations play the fanfare, a thaw the ice',
-  /sfx\(S\.sheet\.thaw \? "thaw" : "cel"\)/.test(src),
+  /playSound\(state\.sheet\.thaw \? 'thaw' : 'cel'\)/.test(src),
 );
 check(
   'ice and fire spark styles exist',

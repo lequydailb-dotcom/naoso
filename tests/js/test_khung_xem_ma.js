@@ -99,7 +99,7 @@ check(
   'dòng nhắc dưới khung chỉ hiện khi xem mã',
   /\.nt-artpanel\.nt-ap-oncode \.nt-ap-foot \{[^}]*display:\s*block/.test(CSS) &&
     /\.nt-ap-foot \{[^}]*display:\s*none/.test(CSS) &&
-    /classList\.toggle\("nt-ap-oncode"/.test(JS),
+    /classList\.toggle\('nt-ap-oncode', onCode\)/.test(JS),
 );
 ['crender.ap_edit_hint', 'crender.art_lines_n'].forEach((k) => {
   check('khoá ' + k + ' có ở cả vi và en', !!VI[k] && !!EN[k]);
@@ -110,19 +110,20 @@ check(
 // ============================================================
 check(
   'khối mã trong khung là contenteditable',
-  /setAttribute\("contenteditable", "plaintext-only"\)/.test(JS),
+  /setAttribute\('contenteditable', 'plaintext-only'\)/.test(JS),
 );
 check(
   'sửa xong thì đọc lại bằng textContent (span tô màu bị xẻ lẻ không ảnh hưởng)',
-  /art\.code = pre\.textContent/.test(JS),
+  /item\.code = codeEl\.textContent/.test(JS),
 );
 check(
   'khung làm việc trên BẢN SAO, không đụng registry (tin nhắn gốc và lần mở sau giữ nguyên)',
-  /curArt = \{ type: art\.type, lang: art\.lang, code: art\.code \};/.test(JS),
+  /shownArtifact = \{ type: item\.type, lang: item\.lang, code: item\.code \};/.test(JS),
 );
 check(
   'Copy và Tải xuống đọc curArt.code nên lấy đúng bản đã sửa',
-  /copyText\(curArt\.code, t\)/.test(JS) && /downloadArt\(curArt\)/.test(JS),
+  /copyWithTick\(shownArtifact\.code, control\)/.test(JS) &&
+    /saveArtifact\(shownArtifact\)/.test(JS),
 );
 
 // ============================================================
@@ -130,23 +131,25 @@ check(
 // ============================================================
 check(
   'bấm trúng LỚP PHỦ (không phải hộp) thì đóng',
-  /if \(e\.target === panel\) \{ closePanel\(\); return; \}/.test(JS),
+  /if \(event\.target === viewer\) return hideViewer\(\);/.test(JS),
 );
 check(
   'Esc vẫn đóng được như cũ',
-  /e\.key === "Escape" && panel && panel\.classList\.contains\("open"\)/.test(JS),
+  /event\.key !== 'Escape' \|\| !viewer \|\| !viewer\.classList\.contains\('open'\)\) return;\s*event\.stopPropagation\(\);\s*hideViewer\(\);/.test(
+    JS,
+  ),
 );
 check(
   'mở hộp thì tiêu điểm vào trong hộp (Tab không lạc ra trang bị che)',
-  /querySelector\("\.nt-ap-close"\)[\s\S]{0,60}\.focus\(\)/.test(JS),
+  /querySelector\('\.nt-ap-close'\)[\s\S]{0,60}\.focus\(\)/.test(JS),
 );
 
 // Nút Copy đổi thành icon SVG, mà textContent của icon là chuỗi rỗng: nhớ lại bằng
 // textContent thì sau một giây nút trống không, không còn gì để bấm.
 check(
   'nút Copy khôi phục bằng innerHTML chứ không phải textContent',
-  /var o = btn\.innerHTML;[\s\S]{0,140}btn\.innerHTML = o;/.test(JS) &&
-    !/btn\.textContent = o;/.test(JS),
+  /var before = button\.innerHTML;[\s\S]{0,140}button\.innerHTML = before;/.test(JS) &&
+    !/button\.textContent = before;\s*\}, 1000\)/.test(JS),
 );
 
 if (fails.length) {

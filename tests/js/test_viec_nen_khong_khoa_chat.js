@@ -33,13 +33,13 @@ function check(name, cond, extra) {
 const has = (acts, t) => acts.some((a) => a.type === t);
 
 // ---- 1. Nhấc nguyên biểu thức định tuyến ra chạy ----
-const m = app.match(/const KHUNG_LUOT = \[[\s\S]*?\n {2}const t = !sid[\s\S]*?: null\)\);/);
+const m = app.match(/const TURN_FRAMES = \[[\s\S]*?\n\tconst run = !chatId[\s\S]*?: null\);/);
 check('tìm được biểu thức định tuyến khung trong app.js', !!m);
 const dinhTuyen = new Function(
   'turns',
-  'sid',
-  'data',
-  (m ? m[0] : 'const t=null;') + '\nreturn t;',
+  'chatId',
+  'pkt',
+  (m ? m[0] : 'const run=null;') + '\nreturn run;',
 );
 
 // Lượt vừa kết thúc: turn_done đã xoá turns[sid].
@@ -88,7 +88,8 @@ check(
 // ---- 2. sendMessage không được nuốt lặng tin từ mic ----
 check(
   'CANARY: bỏ hẳn kiểu nuốt lặng `if (turns[sid].running) return;`',
-  !/if \(turns\[sid\] && turns\[sid\]\.running\) return;/.test(app),
+  !/if \(turns\[sid\] && turns\[sid\]\.running\) return;/.test(app) &&
+    !/if \(turns\[chatId\] && turns\[chatId\]\.running\) return;/.test(app),
 );
 // trong cuộc gọi KHÔNG dừng lượt cũ nữa (lỗi gặp: liên
 // tục, mô hình bị cắt); câu xếp hàng và gửi khi lượt xong. Ngoài cuộc gọi (mic một lần) vẫn dừng rồi gửi.
@@ -96,7 +97,7 @@ check(
   'tin từ mic lúc đang gọi thì XẾP HÀNG, không dừng lượt cũ',
   // typed text no longer stops at a silent return; it goes to the running turn (guiBoSung). Mic rules unchanged.
   // 2026-11-16: that branch also tells a running /goal (guiBoSung(msg, atts, _goal)), so it spans a few lines.
-  /if \(!\(_tuGiong \|\| handsFree\)\) \{\s*const _goal = [^\n]*\n\s*if \(guiBoSung\(msg, atts, _goal\)[^\n]*\n\s*return;\s*\}[\s\S]{0,400}if \(handsFree\) \{ xepCauChoLuot\(msg, opts\); return; \}\s*\n\s*stopCurrent\(\);/.test(
+  /if \(!\(fromVoice \|\| talkMode\)\) \{\s*const hasGoal = [^\n]*\n\s*if \(sendAddon\(note, files, hasGoal\)[\s\S]{0,120}?\n\t\t\treturn;\s*\}[\s\S]{0,400}if \(talkMode\) \{\s*queueTurnFiller\(note, options\);\s*return;\s*\}\s*\n\s*stopTurn\(\);/.test(
     app,
   ),
 );
@@ -118,20 +119,20 @@ check(
 );
 check(
   'app.js: stop_tts lúc lượt còn chạy thì đánh dấu im phần còn lại của lượt',
-  /case "stop_tts": \{[\s\S]{0,600}if \(_tLuot && _tLuot\.running\) \{ _tLuot\.imLoa = true; cum\.reset\(\); \}/.test(
+  /case 'stop_tts': \{[\s\S]{0,600}if \(openTurn && openTurn\.running\) \{\s*openTurn\.imLoa = true;\s*voiceChunker\.reset\(\);\s*\}/.test(
     app,
   ),
 );
 check(
   'app.js: lượt đã bị cắt lời thì không đưa chữ ra loa nữa',
-  /function docCum\(chunks, t\) \{\s*\n\s*if \(t && t\.imLoa\) return;/.test(app),
+  /function speakChunks\(pieces, run\) \{\s*\n\s*if \(run && run\.imLoa\) return;/.test(app),
 );
 
 // ---- 4. Hàng chờ câu nói trong cuộc gọi: chạy THẬT cặp xepCauChoLuot/guiCauChoLuot từ nguồn ----
 const nguon = (app.match(
-  /let _cauChoLuot = \[\], _cauChoOpts = null;[\s\S]*?\nfunction guiCauChoLuot\(\) \{[\s\S]*?\n\}/,
+  /let fillerQueue = \[\],\s*fillerOpts = null;[\s\S]*?\nfunction sendQueuedFiller\(\) \{[\s\S]*?\n\}/,
 ) || [''])[0];
-check('nhấc được cặp hàm câu chờ lượt', nguon.indexOf('function guiCauChoLuot') > 0);
+check('nhấc được cặp hàm câu chờ lượt', nguon.indexOf('function sendQueuedFiller') > 0);
 const daGui = [],
   nhap = [];
 const moi = { handsFree: true, running: true, speaking: false, queue: [] };
@@ -139,11 +140,11 @@ const api = new Function(
   'env',
   'sendMessage',
   'nhapGiong',
-  "let handsFree = env.handsFree; const savedSessionId = 's1';" +
+  "let talkMode = env.handsFree; const activeSid = 's1';" +
     'const turns = { get s1() { return { running: env.running }; } };' +
     'const voice = { isSpeaking: () => env.speaking, isPaused: () => false, get speechQueue() { return env.queue; } };' +
     nguon +
-    '\nreturn { xep: xepCauChoLuot, gui: guiCauChoLuot, xem: () => _cauChoLuot.slice() };',
+    '\nreturn { xep: queueTurnFiller, gui: sendQueuedFiller, xem: () => fillerQueue.slice() };',
 )(
   moi,
   (t, o) => daGui.push([t, o]),
@@ -176,14 +177,14 @@ api.gui();
 check('gọi lại lần nữa không gửi lặp', daGui.length === 1);
 check(
   'turn_done và lúc loa đọc xong đều gọi gửi câu chờ',
-  /if \(isActive\) guiCauChoLuot\(\);/.test(app) &&
-    /onSpeakEnd: \(\) => \{ runActions\(turn\.ttsEnd\(\)\); setTimeout\(guiCauChoLuot, 0\); \}/.test(
+  /if \(isViewed\) sendQueuedFiller\(\);/.test(app) &&
+    /onSpeakEnd: \(\) => \{\s*applyActions\(turnTaker\.ttsEnd\(\)\);\s*setTimeout\(sendQueuedFiller, 0\);\s*\}/.test(
       app,
     ),
 );
 check(
   'cúp máy thì bỏ câu đang chờ',
-  /_cauChoLuot = \[\]; _cauChoOpts = null;\s*\/\/ cúp máy/.test(app),
+  /fillerQueue = \[\];\s*fillerOpts = null; \/\/ hanging up drops the pending filler/.test(app),
 );
 
 // Không có lượt nào chạy (đang đọc tin nền chẳng hạn) thì đừng bịa ra stop_turn.

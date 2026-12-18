@@ -83,19 +83,23 @@ check(
 // 2. Pages wait for the code they draw with.
 const con = read('dashboard/console.js');
 const map = (con.match(/const NHOM_TRANG = \{([\s\S]*?)\};/) || [])[1] || '';
-check('the Skills page waits for studio.js', /skills: \["congviec"\]/.test(map), map);
+check('the Skills page waits for studio.js', /skills: \[['"]congviec['"]\]/.test(map), map);
 check(
   'the partners page and the Teams page still wait for the same group',
-  /workspace: \["congviec"\]/.test(map) && /teams: \["congviec", "teams"\]/.test(map),
+  /workspace: \[['"]congviec['"]\]/.test(map) &&
+    /teams: \[['"]congviec['"], ['"]teams['"]\]/.test(map),
   map,
 );
-check('the Connections page waits for the Messenger card', /mcp: \["packs"\]/.test(map), map);
+check('the Connections page waits for the Messenger card', /mcp: \[['"]packs['"]\]/.test(map), map);
 check(
   'every page drawn by studio.js is mapped',
   (() => {
-    const pages = JSON.parse((con.match(/const STUDIO_PAGES = (\[[^\]]*\]);/) || [])[1] || '[]');
+    const pages = JSON.parse(
+      ((con.match(/const STUDIO_PAGES = (\[[^\]]*\]);/) || [])[1] || '[]').replace(/'/g, '"'),
+    );
     return (
-      pages.length > 0 && pages.every((p) => new RegExp('\\b' + p + ': \\["congviec"').test(map))
+      pages.length > 0 &&
+      pages.every((p) => new RegExp('\\b' + p + ': \\[[\'"]congviec[\'"]').test(map))
     );
   })(),
 );
@@ -109,11 +113,11 @@ check(
 );
 check(
   'app.js binds the Studio button',
-  /getElementById\("studioOpenBtn"\)/.test(app) && !/studioOpenBtn/.test(studio),
+  /getElementById\('studioOpenBtn'\)/.test(app) && !/studioOpenBtn/.test(studio),
 );
 check(
   'the old page names still land on the partners page',
-  /agents: "workspace", workflows: "workspace"/.test(app),
+  /agents: 'workspace', workflows: 'workspace'/.test(app),
 );
 check('app.js loads at start-up', eager.includes('app.js'));
 
@@ -123,26 +127,27 @@ const waits = (src, group, call) => {
   const at = src.search(new RegExp(call));
   if (at < 0) return false;
   const near = src.slice(Math.max(0, at - 900), at + 900);
-  return new RegExp('(NaotaNapCham\\.(goi|cho)|_goiNhom)\\("' + group + '"').test(near);
+  // app.js and console.js write single quotes, notifications.js double quotes.
+  return new RegExp('(NaotaNapCham\\.(goi|cho)|_goiNhom)\\(([\'"])' + group + '\\3').test(near);
 };
 check(
   'a /agent or /workflow command in the main chat loads the partners page first',
-  waits(app, 'congviec', 'NaotaWorkspace\\.openCommand\\(_slash\\.type'),
+  waits(app, 'congviec', 'NaotaWorkspace\\.openCommand\\(slashInfo\\.type'),
 );
 check(
   '...once: a second Enter while the code loads opens nothing twice',
-  /if \(!window\.NaotaWorkspace && \(!window\.NaotaNapCham \|\| _partnerCodeLoad\)\) return;/.test(
+  /if \(!window\.NaotaWorkspace && \(!window\.NaotaNapCham \|\| partnerScriptLoad\)\) return;/.test(
     app,
   ) &&
-    /_partnerCodeLoad = window\.NaotaNapCham\.cho\("congviec"\)\.then\(loaded, loaded\)/.test(app),
+    /partnerScriptLoad = window\.NaotaNapCham\.cho\('congviec'\)\.then\(onLoaded, onLoaded\)/.test(app),
 );
 check(
   '...and with the code already there it still opens inside the keypress',
-  /const opening = window\.NaotaWorkspace \? openPartner\(\)/.test(app),
+  /const openPromise = window\.NaotaWorkspace\s*\? goPartner\(\)/.test(app),
 );
 check(
   'a partner link in chat loads it first',
-  waits(con, 'congviec', 'NaotaWorkspace\\.openCommand\\(m\\[1\\]'),
+  waits(con, 'congviec', 'NaotaWorkspace\\.openCommand\\(\\w+\\[1\\]'),
 );
 const notif = read('dashboard/notifications.js');
 check(

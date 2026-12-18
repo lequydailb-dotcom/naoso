@@ -26,33 +26,33 @@ function check(name, cond) {
 
 // ---- 1. The main chat's drop handler is wired ----
 check('index.html still has the drop overlay', /id="dropOverlay"/.test(html));
-check('app.js reads the overlay', /document\.getElementById\("dropOverlay"\)/.test(app));
+check('app.js reads the overlay', /document\.getElementById\('dropOverlay'\)/.test(app));
 for (const ev of ['dragenter', 'dragover', 'dragleave', 'drop']) {
   check(
     'app.js listens for ' + ev + ' on the window',
-    new RegExp('window\\.addEventListener\\("' + ev + '"').test(app),
+    new RegExp("window\\.addEventListener\\('" + ev + "'").test(app),
   );
 }
-const dropSrc = (app.match(/window\.addEventListener\("drop", \(e\) => \{[\s\S]*?\n\}\);/) || [
+const dropSrc = (app.match(/window\.addEventListener\('drop', \(ev\) => \{[\s\S]*?\n\}\);/) || [
   '',
 ])[0];
 check(
   'the drop handler leaves data-localdrop zones alone',
-  /if \(inLocalDrop\(e\)\) return;/.test(dropSrc),
+  /if \(isLocalDrop\(ev\)\) return;/.test(dropSrc),
 );
-check('the drop handler attaches the files like the paperclip', /uploadFile\(f\)/.test(dropSrc));
+check('the drop handler attaches the files like the paperclip', /sendFile\(fileObj\)/.test(dropSrc));
 
 // ---- 2. A page swap does not carry the Teams page's drop mark ----
-const renderSrc = (consoleJs.match(/async function renderPage\(id\) \{[\s\S]*?\n  \}\n/) || [
+const renderSrc = (consoleJs.match(/async function renderPage\(key\) \{[\s\S]*?\n\t\}\n/) || [
   '',
 ])[0];
 check('found renderPage', renderSrc.length > 0);
-const cloneAt = renderSrc.indexOf('el.cloneNode(false)');
-const clearAt = renderSrc.indexOf('el.removeAttribute("data-localdrop")');
+const cloneAt = renderSrc.indexOf('node.cloneNode(false)');
+const clearAt = renderSrc.indexOf("node.removeAttribute('data-localdrop')");
 check('renderPage clears data-localdrop on the fresh #cviewBody', clearAt > 0);
 check(
   '... right after the clone, before any page renders',
-  cloneAt > 0 && clearAt > cloneAt && renderSrc.indexOf('if (id === "chat")') > clearAt,
+  cloneAt > 0 && clearAt > cloneAt && renderSrc.indexOf("if (key === 'chat')") > clearAt,
 );
 
 // ---- 3. Run the swap on a stub DOM: the mark does not survive ----
@@ -78,9 +78,9 @@ if (cloneAt > 0 && clearAt > cloneAt) {
   let el = node(attrs);
   // The exact lines from renderPage, between the clone and the clear.
   const lines =
-    renderSrc.slice(renderSrc.indexOf('const fresh'), clearAt) +
-    'el.removeAttribute("data-localdrop");';
-  el = new Function('el', lines.replace(/\/\/[^\n]*/g, '') + '\nreturn el;')(el);
+    renderSrc.slice(renderSrc.indexOf('const latest'), clearAt) +
+    "node.removeAttribute('data-localdrop');";
+  el = new Function('node', lines.replace(/\/\/[^\n]*/g, '') + '\nreturn node;')(el);
   check('after a swap the new node keeps its id', el.hasAttribute('id'));
   check('after a swap the new node has no data-localdrop', !el.hasAttribute('data-localdrop'));
 }
@@ -88,7 +88,7 @@ if (cloneAt > 0 && clearAt > cloneAt) {
 // ---- 4. The Teams page still marks itself, so its own drop keeps working ----
 check(
   'teams.js still marks its page data-localdrop while it renders',
-  /el\.setAttribute\("data-localdrop", ""\)/.test(read('teams.js')),
+  /node\.setAttribute\('data-localdrop', ''\)/.test(read('teams.js')),
 );
 
 if (fails.length) {

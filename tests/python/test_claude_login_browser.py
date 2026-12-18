@@ -121,15 +121,16 @@ js = (Path(ROOT) / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 # The same card also runs `claude auth login` (claude.ai connectors next to the token); both flows' addresses
 # sit in CLAUDE_FLOWS right above the function, so the table counts as part of it.
 i = js.index('const CLAUDE_FLOWS')
-body = js[i : js.index('\n  }\n', js.index('async function startClaudeToken', i))]
+# console.js is indented with tabs: the function closes on a line holding one tab and a brace.
+body = js[i : js.index('\n\t}\n', js.index('async function startClaudeToken', i))]
 check('the card polls the command itself (/claude/token/poll)', '/claude/token/poll' in body)
 check(
     'the connectors sign-in polls its own command too (/claude/login-poll)',
-    '"/claude/login-poll"' in body,
+    "'/claude/login-poll'" in body,
 )
-check('the card does not poll the cached /claude/status', '"/claude/status"' not in body)
+check('the card does not poll the cached /claude/status', '/claude/status' not in body)
 check(
-    'the card asks again when the tab gets focus', '"focus"' in body and 'visibilitychange' in body
+    'the card asks again when the tab gets focus', "'focus'" in body and 'visibilitychange' in body
 )
 main = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 check('the server has /claude/login-poll', '@app.get("/claude/login-poll")' in main)

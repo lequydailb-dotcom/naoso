@@ -274,7 +274,10 @@ _VI = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 # 2026-11-20: the Plugins page is one list; a store plugin carries a "Naota Store" tag instead of a group heading.
 check(
     "thẻ plugin của gói mang tag 'Naota Store'",
-    'return `<span class="pl-tag pack">${esc(tt("cs.pl_tag_pack"))}' in src_js
+    (
+        'return `<span class="pl-tag pack">${esc(tt("cs.pl_tag_pack"))}' in src_js
+        or 'return `<span class="pl-tag pack">${esc(tt(\'cs.pl_tag_pack\'))}' in src_js
+    )
     and _VI.get('cs.pl_tag_pack', '') == 'Naota Store',
 )
 check(

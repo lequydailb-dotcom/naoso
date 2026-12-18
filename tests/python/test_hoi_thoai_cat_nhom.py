@@ -330,12 +330,12 @@ if bot:
 src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check(
     'lượt thật gắn ngữ cảnh vào cấu hình lượt (không nối vào tin của người hỏi)',
-    'cfg["_ngu_canh_nhom"] = ngu_canh_nhom(meta, kenh_luot, aid_luot)' in src
-    and 'text_engine = f"[{ten_nguoi}] {text}"' in src,
+    '_ngu_canh_nhom=ngu_canh_nhom(meta, channel, account),' in src
+    and "prompt_text = f'[{speaker}] {text}'" in src,
 )
 check(
     'lượt chủ nhờ bot trả lời từ Hòm thư cũng có ngữ cảnh',
-    'cfg["_ngu_canh_nhom"] = ngu_canh_nhom(meta, kenh, _aid)' in src,
+    "cfg['_ngu_canh_nhom'] = ngu_canh_nhom(meta, channel, account)" in src,
 )
 
 check(

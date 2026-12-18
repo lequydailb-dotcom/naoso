@@ -120,7 +120,7 @@ asyncio.run(main())
 y = (ROOT / 'system' / 'plugins' / 'voice-note' / 'plugin.yaml').read_text(encoding='utf-8')
 check('plugin declared with safe min_mode', 'naota_voice_note' in y and 'min_mode: safe' in y)
 js = (ROOT / 'dashboard' / 'chat-render.js').read_text(encoding='utf-8')
-check('chat draws an audio player for audio links', 'AUDIO_EXT_RE' in js and '<audio' in js)
+check('chat draws an audio player for audio links', 'AUDIO_TYPES.test(' in js and '<audio class="nt-audio" controls' in js)
 tg = (ROOT / 'server' / 'telegram_bot.py').read_text(encoding='utf-8')
 check('Telegram sends mp3 as audio', 'sendAudio' in tg)
 

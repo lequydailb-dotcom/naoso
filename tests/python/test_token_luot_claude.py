@@ -207,10 +207,14 @@ check(
 APP = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 # Dòng dưới câu trả lời KHÔNG hiện số token nữa (trước đây nó hiện token mới
 # trừ phần cache). Engine vẫn báo tokens_cache_read như trên; con số chỉ còn ở trang Mức dùng.
-ctx = APP[APP.index('function _renderCtxLine') : APP.index('async function refreshTgStatus')]
+ctx = APP[APP.index('function drawContextLine(') : APP.index('async function updateTelegramStatus')]
 check(
     'dòng dưới câu trả lời không còn số token',
-    '" token"' not in ctx and 'ctx_in' not in ctx and '_fmtTok' not in ctx,
+    '" token"' not in ctx
+    and "' token'" not in ctx
+    and 'ctx_in' not in ctx
+    and 'formatTokens' not in ctx
+    and 'msg-ctx' in ctx,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

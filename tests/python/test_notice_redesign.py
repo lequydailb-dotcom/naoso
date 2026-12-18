@@ -446,7 +446,7 @@ check(
 app = (D / 'app.js').read_text(encoding='utf-8')
 check(
     'app.js turns chat_unread into naota:chat-activity',
-    '"chat_unread"' in app and 'naota:chat-activity' in app,
+    "'chat_unread'" in app and 'naota:chat-activity' in app,
 )
 nj = (D / 'notifications.js').read_text(encoding='utf-8')
 check(

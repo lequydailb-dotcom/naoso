@@ -25,6 +25,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -524,7 +525,10 @@ import usage_index as _ui  # noqa: E402
 check('báo cáo token có cột riêng', 'grok-cli' in _ui._EVENT_GROK_CLI)
 
 _CONSOLE = Path(ROOT, 'dashboard', 'console.js').read_text(encoding='utf-8')
-check('trang Models có thẻ riêng', 'p.id === "grok-cli"' in _CONSOLE)
+check(
+    'trang Models có thẻ riêng',
+    'p.id === "grok-cli"' in _CONSOLE or "p.id === 'grok-cli'" in _CONSOLE,
+)
 check(
     'CANARY: thẻ CÓ nút Đăng nhập - đây là engine CLI duy nhất đăng nhập được trên VPS',
     'data-groklogin' in _CONSOLE and '/grok/login-start' in _CONSOLE,
@@ -696,9 +700,15 @@ check(
     'mãi, nên không ai biết `grok login` kẹt ở đâu',
     'nhat_ky' in _CONSOLE_LOG and 'grokLog' in _CONSOLE_LOG,
 )
+# read inside the grok poll loop: the `connected` test comes before the time-out message
+_poll_loop = _CONSOLE_LOG[_CONSOLE_LOG.find('/grok/login-poll') :]
+_seen_connected = re.search(r'\w+ && \w+\.connected', _poll_loop)
+_seen_timeout = re.search(r't\([\'"]models\.timeout_login[\'"]\)', _poll_loop)
 check(
     'và vòng quay kiểm `connected` TRƯỚC khi kêu hết giờ',
-    0 < _CONSOLE_LOG.find('d.connected') < _CONSOLE_LOG.find('t("models.timeout_login")'),
+    '/grok/login-poll' in _CONSOLE_LOG
+    and bool(_seen_connected and _seen_timeout)
+    and _seen_connected.start() < _seen_timeout.start(),
 )
 
 

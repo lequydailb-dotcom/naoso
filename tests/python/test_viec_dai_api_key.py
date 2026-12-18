@@ -203,10 +203,12 @@ check(
 )
 check(
     'cả ba vòng tool đều đưa kết quả vào phanh',
-    esrc.count('guard.ghi(') == 3
-    and esrc.count('for m in msgs[-len(tcs):]') == 1
-    and 'items[-len(fcalls):]' in esrc
-    and '[r.get("content") for r in results]' in esrc,
+    # the shared end-of-round step feeds the guard with the round's results; all three loops call it
+    esrc.count('guard.ghi(') == 1
+    and 'guard.ghi(calls, outputs)' in esrc
+    and esrc.count('= _round_wrapup(') == 3
+    and "outputs = [item.get('output') for item in items[-len(calls) :]]" in esrc
+    and "[r.get('content') for r in results]" in esrc,
 )
 
 print()

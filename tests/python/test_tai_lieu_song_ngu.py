@@ -129,7 +129,7 @@ check(f'đọc được số nhà cung cấp từ mã nguồn ({_so_provider})',
 
 _console = (R / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 _groups = _console[_console.find('const RAIL_GROUPS = [') :]
-_groups = _groups[: _groups.find('\n  ];')]
+_groups = _groups[: _groups.find('\n\t];')]
 _so_nhom = len(re.findall(r'\bids:\s*\[', _groups))
 check(f'đọc được số nhóm rail từ mã nguồn ({_so_nhom})', _so_nhom >= 5)
 

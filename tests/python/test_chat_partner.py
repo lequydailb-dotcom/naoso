@@ -316,7 +316,8 @@ conversations.set_chat_partner(cid, '', bid)
 rt_src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check(
     'live turn and inbox drafts apply the pick right after the per-chat exception',
-    rt_src.count('cfg = apply_chat_partner(cfg, meta)') == 2,
+    rt_src.count('cfg = apply_chat_partner(cfg, meta)') == 1
+    and 'apply_chat_partner(chatbot_store.ap_ngoai_le(cfg, meta), meta)' in rt_src,
 )
 check(
     "learning from the owner's reply goes to the chat's partner",

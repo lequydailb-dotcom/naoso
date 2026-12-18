@@ -191,7 +191,12 @@ check('bell_gap_min = 0 rings every escalation', len(BELL) == n + 2, BELL)
 
 # ---- 6. the form ------------------------------------------------------------------------------------
 js = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
-check('form: the bell gap control is saved', 'id="cbBellGap"' in js and 'bell_gap_min: bell' in js)
+check(
+    'form: the bell gap control is saved',
+    'id="cbBellGap"' in js
+    and "const bell = field('#cbBellGap')" in js
+    and 'bell_gap_min: timing.bell' in js,
+)
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
     check(

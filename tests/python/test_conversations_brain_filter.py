@@ -162,11 +162,12 @@ check('helper: empty brain means no filter', channel_accounts.keys_of_other_brai
 js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
 check(
     '5. the list URL carries the open brain',
-    'brainParam()' in js and 'function brainParam() { return _tkMoiBrain ? "" : "&brain="' in js,
+    'brainParam()' in js
+    and "function brainParam() {\n\t\treturn _allBrains ? '' : '&brain='" in js,
 )
 check(
     "5. the 'needs you' refresh carries it too",
-    'api("/conversations?limit=1" + brainParam())' in js,
+    "api('/conversations?limit=1' + brainParam())" in js,
 )
 
 for rel in (

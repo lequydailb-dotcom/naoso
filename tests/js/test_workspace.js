@@ -255,16 +255,10 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   const vm = require('node:vm');
   const src = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
   const doan =
-    src.slice(
-      src.indexOf('  // ---------- ô tìm thu gọn ----------'),
-      src.indexOf('  function chonMacDinh('),
-    ) +
+    src.slice(src.indexOf('\tfunction showSearch('), src.indexOf('\tfunction openDefault(')) +
     // Khối trả khung chat về bộ não chính: roi() gọi vào nó.
-    src.slice(
-      src.indexOf('  // ---------- trả khung chat về bộ não chính'),
-      src.indexOf('  // ---------- phiên ----------'),
-    ) +
-    src.slice(src.indexOf('  function roi() {'), src.indexOf('\n  window.NaotaWorkspace ='));
+    src.slice(src.indexOf('\tfunction isPartnerChat('), src.indexOf('\tasync function openChat(')) +
+    src.slice(src.indexOf('\tfunction leavePage() {'), src.indexOf('\n\twindow.NaotaWorkspace ='));
 
   const lop = () => ({
     _c: {},
@@ -337,8 +331,8 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   const ctx = {
     // `TRANG` (cỡ trang của danh sách trái) khai ở đầu module, ngoài đoạn được bóc - khai lại
     // ở đây y như S, cùng lý do.
-    TRANG: 20,
-    S: {
+    PAGE_SIZE: 20,
+    view: {
       loai: 'agent',
       q: '',
       nhom: '',
@@ -350,61 +344,61 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
       hien: 20,
       lanChay: {},
     },
-    danhSach: () => ds,
-    loc: W.loc,
-    cacBuoc: () => [],
-    dangChon: () => ds[0],
+    currentList: () => ds,
+    filterItems: W.loc,
+    stepsOf: () => [],
+    selectedItem: () => ds[0],
     // Khối nhóm khai ở đầu module, ngoài đoạn được bóc: mượn bản thật qua W,
     // riêng trạng thái thu gọn cho về "không thu" để danh sách vẽ đủ.
-    gomNhom: W.gomNhom,
-    nhomHtml: W.nhomHtml,
-    daThu: () => false,
-    nhomCua: (x) => String((x && x.group) || '').trim() || 'Chung',
-    NHOM_MD: 'Chung',
-    brain: () => 'brain',
-    nhomCua: (x) => String((x && x.group) || '').trim() || 'Chung',
-    NHOM_MD: 'Chung',
-    brain: () => 'brain',
+    buildBlocks: W.gomNhom,
+    groupHeadHtml: W.nhomHtml,
+    isFolded: () => false,
+    groupOf: (x) => String((x && x.group) || '').trim() || 'Chung',
+    DEFAULT_GROUP: 'Chung',
+    brainKey: () => 'brain',
+    groupOf: (x) => String((x && x.group) || '').trim() || 'Chung',
+    DEFAULT_GROUP: 'Chung',
+    brainKey: () => 'brain',
     // Tag của agent cũng khai ở đầu module: mượn bản thật qua W.
-    tagsCua: W.tagsCua,
-    tagCap: W.tagCap,
-    laKhoa: W.laKhoa,
-    demTag: W.demTag,
-    coTag: W.coTag,
-    khoaTag: W.khoaTag,
-    dongChonTag: W.dongChonTag,
-    TAG_NONE: W.TAG_NONE,
-    TAG_AUTO: W.TAG_AUTO,
-    laLocGia: W.laLocGia,
-    autoBat: W.autoBat,
-    TAB_PHAI: ['cai', 'lichsu', 'viec'],
-    luuChon() {},
-    moPhien() {},
-    heptLai: () => false,
-    chatReady() {},
-    active: true,
-    opening: 0,
+    tagNames: W.tagsCua,
+    tagPairs: W.tagCap,
+    resolveTagKey: W.laKhoa,
+    countTags: W.demTag,
+    hasTagKey: W.coTag,
+    fallbackTagKey: W.khoaTag,
+    pickerRows: W.dongChonTag,
+    UNTAGGED: W.TAG_NONE,
+    AUTO_ON: W.TAG_AUTO,
+    isPseudoFilter: W.laLocGia,
+    autoIsOn: W.autoBat,
+    RIGHT_TABS: ['cai', 'lichsu', 'viec'],
+    saveChoice() {},
+    openChat() {},
+    isDrawerWidth: () => false,
+    setChatUsable() {},
+    pageShown: true,
+    openTicket: 0,
     // `daTai` (the list arrived at least once) and the "Loading..." line live outside the cut too.
-    daTai: true,
-    dangTaiHtml: (k) => '<div class="pg-loading">' + k + '</div>',
+    listLoaded: true,
+    loadingHtml: (k) => '<div class="pg-loading">' + k + '</div>',
     // The avatar strip's name card lives in the edge-drag block, outside the cut: same as above.
-    anTheMini() {},
-    hienTheMini() {},
+    hideTip() {},
+    showTip() {},
     // the unread pill and the muted mark are drawn by helpers outside the cut too.
-    chuaDoc: () => 0,
-    tinHtml: () => '',
-    soTinHtml: () => '',
+    unreadCount: () => 0,
+    muteMarkHtml: () => '',
+    unreadPillHtml: () => '',
     // The dot on the filter button when it hides an unread row, drawn by a helper outside the cut.
-    drawFilterUnread() {},
-    drawTabUnread() {},
-    tabDotHtml: () => '',
+    paintFilterDot() {},
+    paintTabDots() {},
+    tabDotMarkup: () => '',
     // The red dots on the History and Jobs tabs of the right column, helpers outside the cut too.
-    drawRtabDots() {},
-    rtabDotHtml: () => '',
-    esc: (s) => String(s == null ? '' : s),
+    paintRightTabDots() {},
+    rightTabDotMarkup: () => '',
+    escapeHtml: (s) => String(s == null ? '' : s),
     t: (k) => k,
-    ic: () => '<svg></svg>',
-    avatar: () => '<i></i>',
+    iconHtml: () => '<svg></svg>',
+    avatarHtml: () => '<i></i>',
     localStorage: {
       getItem: (k) => (k in kho ? kho[k] : null),
       setItem(k, v) {
@@ -459,21 +453,21 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   // ---- Bộ chọn nhóm là THANH + bảng nổi cùng khuôn thanh project bên Trò chuyện ----
   // NHÓM chỉ còn ở QUY TRÌNH; agent dùng tag (kiểm riêng ngay dưới khối này).
   // before the first list arrives the column says "Loading", not "nothing here".
-  ctx.daTai = false;
-  const _ds = ctx.danhSach;
-  ctx.danhSach = () => [];
-  ctx.veDanhSach();
+  ctx.listLoaded = false;
+  const _ds = ctx.currentList;
+  ctx.currentList = () => [];
+  ctx.drawList();
   check(
     'chua tai xong danh sach thi cot trai bao dang tai, khong bao trong',
     nodes['#wsList'].innerHTML.includes('ws.loading_list') &&
       !nodes['#wsList'].innerHTML.includes('ws.empty'),
   );
-  ctx.daTai = true;
-  ctx.veDanhSach();
+  ctx.listLoaded = true;
+  ctx.drawList();
   check('tai xong ma rong that thi moi bao trong', nodes['#wsList'].innerHTML.includes('ws.empty'));
-  ctx.danhSach = _ds;
-  ctx.S.loai = 'workflow';
-  ctx.veTrai();
+  ctx.currentList = _ds;
+  ctx.view.loai = 'workflow';
+  ctx.drawLeft();
   const html = nodes['#wsGroup'].innerHTML;
   check(
     'thanh chon nhom dung lop cs-proj-cur cua thanh project, khong con <select>/<option>',
@@ -484,7 +478,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     html.includes('ws.all_groups') && !html.includes('cs-proj-x'),
   );
   check('co nut tao nhom moi ben canh', html.includes('cs-proj-add'));
-  check('o chon dung dang o mac dinh Tat ca', ctx.S.nhom === '');
+  check('o chon dung dang o mac dinh Tat ca', ctx.view.nhom === '');
   // "Tất cả": danh sách chia theo NHÓM có tiêu đề, Finance đứng trước Marketing.
   const dsHtml = nodes['#wsList'].innerHTML;
   check(
@@ -497,10 +491,10 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     'tieu de nhom dung truoc nguoi trong nhom do',
     dsHtml.indexOf('data-nhom="Marketing"') < dsHtml.indexOf('Người viết'),
   );
-  ctx.chonNhom('Finance');
+  ctx.setFilter('Finance');
   check(
     'chon mot nhom thi loc theo nhom do',
-    ctx.S.nhom === 'Finance' &&
+    ctx.view.nhom === 'Finance' &&
       nodes['#wsList'].innerHTML.includes('Kế toán') &&
       !nodes['#wsList'].innerHTML.includes('Người viết'),
   );
@@ -509,9 +503,9 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     nodes['#wsGroup'].innerHTML.includes('Finance') &&
       nodes['#wsGroup'].innerHTML.includes('cs-proj-x'),
   );
-  ctx.S.nhom = '';
-  ctx.S.loai = 'agent';
-  ctx.veTrai();
+  ctx.view.nhom = '';
+  ctx.view.loai = 'agent';
+  ctx.drawLeft();
 
   // ---- TAG của agent (agent-tags) ----
   const tagBar = nodes['#wsGroup'].innerHTML,
@@ -538,7 +532,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   ds[0].tags = ['Marketing', 'Viết nội dung'];
   ds[1].tags = [];
   ds[2].tags = ['marketing'];
-  ctx.veTrai();
+  ctx.drawLeft();
   check(
     'agent card: an assistant without tags gets no empty sub line',
     nodes['#wsList'].innerHTML.includes('Kế toán</strong></span>') &&
@@ -554,34 +548,34 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     'agent nhieu tag xuat hien DUNG MOT lan o Tat ca',
     (nodes['#wsList'].innerHTML.match(/<strong>Người viết<\/strong>/g) || []).length === 1,
   );
-  ctx.chonNhom('Marketing');
+  ctx.setFilter('Marketing');
   check(
     'loc mot tag: khop khong phan biet hoa thuong, khong lay agent khac tag',
     nodes['#wsList'].innerHTML.includes('Người viết') &&
       nodes['#wsList'].innerHTML.includes('Chạy ads') &&
       !nodes['#wsList'].innerHTML.includes('Kế toán'),
   );
-  ctx.chonNhom('Viết nội dung');
+  ctx.setFilter('Viết nội dung');
   check(
     'agent nhieu tag xuat hien duoi MOI tag phu hop',
     nodes['#wsList'].innerHTML.includes('Người viết') &&
       !nodes['#wsList'].innerHTML.includes('Chạy ads'),
   );
-  ctx.chonNhom(W.TAG_NONE);
+  ctx.setFilter(W.TAG_NONE);
   check(
     'loc Chua gan tag chi lay agent khong co tag',
     nodes['#wsList'].innerHTML.includes('Kế toán') &&
       !nodes['#wsList'].innerHTML.includes('Người viết') &&
       nodes['#wsGroup'].innerHTML.includes('ws.tag_none'),
   );
-  ctx.S.q = 'viet noi';
-  ctx.chonNhom('');
+  ctx.view.q = 'viet noi';
+  ctx.setFilter('');
   check(
     'tim theo ten tag (khong dau) ket hop duoc voi loc',
     nodes['#wsList'].innerHTML.includes('Người viết') &&
       !nodes['#wsList'].innerHTML.includes('Kế toán'),
   );
-  ctx.S.q = '';
+  ctx.view.q = '';
   check(
     'demTag dem dung so agent moi tag va so chua gan tag',
     JSON.stringify(W.demTag(ds).tags.map((g) => [g.ten, g.n])) ===
@@ -590,9 +584,12 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
         ['Viết nội dung', 1],
       ]) && W.demTag(ds).khong === 1,
   );
-  ctx.S.nhom = 'Tag-da-bi-xoa';
-  ctx.veTrai();
-  check('tag dang loc khong con ai mang (doi ten/xoa o tab khac) thi ve Tat ca', ctx.S.nhom === '');
+  ctx.view.nhom = 'Tag-da-bi-xoa';
+  ctx.drawLeft();
+  check(
+    'tag dang loc khong con ai mang (doi ten/xoa o tab khac) thi ve Tat ca',
+    ctx.view.nhom === '',
+  );
   // Review vòng 1, R2: tên tag là chữ người dùng gõ; "__proto__", "constructor" hợp lệ.
   let demDacBiet = null,
     loiDem = '';
@@ -645,16 +642,16 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   delete ds[0].tags;
   delete ds[1].tags;
   delete ds[2].tags;
-  ctx.S.nhom = '';
-  ctx.veTrai();
+  ctx.view.nhom = '';
+  ctx.drawLeft();
 
   // ---- Hàng quy trình ĐANG chạy đeo icon quay ----
-  ctx.S.loai = 'workflow';
-  ctx.S.chon.workflow = 'a';
-  ctx.S.sessionCuaPhien = { s1: 'a' };
-  ctx.S.tienDo = { s1: W.apDung(W.tienDoMoi(2), { type: 'step_start', i: 0, agent: 'X' }) };
-  ctx.ic = (n, o) => '<svg data-ic="' + n + '" class="' + ((o && o.cls) || '') + '"></svg>';
-  ctx.veDanhSach();
+  ctx.view.loai = 'workflow';
+  ctx.view.chon.workflow = 'a';
+  ctx.view.sessionCuaPhien = { s1: 'a' };
+  ctx.view.tienDo = { s1: W.apDung(W.tienDoMoi(2), { type: 'step_start', i: 0, agent: 'X' }) };
+  ctx.iconHtml = (n, o) => '<svg data-ic="' + n + '" class="' + ((o && o.cls) || '') + '"></svg>';
+  ctx.drawList();
   check('hang quy trinh dang chay co lop ic-spin', /ic-spin/.test(nodes['#wsList'].innerHTML));
   check(
     'hang quy trinh KHAC van icon tinh',
@@ -665,15 +662,15 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     'dang chay con noi BANG CHU o dong phu',
     (nodes['#wsList'].innerHTML.match(/ws\.running/g) || []).length === 1,
   );
-  W.apDung(ctx.S.tienDo.s1, { type: 'done' });
-  ctx.veDanhSach();
+  W.apDung(ctx.view.tienDo.s1, { type: 'done' });
+  ctx.drawList();
   check('chay xong thi ve lai la het quay', !/ic-spin/.test(nodes['#wsList'].innerHTML));
-  ctx.S.loai = 'agent';
-  ctx.S.tienDo = {};
-  ctx.S.sessionCuaPhien = {};
+  ctx.view.loai = 'agent';
+  ctx.view.tienDo = {};
+  ctx.view.sessionCuaPhien = {};
 
   // ---- Ô tìm: nút kính lúp bung ra, rỗng thì tự thu ----
-  ctx.noiODoTim(el);
+  ctx.wireSearch(el);
   const o = nodes['#wsSearch'],
     nut = nodes['#wsSearchBtn'];
   check('o tim dong san luc dung khung', o.hidden === true);
@@ -686,7 +683,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   o.oninput({ target: o });
   check(
     'go chu van loc nhu cu',
-    ctx.S.nhom === '' &&
+    ctx.view.nhom === '' &&
       nodes['#wsList'].innerHTML.includes('Kế toán') &&
       !nodes['#wsList'].innerHTML.includes('Người viết'),
   );
@@ -710,7 +707,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     'Esc xoa chu, tra lai danh sach day du va thu o tim',
     chan === 1 &&
       o.value === '' &&
-      ctx.S.q === '' &&
+      ctx.view.q === '' &&
       o.hidden === true &&
       nodes['#wsList'].innerHTML.includes('Người viết'),
   );
@@ -720,7 +717,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     'CANARY: chua bam sang Cong viec thi chua gan',
     goi.filter((x) => x.indexOf('jobs:') === 0).length === 0,
   );
-  ctx.chonTabPhai('viec');
+  ctx.pickRightTab('viec');
   check(
     'bam sang Cong viec thi gan tab Cong viec cua dung tro ly, khong muon cay Vault',
     goi[goi.length - 1] === 'jobs:a' &&
@@ -733,41 +730,41 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     panes[2].classList.co('on') && !panes[0].classList.co('on') && tabs[2].classList.co('active'),
   );
   check('nho tab dang dung', kho['naota_ws_rtab'] === 'viec');
-  ctx.chonTabPhai('cai');
+  ctx.pickRightTab('cai');
   check('CANARY: quay ve tab Cai dat thi TRA cay Vault', goi[goi.length - 1] === 'giveBack');
   // Tab LỊCH SỬ: tab thứ ba, và nó cũng KHÔNG được giữ cây Vault.
-  ctx.chonTabPhai('lichsu');
+  ctx.pickRightTab('lichsu');
   check(
     'co tab Lich su rieng, khong con nam duoi day khung Cai dat',
     panes[1].classList.co('on') && !panes[0].classList.co('on') && tabs[1].classList.co('active'),
   );
   check('CANARY: sang tab Lich su cung TRA cay Vault', goi[goi.length - 1] === 'giveBack');
   check('nho tab Lich su', kho['naota_ws_rtab'] === 'lichsu');
-  ctx.chonTabPhai('tab-la-hoac');
-  check('tab la thi lui ve Cai dat', ctx.S.tabPhai === 'cai');
-  ctx.chonTabPhai('viec');
-  ctx.roi();
+  ctx.pickRightTab('tab-la-hoac');
+  check('tab la thi lui ve Cai dat', ctx.view.tabPhai === 'cai');
+  ctx.pickRightTab('viec');
+  ctx.leavePage();
   check('CANARY: roi trang cung TRA cay Vault', goi[goi.length - 1] === 'giveBack');
 
   // ---- Rời trang thì XOÁ câu đang tìm ----
   // S.q sống ở mức module, còn ô nhập chết theo DOM của trang. Giữ lại câu tìm là lần sau quay
   // vào danh sách đã bị lọc mà ô tìm rỗng và đang thu: cộng sự biến mất, không lời giải thích.
-  ctx.S.q = 'ke toan';
-  ctx.veDanhSach();
+  ctx.view.q = 'ke toan';
+  ctx.drawList();
   check(
     'CANARY: dang loc thi danh sach that su thieu nguoi',
     !nodes['#wsList'].innerHTML.includes('Người viết'),
   );
-  ctx.roi();
-  check('roi trang thi xoa cau dang tim', ctx.S.q === '');
-  ctx.veDanhSach();
+  ctx.leavePage();
+  check('roi trang thi xoa cau dang tim', ctx.view.q === '');
+  ctx.drawList();
   check('quay lai thi danh sach day du tro lai', nodes['#wsList'].innerHTML.includes('Người viết'));
 
   // ---- Muc DA GHIM phai nhin ra duoc ----
   // Loi da gap: ghim roi ma danh sach trong y het chua ghim. Dau ghim nam TRONG the
   // <strong> cua cai ten, ma the do cat chu bang ellipsis -> ten dai mot chut la mat dau ghim.
   ds[1].pinned = true;
-  ctx.veDanhSach();
+  ctx.drawList();
   const htmlGhim = nodes['#wsList'].innerHTML;
   check('hang ghim mang lop rieng', /ws-item-wrap ghim/.test(htmlGhim));
   // không vẽ dấu ghim nữa (người dùng đọc dấu ghim cạnh biểu tượng bàn tay thành "ghim bàn tay"). Thẻ ghim nằm
@@ -790,8 +787,8 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
       htmlGhim.includes('ws.grp_rest') &&
       !htmlGhim.includes('data-nhom='),
   );
-  ctx.S.loai = 'workflow';
-  ctx.veDanhSach();
+  ctx.view.loai = 'workflow';
+  ctx.drawList();
   const htmlGhimWf = nodes['#wsList'].innerHTML;
   check(
     'quy trinh: co nhan Da ghim, phan con lai chia theo nhom (khong con nhan Con lai)',
@@ -799,19 +796,19 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
       !htmlGhimWf.includes('ws.grp_rest') &&
       htmlGhimWf.includes('data-nhom="Marketing"'),
   );
-  ctx.S.loai = 'agent';
-  ctx.veDanhSach();
-  ctx.S.nhom = 'Finance';
-  ctx.veDanhSach();
+  ctx.view.loai = 'agent';
+  ctx.drawList();
+  ctx.view.nhom = 'Finance';
+  ctx.drawList();
   check(
     'loc mot nhom ma co ghim thi van co nhan Con lai, khong co tieu de nhom',
     nodes['#wsList'].innerHTML.includes('ws.grp_pinned') === (ds[1].group === 'Finance') &&
       !nodes['#wsList'].innerHTML.includes('data-nhom='),
   );
-  ctx.S.nhom = '';
-  ctx.veDanhSach();
+  ctx.view.nhom = '';
+  ctx.drawList();
   ds[1].pinned = false;
-  ctx.veDanhSach();
+  ctx.drawList();
   check(
     'khong ghim gi thi KHONG doi them nhan nhom',
     !nodes['#wsList'].innerHTML.includes('ws.grp_pinned') &&
@@ -823,8 +820,8 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   ds.length = 0;
   for (let i = 0; i < 45; i++)
     ds.push({ slug: 't' + i, name: 'Tro ly ' + i, role: 'r', group: 'Chung' });
-  ctx.S.hien = 20;
-  ctx.veDanhSach();
+  ctx.view.hien = 20;
+  ctx.drawList();
   const dem = (h) => (h.match(/data-slug="/g) || []).length;
   check('chi ve 20 muc dau', dem(nodes['#wsList'].innerHTML) === 20);
   check(
@@ -833,7 +830,10 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
       nodes['#wsList'].innerHTML.includes('sess.more'),
   );
   nodes['#wsList']._more.onclick();
-  check('bam Xem them ra them 20 muc', dem(nodes['#wsList'].innerHTML) === 40 && ctx.S.hien === 40);
+  check(
+    'bam Xem them ra them 20 muc',
+    dem(nodes['#wsList'].innerHTML) === 40 && ctx.view.hien === 40,
+  );
   nodes['#wsList']._more.onclick();
   check(
     'het muc thi thoi ve nut Xem them',
@@ -844,14 +844,14 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
     (() => {
       o.value = 'Tro ly 4';
       o.oninput({ target: o });
-      return ctx.S.hien === 20;
+      return ctx.view.hien === 20;
     })(),
   );
   o.value = '';
   o.oninput({ target: o });
   ds.length = 0;
   dsGoc.forEach((x) => ds.push(x));
-  ctx.S.hien = 20;
+  ctx.view.hien = 20;
 }
 
 // ============================================================
@@ -864,8 +864,8 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   const vm = require('node:vm');
   const src = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
   const doan = src.slice(
-    src.indexOf('  function veLoi(msg) {'),
-    src.indexOf('  function thuGonCaiDat() {'),
+    src.indexOf('\tfunction showError(text) {'),
+    src.indexOf('\tfunction foldRight() {'),
   );
 
   const lop = () => ({
@@ -885,29 +885,29 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   const nodes = { '#wsIdentity': idn, '#wsOnboard': khung, '.ws-main': main };
   const tao = [];
   const ctx = {
-    S: {
+    view: {
       loai: 'agent',
       agents: [],
       workflows: [],
       chon: {},
       el: { querySelector: (s) => nodes[s] || null },
     },
-    daTai: true,
-    active: true,
-    danhSach: () => (ctx.S.loai === 'agent' ? ctx.S.agents : ctx.S.workflows),
-    taoMoi: (loai) => tao.push(loai),
-    dangChon: () => null,
-    taiDanhSach: async () => {},
-    veTrai() {},
-    chonMacDinh() {},
-    cacBuoc: () => [],
-    avatar: () => '<i></i>',
-    esc: (s) => String(s == null ? '' : s),
+    listLoaded: true,
+    pageShown: true,
+    currentList: () => (ctx.view.loai === 'agent' ? ctx.view.agents : ctx.view.workflows),
+    createNew: (loai) => tao.push(loai),
+    selectedItem: () => null,
+    fetchLists: async () => {},
+    drawLeft() {},
+    openDefault() {},
+    stepsOf: () => [],
+    avatarHtml: () => '<i></i>',
+    escapeHtml: (s) => String(s == null ? '' : s),
     t: (k) => k,
-    ic: (n) => '<svg data-ic="' + n + '"></svg>',
+    iconHtml: (n) => '<svg data-ic="' + n + '"></svg>',
     // (i) helpers live outside the sliced block.
-    infoBtn: () => '',
-    infoBody: (h) => '<div class="info-body">' + h + '</div>',
+    infoButton: () => '',
+    infoPanel: (h) => '<div class="info-body">' + h + '</div>',
     document: { getElementById: () => null },
     // Bộ giả phải có đủ cả hai hàm listener - trình duyệt thật luôn có.
     window: { addEventListener() {}, removeEventListener() {} },
@@ -915,7 +915,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   vm.createContext(ctx);
   vm.runInContext(doan, ctx);
 
-  ctx.veGiua(null, 'ws.none_yet');
+  ctx.drawHeader(null, 'ws.none_yet');
   check(
     'danh sach rong thi bay man khoi dau thay cho khung chat',
     khung.hidden === false && main.classList.co('onboard-on'),
@@ -932,16 +932,16 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   con['#wsObWf'].onclick();
   check('moi nut mo dung trinh tao cua LOAI cua no', tao.join(',') === 'agent,workflow');
 
-  ctx.veGiua({ slug: 'a', name: 'Người viết', role: 'viết', group: 'Marketing' });
+  ctx.drawHeader({ slug: 'a', name: 'Người viết', role: 'viết', group: 'Marketing' });
   check(
     'chon duoc cong su thi tat man khoi dau, tra lai khung chat',
     khung.hidden === true && !main.classList.co('onboard-on') && khung.innerHTML === '',
   );
 
   // Chỉ TAB đang đứng rỗng (có trợ lý, chưa có quy trình): vẫn bày nút, nhưng nói đúng thứ thiếu.
-  ctx.S.agents = [{ slug: 'a', name: 'Người viết' }];
-  ctx.S.loai = 'workflow';
-  ctx.veGiua(null, 'ws.none_yet');
+  ctx.view.agents = [{ slug: 'a', name: 'Người viết' }];
+  ctx.view.loai = 'workflow';
+  ctx.drawHeader(null, 'ws.none_yet');
   check(
     'tab Quy trinh rong thi noi la thieu quy trinh',
     khung.hidden === false &&
@@ -950,16 +950,16 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   );
 
   // Tải danh sách HỎNG thì mảng cũng rỗng - nhưng đó là lỗi mạng, không phải brain mới tinh.
-  ctx.daTai = false;
-  ctx.S.agents = [];
-  ctx.S.workflows = [];
-  ctx.S.loai = 'agent';
-  ctx.veGiua(null);
+  ctx.listLoaded = false;
+  ctx.view.agents = [];
+  ctx.view.workflows = [];
+  ctx.view.loai = 'agent';
+  ctx.drawHeader(null);
   check("CANARY: tai danh sach hong thi KHONG bia ra 'chua co cong su nao'", khung.hidden === true);
 
   // Nút Thử lại: tải lại DANH SÁCH rồi mới mở phiên, không phải chỉ mở lại phiên.
-  ctx.veLoi('ws.err_list');
-  check('nut Thu lai goi lamLai (tai lai danh sach)', con['#wsRetry'].onclick === ctx.lamLai);
+  ctx.showError('ws.err_list');
+  check('nut Thu lai goi lamLai (tai lai danh sach)', con['#wsRetry'].onclick === ctx.retryAll);
   check(
     'cau loi cua tai danh sach khac cau loi mo hoi thoai',
     idn.innerHTML.includes('ws.err_list'),
@@ -971,7 +971,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   check('khung man khoi dau nam san trong cot giua', ws.includes('id="wsOnboard"'));
   check(
     'tai danh sach hong thi bao dung la hong DANH SACH',
-    ws.includes('veLoi(t("ws.err_list"))'),
+    ws.includes("showError(t('ws.err_list'))"),
   );
   check(
     'bat man khoi dau thi AN khung chat muon',
@@ -998,7 +998,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
   const ws = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
   check(
     'o tim gieo lai gia tri tu S.q',
-    ws.includes('(S.q ? "" : " hidden")') && ws.includes('esc(S.q)'),
+    ws.includes("${view.q ? '' : ' hidden'}") && ws.includes('escapeHtml(view.q)'),
   );
   check('nut kinh lup co aria-controls tro toi o nhap', ws.includes('aria-controls="wsSearch"'));
 }
@@ -1007,7 +1007,7 @@ check('phan tram', W.phanTram(W.tienDoMoi(4)) === 0 && W.phanTram(st) === 100);
 const app = fs.readFileSync(path.join(root, 'dashboard', 'app.js'), 'utf8');
 check(
   'app.js chuyen wf_event sang NaotaWorkspace',
-  /data\.type === "wf_event"/.test(app) && /NaotaWorkspace\.onWfEvent\(/.test(app),
+  /pkt\.type === 'wf_event'/.test(app) && /NaotaWorkspace\.onWfEvent\(/.test(app),
 );
 const html = fs.readFileSync(path.join(root, 'dashboard', 'index.html'), 'utf8');
 // Dò theo ĐƯỜNG DẪN "/static/<ten>.js" chứ không theo tên trần: tên trần còn nằm trong hàng
@@ -1022,8 +1022,9 @@ check(
 const con = fs.readFileSync(path.join(root, 'dashboard', 'console.js'), 'utf8');
 check(
   'console.js co renderWorkspace muon khung chat',
-  /function renderWorkspace\(el\)/.test(con) &&
-    /NaotaWorkspace\.render\(el, \{ borrow: _borrowChatNodes \}\)/.test(con),
+  /function renderWorkspace\((\w+)\) \{[^]*?NaotaWorkspace\.render\(\1, \{ borrow: _borrowChatNodes \}\)/.test(
+    con,
+  ),
 );
 const studio = fs.readFileSync(path.join(root, 'dashboard', 'studio.js'), 'utf8');
 check(
@@ -1094,7 +1095,7 @@ check(
   );
   check(
     'app.js goi NaotaWorkspace.onTurnDone o khung turn_done',
-    /data\.type === "turn_done"[\s\S]{0,900}NaotaWorkspace\.onTurnDone\(sid\)/.test(app),
+    /pkt\.type === 'turn_done'[\s\S]{0,900}NaotaWorkspace\.onTurnDone\(chatId\)/.test(app),
   );
 }
 
@@ -1106,9 +1107,9 @@ check(
   const render = fs.readFileSync(path.join(root, 'dashboard', 'chat-render.js'), 'utf8');
   check(
     'app.js nho khung Tro chuyen da goi cong su',
-    /_gocCongSu\[savedSessionId\] = goc;/.test(app) && /origin_chat: _goc,/.test(app),
+    /agentOriginals\[activeSid\] = startSid;/.test(app) && /origin_chat: originalAgentText,/.test(app),
   );
-  check('chi bao MOT lan: gui xong thi quen khung goc di', /delete _gocCongSu\[sid\];/.test(app));
+  check('chi bao MOT lan: gui xong thi quen khung goc di', /delete agentOriginals\[chatId\];/.test(app));
   check(
     'server nhan origin_chat va truyen xuong hai duong chay',
     /payload\.get\("origin_chat"\)/.test(mainPy) && /goc_chat=_goc/.test(mainPy),
@@ -1120,7 +1121,7 @@ check(
   check('link #cs= duoc ve thanh nut bam duoc trong chat', /class="nt-cs"/.test(render));
   check(
     'bam link #cs= mo dung cong su',
-    /window\.NaotaOpenCongSu\(cs\.getAttribute\("data-cs"\)\)/.test(render),
+    /\['a\.nt-cs', 'data-cs', \(\) => window\.NaotaOpenCongSu, \(value\) => value\]/.test(render),
   );
   check(
     'console.js co NaotaOpenCongSu + deep-link #cs=',
@@ -1139,29 +1140,34 @@ check(
   const sess = fs.readFileSync(path.join(root, 'dashboard', 'sessions-ui.js'), 'utf8');
   check(
     'trang Cong su gan chinh cot lich su cua trang Tro chuyen',
-    /NaotaChatSide\.mount\(host\.querySelector\("#wsSess"\), \{/.test(ws) &&
-      /kenh: kenh\(item\), chiHoiThoai: true/.test(ws),
+    /NaotaChatSide\.mount\(box\.querySelector\('#wsSess'\), \{/.test(ws) &&
+      /kenh: channelOf\(entry\),\s+chiHoiThoai: true/.test(ws),
   );
   check(
     'nut Hoi thoai moi o do mo dung KENH cua cong su',
-    /onNew: function \(\) \{ var x = dangChon\(\); if \(x\) moPhien\(x, true\); \}/.test(ws),
+    /onNew: function \(\) \{\s+var member = selectedItem\(\);\s+if \(member\) openChat\(member, true\);\s+\}/.test(
+      ws,
+    ),
   );
   check('KHONG con ban danh sach hoi thoai thu hai trong workspace.js', !/taiPhienGanDay/.test(ws));
   check(
     'sessions-ui: mount nhan tuy chon loc theo kenh',
-    /function mount\(container, opts\)/.test(sess),
+    /function attachColumn\(target, options\)/.test(sess) &&
+      /channelFilter = settings\.kenh \|\| '';/.test(sess) &&
+      /mount: attachColumn,/.test(sess),
   );
-  // One helper (chanQuery) builds the channel part, so the list, the search and the project counts of
+  // One helper (channelParams) builds the channel part, so the list, the search and the project counts of
   // the column always filter on the same channel.
   check(
     'sessions-ui: danh sach va o tim deu loc theo kenh',
-    /function chanQuery\(\) \{\s*if \(!kenhLoc\) return "";\s*return "&channel=" \+ encodeURIComponent\(kenhLoc\)/.test(
+    /function channelParams\(\) \{\s*if \(!channelFilter\) return '';[\s\S]{0,120}return `&channel=\$\{encodeURIComponent\(channelFilter\)\}\$\{bots\}`/.test(
       sess,
     ) &&
       // với kênh agent:<slug> cả hai còn xin gộp hội thoại của bot chuyên trách (bots=1).
-      /\(kenhLoc\.indexOf\("agent:"\) === 0 \? "&bots=1" : ""\)/.test(sess) &&
-      /"&project=" \+ encodeURIComponent\(p\) : ""\) \+ chanQuery\(\)/.test(sess) &&
-      /chanQuery\(\) \+ "&limit=40"/.test(sess),
+      /const bots = channelFilter\.startsWith\('agent:'\) \? '&bots=1' : '';/.test(sess) &&
+      /if \(projectId\) params\.push\(`project=/.test(sess) &&
+      /const tail = `\$\{channelParams\(\)\}/.test(sess) &&
+      /\$\{channelParams\(\)\}&limit=40`/.test(sess),
   );
   const mainPy = fs.readFileSync(path.join(root, 'server', 'main.py'), 'utf8');
   check(
@@ -1171,7 +1177,7 @@ check(
   const css2 = fs.readFileSync(path.join(root, 'dashboard', 'console.css'), 'utf8');
   check(
     'co kieu cho che do gon cua cot lich su',
-    /\.cside-gon \.cside-pane \{/.test(css2) && /side\.classList\.add\("cside-gon"\)/.test(sess),
+    /\.cside-gon \.cside-pane \{/.test(css2) && /columnEl\.classList\.toggle\('cside-gon', compact\)/.test(sess),
   );
 }
 
@@ -1209,14 +1215,16 @@ check(
   const ws = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
   check(
     'nut ghim van co ten khi an chu (title + aria-label)',
-    /id="wsFiles" title="' \+ esc\(nhanNutTaiLieu\(\)\) \+ '" aria-label=/.test(ws),
+    /var docs = docsButtonLabel\(\);/.test(ws) &&
+      /id="wsFiles" \$\{tipAttrs\(docs\)\}/.test(ws) &&
+      /return `title="\$\{safe\}" aria-label="\$\{safe\}"`;/.test(ws),
   );
   check(
     'nut + o header mo hoi thoai moi cua trang Cong su',
-    /closest\("#newChatBtn"\)/.test(ws) &&
-      /S\.el\.querySelector\("#wsNewChat"\)/.test(ws) &&
-      /\}, true\);/.test(ws) &&
-      /bindHeaderNewChat\(\);/.test(ws),
+    /closest\('#newChatBtn'\)/.test(ws) &&
+      /view\.el\.querySelector\('#wsNewChat'\)/.test(ws) &&
+      /\},\s+true,\s+\);/.test(ws) &&
+      /hookHeaderNewChat\(\);/.test(ws),
   );
   // veLoi() nhoi cau bao loi va nut Thu lai vao CHINH o ten, nen o ten cung phai xuong dong
   // duoc, khong thi cau loi bi cat giua chu va chu tren nut be lam hai dong.
@@ -1262,29 +1270,32 @@ check(
   // Nut "..." KHONG duoc long trong nut chon muc (button trong button la HTML sai).
   check(
     'nut quan ly nam NGOAI nut chon muc, trong mot khoi boc',
-    /class="ws-item-wrap/.test(ws) &&
+    /var classes = \['ws-item-wrap'\];/.test(ws) &&
       /class="ws-item-more"/.test(ws) &&
-      ws.indexOf('class="ws-item-more"') > ws.indexOf('</button>'),
+      /rowPickButton\(member, chosenSlug, \{[\s\S]{0,200}\}\) \+\s+\(isAgent \? rowCorner\(member, isCore\) : ''\) \+\s+\(isCore \? '' : rowMoreButton\(member\)\)/.test(
+        ws,
+      ),
   );
   check(
     'menu co du bon dong tac',
-    /t\("ws.pin"\)/.test(ws) &&
-      /t\("ws.move_group"\)/.test(ws) &&
-      /t\("ws.edit"\)/.test(ws) &&
-      /data-act="xoa"/.test(ws),
+    /t\('ws.pin'\)/.test(ws) &&
+      /t\('ws.move_group'\)/.test(ws) &&
+      /t\('ws.edit'\)/.test(ws) &&
+      /menuButton\('trash-2', t\('common.delete'\), 'xoa'\)/.test(ws) &&
+      /data-act="\$\{action\}"/.test(ws),
   );
   check(
     'doi nhom/ghim di duong /capability/meta, KHONG POST /agents (endpoint do nhan ca prompt)',
-    /api\("\/capability\/meta"/.test(ws) && !/api\("\/agents",/.test(ws),
+    /getJson\('\/capability\/meta'/.test(ws) && !/getJson\('\/agents',/.test(ws),
   );
-  check('xoa co hoi lai truoc', /confirm\(hoi\)/.test(ws));
+  check('xoa co hoi lai truoc', /confirm\(question\)/.test(ws));
   check(
     'menu dung position FIXED (cot danh sach co overflow rieng)',
     /\.ws-menu \{ position: fixed/.test(css),
   );
   check(
     'roi trang thi dong menu (menu song o body)',
-    /function roi\(\)[\s\S]{0,240}dongMenu\(\);/.test(ws),
+    /function leavePage\(\)[\s\S]{0,240}closeMenu\(\);/.test(ws),
   );
   check(
     'man cam ung van thay nut quan ly (hover: none)',
@@ -1314,18 +1325,20 @@ check(
   const ws = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
   check(
     'TAB_PHAI xep lichsu truoc, cai dat sau cung (Cong viec thay Thu muc)',
-    /var TAB_PHAI = \["lichsu", "viec", "cai"\]/.test(ws),
+    /var RIGHT_TABS = \['lichsu', 'viec', 'cai'\]/.test(ws),
   );
   check(
     'tab mac dinh la Lich su',
-    /tabPhai: "lichsu"/.test(ws) && /TAB_PHAI\.indexOf\(r\) >= 0 \? r : "lichsu"/.test(ws),
+    /tabPhai: 'lichsu'/.test(ws) &&
+      /RIGHT_TABS\.indexOf\(savedTab\) >= 0 \? savedTab : 'lichsu'/.test(ws),
   );
   const iTabs = ws.indexOf('class="cside-tabs ws-rtabs"');
   const khoi = ws.slice(iTabs, iTabs + 700);
   check(
     'thu tu NUT ve ra cung khop (lichsu, viec, cai)',
-    khoi.indexOf('data-rtab="lichsu"') < khoi.indexOf('data-rtab="viec"') &&
-      khoi.indexOf('data-rtab="viec"') < khoi.indexOf('data-rtab="cai"'),
+    khoi.indexOf("tab('lichsu'") >= 0 &&
+      khoi.indexOf("tab('lichsu'") < khoi.indexOf("tab('viec'") &&
+      khoi.indexOf("tab('viec'") < khoi.indexOf("tab('cai'"),
   );
 }
 
@@ -1379,10 +1392,10 @@ check(
   // `_phienTruoc` khai ở đầu module (cùng chỗ với `opening`, `ready`...), ngoài đoạn được
   // bóc, nên phải khai lại ở đây - y như ctx phải cấp S, window cho đoạn.
   const doan2 =
-    'var _phienTruoc = null;\n' +
+    'var mainChatBefore = null;\n' +
     src2.slice(
-      src2.indexOf('  // ---------- trả khung chat về bộ não chính'),
-      src2.indexOf('  // ---------- phiên ----------'),
+      src2.indexOf('\tfunction isPartnerChat('),
+      src2.indexOf('\tasync function openChat('),
     );
   const lamCtx = (cur, sessionCuaPhien) => {
     const kho = {
@@ -1401,10 +1414,10 @@ check(
       },
     };
     const c = {
-      S: { sessionCuaPhien: sessionCuaPhien },
+      view: { sessionCuaPhien: sessionCuaPhien },
       window: { NaotaSessions: kho },
       kho,
-      docViTri: () => null,
+      readSpot: () => null,
     };
     vm2.createContext(c);
     vm2.runInContext(doan2, c);
@@ -1413,10 +1426,10 @@ check(
 
   // 1. Dang mo phien TRO LY + truoc do co cuoc cua bo nao chinh -> xoa trang roi mo lai cuoc do.
   let c = lamCtx('chat-cu', {});
-  c.nhoPhienTruoc(); // luc dung trang: khung con la cuoc cua bo nao chinh
-  c.S.sessionCuaPhien['phien-agent'] = 'coach';
+  c.rememberMainChat(); // luc dung trang: khung con la cuoc cua bo nao chinh
+  c.view.sessionCuaPhien['phien-agent'] = 'coach';
   c.kho._cur = 'phien-agent'; // moPhien da doi sang phien tro ly
-  c.traKhungChat();
+  c.restoreMainChat();
   check(
     'roi trang: xoa trang TRUOC roi moi mo lai cuoc cu',
     c.kho._goi.join(',') === 'new,open:chat-cu',
@@ -1425,32 +1438,35 @@ check(
 
   // 2. Khong co cuoc nao truoc do (vao thang trang Cong su) -> chi xoa trang.
   c = lamCtx(null, {});
-  c.nhoPhienTruoc();
-  c.S.sessionCuaPhien['phien-agent'] = 'coach';
+  c.rememberMainChat();
+  c.view.sessionCuaPhien['phien-agent'] = 'coach';
   c.kho._cur = 'phien-agent';
-  c.traKhungChat();
+  c.restoreMainChat();
   check('roi trang: khong co cuoc cu thi mo khung TRONG', c.kho._goi.join(',') === 'new');
 
   // 3. Dang KHONG mo phien tro ly (vd chua chon cong su nao) -> khong dung gi vao khung chat.
   c = lamCtx('chat-cu', {});
-  c.nhoPhienTruoc();
-  c.traKhungChat();
+  c.rememberMainChat();
+  c.restoreMainChat();
   check('CANARY: khong mo phien tro ly thi KHONG dung vao khung chat', c.kho._goi.length === 0);
 
   // 4. Cuoc "truoc do" lai chinh la mot phien tro ly (F5 ngay tren trang Cong su) -> chi xoa
   //    trang, khong mo lai mot phien tro ly khac.
   c = lamCtx('phien-agent-cu', { 'phien-agent-cu': 'coach' });
-  c.nhoPhienTruoc();
-  c.S.sessionCuaPhien['phien-agent'] = 'coach2';
+  c.rememberMainChat();
+  c.view.sessionCuaPhien['phien-agent'] = 'coach2';
   c.kho._cur = 'phien-agent';
-  c.traKhungChat();
+  c.restoreMainChat();
   check('CANARY: khong mo lai mot phien tro ly khac', c.kho._goi.join(',') === 'new');
 
   const ws2 = src2;
-  check('roi() co goi traKhungChat', /function roi\(\)[\s\S]{0,200}traKhungChat\(\)/.test(ws2));
+  check(
+    'leavePage() co goi restoreMainChat',
+    /function leavePage\(\)[\s\S]{0,200}restoreMainChat\(\)/.test(ws2),
+  );
   check(
     'nho cuoc dang do NGAY LUC dung trang',
-    /chonTabPhai\(S\.tabPhai\);\s*\n\s*nhoPhienTruoc\(\);/.test(ws2),
+    /pickRightTab\(view\.tabPhai\);\s*\n\s*rememberMainChat\(\);/.test(ws2),
   );
 }
 
@@ -1466,28 +1482,28 @@ check(
   const vm3 = require('node:vm');
   const src3 = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
   const doan3 = src3.slice(
-    src3.indexOf('  function veLichSu(item) {'),
-    src3.indexOf('  // ---------- sự kiện quy trình từ WebSocket'),
+    src3.indexOf('\tfunction drawHistory(entry) {'),
+    src3.indexOf('\tfunction takeWfEvent('),
   );
   const hostGia = { innerHTML: '', querySelector: () => ({}) };
   const goiMount = [];
   const ctx3 = {
-    S: {
+    view: {
       loai: 'workflow',
       el: { querySelector: (s) => (s === '#wsRightHistory' ? hostGia : null) },
       chon: { workflow: 'wf' },
       lanChay: {},
     },
-    esc: (x) => String(x == null ? '' : x),
+    escapeHtml: (x) => String(x == null ? '' : x),
     t: (k) => k,
-    avatar: (a, n) => '<i data-avatar="' + (a && a.slug) + '" data-n="' + n + '"></i>',
-    agentOf: (sl) => ({ slug: sl }),
-    kenh: () => 'workflow:wf',
-    dangChon: () => ({ slug: 'wf' }),
-    conDangXem: () => true,
-    moPhien() {},
-    api: async () => ({ runs: [] }),
-    brain: () => 'b',
+    avatarHtml: (a, n) => '<i data-avatar="' + (a && a.slug) + '" data-n="' + n + '"></i>',
+    agentBySlug: (sl) => ({ slug: sl }),
+    channelOf: () => 'workflow:wf',
+    selectedItem: () => ({ slug: 'wf' }),
+    stillViewing: () => true,
+    openChat() {},
+    getJson: async () => ({ runs: [] }),
+    brainKey: () => 'b',
     window: {
       NaotaChatSide: { mount: (h, o) => goiMount.push(o), refresh: () => goiMount.push('refresh') },
     },
@@ -1495,7 +1511,7 @@ check(
   vm3.createContext(ctx3);
   vm3.runInContext(doan3, ctx3);
 
-  ctx3.veLichSu({ slug: 'wf' });
+  ctx3.drawHistory({ slug: 'wf' });
   check(
     'tab Lich su chi dung MOT khung danh sach',
     (hostGia.innerHTML.match(/<div /g) || []).length === 1 &&
@@ -1515,7 +1531,7 @@ check(
   );
 
   // Trang tri: avatar cac tro ly da phoi hop + trang thai lan chay, gan dung hang cua phien do.
-  ctx3.S.lanChay = {
+  ctx3.view.lanChay = {
     s1: {
       session_id: 's1',
       status: 'error',
@@ -1523,7 +1539,7 @@ check(
       steps: [{ agent: 'a1' }, { agent: 'a2' }, { agent: 'a1' }],
     },
   };
-  const tt = ctx3.trangTriHang({ id: 's1' });
+  const tt = ctx3.decorateRow({ id: 's1' });
   check(
     'hang co lan chay thi deo avatar cac tro ly',
     /ws-run-avatars/.test(tt.dau) && (tt.dau.match(/data-avatar/g) || []).length === 2,
@@ -1534,27 +1550,29 @@ check(
   );
   check(
     'CANARY: hang khong phai lan chay thi khong trang tri gi',
-    ctx3.trangTriHang({ id: 'khong-co' }) === null,
+    ctx3.decorateRow({ id: 'khong-co' }) === null,
   );
 
   // Tro ly khong co lan chay nao -> khong gan ham trang tri (khoi tra ve null cho tung hang).
   goiMount.length = 0;
-  ctx3.S.loai = 'agent';
-  ctx3.veLichSu({ slug: 'ag' });
+  ctx3.view.loai = 'agent';
+  ctx3.drawHistory({ slug: 'ag' });
   check('tro ly thi khong can ham trang tri', goiMount[0].trangTri === null);
 
   const ss = fs.readFileSync(path.join(root, 'dashboard', 'sessions-ui.js'), 'utf8');
   check(
     'sessions-ui nhan tuy chon trangTri',
-    /hamTrangTri = typeof o\.trangTri === "function"/.test(ss),
+    /rowDecorator = typeof settings\.trangTri === 'function'/.test(ss),
   );
   check(
     'trang tri duoc chen vao ca tieu de lan hang meta',
-    /\(tt\.dau \|\| ""\)/.test(ss) && /\(tt\.meta \|\| ""\)/.test(ss),
+    /state\.deco\.dau,/.test(ss) &&
+      /state\.deco\.meta,/.test(ss) &&
+      /const joinParts = \(parts\) => parts\.filter\(Boolean\)\.join\(''\);/.test(ss),
   );
   check(
     'CANARY: ham trang tri nem loi thi KHONG lam cut danh sach',
-    /try \{ tt = hamTrangTri\(s\) \|\| \{\}; \} catch \(e\) \{ tt = \{\}; \}/.test(ss),
+    /const deco = \(rowDecorator && attempt\(\(\) => rowDecorator\(chat\), null\)\) \|\| \{\};/.test(ss),
   );
 }
 

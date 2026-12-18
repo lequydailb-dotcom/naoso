@@ -13,6 +13,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import tempfile
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-bot-quota-fallback-'))
@@ -192,8 +193,9 @@ check(
 js = (ROOT / 'dashboard/chatbots.js').read_text(encoding='utf-8')
 check(
     'the bot page has the switch and sends it',
-    'id="cbQuotaFallback"' in js
-    and 'quota_fallback: (box.querySelector("#cbQuotaFallback") || {}).checked ? "1" : "0"' in js,
+    bool(re.search(r"tickRow\(\s*'cbQuotaFallback',", js))
+    and "quota_fallback: flag(tickOf('#cbQuotaFallback'))" in js
+    and "const flag = (on) => (on ? '1' : '0');" in js,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / f'dashboard/i18n/{lang}.json').read_text(encoding='utf-8'))

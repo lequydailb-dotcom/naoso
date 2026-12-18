@@ -51,7 +51,7 @@ check('console.js có hàm đổ nội dung cho nó', /async function renderTfaR
 // Phải gọi TRƯỚC vòng nối [data-settings-go]: nút nằm trong khối vừa nhúng và dựa vào chính
 // vòng đó để có hành động. Gọi sau là nút hiện ra nhưng bấm không ăn - loại hỏng im lặng nhất.
 const iGoi = js.indexOf('await renderTfaRow()');
-const iNoi = js.indexOf('el.querySelectorAll("[data-settings-go]")');
+const iNoi = js.search(/\w+\.querySelectorAll\(['"]\[data-settings-go\]['"]\)/);
 check('renderTfaRow được gọi trong renderSettings', iGoi > 0);
 check(
   'CANARY: gọi TRƯỚC vòng nối [data-settings-go], nếu không nút bấm sẽ không ăn',
@@ -80,7 +80,7 @@ for (const cam of [
     !ham.includes(cam),
   );
 }
-check('chỉ đọc trạng thái qua /auth/status', /fetch\("\/auth\/status"\)/.test(ham));
+check('chỉ đọc trạng thái qua /auth/status', /fetch\(['"]\/auth\/status['"]\)/.test(ham));
 // Chưa có mật khẩu thì chưa có gì để chồng lớp hai lên - phải nói thứ tự, đừng đưa nút chết.
 check('chưa đặt mật khẩu -> nói phải đặt mật khẩu trước', /needs_setup/.test(ham));
 check(

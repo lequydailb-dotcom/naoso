@@ -173,9 +173,9 @@ check(
 src = (SERVER / 'tasks.py').read_text(encoding='utf-8')
 check(
     'the Kanban feature reclaims once per process, before it dispatches',
-    'self.store.reclaim_boot(root)' in src
-    and src.index('self.store.reclaim_boot(root)')
-    < src.index('self._dispatcher_task = asyncio.create_task('),
+    'self.store.reclaim_boot(board)' in src
+    and src.index('self._reclaim_after_restart()\n')
+    < src.index('asyncio.create_task(self._dispatch_forever()'),
 )
 check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 

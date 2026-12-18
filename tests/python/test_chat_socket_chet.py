@@ -50,56 +50,56 @@ def fn(name):
 # pong wait 10s -> 20s (a briefly busy server answers late), plus a 10s cap on a handshake stuck in CONNECTING.
 check(
     'ngưỡng im 30 giây, chờ pong 20 giây, nối kẹt quá 10 giây thì thử lại',
-    'const WS_IM_MS = 30000, WS_PONG_MS = 20000, WS_MO_MS = 10000;' in APP,
+    'const SOCKET_QUIET_MS = 30000,\n\tSOCKET_PONG_MS = 20000,\n\tSOCKET_OPEN_MS = 10000;' in APP,
 )
-check('kiểm socket theo nhịp', 'setInterval(_checkSocket, 5000);' in APP)
+check('kiểm socket theo nhịp', 'setInterval(probeSocket, 5000);' in APP)
 
-conn = fn('connect')
+conn = fn('dialSocket')
 check(
     'mỗi khung nhận được đều dời mốc và xoá ping đang chờ',
-    '_wsLastFrameAt = Date.now(); _wsPingAt = 0;' in conn and 'ws.onmessage' in conn,
+    'lastFrameAt = Date.now();\n\t\tlastPingAt = 0;' in conn and 'chatSocket.onmessage' in conn,
 )
-check('pong không vào handleMessage', 'if (data.type !== "pong") handleMessage(data);' in conn)
+check('pong không vào handleMessage', "if (pkt.type !== 'pong') onServerMessage(pkt);" in conn)
 
-chk = fn('_checkSocket')
+chk = fn('probeSocket')
 check(
     'chỉ kiểm socket OPEN và tab đang hiện',
-    'ws.readyState !== WebSocket.OPEN' in chk and 'document.hidden' in chk,
+    'chatSocket.readyState !== WebSocket.OPEN' in chk and 'document.hidden' in chk,
 )
 check(
-    'im quá ngưỡng thì gửi ping', '_pingNow();' in chk and 'now - _wsLastFrameAt < WS_IM_MS' in chk
+    'im quá ngưỡng thì gửi ping', 'pingServer();' in chk and 'nowTs - lastFrameAt < SOCKET_QUIET_MS' in chk
 )
-ping = fn('_pingNow')
+ping = fn('pingServer')
 check(
     'ping now: only on an OPEN socket with no ping pending, marks the wait',
-    'ws.readyState !== WebSocket.OPEN || _wsPingAt) return;' in ping
-    and '_wsPingAt = Date.now();' in ping
-    and 'action: "ping"' in ping,
+    'chatSocket.readyState !== WebSocket.OPEN || lastPingAt) return;' in ping
+    and 'lastPingAt = Date.now();' in ping
+    and "action: 'ping'" in ping,
 )
-check('ping không ai đáp thì bỏ socket', 'now - _wsPingAt > WS_PONG_MS) _dropDeadSocket()' in chk)
+check('ping không ai đáp thì bỏ socket', 'nowTs - lastPingAt > SOCKET_PONG_MS) discardDeadSocket()' in chk)
 
-drop = fn('_dropDeadSocket')
+drop = fn('discardDeadSocket')
 check(
     'bỏ socket cũ: gỡ handler để onclose cũ không nối trùng',
-    'cu.onclose = null' in drop
-    and 'cu.onmessage = null' in drop
-    and drop.index('ws = null') < drop.index('connect()'),
+    'existing.onclose = null' in drop
+    and 'existing.onmessage = null' in drop
+    and drop.index('chatSocket = null') < drop.index('dialSocket()'),
 )
-check('bỏ socket cũ: báo đứt mạng rồi nối lại', 'baoDutMang(true)' in drop and 'connect();' in drop)
+check('bỏ socket cũ: báo đứt mạng rồi nối lại', 'showOffline(true)' in drop and 'dialSocket();' in drop)
 
-stop = fn('stopCurrent')
+stop = fn('stopTurn')
 check(
     'Dừng luôn gửi thêm qua HTTP /stop',
-    re.search(r'\n  if \(sid\) \{\s*\n(\s*//.*\n)*\s*fetch\(\"/stop\"', stop) is not None
-    and '} else if (sid) {' not in stop,
+    re.search(r"\n\tif \(chatId\) \{\s*\n(\s*//.*\n)*\s*fetch\('/stop'", stop) is not None
+    and '} else if (chatId) {' not in stop,
 )
 
-i = APP.index('if (data.type === "hello") {')
-hello = APP[i : APP.index('guiTinDutMang();', i)]
+i = APP.index("if (pkt.type === 'hello') {")
+hello = APP[i : APP.index('flushOffline();', i)]
 check(
     'hello: phiên đang xem không còn chạy thì bỏ chip còn sót',
-    '!(turns[savedSessionId] && turns[savedSessionId].running)) hideActivity();' in hello
-    and hello.index('(data.running || []).forEach') < hello.index('hideActivity()'),
+    '!(turns[activeSid] && turns[activeSid].running)) clearActivity();' in hello
+    and hello.index('(pkt.running || []).forEach') < hello.index('clearActivity()'),
 )
 
 i = MAIN.index('            if action == "ping":')

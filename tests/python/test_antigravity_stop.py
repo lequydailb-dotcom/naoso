@@ -276,7 +276,8 @@ def test_cancel_all_never_signals_a_shared_group(tmp_path):
 def test_watchdog_leaves_room_for_agys_own_print_timeout():
     """With --print-timeout agy stops itself and prints a partial answer; Naota's watchdog must fire later."""
     src = (SERVER / 'antigravity_cli.py').read_text(encoding='utf-8')
-    assert 'deadline = (cap + (60 if co_co("--print-timeout") else 0)) if cap > 0 else None' in src
+    assert "own_timeout_slack = 60 if co_co('--print-timeout') else 0" in src
+    assert 'deadline = cap_s + own_timeout_slack if cap_s > 0 else None' in src
     assert 'stop_requested.wait(deadline)' in src
 
 

@@ -16,45 +16,51 @@ function check(name, cond) {
 // ---- console.js phai co dung co che nay ----
 check(
   'renderModels hoi /claude/status de biet Claude co dang nhap that khong',
-  /claudeSt = await \(await fetch\("\/claude\/status", \{ signal: ac\.signal \}\)\)\.json\(\)/.test(
+  /claudeState = await \(await fetch\('\/claude\/status', \{ signal: abort\.signal \}\)\)\.json\(\)/.test(
     CONSOLE_JS,
-  ) && CONSOLE_JS.includes('const claudeOn = !!(claudeSt && claudeSt.connected);'),
+  ) && CONSOLE_JS.includes('const claudeOn = !!(claudeState && claudeState.connected);'),
 );
 // Luot goi nay CHAN net ve dau tien va truoc day khong co timeout, nen mot `claude`
 // treo la trang Models ket o "Dang tai..." vinh vien (fetch treo thi catch khong cuu duoc vi
 // no khong reject). freshSettings ngay tren da co AbortController tu lau; cho nay phai co.
 check(
   'va co TRAN CHO, khong de ket man hinh khi claude treo',
-  /new AbortController\(\)[\s\S]{0,200}ac\.abort\(\)[\s\S]{0,400}\/claude\/status/.test(CONSOLE_JS),
+  /const (\w+) = new AbortController\(\)[\s\S]{0,200}\1\.abort\(\)[\s\S]{0,400}\/claude\/status/.test(
+    CONSOLE_JS,
+  ),
 );
 // Luat doi: kind "cli" nay co HAI bo nao (Claude Code, Gemini CLI). /claude/status
 // chi noi ve Claude, nen lay no cho ca hai la the Gemini bao "chua ket noi" du da dang nhap
 // Google - hoac nguoc lai. So theo ID chu khong theo kind.
 check(
   'provOn: rieng anthropic-cli lay theo claudeOn, con lai lay theo configured',
-  /const provOn = \(p\) => \(p\.id === "anthropic-cli" \? claudeOn : !!p\.configured\)/.test(
+  /const provOn = \((\w+)\) => \(\1\.id === 'anthropic-cli' \? claudeOn : !!\1\.configured\)/.test(
     CONSOLE_JS,
   ),
 );
 check(
   'sort co tiebreak theo chi so goc (on dinh, khong phu thuoc engine)',
-  /\.sort\(\(a, b\) => \(provOn\(b\.p\) - provOn\(a\.p\)\) \|\| \(a\.i - b\.i\)\)/.test(CONSOLE_JS),
+  /\.sort\(\((\w+), (\w+)\) => \(?provOn\(\2\.p\) - provOn\(\1\.p\)\)? \|\| \(?\1\.i - \2\.i\)?\)/.test(
+    CONSOLE_JS,
+  ),
 );
 // signed-in cards follow the server's usage order; the cards still to connect keep this sorted list.
 check(
   'the chua ket noi dung ban da sap xep',
-  CONSOLE_JS.includes('const offList = provList.filter(p => order.indexOf(p.id) < 0);') &&
-    CONSOLE_JS.includes('offList.map(p => provCard(p, null))'),
+  CONSOLE_JS.includes(
+    'const disabledList = vendorList.filter((entry) => ordering.indexOf(entry.id) < 0);',
+  ) && CONSOLE_JS.includes('disabledList.map((entry) => provCard(entry, null))'),
 );
 check(
   'the da dang nhap theo thu tu dung cua server',
-  CONSOLE_JS.includes('const order = (R.order || []).filter(') &&
-    CONSOLE_JS.includes('connList.map((p, i) =>'),
+  CONSOLE_JS.includes('const ordering = (R.order || []).filter(') &&
+    CONSOLE_JS.includes('const connList = ordering.map(pById);') &&
+    CONSOLE_JS.includes('connList.map((entry, ix) =>'),
 );
 check(
   'hop Doi model viec nen chi liet ke nha da dang nhap',
-  CONSOLE_JS.includes(
-    'openModelPicker(c.connList, { provider: c.bgCfg.provider, model: c.bgCfg.model }',
+  /openModelPicker\(\s*c\.connList,\s*\{ provider: c\.bgCfg\.provider, model: c\.bgCfg\.model \}/.test(
+    CONSOLE_JS,
   ),
 );
 // Chi soi cho GOI, khong soi dong dinh nghia `function openModelPicker(providers, ...)`.

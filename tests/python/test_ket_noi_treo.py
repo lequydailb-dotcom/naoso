@@ -179,9 +179,9 @@ check(
 app_js = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 check(
     'the page retries a handshake stuck in CONNECTING',
-    'WS_MO_MS' in app_js and 'dangMo.readyState === WebSocket.CONNECTING' in app_js,
+    'SOCKET_OPEN_MS' in app_js and 'openSocket.readyState === WebSocket.CONNECTING' in app_js,
 )
-check('the page waits 20s for a pong before dropping a socket', 'WS_PONG_MS = 20000' in app_js)
+check('the page waits 20s for a pong before dropping a socket', 'SOCKET_PONG_MS = 20000' in app_js)
 for name in ('server/loop_watch.py', 'server/chat_runtime.py'):
     src = (ROOT / name).read_text(encoding='utf-8')
     check(f'{name} has no long dash', '—' not in src and '–' not in src)

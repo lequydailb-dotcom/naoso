@@ -395,8 +395,9 @@ check(
   );
   check(
     'math: KaTeX js and css pinned by SRI hash',
-    /css\.integrity = KX_SRI\.css/.test(src) &&
-      /s\.integrity = KX_SRI\.js/.test(src) &&
+    /integrity: KATEX_HASHES\.css/.test(src) &&
+      /integrity: KATEX_HASHES\.js/.test(src) &&
+      /crossOrigin: 'anonymous'/.test(src) &&
       (src.match(/sha384-[A-Za-z0-9+\/=]{64}/g) || []).length === 2,
   );
 })();

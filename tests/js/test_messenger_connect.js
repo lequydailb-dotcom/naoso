@@ -84,8 +84,9 @@ check('a card in the Available grid, filed under messaging, opening the form', (
   const h = M.catCard('Nhắn tin');
   assert.ok(/class="cat-card msc-cat" data-cat="Nhắn tin"/.test(h) && /data-msc-open="1"/.test(h));
   assert.ok(
-    con.includes(
-      'window.NaotaMessenger.catCard((cat.find(c => c.id === "zalo") || {}).category || "")',
+    // the card is filed under the category the Zalo card uses
+    /window\.NaotaMessenger\.catCard\(\s*\(\w+\.find\(\(?(\w+)\)? => \1\.id === ['"]zalo['"]\) \|\| \{\}\)\.category \|\| ['"]['"],?\s*\)/.test(
+      con,
     ),
   );
 });
@@ -229,8 +230,8 @@ check('the add-channel form shows the Zalo group note only for Zalo Bot', () => 
     path.join(__dirname, '..', '..', 'dashboard', 'conversations.js'),
     'utf8',
   );
-  assert.ok(conv.includes('r.vao_duoc_nhom === false && chon === "zalo"'));
-  assert.ok(conv.includes('guideUrl(k)') && conv.includes('window.t("ht.huong_dan")'));
+  assert.ok(conv.includes("resp.vao_duoc_nhom === false && picked === 'zalo'"));
+  assert.ok(conv.includes('guideLink(channel)') && conv.includes("window.t('ht.huong_dan')"));
 });
 
 // one place to connect. The card shows the webhook and verify token; the Chatbot form points to the card.
@@ -251,11 +252,12 @@ check('the add-channel form points a channel with a Connections card to it', () 
     'utf8',
   );
   assert.ok(
-    conv.includes('hint.hidden = !k.the_ket_noi') && conv.includes('window.t("ht.the_ket_noi"'),
+    conv.includes('hintEl.hidden = !channel.the_ket_noi') &&
+      conv.includes("window.t('ht.the_ket_noi'"),
   );
   assert.ok(
-    conv.includes(
-      'k.id === "threads") window.NaotaMessenger.openThreadsForm(); else window.NaotaMessenger.openForm(null)',
+    /channel\.id === 'threads'\) window\.NaotaMessenger\.openThreadsForm\(\);\s*else window\.NaotaMessenger\.openForm\(null\)/.test(
+      conv,
     ),
   );
 });
@@ -267,9 +269,9 @@ check('a channel with a Connections card hides the token part and Save', () => {
     'utf8',
   );
   assert.ok(conv.includes('\'<div id="htTokenPart">\' +'));
-  assert.ok(conv.includes('box.querySelector("#htTokenPart").hidden = !!k.the_ket_noi;'));
-  assert.ok(conv.includes('box.querySelector(".ht-save").hidden = !!k.the_ket_noi;'));
-  assert.ok(conv.includes('window.t("ht.mo_the", { kenh: k.nhan })'));
+  assert.ok(conv.includes("dialog.querySelector('#htTokenPart').hidden = !!channel.the_ket_noi;"));
+  assert.ok(conv.includes("dialog.querySelector('.ht-save').hidden = !!channel.the_ket_noi;"));
+  assert.ok(conv.includes("window.t('ht.mo_the', { kenh: channel.nhan })"));
   const css = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'console.css'), 'utf8');
   assert.ok(
     css.includes('#htTokenPart[hidden], .ht-form-acts .ht-save[hidden] { display: none; }'),

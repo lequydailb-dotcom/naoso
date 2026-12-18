@@ -250,7 +250,7 @@ check(
 js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(
     'both update screens append the cause to the rolled-back line',
-    js.count('_updCause(state.state)') == 1 and js.count('_updCause(s.state)') == 1,
+    js.count('_updCause(status.state)') == 2,
 )
 for lang in ('vi', 'en'):
     d = (ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8')

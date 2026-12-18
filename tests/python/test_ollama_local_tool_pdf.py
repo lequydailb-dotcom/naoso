@@ -185,8 +185,9 @@ finally:
 HUB = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 check(
     'naota_read_file dùng doc_text cho .pdf/.docx (chạy ngoài event loop)',
-    'if p.suffix.lower() in doc_text.SUFFIXES:' in HUB
-    and 'await asyncio.to_thread(doc_text.extract, p)' in HUB,
+    'if extension in doc_text.SUFFIXES:' in HUB
+    and 'extension = path.suffix.lower()' in HUB
+    and 'await asyncio.to_thread(doc_text.extract, path)' in HUB,
 )
 check(
     'requirements ghim pypdf',

@@ -425,8 +425,9 @@ if linux:
 agy_src = (Path(SERVER) / 'antigravity_cli.py').read_text(encoding='utf-8')
 check(
     'the agy process gets HOME and file storage for an extra account',
-    'getattr(self, "agy_home", None)' in agy_src
-    and 'env["GEMINI_FORCE_FILE_STORAGE"] = "true"' in agy_src
+    "getattr(self, 'agy_home', None)" in agy_src
+    and "'HOME': account_home" in agy_src
+    and "'GEMINI_FORCE_FILE_STORAGE': 'true'" in agy_src
     and 'def engine_env(self)' in agy_src
     and agy_src.count('self.engine_env()') >= 1,
 )

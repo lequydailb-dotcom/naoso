@@ -67,7 +67,7 @@ finally:
 # ---- 3. Session có HẠN ----
 tok = cfg.new_session()
 check('session mới hợp lệ', cfg.valid_session(tok))
-cfg.SESSIONS[cfg._session_key(tok)] = cfg._time.time() - (cfg._SESSION_TTL + 10)  # ép quá hạn
+cfg.SESSIONS[cfg._session_key(tok)] = cfg.time.time() - (cfg._SESSION_TTL + 10)  # ép quá hạn
 check('session quá hạn bị loại', not cfg.valid_session(tok))
 check('session quá hạn bị xoá khỏi store', cfg._session_key(tok) not in cfg.SESSIONS)
 

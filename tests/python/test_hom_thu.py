@@ -330,8 +330,9 @@ _tk = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')
 # A done job that leaves steps for the owner ("Left for you", `handoff`) rings like a review.
 check(
     'CANARY: việc Kanban vẫn giữ luật cũ (xong thì lặng, chặn/chờ duyệt thì kêu, còn bước để lại cho chủ thì kêu)',
-    'quiet=(status == "done" and not clean_lines((task.get("metadata") or {}).get(HANDOFF)))'
-    in _tk,
+    "quiet=status == 'done' and not owner_steps," in _tk
+    and 'owner_steps = clean_lines(meta.get(HANDOFF))' in _tk
+    and "meta = task.get('metadata') or {}" in _tk,
 )
 
 

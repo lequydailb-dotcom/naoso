@@ -75,28 +75,35 @@ check(
 );
 
 // ---- 3. Dây nối ở app.js ----
+// Gọi markdownToHtml(văn bản, undefined, <bong bóng>.dataset.anhV), prettier có thể ngắt dòng.
+const goiMd = (txt, bub) =>
+  new RegExp(
+    'markdownToHtml\\(\\s*' + txt + ',\\s*undefined,\\s*' + bub + '\\.dataset\\.anhV,?\\s*\\)',
+  ).test(app);
 check(
   'markdownToHtml chuyển anhV sang chat-render',
-  /function markdownToHtml\(text, brain, anhV\) \{[\s\S]{0,200}window\.mdToHtml\(text, brain, anhV \? \{ anhV: String\(anhV\) \} : undefined\)/.test(
+  /function markdownToHtml\(txt, brainPath, imageVersion\) \{[\s\S]{0,200}window\.mdToHtml\(\s*txt,\s*brainPath,\s*imageVersion \? \{ anhV: String\(imageVersion\) \} : undefined,?\s*\)/.test(
     app,
   ),
 );
 check(
   'bong bóng stream có phiên bản riêng, giữ suốt lượt',
-  /function createStreamingBubble\(\) \{[\s\S]{0,160}div\.dataset\.anhV = String\(Date\.now\(\)\);/.test(
+  /function makeStreamBubble\(\) \{[\s\S]{0,160}elem\.dataset\.anhV = String\(Date\.now\(\)\);/.test(
     app,
   ),
 );
 check(
   'tin dựng lại từ lịch sử dùng mốc giờ của chính nó',
-  /div\.dataset\.anhV = String\(ts === undefined \? Date\.now\(\) : \(ts \|\| ""\)\);/.test(app),
+  /elem\.dataset\.anhV = String\(timeMs === undefined \? Date\.now\(\) : timeMs \|\| ''\);/.test(
+    app,
+  ),
 );
 check(
   'mọi chỗ vẽ lại bong bóng của Naota đều chuyển phiên bản',
-  /markdownToHtml\(t\.text, undefined, t\.bubble\.dataset\.anhV\)/.test(app) &&
-    /markdownToHtml\(shownText, undefined, msgEl\.dataset\.anhV\)/.test(app) &&
-    /markdownToHtml\(s\.text, undefined, s\.el\.dataset\.anhV\)/.test(app) &&
-    /markdownToHtml\(_liveNaotaText, undefined, _liveNaotaBubble\.dataset\.anhV\)/.test(app),
+  goiMd('run\\.text', 'run\\.bubble') &&
+    goiMd('displayText', 'msgNode') &&
+    goiMd('str\\.text', 'str\\.el') &&
+    goiMd('liveReplyText', 'liveReplyBubble'),
 );
 
 if (fails.length) {

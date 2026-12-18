@@ -528,7 +528,7 @@ src = (ROOT / 'server' / 'engine.py').read_text(encoding='utf-8')
 loop = src[src.find('async def _cc_tool_loop(') : src.find('def _max_tool_rounds()')]
 check(
     'vòng đang ép gọi tool không stream',
-    'stream_vong = stream_vong_bat(label) and not requirement_pending' in loop,
+    'stream_round = stream_vong_bat(label) and not state.pending' in loop,
 )
 
 # ─────────── 11. Dashboard hiện delta, không in lại câu đã hiện ───────────

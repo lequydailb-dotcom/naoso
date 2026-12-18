@@ -483,11 +483,13 @@ check(
 
 src = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 disc = src.split('async def discover_all(', 1)[1].split('\ndef _stale_servable(', 1)[0]
+# the cache key and the lazy call span several lines; fold them into single spaces
+disc = ' '.join(disc.split())
 check(
     'discover_all keys its cache by the pins, with the session id still last',
-    'pins, str(_sid_ctx or ""))' in disc and 'tool_pins.key(vault_root, bot=for_bot)' in disc,
+    "pins, str(coding_session or ''), )" in disc and 'tool_pins.key(vault_root, bot=for_bot)' in disc,
 )
-check('discover_all hands the same pins to the lazy tier', 'pins_key=pins_key, pins=pins)' in disc)
+check('discover_all hands the same pins to the lazy tier', 'pins_key=pins_key, pins=pins, )' in disc)
 
 # ============================================================
 # 5. The limit is a knob of Naota Core's loop

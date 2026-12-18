@@ -31,8 +31,8 @@ const check = (name, cond, extra) => {
 // ============================================================
 const railSrc = (/const RAIL_ITEMS = \[([\s\S]*?)\]\.map\(/.exec(CONSOLE) || [])[1];
 const gopSrc = (/const TRANG_GOP = (\{[^}]*\});/.exec(CONSOLE) || [])[1];
-const fnStart = CONSOLE.indexOf('  function deepLinkPage(hash) {');
-const fnSrc = fnStart < 0 ? '' : CONSOLE.slice(fnStart, CONSOLE.indexOf('\n  }\n', fnStart) + 4);
+const fnStart = CONSOLE.search(/\tfunction deepLinkPage\(\w+\) \{/);
+const fnSrc = fnStart < 0 ? '' : CONSOLE.slice(fnStart, CONSOLE.indexOf('\n\t}\n', fnStart) + 3);
 check('console.js has RAIL_ITEMS, TRANG_GOP and deepLinkPage', !!(railSrc && gopSrc && fnSrc));
 
 const ids = vm.runInNewContext('[' + railSrc + ']');
@@ -79,17 +79,17 @@ check(
 // 2. runDeepLink: one handler for load and hashchange
 // ============================================================
 const bootSrc = CONSOLE.slice(CONSOLE.indexOf('function boot()'));
-const rdStart = bootSrc.indexOf('    let deepHashDone = null;');
-const rdEnd = bootSrc.indexOf('\n    };\n', rdStart);
-const rdSrc = rdStart < 0 || rdEnd < 0 ? '' : bootSrc.slice(rdStart, rdEnd + 7);
+const rdStart = bootSrc.indexOf('\t\tlet deepHashDone = null;');
+const rdEnd = bootSrc.indexOf('\n\t\t};\n', rdStart);
+const rdSrc = rdStart < 0 || rdEnd < 0 ? '' : bootSrc.slice(rdStart, rdEnd + 5);
 check('boot() defines runDeepLink', !!rdSrc);
 check(
   'CANARY: a hashchange listener runs it in an open tab',
-  /window\.addEventListener\("hashchange", runDeepLink\);/.test(bootSrc),
+  /window\.addEventListener\(['"]hashchange['"], runDeepLink\);/.test(bootSrc),
 );
 check(
   'the load read goes through the same handler, after settings',
-  /freshSettings\(\)\.then\([\s\S]*?\n {6}runDeepLink\(\);\n {4}\}\);/.test(bootSrc),
+  /freshSettings\(\)\.then\([\s\S]*?\n\t{3}runDeepLink\(\);\n\t{2}\}\);/.test(bootSrc),
 );
 check(
   'the old one-off load read is gone (no second copy of the rules)',
@@ -152,14 +152,14 @@ for (const [file, want] of [
   ['background-strip.js', 'location.hash = "#p=kanban"'],
   ['chat-viec.js', 'location.hash = "#p=" + trang'],
   ['composer-plus.js', 'location.hash = "#p=" + id'],
-  ['teams.js', 'location.hash = "#p=mcp"'],
+  ['teams.js', "location.hash = '#p=mcp'"],
   ['github-connect.js', 'location.hash = "#p=mcp"'],
 ]) {
   const src = D(file);
   check(file + ': the nav-store fallback writes #p=', src.includes(want));
   check(
     file + ': no bare page hash left (#kanban, #mcp, "#" + id)',
-    !/location\.hash = "#(?!p=)/.test(src),
+    !/location\.hash = ["']#(?!p=)/.test(src),
   );
 }
 

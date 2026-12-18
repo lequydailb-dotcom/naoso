@@ -184,19 +184,19 @@ check(
 
 
 # ─────────── 3. Client hiển thị được tin đẩy vào ───────────
-_push = APP.split('if (data.type === "push")', 1)
+_push = APP.split("if (pkt.type === 'push')", 1)
 check('app.js có nhánh xử lý sự kiện push', len(_push) == 2)
-_body = _push[1].split('if (data.type === "status")', 1)[0] if len(_push) == 2 else ''
-check('push vẽ thành bong bóng Naota', 'appendNaotaMessage(data.content' in _body)
+_body = _push[1].split("if (pkt.type === 'status')", 1)[0] if len(_push) == 2 else ''
+check('push vẽ thành bong bóng Naota', 'addAssistantMessage(pkt.content' in _body)
 # Bỏ chú thích trước khi soi: chú thích được quyền NHẮC tới turns[sid] để giải thích vì sao
 # không đụng vào nó.
 _code = re.sub(r'//[^\n]*', '', _body)
 check(
     'push KHÔNG đụng turns[sid] (lượt đang chạy vẫn stream bình thường)',
-    'turns[' not in _code and 't.bubble' not in _code,
+    'turns[' not in _code and 'run.bubble' not in _code,
 )
 check(
-    'đang xem phiên khác thì vẫn làm tươi Lịch sử để phiên đó nổi lên', 'notifySessions();' in _body
+    'đang xem phiên khác thì vẫn làm tươi Lịch sử để phiên đó nổi lên', 'announceSessions();' in _body
 )
 
 

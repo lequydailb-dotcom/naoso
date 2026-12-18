@@ -4,7 +4,7 @@
 //
 //     node tests/js/test_quay_lai_phien_dang_chay.js
 //
-// Runs `_veLaiPhien` from dashboard/app.js against a fake chat area.
+// Runs `repaintSession` from dashboard/app.js against a fake chat area.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -15,8 +15,8 @@ function check(name, cond, extra) {
   if (!cond) fails++;
 }
 
-const m = /function _veLaiPhien\(id, sess, ticket, capNhat\) \{[\s\S]*?\n\}\n/.exec(app);
-check('_veLaiPhien is found', !!m);
+const m = /function repaintSession\(sessId, session, token, isUpdate\) \{[\s\S]*?\n\}\n/.exec(app);
+check('repaintSession is found', !!m);
 
 function run(turnState) {
   const area = []; // what the chat shows, in order
@@ -35,26 +35,26 @@ function run(turnState) {
     },
   });
   const env = {
-    convo: [],
-    savedSessionId: null,
-    _dangDungLoat: false,
-    _tinCu: null,
-    _phienMoLuc: null,
-    hideActivity() {},
-    goMoiTinCu() {},
+    chatLog: [],
+    activeSid: null,
+    buildingBatch: false,
+    oldestMsgEl: null,
+    openedSnapshot: null,
+    clearActivity() {},
+    removeOlderPrompt() {},
     chatArea: { innerHTML: '' },
-    ngoaiAlpine(f) {
+    outsideAlpine(f) {
       f();
     },
-    veTinDaLuu() {
+    drawStoredMsg() {
       return null;
     },
-    datMoiTinCu() {},
-    veNhanBrain() {},
+    showOlderPrompt() {},
+    drawBrainLabel() {},
     graphSource: { value: 'brain' },
     window: { t: (k) => k, NaotaResume: null, NaotaInbox: null, NaotaBackground: null },
     turns: { s1: turnState },
-    createStreamingBubble() {
+    makeStreamBubble() {
       const b = el('bubble');
       area.push(b);
       return b;
@@ -64,20 +64,20 @@ function run(turnState) {
       area.push({ kind: 'chip', text: String(x) });
     },
     Icons: { msg: (i, x) => x },
-    runActions() {},
-    turn: { turnStart() {}, turnDone() {} },
-    persistSession() {},
-    scrollBottom() {},
-    ghimDay() {},
-    syncActiveUI() {},
-    notifySessions() {},
-    chatAppend(x) {
+    applyActions() {},
+    turnTaker: { turnStart() {}, turnDone() {} },
+    saveSession() {},
+    stickToBottom() {},
+    pinBottom() {},
+    syncBusyUi() {},
+    announceSessions() {},
+    appendToChat(x) {
       area.push(x);
     },
-    _drawUnacked() {}, // messages still waiting for the server's ack: none here (test_chat_ack_resend.py)
+    paintUnacked() {}, // messages still waiting for the server's ack: none here (test_chat_ack_resend.py)
   };
   const names = Object.keys(env);
-  const fn = new Function(...names, m[0] + '\nreturn _veLaiPhien;');
+  const fn = new Function(...names, m[0] + '\nreturn repaintSession;');
   fn(...names.map((k) => env[k]))('s1', { messages: [], brain: 'brain' }, 1, false);
   return area;
 }
@@ -118,7 +118,7 @@ check(
 );
 check(
   'the stream frame makes the bubble when words arrive',
-  /if \(!t\.bubble\) \{ t\.bubble = createStreamingBubble\(\);/.test(app),
+  /if \(!run\.bubble\) \{\s*run\.bubble = makeStreamBubble\(\);/.test(app),
 );
 
 const dash = String.fromCharCode(0x2014),

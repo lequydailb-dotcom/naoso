@@ -46,10 +46,10 @@ const CODE_CODE = khongComment(CODE);
 // ============================================================
 // Drop the "Code" group. Terminal is a rarely used page, so it sits in the folded Advanced
 // group. Group labels are dictionary getters, so match the KEY.
-const nhomNangCao = /nav\.group\.nang_cao"\)[\s\S]{0,140}?ids:\s*\[([^\]]*)\]/.exec(CON_CODE);
+const nhomNangCao = /nav\.group\.nang_cao['"]\)[\s\S]{0,140}?ids:\s*\[([^\]]*)\]/.exec(CON_CODE);
 check(
   'Terminal is an item of the Advanced group',
-  !!nhomNangCao && /"terminal"/.test(nhomNangCao[1]),
+  !!nhomNangCao && /['"]terminal['"]/.test(nhomNangCao[1]),
 );
 check(
   'the Code group is gone from the rail, its key and its icon',
@@ -59,15 +59,15 @@ check(
 );
 // Bản cũ nhét "Code" thành một mục của nhóm Bộ não. Lỗi đã gặp ngay:
 // "ở sidebar sai rồi... chứ không phải chức năng trong bộ não".
-const nhomBoNao = /nav\.group\.bo_nao"\)[\s\S]{0,140}?ids:\s*\[([^\]]*)\]/.exec(CON_CODE);
+const nhomBoNao = /nav\.group\.bo_nao['"]\)[\s\S]{0,140}?ids:\s*\[([^\]]*)\]/.exec(CON_CODE);
 check(
   'CANARY: nhóm Bộ não KHÔNG chứa Code/Terminal',
-  !!nhomBoNao && !/"code"|"terminal"/.test(nhomBoNao[1]),
+  !!nhomBoNao && !/['"](code|terminal)['"]/.test(nhomBoNao[1]),
 );
 
-check("VIEW_ICON có mục 'terminal'", /\bterminal:\s*"terminal"/.test(CON_CODE));
+check("VIEW_ICON có mục 'terminal'", /\bterminal:\s*['"]terminal['"]/.test(CON_CODE));
 // RAIL_ITEMS nay là danh sách ID; nhãn lấy từ dashboard/i18n/*.json qua t().
-check('RAIL_ITEMS có mục Terminal', /"terminal"/.test(CON_CODE));
+check('RAIL_ITEMS có mục Terminal', /['"]terminal['"]/.test(CON_CODE));
 check('và nhãn Terminal có trong từ điển', !!VI_JSON['page.terminal.label']);
 check(
   'VIEW_META có tiêu đề + phụ đề cho trang Terminal',
@@ -75,12 +75,12 @@ check(
 );
 check(
   'renderPage định tuyến mọi trang thuộc nhóm Code',
-  /CODE_PAGES\.includes\(id\)\)\s*return renderCode\(el, id\)/.test(CON_CODE) &&
-    /const CODE_PAGES = \[[^\]]*"terminal"/.test(CON_CODE),
+  /CODE_PAGES\.includes\((\w+)\)\)\s*return renderCode\((\w+), \1\)/.test(CON_CODE) &&
+    /const CODE_PAGES = \[[^\]]*['"]terminal['"]/.test(CON_CODE),
 );
 check(
   'có hàm renderCode uỷ quyền cho code-term.js',
-  /function renderCode\(el, id\)/.test(CON_CODE) && /window\.NaotaCode/.test(CON_CODE),
+  /function renderCode\(\w+, \w+\)/.test(CON_CODE) && /window\.NaotaCode/.test(CON_CODE),
 );
 
 // ============================================================
@@ -125,7 +125,7 @@ check(
 );
 check(
   'rời trang Code gỡ lại lớp .cview-flush (cloneNode giữ class -> trang sau mất padding)',
-  /classList\.remove\("cview-flush"\)/.test(renderCode),
+  /classList\.remove\(['"]cview-flush['"]\)/.test(renderCode),
 );
 check(
   'huy() đóng WebSocket của MỌI tab và ngắt ResizeObserver',

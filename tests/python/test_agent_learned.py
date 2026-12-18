@@ -245,28 +245,31 @@ ui = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
 ws = (ROOT / 'dashboard' / 'workspace.js').read_text(encoding='utf-8')
 check(
     'the assistant drawer reads and writes through the new routes',
-    '"/learned?brain="' in ui
-    and 'hocUrl("/" + encodeURIComponent(n.id) + "/update")' in ui
-    and 'hocUrl("/" + encodeURIComponent(n.id) + "/delete")' in ui,
+    '/learned?brain=${encodeURIComponent(activeBrain())}`' in ui
+    and "lessonPost(lessonPath(lesson, 'update')" in ui
+    and "lessonPost(lessonPath(lesson, 'delete')" in ui
+    and "const lessonPath = (lesson, verb) => `/${encodeURIComponent(lesson.id)}/${verb}`;" in ui,
 )
 check(
     'the brain rides on every write (an assistant is a file, not a database row)',
-    ui.count('brain: brain() });') >= 3,
+    # One writer adds the brain, and add, edit and delete all go through it.
+    'Object.assign({}, fields, { brain: activeBrain() })' in ui.split('const lessonPost')[1].split(';')[0]
+    and ui.count('await lessonPost(') >= 3,
 )
 check(
     'lesson text is escaped when drawn',
-    'esc(n.text)' in ui.split('function hocRowsHtml')[1].split('\n  function ')[0],
+    'escapeHtml(lesson.text)' in ui.split('function lessonRowHtml')[1].split('\n\tfunction ')[0],
 )
 check(
     'the long explanation sits behind the (i) button',
-    'info.btn(pdT("info.more"))' in ui.split('function paneHocTroLy')[1].split('\n  function ')[0],
+    "infoKit.btn(phrase('info.more'))" in ui.split('function lessonsPaneHtml')[1].split('\n\tfunction ')[0],
 )
 check(
     'the Cộng sự button names both',
-    'S.loai === "agent" ? "ws.docs_learned" : "ws.files_links"' in ws,
+    "view.loai === 'agent' ? 'ws.docs_learned' : 'ws.files_links'" in ws,
 )
-used = set(re.findall(r'pdT\("(ags\.[a-z_]+)"\)', ui)) | set(
-    re.findall(r'"(ags\.(?:src|where)_[a-z]+)"', ui)
+used = set(re.findall(r"phrase\('(ags\.[a-z_]+)'\)", ui)) | set(
+    re.findall(r"'(ags\.(?:src|where)_[a-z]+)'", ui)
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

@@ -445,14 +445,14 @@ check('lỗi tải: có Thử lại', AJ.html(null, { error: true }).includes('a
 const ws = fs.readFileSync(path.join(ROOT, 'dashboard', 'workspace.js'), 'utf8');
 check(
   'trang Cộng sự: Lịch sử, Công việc, Cài đặt; tài liệu vẫn có nút riêng',
-  /var TAB_PHAI = \["lichsu", "viec", "cai"\]/.test(ws) &&
+  /var RIGHT_TABS = \['lichsu', 'viec', 'cai'\]/.test(ws) &&
     ws.includes('id="wsFiles"') &&
     ws.includes('NaotaAgentJobs.mount'),
 );
 check(
   'mở việc nhóm đi đúng nhóm và lọc đúng việc',
   /NaotaTeams\.open\(teamId, taskId\)/.test(ws) &&
-    /function open\(teamId, taskId\)/.test(
+    /function open\(teamIdent, taskIdent\)/.test(
       fs.readFileSync(path.join(ROOT, 'dashboard', 'teams.js'), 'utf8'),
     ),
 );
@@ -483,11 +483,15 @@ check(
 const wsJs = fs.readFileSync(path.join(ROOT, 'dashboard', 'workspace.js'), 'utf8');
 check(
   'menu ba chấm có mục Auto dùng chung hàm bật tắt với công tắc trên thẻ',
-  /nutMenu\("zap", t\(autoOn \? "resonance\.auto_menu_on" : "resonance\.auto_menu_off"\)/.test(
+  /var autoText = t\(isOn \? 'resonance\.auto_menu_on' : 'resonance\.auto_menu_off'\);[\s\S]{0,160}menuButton\('zap', autoText, 'auto'\)/.test(
     wsJs,
   ) &&
-    /ma\.onclick = function \(\) \{ dongMenu\(\); doiAuto\(item\.slug, !autoOn\); \}/.test(wsJs) &&
-    /box\.checked = !wantOn;[\s\S]{0,160}doiAuto\(box\.dataset\.rs, wantOn\)/.test(wsJs),
+    /autoItem\.onclick = function \(\) \{\s*closeMenu\(\);\s*flipAuto\(entry\.slug, !isOn\);\s*\}/.test(
+      wsJs,
+    ) &&
+    /toggleBox\.checked = !wantOn;[\s\S]{0,160}flipAuto\(toggleBox\.dataset\.rs, wantOn\)/.test(
+      wsJs,
+    ),
 );
 // (ghi nhận: "nút Auto quá to che mất hết các thông tin khác"): Auto TẮT không vẽ trên thẻ (bật ở menu ba
 // chấm); Auto BẬT là nhãn nhỏ góc dưới phải, cùng dòng trạng thái; vẫn bật cam, tắt xám; vùng chạm 44px trên cảm ứng bằng lớp
@@ -624,7 +628,7 @@ check(
 );
 
 // ───────────── nối dây ─────────────
-check('app.js chuyển gói team_replies cho trang Nhóm', /data\.type === "team_replies"/.test(appJs));
+check('app.js chuyển gói team_replies cho trang Nhóm', /pkt\.type === 'team_replies'/.test(appJs));
 check(
   'chữ của dòng trạng thái tối thiểu 16px, nút Thử lại cao 44px',
   /\.tm-reply \{[^}]*font-size: 16px/.test(css) &&

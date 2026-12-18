@@ -358,8 +358,8 @@ check(
 import inspect
 
 src = inspect.getsource(type(feature))
-grant = src[src.index('"/kanban/task/grant"') : src.index('"/kanban/task/retry"')]
-check('Allow reports the board mode too', '"orchestration"' in grant, grant[-300:])
+grant = src[src.index("'/kanban/task/grant'") : src.index("'/kanban/task/retry'")]
+check('Allow reports the board mode too', "'orchestration'" in grant, grant[-300:])
 store.close()
 
 print(f"\n{'ĐỎ ' + str(len(fails)) + ' mục' if fails else 'XANH'}")

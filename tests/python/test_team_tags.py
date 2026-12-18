@@ -170,7 +170,7 @@ check(
 src = (ROOT / 'dashboard' / 'teams.js').read_text(encoding='utf-8')
 check(
     'the page opens the last worked team once per visit and tells the server when a team is opened',
-    'lastWorkedTeam(S.teams)' in src and 'S.autoOpened = true' in src and '"/opened"' in src,
+    'lastWorkedTeam(state.teams)' in src and 'state.autoOpened = true' in src and "'/opened'" in src,
 )
 
 print()

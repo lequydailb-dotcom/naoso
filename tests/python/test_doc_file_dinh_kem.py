@@ -190,13 +190,15 @@ check(
 )
 
 src = Path(SERVER, 'mcp_hub.py').read_text(encoding='utf-8')
+# the cache key is one tuple; compare it with line breaks folded into single spaces
+_flat = ' '.join(src.split())
 check(
     'staging nằm trong khoá cache của discover_all (hai lượt khác cờ không dùng chung cache)',
-    'bool(force_lazy), lang, bool(staging)' in src,
+    'bool(force_lazy), lang, bool(staging)' in _flat,
 )
 check(
     'workspace_root cũng nằm trong khoá cache (hai phiên coding khác repo không dùng chung)',
-    'bool(staging), _ten_goc(workspace_root)' in src,
+    'bool(staging), _ten_goc(workspace_root)' in _flat,
 )
 
 # Cờ staging chỉ được bật trên ĐƯỜNG CHAT CỦA CHỦ. Mọc thêm ở nhánh bot chuyên trách là

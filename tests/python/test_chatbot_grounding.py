@@ -654,19 +654,22 @@ check('ngưỡng gọi người là 2 câu liên tiếp', chatbot_runtime.BI_LIE
 _SRC_RT = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check(
     'gọi người dựa trên số câu bí LIÊN TIẾP, không phải câu bí lẻ',
-    'lien_tiep >= BI_LIEN_TIEP_DE_GOI' in _SRC_RT,
+    'streak >= BI_LIEN_TIEP_DE_GOI' in _SRC_RT,
 )
 check(
     'trả lời được một câu thì đếm về 0',
-    'lien_tiep = (_BI_LIEN_TIEP.get(khoa, 0) + 1) if bi else 0' in _SRC_RT,
+    'streak = _BI_LIEN_TIEP.get(key, 0) + 1 if stuck else 0' in _SRC_RT,
 )
-check('gọi người xong thì đếm lại, không gọi mỗi lượt sau đó', '_BI_LIEN_TIEP[khoa] = 0' in _SRC_RT)
+check(
+    'gọi người xong thì đếm lại, không gọi mỗi lượt sau đó',
+    '_BI_LIEN_TIEP[key] = 0  # called once; count again from zero' in _SRC_RT,
+)
 # Ở chế độ Agent, không tìm ra tài liệu KHÔNG phải là bí - bot vẫn trả lời tốt bằng chuyên môn
 # của vai. Đếm nó là bí thì danh sách "Bot bí" đầy rác đúng chỗ nó phải sạch.
 check(
     'chế độ Agent: không có tài liệu KHÔNG tự động tính là bí',
-    'cfg.get("nguon_tra_loi") == "tai_lieu" and not tl.get("co")' in _SRC_RT
-    and '_co_bi(dap)' in _SRC_RT,
+    "cfg.get('nguon_tra_loi') == 'tai_lieu'\n        and not found.get('co')" in _SRC_RT
+    and '_co_bi(reply)' in _SRC_RT,
 )
 
 

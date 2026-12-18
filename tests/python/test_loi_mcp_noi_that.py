@@ -69,8 +69,8 @@ check('_err_tail bỏ qua dòng trắng', sess2._err_tail() == '')
 src = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 
 check('CANARY: hub không còn cắt [:160] từ đầu chuỗi lỗi', 'str(e)[:160]' not in src)
-check('hub giữ ĐUÔI chuỗi lỗi (cắt [-400:])', 'chi_tiet[-400:]' in src)
-check('hub nhận diện crash phụ thuộc qua dấu hiệu', '"ModuleNotFoundError"' in src)
+check('hub giữ ĐUÔI chuỗi lỗi (cắt [-400:])', 'detail[-400:]' in src)
+check('hub nhận diện crash phụ thuộc qua dấu hiệu', "'ModuleNotFoundError'" in src)
 check('crash phụ thuộc thì gợi ý ghim phiên bản, không đổ cho key', 'KHÔNG phải key' in src)
 check('lỗi thường vẫn giữ gợi ý key/URL cũ', 'Kiểm tra lại key/URL hoặc thử lại.' in src)
 

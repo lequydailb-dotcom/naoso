@@ -85,15 +85,15 @@ check(
   'console.js mounts the box',
   /NaotaBackupLink\.mount\(/.test(consoleJs) && /id="bkLink"/.test(consoleJs),
 );
-check('a fresh link syncs right away', /onLinked:[^\n]*bkSyncNow/.test(consoleJs));
+check('a fresh link syncs right away', /onLinked: \(\) => \{[^}]*bkSyncNow/.test(consoleJs));
 check(
   'the pasted-token form stays, hidden by default',
   /id="bkManual" hidden/.test(consoleJs) && /id="bkToken"/.test(consoleJs),
 );
 check(
   'switches save at once, no separate Save',
-  /bkAutoBtn\.onclick = async[^\n]*bkSaveCfg\(\)/.test(consoleJs) &&
-    /bkAnhBtn\.onclick = async[^\n]*bkSaveCfg\(\)/.test(consoleJs),
+  /backupAutoButton\.onclick = async \(\) => \{[^}]*bkSaveCfg\(\)/.test(consoleJs) &&
+    /bkAnhBtn\.onclick = async \(\) => \{[^}]*bkSaveCfg\(\)/.test(consoleJs),
 );
 check(
   'only the routes of the server are called',

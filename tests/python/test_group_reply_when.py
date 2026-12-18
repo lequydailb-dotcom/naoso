@@ -257,11 +257,12 @@ check(
 rt_src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check(
     'the live turn applies the pick',
-    'cfg = apply_chat_reply_when(cfg, meta)\n        tran = channel_ceiling' in rt_src,
+    'cfg = apply_chat_reply_when(cfg, meta)\n        ceiling = channel_ceiling' in rt_src,
 )
 check(
     "the inbox 'Reply for me' applies it",
-    'cfg = apply_chat_reply_when(cfg, meta)  # and the same' in rt_src,
+    'cfg = apply_chat_reply_when(\n        apply_chat_partner(chatbot_store.ap_ngoai_le(cfg, meta), meta), meta\n    )'
+    in rt_src,
 )
 check(
     'the judge hooks apply it',
@@ -275,7 +276,7 @@ check(
 js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
 check(
     'panel: the selector saves to this group',
-    '"/conversations/" + convId + "/reply-when"' in js and 'c.reply_when_own || ""' in js,
+    "'/conversations/' + targetId + '/reply-when'" in js and "conv.reply_when_own || ''" in js,
 )
 check("panel: no longer changes the whole bot's reply_when", 'patch.reply_when' not in js)
 for lang in ('vi', 'en'):

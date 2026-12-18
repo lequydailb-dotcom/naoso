@@ -92,9 +92,9 @@ app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 noti = (ROOT / 'dashboard' / 'notifications.js').read_text(encoding='utf-8')
 check(
     'the chat shows whose it is, with a switch button',
-    'function veNhanBrain(ten, uiVal)' in app
-    and 'data.type === "brain_follow"' in app
-    and 'sess.brain_ui !== graphSource.value' in app,
+    'function drawBrainLabel(nameKey, uiValue)' in app
+    and "pkt.type === 'brain_follow'" in app
+    and 'session.brain_ui !== graphSource.value' in app,
 )
 check(
     'clicking a bell item of another brain switches the brain first, only on that click',
@@ -126,7 +126,8 @@ check(
 cs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(
     'the owner Telegram field is a select of the allowed ids',
-    '<select class="js-input" id="${id("owner")}">' in cs,
+    '<select class="js-input" id="${id("owner")}">' in cs
+    or '<select class="js-input" id="${id(\'owner\')}">' in cs,
 )
 
 # ---- 3. hard memory block for Claude Code ----

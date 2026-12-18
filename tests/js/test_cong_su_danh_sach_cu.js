@@ -20,35 +20,37 @@ const check = (name, cond, detail) => {
   if (!cond) fails.push(name);
 };
 
-const i = WS.indexOf('  async function taiDanhSach() {');
-const fn = WS.slice(i, WS.indexOf('\n  }\n', i) + 4);
-check('tìm thấy taiDanhSach', i !== -1 && fn.length > 100, fn.slice(0, 80));
+// fetchLists plus refreshSideState, the helper it calls to start the side requests.
+const i = WS.indexOf('\tasync function fetchLists() {');
+const j = WS.indexOf('\tfunction refreshSideState() {', i);
+const fn = WS.slice(i, WS.indexOf('\n\t}\n', j) + 4);
+check('tìm thấy fetchLists', i !== -1 && j !== -1 && fn.length > 100, fn.slice(0, 80));
 
 function dung() {
   const cho = []; // các lời gọi mạng đang chờ: {url, resolve}
   const ctx = {
-    S: { agents: [], workflows: [] },
-    daTai: false,
-    lanDung: 1,
+    view: { agents: [], workflows: [] },
+    listLoaded: false,
+    mountCount: 1,
     _brain: 'brain',
-    brain() {
+    brainKey() {
       return ctx._brain;
     },
-    sapXep: (ds) => ds,
-    api: (url) => new Promise((res) => cho.push({ url, res })),
+    sortByRecent: (ds) => ds,
+    getJson: (url) => new Promise((res) => cho.push({ url, res })),
     cho,
     // T0 nhóm chat team: taiDanhSach mở lượt đọc trạng thái Cộng hưởng riêng sau khi có danh sách. Test này chỉ soi
     // thứ tự trả về của danh sách nên lượt đó không làm gì.
-    loadResonance: () => Promise.resolve(false),
-    active: false,
-    veDanhSach() {},
+    fetchAutoState: () => Promise.resolve(false),
+    pageShown: false,
+    drawList() {},
     // taiDanhSach cũng đọc số việc của từng trợ lý (badge riêng, khác công tắc Auto). Không liên quan thứ tự.
-    loadJobCounts: () => Promise.resolve(false),
+    fetchJobCounts: () => Promise.resolve(false),
     // and the unread counts and mute of every partner (one request). Not about the order either.
-    loadUnread: () => Promise.resolve(false),
+    fetchUnread: () => Promise.resolve(false),
   };
   vm.createContext(ctx);
-  vm.runInContext(fn + '\nglobalThis.taiDanhSach = taiDanhSach;', ctx);
+  vm.runInContext(fn + '\nglobalThis.fetchLists = fetchLists;', ctx);
   return ctx;
 }
 const traLoi = (ctx, brainPart, agents) =>
@@ -62,10 +64,10 @@ const traLoi = (ctx, brainPart, agents) =>
 (async () => {
   // ---- 1. Lượt cũ (brain mặc định) về SAU lượt mới (brain thật) ----
   const c = dung();
-  const cu = c.taiDanhSach(); // lần dựng 1, brain mặc định
-  c.lanDung = 2;
+  const cu = c.fetchLists(); // lần dựng 1, brain mặc định
+  c.mountCount = 2;
   c._brain = 'path:D:/brains/My Second Brain';
-  const moi = c.taiDanhSach(); // lần dựng 2, brain thật
+  const moi = c.fetchLists(); // lần dựng 2, brain thật
   traLoi(c, 'Bullet', [{ slug: 'thu-ky', name: 'Thư ký' }]);
   const kqMoi = await moi;
   traLoi(c, 'brain=brain', []); // lượt cũ về muộn, danh sách rỗng
@@ -73,20 +75,23 @@ const traLoi = (ctx, brainPart, agents) =>
   check('lượt mới ghi danh sách thật', kqMoi === true, kqMoi);
   check(
     'lượt cũ về muộn bị bỏ, không đè thành rỗng',
-    kqCu === false && c.S.agents.length === 1,
-    JSON.stringify(c.S.agents),
+    kqCu === false && c.view.agents.length === 1,
+    JSON.stringify(c.view.agents),
   );
 
   // ---- 2. Đổi brain mà không dựng lại (vẫn phải bỏ kết quả của brain cũ) ----
   const c2 = dung();
-  const p = c2.taiDanhSach();
+  const p = c2.fetchLists();
   c2._brain = 'path:D:/brains/Khac';
   traLoi(c2, 'brain=brain', []);
-  check('kết quả của brain cũ bị bỏ khi brain đã đổi', (await p) === false && c2.daTai === false);
+  check(
+    'kết quả của brain cũ bị bỏ khi brain đã đổi',
+    (await p) === false && c2.listLoaded === false,
+  );
 
   // ---- 3. Server trả lỗi: báo lỗi, không giả làm danh sách rỗng ----
   const c3 = dung();
-  const p3 = c3.taiDanhSach();
+  const p3 = c3.fetchLists();
   c3.cho.forEach((x) => {
     x.res(x.url.indexOf('/agents') === 0 ? { error: 'Không đọc được thư mục' } : { workflows: [] });
   });
@@ -101,19 +106,19 @@ const traLoi = (ctx, brainPart, agents) =>
     !!nem && /Không đọc được/.test(String(nem.message)),
     String(nem),
   );
-  check('server trả lỗi: không đánh dấu đã tải', c3.daTai === false);
+  check('server trả lỗi: không đánh dấu đã tải', c3.listLoaded === false);
 
   // ---- 4. Hợp đồng với nơi gọi ----
-  check('render tăng lanDung mỗi lần dựng', /opening\+\+; lanDung\+\+;/.test(WS));
+  check('mountPage tăng mountCount mỗi lần dựng', /openTicket\+\+;\s*mountCount\+\+;/.test(WS));
   check(
     'nơi gọi lúc dựng trang bỏ qua kết quả cũ',
-    /taiDanhSach\(\)\.then\(function \(moi\) \{ if \(moi === false \|\| lanNay !== lanDung\) return;/.test(
+    /fetchLists\(\)\s*\.then\(function \(fresh\) \{\s*if \(fresh === false \|\| mountNow !== mountCount\) return;/.test(
       WS,
     ),
   );
   check(
     'lỗi của lượt cũ không vẽ đè lên trang mới',
-    /\.catch\(function \(\) \{ if \(lanNay !== lanDung\) return;/.test(WS),
+    /\.catch\(function \(\) \{\s*if \(mountNow !== mountCount\) return;/.test(WS),
   );
 
   if (fails.length) {

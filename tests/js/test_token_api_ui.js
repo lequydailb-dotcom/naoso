@@ -35,7 +35,7 @@ const check = (name, cond) => {
 // ============================================================
 check(
   'trang Tích hợp có tab Token API',
-  /data-wh-tab="tokens"[^>]*>\$\{ic\("key-round"\)\}<span>\$\{esc\(t\("cs\.ac_tk_head"\)\)\}<\/span>/.test(
+  /data-wh-tab="tokens"[^>]*>\$\{ic\(['"]key-round['"]\)\}<span>\$\{esc\(t\(['"]cs\.ac_tk_head['"]\)\)\}<\/span>/.test(
     CON,
   ) && /Token API/.test(VI['cs.ac_tk_head'] || ''),
 );
@@ -47,23 +47,31 @@ check('có nút tạo', /id="tkCreate"/.test(CON));
 // Gọi đúng ba endpoint của máy chủ, không tự nghĩ ra đường mới.
 check(
   'tạo gọi POST /auth/tokens',
-  /fetch\("\/auth\/tokens", \{ method: "POST", body: fd \}\)/.test(CON),
+  /fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"], body: (\w+) \}\)/.test(CON),
 );
-check('liệt kê gọi GET /auth/tokens', /fetch\("\/auth\/tokens"\)/.test(CON));
+check('liệt kê gọi GET /auth/tokens', /fetch\(['"]\/auth\/tokens['"]\)/.test(CON));
 check(
   'thu hồi gọi đúng đường',
-  /fetch\("\/auth\/tokens\/revoke", \{ method: "POST", body: fd \}\)/.test(CON),
+  /fetch\(['"]\/auth\/tokens\/revoke['"], \{ method: ['"]POST['"], body: (\w+) \}\)/.test(CON),
 );
 
 // ============================================================
 // 2. Bản thô: hiện một lần, và nói rõ là một lần
 // ============================================================
 const khoiTao = CON.slice(
-  CON.indexOf('document.getElementById("tkCreate").onclick'),
+  CON.search(/document\.getElementById\(['"]tkCreate['"]\)\.onclick/),
   CON.indexOf('async function renderTokens()'),
 );
 check('bóc được khối tạo token để soi', khoiTao.length > 200);
-check('bản thô lấy từ phản hồi lệnh TẠO', /esc\(r\.token \|\| ""\)/.test(khoiTao));
+check(
+  'bản thô lấy từ phản hồi lệnh TẠO',
+  /esc\((\w+)\.token \|\| (""|'')\)/.test(khoiTao) &&
+    /(\w+) = await \(await fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"]/.test(khoiTao) &&
+    (khoiTao.match(/esc\((\w+)\.token \|\|/) || [])[1] ===
+      (khoiTao.match(
+        /(\w+) = await \(await fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"]/,
+      ) || [])[1],
+);
 check(
   'CANARY: nói thẳng là đóng trang thì không xem lại được',
   khoiTao.includes('cs.ac_tk_new_hd') && /không xem lại được/.test(VI['cs.ac_tk_new_hd'] || ''),
@@ -75,17 +83,25 @@ check('chỉ đường luôn cho người dùng dán vào máy kia', /naota logi
 // đọc t.token ở đây là hiện "undefined" cho mọi token cũ và người dùng tưởng token hỏng.
 const khoiList = CON.slice(
   CON.indexOf('async function renderTokens()'),
-  CON.indexOf('// ---- Lưu 1 section settings ----'),
+  CON.indexOf('let _toastTimer = 0;'),
 );
+// the variable each listed token is bound to in the list's .map()
+const tv = (khoiList.match(/\.map\(\(?(\w+)\)? =>/) || [])[1] || 't';
 check('bóc được khối danh sách để soi', khoiList.length > 200);
-check('CANARY: danh sách KHÔNG cố đọc bản thô', !/\bt\.token\b/.test(khoiList));
-check('danh sách hiện tiền tố để nhận ra token nào', /t\.prefix/.test(khoiList));
+check(
+  'CANARY: danh sách KHÔNG cố đọc bản thô',
+  !new RegExp('\\b' + tv + '\\.token\\b').test(khoiList),
+);
+check(
+  'danh sách hiện tiền tố để nhận ra token nào',
+  new RegExp('\\b' + tv + '\\.prefix').test(khoiList),
+);
 // Soi ĐIỀU KIỆN chứ không soi tên trường: `last_used_at` còn xuất hiện ở nhánh in ngày, nên
 // chỉ tìm tên trường thì một bản ghim cứng `const dung = false` vẫn lọt - đúng thứ làm mọi
 // token trông như chưa ai dùng, tức là che mất một token lạ đang chạy.
 check(
   'mốc dùng cuối quyết định bởi chính dữ liệu máy chủ trả',
-  /Number\(t\.last_used_at\) > 0/.test(khoiList),
+  new RegExp('Number\\(' + tv + '\\.last_used_at\\) > 0').test(khoiList),
 );
 check(
   'token chưa dùng lần nào cũng nói rõ',
@@ -101,7 +117,7 @@ check(
 // ============================================================
 check(
   'CANARY: thu hồi phải hỏi lại',
-  /confirm\(window\.t\("cs\.tk_revoke_confirm"\)\)/.test(khoiList) &&
+  /confirm\(window\.t\(['"]cs\.tk_revoke_confirm['"]\)\)/.test(khoiList) &&
     /^Thu hồi token này\?/.test(VI['cs.tk_revoke_confirm'] || ''),
 );
 check(
@@ -143,11 +159,11 @@ const khoiAcc = CON.slice(
 );
 const khoiWh = CON.slice(
   CON.indexOf('async function renderWebhooks('),
-  CON.indexOf('// Trang Tự học'),
+  CON.indexOf('async function renderLearn('),
 );
 check(
   'mục Token API do renderTokenPanel vẽ',
-  /function renderTokenPanel\(box\)/.test(CON) &&
+  /function renderTokenPanel\(\w+\)/.test(CON) &&
     /id="tkCreate"/.test(
       CON.slice(
         CON.indexOf('function renderTokenPanel('),
@@ -157,7 +173,7 @@ check(
 );
 check(
   'trang Tích hợp gắn mục đó vào tab Token API',
-  /renderTokenPanel\(el\.querySelector\("#whPanelTokens"\)\)/.test(khoiWh),
+  /renderTokenPanel\(\w+\.querySelector\(['"]#whPanelTokens['"]\)\)/.test(khoiWh),
 );
 check(
   'trang Tài khoản không còn mục Token API',

@@ -258,26 +258,26 @@ check(
 
 check(
   'drawMsgs reconciles by key and rebuilds only for a new team or a page it does not own',
-  /var sync = function \(\) \{ return listSync\(box, built\.items, prev, htmlNodes\); \};/.test(
+  /var syncFn = function \(\) \{\s*return listSync\(boxEl, made\.items, previous, nodesFromHtml\);\s*\};/.test(
     teamsJs,
   ) &&
-    /S\.listCache = \{ team: S\.team\.team_id, box: box, items: [^\n]*mutateDom\(sync\) : sync\(\) \};/.test(
+    /state\.listCache = \{\s*team: state\.team\.team_id,\s*box: boxEl,\s*items: [^\n]*mutateDom\(syncFn\) : syncFn\(\),\s*\};/.test(
       teamsJs,
     ) &&
-    /S\.listCache = null;/.test(teamsJs) &&
-    !/box\.innerHTML = \(S\.jumped/.test(teamsJs),
+    /state\.listCache = null;/.test(teamsJs) &&
+    !/boxEl\.innerHTML = \(state\.jumped/.test(teamsJs),
 );
 check(
   "the latest answer's Like corner is marked on the nodes, not baked into the HTML (a new answer would replace the old one)",
-  /var c = ctx\(null\);/.test(teamsJs) && /lastRx\.classList\.add\("is-last"\)/.test(teamsJs),
+  /var ctr = context\(null\);/.test(teamsJs) && /lastPattern\.classList\.add\('is-last'\)/.test(teamsJs),
 );
 check(
   "an owner's reply status rows are an item of their own (a status change leaves the bubble and its selection alone)",
-  /items\.push\(\{ key: "r" \+ m\.id, html: rs \}\);/.test(teamsJs),
+  /itemList\.push\(\{ key: 'r' \+ msg\.id, html: rsVal \}\);/.test(teamsJs),
 );
 check(
   'an update of an older message that is not loaded is not appended at the bottom',
-  /Number\(nm\.id\) > Number\(S\.msgs\[S\.msgs\.length - 1\]\.id\)/.test(teamsJs),
+  /Number\(nameStr\.id\) > Number\(state\.msgs\[state\.msgs\.length - 1\]\.id\)/.test(teamsJs),
 );
 
 if (fails) {

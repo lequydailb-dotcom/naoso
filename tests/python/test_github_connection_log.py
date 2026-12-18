@@ -177,7 +177,7 @@ js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 for ev in ('github_connected', 'github_changed', 'github_disconnected'):
     check(f'{ev} has a label in both languages', f'sec.ev.{ev}' in vi and f'sec.ev.{ev}' in en)
-    check(f'{ev} is listed under account changes', f'{ev}: "change"' in js)
+    check(f'{ev} is listed under account changes', f"{ev}: 'change'" in js)
     check(f'{ev} has an alert text for the owner', f'"{ev}": (' in main_src)
 
 fake.close()

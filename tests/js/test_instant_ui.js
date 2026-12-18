@@ -72,14 +72,15 @@ function appCtx(extra) {
   const st = { fetches: [], drawn: [], answers };
   const ctx = Object.assign(
     {
-      TIN_MOI_LUOT: 30,
-      savedSessionId: null,
-      convo: [],
-      handsFree: false,
-      sessionOpenSeq: 0,
+      MSGS_PER_PAGE: 30,
+      activeSid: null,
+      chatLog: [],
+      talkMode: false,
+      openCounter: 0,
       currentBrainPath: () => 'b',
-      tatRanhTay() {},
-      boViecPhienCu() {},
+      stopHandsFree() {},
+      dropOldSessionWork() {},
+      ignoreError() {},
       Date,
       Map,
       JSON,
@@ -87,9 +88,9 @@ function appCtx(extra) {
       encodeURIComponent,
       setTimeout,
       clearTimeout,
-      _OPEN_SLOW_MS: 8000,
-      _hideOpenNotice() {},
-      _showOpenNotice() {}, // the slow/failed line: test_chat_open_notice.js
+      OPEN_SLOW_MS: 8000,
+      clearOpenNotice() {},
+      showOpenNoticeLine() {}, // the slow/failed line: test_chat_open_notice.js
       navigator: {},
       fetch: (url) => {
         const id = decodeURIComponent(url.split('/')[2].split('?')[0]);
@@ -106,34 +107,34 @@ function appCtx(extra) {
   );
   vm.createContext(ctx);
   [
-    '_PHIEN_CACHE_MAX',
-    '_PHIEN_CACHE_TTL',
-    '_PREFETCH_TUOI',
-    '_WARM_MAX',
-    '_WARM_FRESH_MS',
-    '_phienCache',
-    '_phienDangTai',
+    'SESSION_CACHE_LIMIT',
+    'SESSION_CACHE_AGE',
+    'PREFETCH_FRESH_MS',
+    'WARM_LIMIT',
+    'WARM_FRESH_FOR',
+    'sessionCache',
+    'sessionLoads',
   ].forEach((n) => vm.runInContext(constLine(n), ctx));
   vm.runInContext(
-    'var _phienMoLuc = null; var _keptChatsLoading = null; var _warming = false;',
+    'var openedSnapshot = null; var keptChatsPromise = null; var warmingUp = false;',
     ctx,
   );
   [
-    '_urlPhien',
-    '_ghiCachePhien',
-    '_docCachePhien',
-    '_vanTayPhien',
-    '_taiPhien',
-    'prefetchSession',
+    'sessionUrl',
+    'writeSessionCache',
+    'readSessionCache',
+    'sessionFingerprint',
+    'fetchSession',
+    'warmSession',
     'prefetchMany',
-    '_quenPhienNeuDoi',
-    'openStoredSession',
+    'forgetSessionIfChanged',
+    'loadSession',
   ].forEach((n) => vm.runInContext(fnSrc(n), ctx));
-  ctx._veLaiPhien = (id, sess, ticket, capNhat) => {
+  ctx.repaintSession = (id, sess, ticket, capNhat) => {
     st.drawn.push({ id, n: sess.messages.length, capNhat });
-    ctx.savedSessionId = id;
-    ctx.convo = sess.messages.slice();
-    vm.runInContext('_phienMoLuc = { id: savedSessionId, len: convo.length };', ctx);
+    ctx.activeSid = id;
+    ctx.chatLog = sess.messages.slice();
+    vm.runInContext('openedSnapshot = { id: activeSid, len: chatLog.length };', ctx);
   };
   return { ctx, st };
 }
@@ -142,25 +143,28 @@ const msg = (id) => ({ id, role: 'assistant', content: 'x' + id, content_sha: 's
 async function keptChats() {
   check(
     '50 chats, no 5-minute limit',
-    /^const _PHIEN_CACHE_MAX = 50;$/m.test(APP) &&
-      /^const _PHIEN_CACHE_TTL = 7 \* 24 \* 3600 \* 1000;$/m.test(APP),
+    /^const SESSION_CACHE_LIMIT = 50;$/m.test(APP) &&
+      /^const SESSION_CACHE_AGE = 7 \* 24 \* 3600 \* 1000;$/m.test(APP),
   );
   check(
     'every fresh copy is written to the kept store',
-    /window\.NaotaChatCache\.put\(id, sess, at\)/.test(APP),
+    /window\.NaotaChatCache\.put\(sessId, session, stamp\)/.test(APP),
   );
-  check('the kept chats are read once at start', /window\.NaotaChatCache\.all\(\)\.then/.test(APP));
+  check(
+    'the kept chats are read once at start',
+    /window\.NaotaChatCache\.all\(\)\s*\.then/.test(APP),
+  );
 
   // Right after a reload: the kept copy arrives from IndexedDB before the server, and is drawn at once.
   const { ctx, st } = appCtx();
   st.answers.A = { brain: 'b', has_more: false, messages: [msg(1), msg(2)] };
   let release;
-  ctx._keptChatsLoading = new Promise((r) => {
+  ctx.keptChatsPromise = new Promise((r) => {
     release = r;
   });
-  const opening = ctx.openStoredSession('A');
+  const opening = ctx.loadSession('A');
   check('the server is asked at once, before the kept copies are read', st.fetches.join() === 'A');
-  ctx._phienCache.set('A', {
+  ctx.sessionCache.set('A', {
     sess: { brain: 'b', has_more: false, messages: [msg(1), msg(2)] },
     at: Date.now() - 3600e3,
   });
@@ -176,12 +180,12 @@ async function keptChats() {
 
   // An hour-old copy is still drawn first (it used to expire after 5 minutes), then corrected.
   st.answers.B = { brain: 'b', has_more: false, messages: [msg(3), msg(4)] };
-  ctx._phienCache.set('B', {
+  ctx.sessionCache.set('B', {
     sess: { brain: 'b', has_more: false, messages: [msg(3)] },
     at: Date.now() - 3600e3,
   });
   st.drawn.length = 0;
-  await ctx.openStoredSession('B');
+  await ctx.loadSession('B');
   check(
     'an hour-old copy is drawn at once, then the newer answer once more',
     st.drawn.length === 2 &&
@@ -193,7 +197,7 @@ async function keptChats() {
   // Background answer: app.js refreshes the kept copy of a chat that is not on screen.
   check(
     'a chat that answered off screen has its copy refreshed',
-    /data\.type === "turn_saved" && sid && sid !== savedSessionId && _phienCache\.has\(sid\)\) _taiPhien\(sid\)/.test(
+    /pkt\.type === 'turn_saved' && chatId && chatId !== activeSid && sessionCache\.has\(chatId\)\)\s*fetchSession\(chatId\)/.test(
       APP,
     ),
   );
@@ -204,8 +208,8 @@ async function warming() {
   ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'].forEach((id) => {
     st.answers[id] = { brain: 'b', has_more: false, messages: [msg(1)] };
   });
-  ctx.savedSessionId = 'a';
-  ctx._phienCache.set('b', { sess: st.answers.b, at: Date.now() });
+  ctx.activeSid = 'a';
+  ctx.sessionCache.set('b', { sess: st.answers.b, at: Date.now() });
   ctx.prefetchMany(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']);
   await tick();
   check('warming starts with one chat, not all at once', st.fetches.length === 1);
@@ -222,7 +226,8 @@ async function warming() {
   const ui = read('dashboard/sessions-ui.js');
   check(
     'the history list warms its first 8 chats',
-    /window\.NaotaSessions\.prefetchMany\(items\.slice\(0, 8\)/.test(ui) &&
+    /const api = sessionsApi\(\);\s*if \(api && api\.prefetchMany\)\s*attempt\(\(\) => api\.prefetchMany\(rows\.slice\(0, 8\)/.test(ui) &&
+      /const sessionsApi = \(\) => window\.NaotaSessions;/.test(ui) &&
       /prefetchMany: prefetchMany/.test(APP),
   );
 }
@@ -350,7 +355,7 @@ async function pageCopies() {
   check(
     'forget() is there for the end of a chat turn',
     typeof F.forget === 'function' &&
-      /data\.type === "turn_done"\) \{[\s\S]{0,3000}window\.NaotaFetchGop\.forget\(\);[\s\S]{0,40}notifySessions\(\);/.test(
+      /pkt\.type === 'turn_done'\) \{[\s\S]{0,3000}window\.NaotaFetchGop\.forget\(\);[\s\S]{0,40}announceSessions\(\);/.test(
         APP,
       ),
   );
@@ -361,30 +366,31 @@ function wiring() {
   const con = read('dashboard/console.js');
   check(
     'every page draw tells fetch-gop which page it is',
-    /window\.NaotaFetchGop\.pageStart\(id\);/.test(con),
+    /async function renderPage\((\w+)\) \{[\s\S]{0,400}window\.NaotaFetchGop\.pageStart\(\1\);/.test(
+      con,
+    ),
   );
   const pages = /const REDRAW_PAGES = new Set\(\[([^\]]+)\]\)/.exec(con);
   const list = pages ? pages[1] : '';
+  const quoted = (p) => list.includes('"' + p + '"') || list.includes("'" + p + "'");
   check(
     'list and card pages are drawn again when their data changed',
     ['skills', 'mcp', 'channels', 'settings', 'models', 'learn', 'usage', 'webhooks'].every((p) =>
-      list.includes('"' + p + '"'),
+      quoted(p),
     ),
   );
   check(
     'chat pages, the editor and the live Tasks board are not',
-    ['chat', 'workspace', 'teams', 'conversations', 'files', 'tasks'].every(
-      (p) => !list.includes('"' + p + '"'),
-    ),
+    ['chat', 'workspace', 'teams', 'conversations', 'files', 'tasks'].every((p) => !quoted(p)),
   );
   check(
     'a page the owner already clicked or typed on is left as it is',
-    /if \(Alpine\.store\("nav"\)\.active !== id \|\| _pageTouched\) return;/.test(con) &&
-      /\["click", "keydown", "input", "change"\]/.test(con),
+    /if \(Alpine\.store\(['"]nav['"]\)\.active !== (\w+) \|\| _pageTouched\) return;/.test(con) &&
+      /\[['"]click['"], ['"]keydown['"], ['"]input['"], ['"]change['"]\]/.test(con),
   );
   check(
     'signing out clears the kept chats',
-    /await fetch\("\/auth\/logout"[\s\S]{0,200}window\.NaotaChatCache\.clear\(\)/.test(con),
+    /await fetch\(['"]\/auth\/logout['"][\s\S]{0,300}window\.NaotaChatCache\.clear\(\)/.test(con),
   );
   const html = read('dashboard/index.html');
   const at = html.indexOf('/static/chat-cache.js?v=');

@@ -182,9 +182,9 @@ class SourceCanaries(unittest.TestCase):
             'call_lang=lang_mod.call_language(', main, 'every Live brain turn uses the fallback'
         )
         app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-        self.assertIn(
-            'window.NaotaVoiceLive.ask(liveMsg',
+        self.assertRegex(
             app,
+            r'window\.NaotaVoiceLive\.ask\(\s*liveText,',
             'a paste during Live goes through the ask frame',
         )
         js = (ROOT / 'dashboard' / 'voice-live.js').read_text(encoding='utf-8')

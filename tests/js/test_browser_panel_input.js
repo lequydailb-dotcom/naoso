@@ -272,10 +272,13 @@ check(
 const cs = D('console.js');
 check(
   'the page has no page header: its height goes to the web page',
-  /cv\.classList\.toggle\("cview-brw", id === "browser"\)/.test(cs) &&
+  /\bview\.classList\.toggle\(['"]cview-brw['"], key === ['"]browser['"]\)/.test(cs) &&
     /\.cview\.cview-brw \.cview-head \{ display: none; \}/.test(D('console.css')),
 );
-check('the page sits under Capabilities, after Coding', /"terminal", "coding", "browser"/.test(cs));
+check(
+  'the page sits under Capabilities, after Coding',
+  /['"]terminal['"],\s*['"]coding['"],\s*['"]browser['"]/.test(cs),
+);
 check(
   'every page list knows it',
   /"coding", "browser"/.test(D('ui-actions.js')) &&

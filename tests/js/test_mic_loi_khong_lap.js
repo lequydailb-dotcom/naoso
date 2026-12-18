@@ -114,7 +114,7 @@ const cho = (ms) => new Promise((r) => setTimeout(r, ms));
     /micHong\(\)\)\s*\)\s*\{[\s\S]{0,120}startListening\(true\)/.test(APP) ||
       (APP.includes('!(voice.micHong && voice.micHong())') && APP.includes('startListening(true)')),
   );
-  check('mic hong thi TAT han che do ranh tay', APP.includes('tatRanhTay()'));
+  check('mic hong thi TAT han che do ranh tay', APP.includes('stopHandsFree()'));
   // Cau "hay cap quyen" la loi khuyen KHONG LAM DUOC khi trang khong o ngu canh bao mat:
   // trinh duyet chan thang va khong he hoi quyen, nen khong co nut nao de bam.
   check('ngu canh khong bao mat thi noi dung nguyen nhan', APP.includes('window.isSecureContext'));

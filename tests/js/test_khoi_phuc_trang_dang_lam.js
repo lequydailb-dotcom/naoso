@@ -54,7 +54,10 @@ function navCase(seed, expected) {
     _pageLeave: null,
   };
   vm.createContext(ctx);
-  vm.runInContext(fn(consoleJs, 'navigateTo') + '\n' + fn(consoleJs, 'khoiPhucTrang'), ctx);
+  vm.runInContext(
+    fn(consoleJs, 'navigateTo', '\t') + '\n' + fn(consoleJs, 'khoiPhucTrang', '\t'),
+    ctx,
+  );
   ctx.khoiPhucTrang();
   assert.equal(route.active, expected);
   assert.equal(rendered.at(-1), expected === 'home' ? undefined : expected);
@@ -99,34 +102,34 @@ navCase({ naota_last_page: 'not-a-page' }, 'home');
   let opened = null;
   const ctx = {
     localStorage,
-    brain: () => 'brain-a',
-    VI_TRI_KEY: 'naota_workspace_view',
-    S: { loai: 'agent', chon: { agent: 'writer', workflow: 'review' }, sessionCuaPhien: {} },
-    _phienTruoc: null,
-    danhSach: () => [{ slug: 'writer' }],
-    dangChon: () => ctx.danhSach().find((x) => x.slug === ctx.S.chon[ctx.S.loai]),
-    veDanhSach() {},
-    moPhien: (...args) => {
+    brainKey: () => 'brain-a',
+    SPOT_STORE: 'naota_workspace_view',
+    view: { loai: 'agent', chon: { agent: 'writer', workflow: 'review' }, sessionCuaPhien: {} },
+    mainChatBefore: null,
+    currentList: () => [{ slug: 'writer' }],
+    selectedItem: () => ctx.currentList().find((x) => x.slug === ctx.view.chon[ctx.view.loai]),
+    drawList() {},
+    openChat: (...args) => {
       opened = args;
     },
     window: { NaotaSessions: { current: () => 'older-chat' } },
   };
   vm.createContext(ctx);
   vm.runInContext(
-    fn(workspaceJs, 'docViTri') +
+    fn(workspaceJs, 'readSpot', '\t') +
       '\n' +
-      fn(workspaceJs, 'luuViTri') +
+      fn(workspaceJs, 'saveSpot', '\t') +
       '\n' +
-      fn(workspaceJs, 'nhoPhienTruoc') +
+      fn(workspaceJs, 'rememberMainChat', '\t') +
       '\n' +
-      fn(workspaceJs, 'chonMacDinh'),
+      fn(workspaceJs, 'openDefault', '\t'),
     ctx,
   );
-  ctx.nhoPhienTruoc();
-  ctx.chonMacDinh();
-  assert.equal(ctx._phienTruoc, 'main-chat');
+  ctx.rememberMainChat();
+  ctx.openDefault();
+  assert.equal(ctx.mainChatBefore, 'main-chat');
   assert.equal(opened[2], 'older-chat');
-  ctx.luuViTri('selected-older');
+  ctx.saveSpot('selected-older');
   assert.deepEqual(JSON.parse(localStorage.data.naota_workspace_view), {
     brain: 'brain-a',
     kind: 'agent',
@@ -134,9 +137,9 @@ navCase({ naota_last_page: 'not-a-page' }, 'home');
     sessionId: 'selected-older',
     mainSessionId: 'main-chat',
   });
-  ctx.S.loai = 'workflow';
-  ctx.danhSach = () => [{ slug: 'review' }];
-  ctx.chonMacDinh();
+  ctx.view.loai = 'workflow';
+  ctx.currentList = () => [{ slug: 'review' }];
+  ctx.openDefault();
   assert.equal(opened[2], null, "another coworker must not open the assistant's conversation");
 }
 
@@ -149,54 +152,54 @@ navCase({ naota_last_page: 'not-a-page' }, 'home');
     drops = 0,
     overdue = false;
   const ctx = {
-    _hiddenAt: Date.now() - 30000,
-    ws: { readyState: 1 },
+    pageHiddenAt: Date.now() - 30000,
+    chatSocket: { readyState: 1 },
     WebSocket: { OPEN: 1 },
-    savedSessionId: 'main-chat',
+    activeSid: 'main-chat',
     turns: {},
-    connect() {},
-    openStoredSession() {
+    dialSocket() {},
+    loadSession() {
       reloads++;
     },
     // socket "còn sống" vẫn hỏi server tin cuối (rẻ); chỉ tải lại khi lệch.
-    _dongBoNeuLech() {
+    syncIfDrifted() {
       dongBo++;
     },
     // a live-looking socket is asked right away whether it is really alive.
-    _pingNow() {
+    pingServer() {
       pings++;
     },
-    _unackedOverdue: () => overdue,
-    _dropDeadSocket() {
+    unackedLate: () => overdue,
+    discardDeadSocket() {
       drops++;
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fn(appJs, '_resumeSauNgu', ''), ctx);
-  ctx._resumeSauNgu(false);
+  vm.runInContext(fn(appJs, 'resumeAfterSleep', ''), ctx);
+  ctx.resumeAfterSleep(false);
   assert.equal(reloads, 0, 'live transcript was rebuilt on return');
   assert.equal(dongBo, 1, 'a live-looking socket must still get the cheap last-message check');
   assert.equal(pings, 1, 'a live-looking socket must be pinged at once, not after 30 s of silence');
-  ctx.ws.readyState = 3;
-  ctx._hiddenAt = Date.now() - 30000;
-  ctx._resumeSauNgu(false);
+  ctx.chatSocket.readyState = 3;
+  ctx.pageHiddenAt = Date.now() - 30000;
+  ctx.resumeAfterSleep(false);
   assert.equal(reloads, 1, 'missed events must still be recovered after disconnect');
   assert.equal(pings, 1, 'a closed socket is reconnected, not pinged');
   // a message sent before the swipe and never confirmed means the socket died under it. Back in
   // the app, even after a short sleep, drop it at once so `hello` resends the message.
-  ctx.ws.readyState = 1;
-  ctx._hiddenAt = Date.now() - 3000;
+  ctx.chatSocket.readyState = 1;
+  ctx.pageHiddenAt = Date.now() - 3000;
   overdue = true;
-  ctx._resumeSauNgu(false);
+  ctx.resumeAfterSleep(false);
   assert.equal(drops, 1, 'an unconfirmed message must make the page drop the socket on return');
   assert.equal(reloads, 1, 'dropping the socket leaves the resync to hello');
   // Customer report, 17/11/2026: locked the phone while Naota answered; back in the app the page still thought the
   // turn was running, so the last-message check stood aside and the answer never came. Reconnect at once instead.
   overdue = false;
   ctx.turns['main-chat'] = { running: true };
-  ctx._hiddenAt = Date.now() - 60000;
+  ctx.pageHiddenAt = Date.now() - 60000;
   const dongBoTruoc = dongBo;
-  ctx._resumeSauNgu(false);
+  ctx.resumeAfterSleep(false);
   assert.equal(
     drops,
     2,
@@ -209,8 +212,8 @@ navCase({ naota_last_page: 'not-a-page' }, 'home');
   );
   assert.equal(reloads, 1, 'the transcript is not rebuilt before hello');
   // A short app switch still leaves everything alone.
-  ctx._hiddenAt = Date.now() - 3000;
-  ctx._resumeSauNgu(false);
+  ctx.pageHiddenAt = Date.now() - 3000;
+  ctx.resumeAfterSleep(false);
   assert.equal(drops, 2, 'a few seconds away must not reconnect');
 }
 

@@ -51,7 +51,7 @@ check(
 const app = fs.readFileSync(path.join(ROOT, 'dashboard/app.js'), 'utf8');
 check(
   'app.js answers it with the throttled sign-in check',
-  /addEventListener\("naota:unauthorized", \(\) => \{ _checkLoginAfterRefusal\(\); \}\)/.test(app),
+  /addEventListener\('naota:unauthorized', \(\) => \{\s*recheckLoginAfterRefusal\(\);\s*\}\)/.test(app),
 );
 const html = fs.readFileSync(path.join(ROOT, 'dashboard/index.html'), 'utf8');
 check('index.html cache-busts fetch-gop.js', /fetch-gop\.js\?v=7"/.test(html));

@@ -210,7 +210,8 @@ for _i, _ln in enumerate(_lines):
         continue
     # 12 dòng sau đó phải có parse_limit_error, nếu không là một đường bị bỏ sót.
     _win = '\n'.join(_lines[_i : _i + 14])
-    if '"type": "error"' in _win and 'parse_limit_error' not in _win:
+    _errors = '"type": "error"' in _win or "'type': 'error'" in _win or '_http_failure_events(' in _win
+    if _errors and 'parse_limit_error' not in _win and '_http_failure_events(' not in _win:
         _missing.append(_i + 1)
 
 check('mọi chỗ báo lỗi HTTP đều học hạn mức, không sót đường nào', not _missing)
@@ -229,7 +230,7 @@ check('vòng gọi tool có nhánh chờ cửa sổ hạn mức', 'waited_for_wi
 # xong vẫn quá to, chỉ tốn thêm thời gian.
 check(
     'nhánh chờ gác trên VIỆC CẦN LÀM, không suy từ ba con số',
-    '_fact.remedy == "wait" and _fact.retry_after' in _eng,
+    "fact.remedy == 'wait' and fact.retry_after" in _eng,
 )
 check(
     'và remedy phân biệt được bốn chiều siết của cùng một nhà cung cấp',
@@ -240,8 +241,8 @@ check(
     }
     == {'shrink', 'wait', 'wait_long'},
 )
-check('thật sự có ngủ chờ rồi thử lại', 'await asyncio.sleep(_fact.retry_after' in _eng)
-check('có trần thời gian chờ, không treo vô hạn', '_fact.retry_after <= _WINDOW_WAIT_MAX' in _eng)
+check('thật sự có ngủ chờ rồi thử lại', 'await asyncio.sleep(fact.retry_after' in _eng)
+check('có trần thời gian chờ, không treo vô hạn', 'fact.retry_after <= _WINDOW_WAIT_MAX' in _eng)
 check('chỉ chờ MỘT lần mỗi lượt, không chờ chồng', 'not waited_for_window' in _eng)
 
 # Claude Code's message once the plan's extra usage is spent too.

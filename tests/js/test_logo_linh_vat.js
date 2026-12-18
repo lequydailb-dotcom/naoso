@@ -31,7 +31,9 @@ check(
 );
 check(
   'nút Đặt lại trả về ô vuông vàng NAOTA',
-  /P\.setCfg\(\{ shape: "square", palette: "naota",/.test(read('dashboard/console.js')),
+  /P\.setCfg\(\{\s*shape: ['"]square['"],\s*palette: ['"]naota['"],/.test(
+    read('dashboard/console.js'),
+  ),
 );
 check('trang Việc cần làm không còn ngôi sao cam cũ', !/#fd6100/i.test(read('dashboard/tasks.js')));
 check(

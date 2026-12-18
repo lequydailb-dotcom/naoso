@@ -24,27 +24,29 @@ function check(name, ok) {
 
 // ---- the row ----
 const rl = SRC.slice(
-  SRC.indexOf('function renderList(items, hasMore)'),
-  SRC.indexOf('async function doSearch(q)'),
+  SRC.indexOf('function chatRowHtml(chat, state)'),
+  SRC.indexOf('async function searchChats(query)'),
 );
 check(
   'unread row gets has-unread and a red dot',
-  rl.includes('(chuaDoc ? " has-unread" : "")') && rl.includes('class="ci-unread"'),
+  rl.includes("state.showDot && 'has-unread',") && rl.includes('class="ci-unread"'),
 );
 check(
   'the dot is labelled for screen readers',
-  /ci-unread" role="img" title="' \+ esc\(window\.t\("sess\.unread"\)\) \+ '" aria-label=/.test(rl),
+  rl.includes("const unreadLabel = escapeHtml(window.t('sess.unread'));") &&
+    rl.includes('class="ci-unread" role="img" title="${unreadLabel}" aria-label="${unreadLabel}"'),
 );
 check(
   'the chat on screen shows no dot and is reported read',
-  /if \(chuaDoc && s\.id === cur && chatOnScreen\(\) && !isHeldUnread\(s\.id\)\) \{ chuaDoc = false; s\.unread = false; markRead\(s\.id\); \}/.test(
+  /if \(showDot && chat\.id === current && chatVisible\(\) && !isKeptUnread\(chat\.id\)\) \{\s*showDot = false;\s*chat\.unread = false;\s*reportRead\(chat\.id\);\s*\}/.test(
     rl,
-  ),
+  ) && rl.includes('chatRowHtml(chat, { active: chat.id === current, busy, showDot, deco })'),
 );
 check(
   'a chat still running shows its spinner, not a dot (owner 2026-11-20)',
-  rl.includes('var chuaDoc = !!s.unread && !isRun;') &&
-    rl.includes('!!s.unread && !isRunning(s.id)'),
+  rl.includes('let showDot = !!chat.unread && !busy;') &&
+    rl.includes('const busy = chatBusy(chat.id);') &&
+    /!!chat\.unread &&\s*!chatBusy\(chat\.id\)/.test(rl),
 );
 const RAIL = fs.readFileSync(path.join(__dirname, '../../dashboard/rail-unread.js'), 'utf8');
 check(
@@ -55,31 +57,29 @@ check(
 // ---- the events ----
 check(
   'every chat change marks the chat on screen read',
-  /window\.addEventListener\("naota:sessions-changed", function \(e\) \{[^}]*?markCurrentRead\(\);/.test(
-    SRC,
-  ),
+  /function onSessionsChanged\(evt\) \{\s*readOpenChat\(\);/.test(SRC) &&
+    SRC.includes("window.addEventListener('naota:sessions-changed', onSessionsChanged);"),
 );
 check(
   'coming back to the tab marks it read',
-  SRC.includes('document.addEventListener("visibilitychange", markCurrentRead);'),
+  SRC.includes("document.addEventListener('visibilitychange', readOpenChat);"),
 );
 check(
   'a read in another tab clears the dot here',
-  /window\.addEventListener\("naota:session-read", function \(e\) \{[\s\S]{0,120}clearDot\(sid\)/.test(
-    SRC,
-  ),
+  /function onSessionRead\(evt\) \{[\s\S]{0,120}dropUnreadDot\(sid\)/.test(SRC) &&
+    SRC.includes("window.addEventListener('naota:session-read', onSessionRead);"),
 );
 check(
   'app.js relays the session_read socket event',
-  /data\.type === "session_read"[\s\S]{0,200}new CustomEvent\("naota:session-read", \{ detail: data \}\)/.test(
+  /pkt\.type === 'session_read'[\s\S]{0,200}new CustomEvent\('naota:session-read', \{ detail: pkt \}\)/.test(
     APP,
   ),
 );
 
 // ---- the helpers, run for real ----
-const start = SRC.indexOf('  function chatOnScreen() {');
-const end = SRC.indexOf('\n  }\n', SRC.indexOf('  function clearDot(sid) {')) + 4;
-const helpers = SRC.slice(start, end);
+const start = SRC.indexOf('\tfunction chatVisible() {');
+const end = SRC.indexOf('\n\t}\n', SRC.indexOf('\tfunction chatRows() {')) + 4;
+const helpers = SRC.slice(SRC.indexOf('\tfunction attempt('), SRC.indexOf('\tconst sessionsApi')) + SRC.slice(start, end);
 function makeRow(sid, unread) {
   const classes = new Set(['cside-item'].concat(unread ? ['has-unread'] : []));
   const dot = unread ? { parentNode: null } : null;
@@ -89,12 +89,16 @@ function makeRow(sid, unread) {
     querySelector: (q) => (q === '.ci-unread' ? row.dot : null),
     dot,
   };
-  if (dot)
+  if (dot) {
     dot.parentNode = {
       removeChild: () => {
         row.dot = null;
       },
     };
+    dot.remove = () => {
+      row.dot = null;
+    };
+  }
   return row;
 }
 function harness(opts) {
@@ -116,8 +120,8 @@ function harness(opts) {
       return timers.length;
     },
     current: opts.current,
-    listEl: { querySelectorAll: () => rows },
-    cached: {
+    historyList: { querySelectorAll: () => rows },
+    listCache: {
       items: [
         { id: 'a', unread: true },
         { id: 'b', unread: true },
@@ -131,10 +135,10 @@ function harness(opts) {
     'setTimeout',
     'env',
     'window',
-    'var listEl = env.listEl, cached = env.cached; function currentId() { return env.current; }\n' +
+    'var historyList = env.historyList, listCache = env.listCache; function openChatId() { return env.current; }\n' +
       helpers +
-      '\nreturn { chatOnScreen: chatOnScreen, markRead: markRead, markCurrentRead: markCurrentRead, clearDot: clearDot,' +
-      ' unreadSkipIds: unreadSkipIds, isHeldUnread: isHeldUnread, hold: function (sid) { heldUnread = sid; } };',
+      '\nreturn { chatOnScreen: chatVisible, markRead: reportRead, markCurrentRead: readOpenChat, clearDot: dropUnreadDot,' +
+      ' unreadSkipIds: skipIdsForUnread, isHeldUnread: isKeptUnread, hold: function (sid) { keptUnreadId = sid; } };',
   )(env.document, env.fetch, env.setTimeout, env, env.window);
   const flush = () => {
     while (timers.length) timers.shift()();
@@ -155,11 +159,11 @@ check(
   'its dot goes at once',
   !h.rows[0].classList.contains('has-unread') &&
     h.rows[0].dot === null &&
-    h.env.cached.items[0].unread === false,
+    h.env.listCache.items[0].unread === false,
 );
 check(
   'other rows keep their dot',
-  h.rows[1].classList.contains('has-unread') && h.env.cached.items[1].unread === true,
+  h.rows[1].classList.contains('has-unread') && h.env.listCache.items[1].unread === true,
 );
 
 h = harness({ visible: true, chatShown: true, current: 'a' });
@@ -199,24 +203,29 @@ check(
 );
 
 // ---- "Mark as unread" on the chat open on screen (owner 2026-11-20) ----
-const menu = SRC.slice(SRC.indexOf('var h2 = smItem("pin"'), SRC.indexOf('function veMenuDong('));
+const menu = SRC.slice(SRC.indexOf('function rowMenuBody(chat)'), SRC.indexOf('function paintRowMenu('));
 check(
   "the open chat's menu offers Mark as unread too",
-  menu.includes('else if (!isRunning(s.id)) h2 += smItem("unread", "mail", "sess.mark_unread");') &&
-    !menu.includes('s.id !== currentId()'),
+  menu.includes(
+    "else if (!chatBusy(chat.id)) markup += rowMenuItem('unread', 'mail', 'sess.mark_unread');",
+  ) && !menu.includes('chat.id !== openChatId()'),
 );
 const act = SRC.slice(
-  SRC.indexOf('if (act === "unread") {'),
-  SRC.indexOf('if (act === "archive")'),
+  SRC.indexOf('async function markChatUnread(chat) {'),
+  SRC.indexOf('// Inline rename'),
+);
+check(
+  'the menu action unread runs that function',
+  SRC.includes('unread: (chat) => markChatUnread(chat),'),
 );
 check(
   'marking the open chat unread holds it and drops a pending read',
-  act.includes('if (s.id === currentId()) heldUnread = s.id;') &&
-    act.includes('clearTimeout(readTimers[s.id])'),
+  act.includes('if (chat.id === openChatId()) keptUnreadId = chat.id;') &&
+    act.includes('clearTimeout(readDebounce[chat.id])'),
 );
 check(
   'the rail and project dots count again after marking unread',
-  act.includes('refreshProjects();') && act.includes('window.NaotaRailUnread.refresh()'),
+  act.includes('queueProjectsReload();') && act.includes('window.NaotaRailUnread.refresh()'),
 );
 
 h = harness({ visible: true, chatShown: true, current: 'a' });

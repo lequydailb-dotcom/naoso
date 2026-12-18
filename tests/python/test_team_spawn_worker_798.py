@@ -94,7 +94,9 @@ put = src[
 ]
 check(
     'the acceptance route still schedules the recheck inside its io body',
-    'api._spawn(api.runner().recheck(task_id))' in put and 'return await api.io(_do)' in put,
+    'api._spawn(api.runner().recheck(task_id))' in put
+    and 'return await _in_job(team_id, task_id, brain, set_criteria)' in put
+    and 'return api.io(body)' in src,
 )
 check(
     '_spawn hands work from another thread to the main loop',

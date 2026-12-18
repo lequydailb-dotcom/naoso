@@ -21,6 +21,7 @@ không phải lỗi thẩm mỹ.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -218,7 +219,10 @@ check(
     'giao diện chỉ chỗ sao lưu media thay thế',
     'cs.bk_media_i' in JS and 'Drive' in _VI.get('cs.bk_media_i', ''),
 )
-check('sau mỗi lần đồng bộ có báo số file media bị bỏ qua', 'r.media_bo_qua' in JS)
+check(
+    'sau mỗi lần đồng bộ có báo số file media bị bỏ qua',
+    re.search(r"window\.t\('cs\.bk_skipped', \{ so: \w+\.media_bo_qua \}\)", JS) is not None,
+)
 DOC = (ROOT / 'docs' / '18-sao-luu-github.md').read_text(encoding='utf-8')
 check('tài liệu có mục riêng về chuyện này', '## Chỉ đồng bộ THÔNG TIN, không đồng bộ media' in DOC)
 check(

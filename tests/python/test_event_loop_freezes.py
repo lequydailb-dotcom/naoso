@@ -188,7 +188,10 @@ def test_connections_set_wal_only_when_the_file_is_not_in_wal(tmp_path):
         assert c.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal'
     src = (SERVER / 'resonance_store.py').read_text(encoding='utf-8')
     conn = src.split('def _conn(self)', 1)[1].split('\n    def ', 1)[0].split('\n    class ', 1)[0]
-    assert 'if str(c.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":' in conn
+    # The mode is read first, and WAL is only requested inside the branch taken when it is not WAL yet.
+    branch = conn.index("if str(mode).lower() != 'wal':")
+    assert "PRAGMA journal_mode').fetchone()[0]" in conn[:branch]
+    assert 'PRAGMA journal_mode=WAL' in conn[branch:]
 
 
 def test_goal_plugin_uses_the_shared_store():

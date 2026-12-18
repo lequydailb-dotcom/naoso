@@ -43,105 +43,118 @@ const check = (name, cond) => {
 };
 
 // Thân của handler đổi brain trong app.js.
-const i = APP.indexOf('graphSource.addEventListener("change"');
+const i = APP.indexOf("graphSource.addEventListener('change'");
 const DOI = APP.slice(i, APP.indexOf('\n});', i));
 check('tìm thấy handler đổi brain', i !== -1 && DOI.length > 0);
 
 // ---- 1. Việc của màn chính phải hoãn khi đang ở trang quản lý ----
 check(
   'handler không còn gọi thẳng năm việc của màn chính',
-  DOI.indexOf('reloadGraph()') === -1 &&
+  DOI.indexOf('rebuildGraph()') === -1 &&
     DOI.indexOf('loadBrainStats()') === -1 &&
-    DOI.indexOf('checkVault()') === -1 &&
-    DOI.indexOf('loadMemStats()') === -1,
+    DOI.indexOf('probeVault()') === -1 &&
+    DOI.indexOf('fetchMemoryStats()') === -1,
 );
-check('gọi qua capNhatManChinh()', DOI.indexOf('capNhatManChinh()') !== -1);
+check('gọi qua refreshMainPane() (tên cũ capNhatManChinh)', DOI.indexOf('refreshMainPane()') !== -1);
 const CAP = APP.slice(
-  APP.indexOf('function capNhatManChinh()'),
-  APP.indexOf('// console.js gọi mỗi lần đổi trang'),
+  APP.indexOf('function refreshMainPane()'),
+  APP.indexOf('// Called by console.js on each page change'),
 );
 check(
   'capNhatManChinh hoãn lại khi không ở màn chính',
-  /if \(!_oManChinh\(\)\) \{/.test(CAP) && /_cockpitCho = true;/.test(CAP),
+  /if \(!mainPaneOpen\(\)\) \{/.test(CAP) && /cockpitPending = true;/.test(CAP),
 );
 check(
   'hoãn thì xoá luôn số note của brain cũ (ô đó nhìn thấy được ở trang quản lý)',
-  /graphStats\.textContent = "-";/.test(CAP),
+  /graphStats\.textContent = '-';/.test(CAP),
 );
 check(
   'về màn chính thì chạy đủ cả năm việc',
   [
-    'reloadGraph()',
-    'connectGraphWatch()',
-    'loadMemStats()',
+    'rebuildGraph()',
+    'watchGraph()',
+    'fetchMemoryStats()',
     'loadBrainStats()',
-    'checkVault()',
+    'probeVault()',
   ].every((s) => CAP.indexOf(s) !== -1),
 );
 check(
   'app.js phơi NaotaCockpit.veManChinh cho console.js gọi',
-  /window\.NaotaCockpit = \{ veManChinh\(\)/.test(APP),
+  /window\.NaotaCockpit = \{\s*veManChinh\(\)/.test(APP),
 );
 check(
-  '_oManChinh hỏi NaotaNav, thiếu thì chạy như cũ (không treo số liệu vĩnh viễn)',
-  /window\.NaotaNav\.active\(\) === "home"/.test(APP) && /catch \(e\) \{ return true; \}/.test(APP),
+  'mainPaneOpen (tên cũ _oManChinh) hỏi NaotaNav, thiếu thì chạy như cũ (không treo số liệu vĩnh viễn)',
+  /window\.NaotaNav\.active\(\) === 'home'/.test(APP) && /catch \(err\) \{\s*return true;\s*\}/.test(APP),
 );
 // Nợ phải được trả ĐÚNG lúc về màn chính, không thì đồ thị kẹt ở brain cũ mãi mãi.
-const RE = CON.slice(CON.indexOf('function recomputeGraph()'), CON.indexOf('// ---- Chuyển trang'));
+const RE = CON.slice(
+  CON.indexOf('function recomputeGraph()'),
+  CON.indexOf('window.NaotaRecomputeGraph = recomputeGraph'),
+);
 check(
   'recomputeGraph trả nợ khi active === home',
-  /active === "home"/.test(RE) && /NaotaCockpit\.veManChinh\(\)/.test(RE),
+  /current === ['"]home['"]/.test(RE) && /NaotaCockpit\.veManChinh\(\)/.test(RE),
 );
 check(
   'trả nợ TRƯỚC khi thoát vì không có đồ thị (máy yếu / lite vẫn phải có số liệu đúng)',
-  RE.indexOf('veManChinh()') < RE.indexOf('if (!g) return;'),
+  RE.indexOf('veManChinh()') < RE.indexOf('if (!graph) return;'),
 );
 
 // ---- 2. Phiên của cộng sự không phải cuộc chính của brain ----
 check(
   'console.js biết trang nào đang giữ khung chat',
-  /const TRANG_GIU_CHAT = \["workspace", "coding"\]/.test(CON) &&
-    /giuKhungChat\(\) \{ return _chatSlots\.length > 0/.test(CON),
+  /const TRANG_GIU_CHAT = \[['"]workspace['"], ['"]coding['"]\]/.test(CON) &&
+    /giuKhungChat\(\) \{\s*return _chatSlots\.length > 0/.test(CON),
 );
 check(
   'trang Trò chuyện KHÔNG nằm trong đó (nó chính là cuộc chính)',
-  /TRANG_GIU_CHAT = \[[^\]]*\]/.exec(CON)[0].indexOf('"chat"') === -1,
+  !/['"]chat['"]/.test(/TRANG_GIU_CHAT = \[[^\]]*\]/.exec(CON)[0]),
 );
 check(
   'app.js hỏi trước khi nhớ phiên của brain cũ',
-  /if \(savedSessionId && !muon\) _viewByBrain\[_lastBrain\] = savedSessionId;/.test(DOI),
+  /if \(activeSid && !wantsChat\) lastViewedByBrain\[prevBrainPath\] = activeSid;/.test(DOI),
 );
 check(
   'app.js không khôi phục cuộc chính đè lên phiên trang kia vừa mở',
-  /if \(!muon && _viewByBrain\[nb\]\) openStoredSession/.test(DOI),
+  /if \(!wantsChat && lastViewedByBrain\[newBrain\]\) loadSession/.test(DOI),
 );
 check(
   'vẫn xoá trắng khung của brain cũ trong mọi trường hợp',
-  DOI.indexOf('resetChatView();') !== -1,
+  DOI.indexOf('clearChatView();') !== -1,
 );
 
 // ---- 3. Trang Cộng sự dựng lại là dựng LẠI, không nối tiếp brain cũ ----
-const RENDER = WS.slice(WS.indexOf('function render(el, opts)'), WS.indexOf('el.innerHTML ='));
-check('render() cắt mọi moPhien đang chờ mạng', /opening\+\+;/.test(RENDER));
-check('render() quên phiên trước của brain cũ', /_phienTruoc = null;/.test(RENDER));
+// mountPage() resets through resetForMount() before it builds the shell.
+const MOUNT = WS.slice(
+  WS.indexOf('function mountPage(root, options)'),
+  WS.indexOf('root.innerHTML ='),
+);
+const RESET = WS.slice(
+  WS.indexOf('function resetForMount() {'),
+  WS.indexOf('\n\t}\n', WS.indexOf('function resetForMount() {')),
+);
+const RENDER = /resetForMount\(\);/.test(MOUNT) ? RESET : '';
+check('render() cắt mọi moPhien đang chờ mạng', /openTicket\+\+;/.test(RENDER));
+check('render() quên phiên trước của brain cũ', /mainChatBefore = null;/.test(RENDER));
 check(
   'render() quên sổ phiên + tiến độ của brain cũ',
-  /S\.sessionCuaPhien = \{\};/.test(RENDER) && /S\.tienDo = \{\};/.test(RENDER),
+  /view\.sessionCuaPhien = \{\};/.test(RENDER) && /view\.tienDo = \{\};/.test(RENDER),
 );
 check(
   'render() bỏ danh sách cũ và hạ cờ daTai (kẻo bày nhầm màn khởi đầu của brain mới)',
-  /S\.agents = \[\]; S\.workflows = \[\];/.test(RENDER) && /daTai = false;/.test(RENDER),
+  /view\.agents = \[\];\s*view\.workflows = \[\];/.test(RENDER) &&
+    /listLoaded = false;/.test(RENDER),
 );
-check('render() đóng menu nổi còn neo vào body', /dongMenu\(\);/.test(RENDER));
+check('render() đóng menu nổi còn neo vào body', /closeMenu\(\);/.test(RENDER));
 
 // ---- 4. Chọn folder ngoài cũng là ĐỔI BRAIN ----
 // Gán thẳng .value không sinh sự kiện change, nên bản cũ chỉ vẽ lại đồ thị còn khung chat,
 // trang Cộng sự và cây thư mục vẫn ở não trước.
-const fmI = APP.indexOf('document.getElementById("fmUse")');
+const fmI = APP.indexOf("document.getElementById('fmUse')");
 const FM = APP.slice(fmI, APP.indexOf('\n});', fmI));
 check(
   'nút Dùng folder này báo đổi brain cho mọi chỗ nghe',
-  /graphSource\.dispatchEvent\(new Event\("change"\)\)/.test(FM),
+  /graphSource\.dispatchEvent\(new Event\('change'\)\)/.test(FM),
 );
 
 // ---- 5. Trình duyệt phải nhận bản mới ----

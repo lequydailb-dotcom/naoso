@@ -70,7 +70,7 @@ check(
 
 check(
   'app.js claims the pending folder right after the pending model',
-  /NaotaModelBar\.claimPending\(savedSessionId\)[\s\S]{0,300}NaotaPinnedFolder\.claimPending\(savedSessionId\)/.test(
+  /NaotaModelBar\.claimPending\(activeSid\)[\s\S]{0,300}NaotaPinnedFolder\.claimPending\(activeSid\)/.test(
     app,
   ),
 );
@@ -87,6 +87,7 @@ check(
   'folder upload helpers are gone',
   ['handleFolder', 'pickFolderFiles', 'runQueue'].every((n) => plus.indexOf(n) === -1) &&
     app.indexOf('queue: (files') === -1 &&
+    app.indexOf('queue(files') === -1 &&
     app.indexOf('_hangDoi') === -1,
 );
 // Held pin, claim, failed claim and brain switch are exercised for real in test_pinned_folder_flow.js.
@@ -101,14 +102,14 @@ check(
 // Review: the first turn could start before the /pin POST landed and run in the brain.
 check(
   'app.js keeps the claim promise and sends the first turn only after it settles',
-  /_pinWait = window\.NaotaPinnedFolder\.claimPending\(savedSessionId\)/.test(app) &&
-    /const _w = _pinWait; _pinWait = null;\s*if \(_w\) _w\.then\(_send, _send\); else _send\(\);/.test(
+  /pinPending = window\.NaotaPinnedFolder\.claimPending\(activeSid\)/.test(app) &&
+    /const waitingPin = pinPending;\s*pinPending = null;\s*if \(waitingPin\) waitingPin\.then\(doSend, doSend\);\s*else doSend\(\);/.test(
       app,
     ),
 );
 check(
   'if the socket drops while the first turn waits for the pin, the text goes back to the input with a notice',
-  /const _send = \(\) => \{\s*if \(!ws \|\| ws\.readyState !== WebSocket\.OPEN\) \{[\s\S]{0,400}chatInput\.value = msg;[\s\S]{0,120}ghiChuThoang\(/.test(
+  /const doSend = \(\) => \{\s*if \(!chatSocket \|\| chatSocket\.readyState !== WebSocket\.OPEN\) \{[\s\S]{0,400}chatInput\.value = note;[\s\S]{0,120}flashNote\(/.test(
     app,
   ),
 );

@@ -226,7 +226,8 @@ for (const [ten, o] of [
 // Và quét MỌI file .js trong dashboard/ thay vì một danh sách chép tay: file mới thêm vào sau
 // này tự động được canh, không phải nhớ ghi tên vào đây (chuyện không ai nhớ).
 {
-  const TEN_HAM = /(?<![\w.$])(?:window\.)?(?:graphTw|dich|tw|t)\(\s*"([a-z0-9_.]+)"/g;
+  // Both quote styles: files formatted with single quotes call t('...') the same way.
+  const TEN_HAM = /(?<![\w.$])(?:window\.)?(?:graphTw|dich|tw|t)\(\s*(["'])([a-z0-9_.]+)\1/g;
   const thuMuc = path.join(ROOT, 'dashboard');
   const cacFile = fs
     .readdirSync(thuMuc)
@@ -237,9 +238,10 @@ for (const [ten, o] of [
   for (const f of cacFile) {
     const src = fs.readFileSync(path.join(thuMuc, f), 'utf8');
     for (const m of src.matchAll(TEN_HAM)) {
-      if (!m[1].includes('.')) continue; // "ok", "vi" ... là tham số thường, không phải khoá
+      if (!m[2].includes('.')) continue; // "ok", "vi" ... là tham số thường, không phải khoá
+      if (m[2].endsWith('.')) continue; // t('improve.' + key): a prefix, the key is built at run time
       soKhoa++;
-      if (!(m[1] in vi)) thieuJs.push(`${f}:${m[1]}`);
+      if (!(m[2] in vi)) thieuJs.push(`${f}:${m[2]}`);
     }
   }
   check(
@@ -252,9 +254,17 @@ for (const [ten, o] of [
   // Và canary riêng cho nhánh hàm rào: chỉ đếm tổng thì xoá mất `tw|dich|graphTw` vẫn xanh.
   const raoDemDuoc = ['chat-render.js', 'dataview.js', 'graph.js'].every((f) => {
     const src = fs.readFileSync(path.join(thuMuc, f), 'utf8');
-    return [...src.matchAll(TEN_HAM)].some((m) => m[1].includes('.'));
+    return [...src.matchAll(TEN_HAM)].some((m) => m[2].includes('.'));
   });
   check('quét được cả khoá gọi qua hàm rào tw()/dich()/graphTw()', raoDemDuoc);
+}
+
+// teams.js theo kiểu nháy đơn và gọi khoá qua hàm rào `tr('...')`: quét riêng để khoá của nó vẫn được canh.
+{
+  const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'teams.js'), 'utf8');
+  const khoa = [...src.matchAll(/(?<![\w.$])tr\(\s*'([a-z0-9_.]+)'/g)].map((m) => m[1]).filter((k) => k.includes('.'));
+  const thieu = khoa.filter((k) => !(k in vi));
+  check('teams.js: mọi khoá tr(...) đều có trong vi.json', khoa.length > 300 && thieu.length === 0, `${khoa.length} khoá, thiếu: ${thieu.slice(0, 6).join(', ')}`);
 }
 
 // ---- 6. CHỐT CHẶN THOÁI LUI ----

@@ -206,9 +206,9 @@ check(
 tasks_js = (ROOT / 'dashboard/tasks.js').read_text(encoding='utf-8')
 check(
     'an undo countdown keeps its own page state and stops drawing once the page is gone',
-    'var st = S;' in tasks_js
-    and 'if (S !== st) return;' in tasks_js
-    and 'delete st.hidden[id]' in tasks_js,
+    'const page = state;' in tasks_js
+    and 'if (state !== page) return;' in tasks_js
+    and 'delete page.hidden[id]' in tasks_js,
 )
 
 if fails:

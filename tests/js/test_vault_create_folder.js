@@ -3,11 +3,11 @@ const assert = require('assert');
 const path = require('path');
 const source = fs.readFileSync(path.join(__dirname, '../../dashboard/console.js'), 'utf8');
 // _vtAddFolder asks for the name and posts through two shared helpers; they are run with it, for real.
-const helpers = ['_fileOpError\\(url, fd\\)', '_askFileName\\(o, send\\)']
-  .map((sig) => source.match(new RegExp('  async function ' + sig + ' \\{[\\s\\S]*?\\n  \\}'))[0])
+const helpers = ['_fileOpError\\(\\w+, \\w+\\)', '_askFileName\\(\\w+, \\w+\\)']
+  .map((sig) => source.match(new RegExp('\\tasync function ' + sig + ' \\{[\\s\\S]*?\\n\\t\\}'))[0])
   .join('\n');
 const fn =
-  helpers + '\n' + source.match(/  async function _vtAddFolder\(rel, isDir\) \{[\s\S]*?\n  \}/)[0];
+  helpers + '\n' + source.match(/\tasync function _vtAddFolder\(\w+, \w+\) \{[\s\S]*?\n\t\}/)[0];
 async function run(rel, isDir, name, ok = true, win = { t: (k) => k }) {
   const calls = [],
     reveals = [],

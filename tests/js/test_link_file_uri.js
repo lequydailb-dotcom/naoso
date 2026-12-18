@@ -121,28 +121,26 @@ check(
   fileUriPath('file:a.md') === null && fileUriPath('file:') === null,
 );
 check('fileUriPath: /C:/x → C:/x', fileUriPath('file:///C:/x/y.md') === 'C:/x/y.md');
-check('isVaultRel loại file:', /isVaultRel[\s\S]{0,200}file:\|/.test(CR));
+check('isVaultRel loại file:', /isBrainRelative[\s\S]{0,200}file:\|/.test(CR));
 
 // ============================================================
 // 4. console.js: deep-link và chip file đang mở cũng gỡ file://
 // ============================================================
 check(
   'chat-render xuất NaotaFileRef cho console.js gọi lại',
-  /window\.NaotaFileRef = appFileRef/.test(CR),
+  /window\.NaotaFileRef = fileRefFromHref/.test(CR),
 );
 check(
   'openVaultPath gỡ file:// trước khi ghép tiền tố trần',
-  /function openVaultPath\(fullPath\) \{\s*fullPath = _goFileUri\(fullPath\);/.test(CONSOLE),
+  /function openVaultPath\((\w+)\) \{\s*\1 = _goFileUri\(\1\);/.test(CONSOLE),
 );
 check(
   'NaotaOpenNote gỡ file:// trước khi ghép tiền tố trần',
-  /window\.NaotaOpenNote = function \(brainRel\) \{\s*brainRel = _goFileUri\(brainRel\);/.test(
-    CONSOLE,
-  ),
+  /window\.NaotaOpenNote = function \((\w+)\) \{\s*\1 = _goFileUri\(\1\);/.test(CONSOLE),
 );
 check(
   '_goFileUri gọi NaotaFileRef, có đường lui khi chat-render chưa nạp',
-  /function _goFileUri\(p\)[\s\S]{0,400}window\.NaotaFileRef[\s\S]{0,300}replace\(\/\^file:/.test(
+  /function _goFileUri\(\w+\)[\s\S]{0,400}window\.NaotaFileRef[\s\S]{0,300}replace\(\/\^file:/.test(
     CONSOLE,
   ),
 );
@@ -196,13 +194,13 @@ check(
 // console.js openVaultPath: the deep link and the click both go through it. Run it for real.
 const grabFn = (src, sig) => {
   const i = src.indexOf(sig);
-  return i < 0 ? '' : src.slice(i, src.indexOf('\n  }\n', i) + 4);
+  return i < 0 ? '' : src.slice(i, src.indexOf('\n\t}\n', i) + 3);
 };
-const lineRe = (/\n  const LINE_SUFFIX_RE = [^\n]+/.exec(CONSOLE) || [''])[0];
+const lineRe = (/\n\tconst LINE_SUFFIX_RE = [^\n]+/.exec(CONSOLE) || [''])[0];
 const exts = ['VT_IMG_EXTS', 'VT_TEXT_EXTS'].map(
-  (n) => (new RegExp('\\n  const ' + n + ' = \\[[^\\]]*\\];').exec(CONSOLE) || [''])[0],
+  (n) => (new RegExp('\\n\\tconst ' + n + ' = \\[[^\\]]*\\];').exec(CONSOLE) || [''])[0],
 );
-const ovp = grabFn(CONSOLE, '  function openVaultPath(fullPath) {');
+const ovp = grabFn(CONSOLE, '\tfunction openVaultPath(');
 check(
   'console.js has LINE_SUFFIX_RE, the editor extension lists and openVaultPath',
   !!(lineRe && exts[0] && exts[1] && ovp),
@@ -243,7 +241,8 @@ vctx.openVaultPath('wiki/a.md#lien-he');
 check('openVaultPath leaves a heading anchor alone', /#lien-he$/.test(opened[0] || ''), opened);
 
 // Saving a note from the editor's rendered view (turndown): the link is written back with its suffix.
-const ruleSrc = (/_td\.addRule\("wikilink", (\{[\s\S]*?\n {8}\} \})\);/.exec(CONSOLE) || [])[1];
+const ruleSrc = (/_td\.addRule\('wikilink', (\{[\s\S]*?\n\t{4}\},\n\t{3}\})\);/.exec(CONSOLE) ||
+  [])[1];
 check('found the turndown rule for vault links', !!ruleSrc);
 const rule = ruleSrc ? vm.runInNewContext('(' + ruleSrc + ')') : null;
 const fakeA = (attrs) => ({

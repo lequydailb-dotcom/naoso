@@ -59,14 +59,15 @@ function openCtx() {
     deleted: [],
   };
   const ctx = {
-    TIN_MOI_LUOT: 30,
-    savedSessionId: null,
-    convo: [],
-    handsFree: false,
-    sessionOpenSeq: 0,
+    MSGS_PER_PAGE: 30,
+    activeSid: null,
+    chatLog: [],
+    talkMode: false,
+    openCounter: 0,
     currentBrainPath: () => 'b',
-    tatRanhTay() {},
-    boViecPhienCu() {},
+    stopHandsFree() {},
+    dropOldSessionWork() {},
+    ignoreError() {},
     Date,
     Map,
     JSON,
@@ -91,37 +92,37 @@ function openCtx() {
       st.fetches++;
       return st.answer();
     },
-    _showOpenNotice(id, kind) {
+    showOpenNoticeLine(id, kind) {
       st.notices.push(id + ':' + kind);
     },
-    _hideOpenNotice() {
+    clearOpenNotice() {
       st.hidden++;
     },
   };
   vm.createContext(ctx);
   [
-    '_PHIEN_CACHE_MAX',
-    '_PHIEN_CACHE_TTL',
-    '_PREFETCH_TUOI',
-    '_OPEN_SLOW_MS',
-    '_phienCache',
-    '_phienDangTai',
+    'SESSION_CACHE_LIMIT',
+    'SESSION_CACHE_AGE',
+    'PREFETCH_FRESH_MS',
+    'OPEN_SLOW_MS',
+    'sessionCache',
+    'sessionLoads',
   ].forEach((n) => vm.runInContext(constLine(n), ctx));
-  vm.runInContext('var _phienMoLuc = null; var _keptChatsLoading = null;', ctx);
+  vm.runInContext('var openedSnapshot = null; var keptChatsPromise = null;', ctx);
   [
-    '_urlPhien',
-    '_ghiCachePhien',
-    '_docCachePhien',
-    '_vanTayPhien',
-    '_taiPhien',
-    '_quenPhienNeuDoi',
-    'openStoredSession',
+    'sessionUrl',
+    'writeSessionCache',
+    'readSessionCache',
+    'sessionFingerprint',
+    'fetchSession',
+    'forgetSessionIfChanged',
+    'loadSession',
   ].forEach((n) => vm.runInContext(fnSrc(n), ctx));
-  ctx._veLaiPhien = (id, sess, ticket, capNhat) => {
+  ctx.repaintSession = (id, sess, ticket, capNhat) => {
     st.drawn.push({ id, n: sess.messages.length, capNhat });
-    ctx.savedSessionId = id;
-    ctx.convo = sess.messages.slice();
-    vm.runInContext('_phienMoLuc = { id: savedSessionId, len: convo.length };', ctx);
+    ctx.activeSid = id;
+    ctx.chatLog = sess.messages.slice();
+    vm.runInContext('openedSnapshot = { id: activeSid, len: chatLog.length };', ctx);
   };
   st.fire = () =>
     st.timers.forEach((t) => {
@@ -136,12 +137,12 @@ const msg = (id) => ({ id, role: 'assistant', content: 'x' + id, content_sha: 's
 const json = (v) => Promise.resolve({ json: () => Promise.resolve(JSON.parse(JSON.stringify(v))) });
 
 async function openNotice() {
-  check('the wait before the line is a few seconds', /^const _OPEN_SLOW_MS = 8000;/m.test(APP));
+  check('the wait before the line is a few seconds', /^const OPEN_SLOW_MS = 8000;/m.test(APP));
 
   // No copy kept, the server never answers: "slow" once the wait is over.
   let { ctx, st } = openCtx();
   st.answer = () => new Promise(() => {});
-  ctx.openStoredSession('A');
+  ctx.loadSession('A');
   await tick();
   check(
     'no line before the wait is over',
@@ -152,12 +153,12 @@ async function openNotice() {
 
   // A copy kept, the server never answers: "stale".
   ({ ctx, st } = openCtx());
-  ctx._phienCache.set('B', {
+  ctx.sessionCache.set('B', {
     sess: { brain: 'b', has_more: false, messages: [msg(1)] },
     at: Date.now(),
   });
   st.answer = () => new Promise(() => {});
-  ctx.openStoredSession('B');
+  ctx.loadSession('B');
   await tick();
   st.fire();
   check(
@@ -167,7 +168,7 @@ async function openNotice() {
 
   // The answer comes late: the line goes, the chat is drawn again.
   ({ ctx, st } = openCtx());
-  ctx._phienCache.set('C', {
+  ctx.sessionCache.set('C', {
     sess: { brain: 'b', has_more: false, messages: [msg(1)] },
     at: Date.now(),
   });
@@ -176,7 +177,7 @@ async function openNotice() {
     new Promise((r) => {
       late = r;
     });
-  const opening = ctx.openStoredSession('C');
+  const opening = ctx.loadSession('C');
   await tick();
   st.fire();
   const hiddenBefore = st.hidden;
@@ -195,75 +196,75 @@ async function openNotice() {
   // A fast answer: no line, and the timer is cleared.
   ({ ctx, st } = openCtx());
   st.answer = () => json({ brain: 'b', has_more: false, messages: [msg(1)] });
-  await ctx.openStoredSession('D');
+  await ctx.loadSession('D');
   st.fire();
   check('a fast answer leaves no line behind', st.notices.length === 0 && st.drawn.length === 1);
 
   // The read fails (network gone after the retries, or an HTML page instead of JSON).
   ({ ctx, st } = openCtx());
   st.answer = () => Promise.reject(new Error('Failed to fetch'));
-  await ctx.openStoredSession('E');
+  await ctx.loadSession('E');
   check(
     'a failed read with nothing on screen says failed',
     st.notices.join() === 'E:failed' && st.drawn.length === 0,
   );
   ({ ctx, st } = openCtx());
-  ctx._phienCache.set('F', {
+  ctx.sessionCache.set('F', {
     sess: { brain: 'b', has_more: false, messages: [msg(1)] },
     at: Date.now(),
   });
   st.answer = () =>
     Promise.resolve({ json: () => Promise.reject(new SyntaxError('Unexpected token <')) });
-  await ctx.openStoredSession('F');
+  await ctx.loadSession('F');
   check('a failed read with a copy on screen says stale', st.notices.join() === 'F:stale');
 
   // A chat deleted elsewhere: its kept copies go.
   ({ ctx, st } = openCtx());
-  ctx._phienCache.set('G', {
+  ctx.sessionCache.set('G', {
     sess: { brain: 'b', has_more: false, messages: [msg(1)] },
     at: Date.now(),
   });
   st.answer = () => json({ error: 'not found' });
-  await ctx.openStoredSession('G');
+  await ctx.loadSession('G');
   check(
     'a chat the server no longer has is forgotten here',
-    !ctx._phienCache.has('G') && st.deleted.join() === 'G',
+    !ctx.sessionCache.has('G') && st.deleted.join() === 'G',
   );
 
   // Switching to another chat before the wait is over: no line for the chat left behind.
   ({ ctx, st } = openCtx());
   st.answer = () => new Promise(() => {});
-  ctx.openStoredSession('H');
+  ctx.loadSession('H');
   await tick();
-  ctx.sessionOpenSeq++;
+  ctx.openCounter++;
   st.fire();
   check('a chat left before the wait is over gets no line', st.notices.length === 0);
   check(
     'opening a chat removes the line of the one before',
-    /const ticket = \+\+sessionOpenSeq;\n  _hideOpenNotice\(\);/.test(APP),
+    /const token = \+\+openCounter;\n\tclearOpenNotice\(\);/.test(APP),
   );
 
   // Retry: a fresh read, not the one that hung.
-  const show = fnSrc('_showOpenNotice');
+  const show = fnSrc('showOpenNoticeLine');
   check(
     'Retry drops the hung read, then opens the chat again',
-    /_phienDangTai\.delete\(id\);[^\n]*\n\s*openStoredSession\(id\);/.test(show),
+    /sessionLoads\.delete\(sessId\);[^\n]*\n\s*loadSession\(sessId\);/.test(show),
   );
   check(
     'the line speaks through i18n',
-    /slow: "app\.open_slow", stale: "app\.open_stale", failed: "app\.open_failed"/.test(show) &&
-      /window\.t\("app\.open_retry"\)/.test(show),
+    /slow: 'app\.open_slow', stale: 'app\.open_stale', failed: 'app\.open_failed'/.test(show) &&
+      /window\.t\('app\.open_retry'\)/.test(show),
   );
 
   // Back on the tab after the phone or computer slept: giving up is no longer silent.
-  const sync = fnSrc('_dongBoNeuLech');
+  const sync = fnSrc('syncIfDrifted');
   check(
     'the resync that gives up says the chat is stale',
-    /else if \(sid === savedSessionId[^\n]*_showOpenNotice\(sid, "stale"\)/.test(sync),
+    /else if \(chatId === activeSid[^\n]*\n\s*showOpenNoticeLine\(chatId, 'stale'\)/.test(sync),
   );
   check(
     'the resync that finds the chat current removes the line',
-    /else _hideOpenNotice\(\);/.test(sync),
+    /else clearOpenNotice\(\);/.test(sync),
   );
 }
 
@@ -295,7 +296,7 @@ function drawCtx() {
       querySelectorAll: (sel) =>
         sel === '.msg' ? area.filter((x) => /\bmsg\b/.test(x.className)) : [],
     },
-    chatAppend(x) {
+    appendToChat(x) {
       area.push(x);
     },
     chuNguoiGo: (s) => String(s).replace(/^\[FILE ĐANG MỞ[^\]]*\]\n\n/, ''),
@@ -309,7 +310,7 @@ function drawCtx() {
     console: { error() {} },
   };
   vm.createContext(ctx);
-  ['_reportCaught', '_drawPlainMessage', '_safeDraw'].forEach((n) =>
+  ['reportClientError', 'drawPlainMsg', 'drawSafely'].forEach((n) =>
     vm.runInContext(fnSrc(n), ctx),
   );
   return { ctx, area, reported };
@@ -324,7 +325,7 @@ function safeDraw() {
     content_sha: 'h',
     ts: 2,
   };
-  const entry = ctx._safeDraw(
+  const entry = ctx.drawSafely(
     () => {
       throw new Error('render broke');
     },
@@ -350,7 +351,7 @@ function safeDraw() {
   check('the error reaches the Health page', reported.join() === 'chat.message:render broke');
 
   ({ ctx, area, reported } = drawCtx());
-  const ok = ctx._safeDraw(
+  const ok = ctx.drawSafely(
     () => {
       area.push({ className: 'msg msg-naota' });
       return { role: 'naota' };
@@ -364,7 +365,7 @@ function safeDraw() {
   );
 
   ({ ctx, area, reported } = drawCtx());
-  const after = ctx._safeDraw(
+  const after = ctx.drawSafely(
     () => {
       area.push({ className: 'msg msg-naota' });
       throw new Error('pin failed');
@@ -378,7 +379,7 @@ function safeDraw() {
   );
 
   ({ ctx, area } = drawCtx());
-  const u = ctx._safeDraw(
+  const u = ctx.drawSafely(
     () => {
       throw new Error('x');
     },
@@ -400,7 +401,7 @@ function safeDraw() {
   ({ ctx, area } = drawCtx());
   check(
     'an unknown role draws nothing',
-    ctx._safeDraw(
+    ctx.drawSafely(
       () => {
         throw new Error('x');
       },
@@ -411,21 +412,23 @@ function safeDraw() {
 
   check(
     'opening a chat draws each message through _safeDraw',
-    APP.includes('_safeDraw(() => veTinDaLuu(m, sess.brain, id), m, sess.brain)'),
+    /drawSafely\(\s*\(\) => drawStoredMsg\(msg, session\.brain, sessId\),\s*msg,\s*session\.brain,?\s*\)/.test(
+      APP,
+    ),
   );
   check(
     'loading older messages draws each one through _safeDraw',
-    APP.includes('_safeDraw(() => veTinDaLuu(m, st.brain, st.sid), m, st.brain)'),
+    APP.includes('drawSafely(() => drawStoredMsg(msg, snap.brain, snap.sid), msg, snap.brain)'),
   );
-  const restore = fnSrc('restoreSession');
+  const restore = fnSrc('reloadSession');
   check(
     'the copy restored after a reload draws each message through _safeDraw',
-    /convo\.forEach\(\(t, i\) => _safeDraw\(\(\) => \{/.test(restore),
+    /chatLog\.forEach\(\(run, idx\) =>\s*drawSafely\(\s*\(\) => \{/.test(restore),
   );
-  const redraw = fnSrc('_veLaiPhien');
+  const redraw = fnSrc('repaintSession');
   check(
     'an error while opening a chat is reported, not only swallowed',
-    /_reportCaught\("chat\.open", e\)/.test(redraw),
+    /reportClientError\('chat\.open', err\)/.test(redraw),
   );
 }
 
@@ -451,12 +454,12 @@ function wiring() {
     endash = String.fromCharCode(0x2013);
   const touched =
     [
-      '_reportCaught',
-      '_drawPlainMessage',
-      '_safeDraw',
-      '_showOpenNotice',
-      '_hideOpenNotice',
-      'openStoredSession',
+      'reportClientError',
+      'drawPlainMsg',
+      'drawSafely',
+      'showOpenNoticeLine',
+      'clearOpenNotice',
+      'loadSession',
     ]
       .map(fnSrc)
       .join('\n') + keys.map((k) => vi[k] + en[k]).join('');

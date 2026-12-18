@@ -717,18 +717,18 @@ check(
   );
   check(
     'P2-2 socket nối lại thì hỏi lại reaction của phiên đang mở',
-    /if \(_daChao\) \{ try \{ if \(window\.NaotaChatReactions && savedSessionId\) window\.NaotaChatReactions\.refresh\(savedSessionId\); \} catch \(e\) \{\} \}/.test(
+    /if \(greetedOnce\) \{\s*try \{\s*if \(window\.NaotaChatReactions && activeSid\) window\.NaotaChatReactions\.refresh\(activeSid\);\s*\} catch \(err\) \{\}\s*\}/.test(
       appJs,
     ),
   );
   check(
     'P2-2 F5 đưa danh sách câu trả lời vừa dựng cho refresh',
-    appJs.includes('_traLoi.push({ el, entry: t });') &&
-      appJs.includes('window.NaotaChatReactions.refresh(savedSessionId, _traLoi)'),
+    appJs.includes('rebuiltReplies.push({ el: elm, entry: run });') &&
+      appJs.includes('window.NaotaChatReactions.refresh(activeSid, rebuiltReplies)'),
   );
   check(
     'P2-1 turn_done khép mục chờ của lượt',
-    /window\.NaotaChatReactions\.turnDone\(sid\)/.test(appJs),
+    /window\.NaotaChatReactions\.turnDone\(chatId\)/.test(appJs),
   );
 
   // P3: Esc không lọt ra phím Esc chung; lỗi cũ xoá khi host xác nhận; i18n; focus; nhấn giữ; chữ ẩn cho trình đọc màn hình.
@@ -786,50 +786,50 @@ check(
   // ───────────── chỗ nối ─────────────
   check(
     'app.js: lịch sử gắn mã tin (m.id), content_sha và reaction vào bong bóng trả lời',
-    /function veTinDaLuu\(m, brainCua, sidCua\)/.test(appJs) &&
-      /NaotaChatReactions\.attach\(el, \{ sid: sidCua, mid: m\.id, sha: m\.content_sha \|\| ""/.test(
+    /function drawStoredMsg\(msg, ownerBrain, ownerSid\)/.test(appJs) &&
+      /NaotaChatReactions\.attach\(elm, \{\s*sid: ownerSid,\s*mid: msg\.id,\s*sha: msg\.content_sha \|\| ''/.test(
         appJs,
       ) &&
-      /mid: m\.id, sha: m\.content_sha \|\| "", reaction: m\.reaction \|\| null \};/.test(appJs),
+      /mid: msg\.id,\s*sha: msg\.content_sha \|\| '',\s*reaction: msg\.reaction \|\| null,\s*\};/.test(appJs),
   );
   check(
     'app.js: hai đường tải lịch sử truyền mã phiên',
-    appJs.includes('veTinDaLuu(m, st.brain, st.sid)') &&
-      appJs.includes('veTinDaLuu(m, sess.brain, id)'),
+    appJs.includes('drawStoredMsg(msg, snap.brain, snap.sid)') &&
+      appJs.includes('drawStoredMsg(msg, session.brain, sessId)'),
   );
   check(
     'app.js: bong bóng vừa chốt chờ turn_saved, chỉ bong bóng trả lời',
     // The turn's own kept answer (`t.rec`, one copy even with a corrected `replace` frame).
-    /NaotaChatReactions\.expect\(sid, msgEl, finalText\.trim\(\) \? \(\(t && t\.rec\) \|\| convo\[convo\.length - 1\]\) : null\)/.test(
+    /NaotaChatReactions\.expect\(\s*chatId,\s*msgNode,\s*answerText\.trim\(\) \? \(run && run\.rec\) \|\| chatLog\[chatLog\.length - 1\] : null,\s*\)/.test(
       appJs,
     ),
   );
   check(
     'app.js: gói turn_saved và chat_reaction đi vào chat-reactions, gợi ý là bong bóng của lượt',
-    /data\.type === "turn_saved" \|\| data\.type === "chat_reaction"\) \{[\s\S]{0,700}NaotaChatReactions\.onFrame\(data, \{ bubble: t && t\.bubble \}\)/.test(
+    /pkt\.type === 'turn_saved' \|\| pkt\.type === 'chat_reaction'\) \{[\s\S]{0,700}NaotaChatReactions\.onFrame\(pkt, \{ bubble: run && run\.bubble \}\)/.test(
       appJs,
     ),
   );
   check(
     'app.js: F5 dựng lại hàng reaction từ convo và hỏi lại server',
-    /t\.mid != null && window\.NaotaChatReactions(?: && !el\.classList\.contains\("msg-nho"\))?\) window\.NaotaChatReactions\.attach\(el, \{ sid: savedSessionId, mid: t\.mid/.test(
+    /run\.mid != null && window\.NaotaChatReactions(?: && !elm\.classList\.contains\('msg-nho'\))?\)\s*window\.NaotaChatReactions\.attach\(elm, \{\s*sid: activeSid,\s*mid: run\.mid/.test(
       appJs,
-    ) && /NaotaChatReactions\.refresh\(savedSessionId\)/.test(appJs),
+    ) && /NaotaChatReactions\.refresh\(activeSid\)/.test(appJs),
   );
   check(
     'app.js: init trên #chatArea, đổi reaction thì lưu convo',
-    /NaotaChatReactions\.init\(\{ root: chatArea, brain: currentBrainPath, onChange: persistSession \}\)/.test(
+    /NaotaChatReactions\.init\(\{\s*root: chatArea,\s*brain: currentBrainPath,\s*onChange: saveSession,\s*\}\)/.test(
       appJs,
-    ) && appJs.indexOf('NaotaChatReactions.init(') < appJs.lastIndexOf('restoreSession();'),
+    ) && appJs.indexOf('NaotaChatReactions.init(') < appJs.lastIndexOf('reloadSession();'),
   );
   check(
     'app.js: chạm hàng reaction trên điện thoại không bật/tắt hàng nút của tin',
-    appJs.includes('if (e.target.closest(".jr-chat")) return;'),
+    appJs.includes("if (ev.target.closest('.jr-chat')) return;"),
   );
   check(
     'app.js: bong bóng lỗi và tin push không gắn reaction (không có mã tin)',
-    !/function appendNaotaError[\s\S]{0,400}NaotaChatReactions/.test(appJs) &&
-      !/data\.type === "push"\) \{[\s\S]{0,600}NaotaChatReactions/.test(appJs),
+    !/function addErrorMessage[\s\S]{0,400}NaotaChatReactions/.test(appJs) &&
+      !/pkt\.type === 'push'\) \{[\s\S]{0,600}NaotaChatReactions/.test(appJs),
   );
   check(
     'app.js, teams.js, mobile-chat.js, chat-reactions.js không tự chứa emoji của bảng',
@@ -921,13 +921,13 @@ check(
       require('path').join(__dirname, '..', '..', 'dashboard', 'app.js'),
       'latin1',
     );
-    const pushAt = appSrc.indexOf('if (data.type === "push") {');
+    const pushAt = appSrc.indexOf("if (pkt.type === 'push') {");
     const seg = pushAt >= 0 ? appSrc.slice(pushAt, pushAt + 4000) : '';
     check(
       'app.js: tin đẩy về có message_id thì gắn hàng cảm xúc qua NaotaChatReactions.attach',
-      seg.includes('data.message_id != null') &&
-        seg.includes(
-          'window.NaotaChatReactions.attach(el, { sid: data.session_id, mid: data.message_id',
+      seg.includes('pkt.message_id != null') &&
+        /window\.NaotaChatReactions\.attach\(elm, \{\s*sid: pkt\.session_id,\s*mid: pkt\.message_id/.test(
+          seg,
         ),
     );
   }

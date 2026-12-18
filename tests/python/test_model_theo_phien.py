@@ -18,6 +18,7 @@ Bẫy đã né mà test phải ghim chặt:
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -175,7 +176,9 @@ check(
 check('model bar: gửi tin là biết phiên vừa được đóng dấu (noteStamped)', 'noteStamped' in mp)
 
 app_js = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-check('app.js gọi noteStamped lúc gửi tin', 'noteStamped(sid)' in app_js)
+# Called with the chat id of the turn being sent, right after the turn is marked running.
+_sent = re.search(r'turns\[(\w+)\] = \{[^}]*running: true[\s\S]{0,800}?noteStamped\(\1\)', app_js)
+check('app.js gọi noteStamped lúc gửi tin', _sent is not None)
 
 if _fails:
     print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))

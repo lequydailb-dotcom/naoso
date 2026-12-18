@@ -34,24 +34,28 @@ const check = (ten, ok, them) => {
 // ============================================================
 // 1. MỘT ngăn kéo, ba chế độ
 // ============================================================
-check('có chế độ agent', /function pdLaAgent\(\) \{ return pdCheDo === "agent"; \}/.test(SU));
+check(
+  'có chế độ agent',
+  /function inAssistantMode\(\) \{\s*return drawerMode === 'agent';\s*\}/.test(SU),
+);
 // thêm `giuCongSu` để trang Cộng sự giữ công tắc phạm vi khi chuyển qua lại.
 check(
   'mở khung cho một trợ lý',
-  /async function openAgentDrawer\(slug, ten(, giuCongSu)?\)/.test(SU),
+  /async function showAssistantDrawer\(slug, name(, keepPartner)?\)/.test(SU),
 );
 check(
   'và nạp danh sách từ route của trợ lý',
-  /fetch\("\/agents\/" \+ encodeURIComponent\(slug\) \+ "\/assets\?brain="/.test(SU),
+  /const url = `\/agents\/\$\{encodeURIComponent\(slug\)\}\/assets\?brain=/.test(SU) &&
+    /getJson\(url\)/.test(SU),
 );
 check(
-  'pdApi trỏ đúng gốc của trợ lý',
-  /pdLaAgent\(\)\) return "\/agents\/" \+ encodeURIComponent\(\(agentTS \|\| \{\}\)\.slug \|\| ""\) \+ "\/assets"/.test(
+  'assetBase trỏ đúng gốc của trợ lý',
+  /if \(inAssistantMode\(\)\)\s*return `\/agents\/\$\{encodeURIComponent\(\(assistantDocs \|\| \{\}\)\.slug \|\| ''\)\}\/assets`;/.test(
     SU,
   ),
 );
 // CANARY: không có bản ngăn kéo thứ hai cho trang Cộng sự.
-check('CANARY: chỉ có MỘT hàm vẽ ngăn kéo', (SU.match(/function veDrawer\(/g) || []).length === 1);
+check('CANARY: chỉ có MỘT hàm vẽ ngăn kéo', (SU.match(/function paintDrawer\(/g) || []).length === 1);
 check(
   'CANARY: không dựng pane riêng cho trợ lý',
   !/function paneAgentFile/.test(SU) && !/function paneAgentLink/.test(SU),
@@ -64,18 +68,26 @@ check(
 // nên thiếu `brain` là mọi thao tác rơi vào brain mặc định - im lặng và sai.
 check(
   'có chỗ gắn trường đi kèm theo chế độ',
-  /function pdKem\(\) \{ return pdLaAgent\(\) \? \{ brain: brain\(\) \} : \{\}; \}/.test(SU),
+  /function extraFields\(\) \{\s*return inAssistantMode\(\) \? \{ brain: activeBrain\(\) \} : \{\};\s*\}/.test(SU),
 );
 check(
-  'và mọi lời gọi ghi đi qua pdPost (đã gộp sẵn trường đó)',
-  /function pdPost\(duoi, fields\)[\s\S]{0,220}post\(pdApi\(\) \+ duoi, body\)/.test(SU),
+  'và mọi lời gọi ghi đi qua postAsset (đã gộp sẵn trường đó)',
+  /function postAsset\(suffix, additions\)[\s\S]{0,220}postForm\(assetBase\(\) \+ suffix, payload\)/.test(SU),
 );
-['themFile', 'goNhanhFile', 'ghimFile', 'goFile', 'themLink', 'ghimLink', 'goLink'].forEach(
+[
+  'attachFile',
+  'detachFromResults',
+  'toggleFilePin',
+  'detachFile',
+  'attachLink',
+  'toggleLinkPin',
+  'detachLink',
+].forEach(
   (fn) => {
-    const than = (SU.match(new RegExp('async function ' + fn + '\\([\\s\\S]*?\\n  \\}')) || [
+    const than = (SU.match(new RegExp('async function ' + fn + '\\([\\s\\S]*?\\n\\t\\}')) || [
       '',
     ])[0];
-    check(fn + ' ghi qua pdPost', /pdPost\(/.test(than), than.slice(0, 80));
+    check(fn + ' ghi qua postAsset', /postAsset\(/.test(than), than.slice(0, 80));
   },
 );
 
@@ -84,7 +96,7 @@ check(
 // ============================================================
 check(
   'khoá từ điển chọn theo chế độ',
-  /function pdK\(ten\) \{ return \(pdLaCuoc\(\) \? "cts\." : pdLaAgent\(\) \? "ags\." : "proj\."\) \+ ten; \}/.test(
+  /function modeKey\(suffix\) \{\s*return \(inChatMode\(\) \? 'cts\.' : inAssistantMode\(\) \? 'ags\.' : 'proj\.'\) \+ suffix;\s*\}/.test(
     SU,
   ),
 );
@@ -125,29 +137,31 @@ check(
 // ============================================================
 check(
   'trợ lý không có tab Hướng dẫn (prompt của nó đã ở trình sửa)',
-  /if \(pdLaCuoc\(\) \|\| pdLaAgent\(\)\) return \[tabDocs\];/.test(SU),
+  /if \(inChatMode\(\) \|\| inAssistantMode\(\)\) return \[tabDocs\];/.test(SU),
 );
 check(
   'không bày nút đổi tên trong chế độ trợ lý',
-  /\.pd-ren"\)\.style\.display = \(laCuoc \|\| pdLaAgent\(\)\) \? "none" : ""/.test(SU),
+  /\.pd-ren'\)\.style\.display = chatMode \|\| inAssistantMode\(\) \? 'none' : ''/.test(SU),
 );
 check(
   'không bày nút ghim HỘI THOẠI trong chế độ trợ lý',
-  /if \(pdLaAgent\(\)\) \{ b\.style\.display = "none"; return; \}/.test(SU),
+  /if \(inAssistantMode\(\)\) \{\s*btn\.style\.display = 'none';\s*return;\s*\}/.test(SU),
 );
 check(
   'chip số file/link chỉ nạp lại cho project',
-  /function napLaiChip\(\) \{ if \(pdCheDo === "project"\) loadProjects\(\); \}/.test(SU),
+  /function refreshChipCounts\(\) \{\s*if \(drawerMode === 'project'\) fetchProjects\(\);\s*\}/.test(SU),
 );
 check(
   'đổi ngôn ngữ giữa chừng thì mở lại ĐÚNG chế độ trợ lý',
-  /else if \(dangMo && ag && ag\.slug\) openAgentDrawer\(ag\.slug, ag\.name\);/.test(SU),
+  /if \(inAssistantMode\(\) && docs\.slug\) return \(\) => showAssistantDrawer\(docs\.slug, docs\.name\);/.test(
+    SU,
+  ) && /const reopen = drawerOpen\(\) \? drawerReopener\(\) : null;/.test(SU),
 );
 
 // ============================================================
 // 5. Lối vào: nút trong Cài đặt trợ lý
 // ============================================================
-check('trang Cộng sự gọi được ngăn kéo của trợ lý', /moKhungAgent: openAgentDrawer/.test(SU));
+check('trang Cộng sự gọi được ngăn kéo của trợ lý', /moKhungAgent: showAssistantDrawer/.test(SU));
 check('trình sửa trợ lý có nút mở khung tài liệu', /id="agAssets"/.test(ST));
 check(
   'nút gọi đúng cầu nối, không dựng khung riêng',

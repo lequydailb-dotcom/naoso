@@ -25,7 +25,7 @@ const check = (name, cond, them) => {
 
 // Chỉ soi phần tab Local, không soi cả file.
 const i = JS.indexOf('// ===== Trang Models: hai tab =====');
-const j = JS.indexOf('  async function renderModelsCloudTab(el) {');
+const j = JS.indexOf('\tasync function renderModelsCloudTab(el) {');
 check('tìm được khối tab Local', i > 0 && j > i);
 const OL = JS.slice(i, j);
 
@@ -35,9 +35,9 @@ const OL = JS.slice(i, j);
 check(
   'có thanh hai tab',
   /class="mtabs"/.test(OL) &&
-    /data-mtab="\$\{k\}"/.test(OL) &&
-    /tab\("cloud",/.test(OL) &&
-    /tab\("local",/.test(OL),
+    /data-mtab="\$\{key\}"/.test(OL) &&
+    /tab\('cloud',/.test(OL) &&
+    /tab\('local',/.test(OL),
 );
 check('khung Cloud cũ thành một hàm riêng', /async function renderModelsCloudTab\(el\)/.test(JS));
 // renderModels giờ vẽ CẢ thanh tab. Để nguyên các lời tự vẽ lại bên trong khung Cloud gọi
@@ -49,7 +49,7 @@ check(
 );
 check(
   'tab đang chọn giữ ở biến module, không đẩy lên server',
-  /let _modelTab = "cloud";/.test(OL) && !/fetch\([^)]*modelTab/.test(OL),
+  /let _modelTab = 'cloud';/.test(OL) && !/fetch\([^)]*modelTab/.test(OL),
 );
 
 // ============================================================
@@ -77,7 +77,7 @@ check(
 // người dùng. Nói sai câu này là người dùng cài Ollama vào đúng chỗ vô dụng.
 check(
   'Docker được nói RIÊNG, không dùng chung câu với native',
-  /st\.deploy_mode === "docker"/.test(OL) && VI['ol.note_docker'] !== VI['ol.note_native'],
+  /info\.deploy_mode === 'docker'/.test(OL) && VI['ol.note_docker'] !== VI['ol.note_native'],
 );
 check(
   'và câu đó nói rõ container không phải máy bạn',
@@ -101,11 +101,11 @@ check(
 // trên máy này gọi được, khỏi cần tường lửa; 0.0.0.0 chỉ còn là đường lui khi dò không ra.
 check(
   'có bước cho Ollama nghe ra ngoài loopback',
-  /function olLenhNghe\(st\)/.test(OL) && /OLLAMA_HOST=/.test(OL) && !!VI['ol.dk_b3'],
+  /function olLenhNghe\(info\)/.test(OL) && /OLLAMA_HOST=/.test(OL) && !!VI['ol.dk_b3'],
 );
 check(
   'CANARY: lệnh nghe gắn vào địa chỉ cầu nối dò được, 0.0.0.0 chỉ là đường lui',
-  /st\.docker_gateway \? st\.docker_gateway : "0\.0\.0\.0"/.test(OL),
+  /info\.docker_gateway \? info\.docker_gateway : '0\.0\.0\.0'/.test(OL),
 );
 check(
   'và không còn bảo dùng systemctl edit (mở trình soạn thảo, không dán lệnh được)',
@@ -121,7 +121,7 @@ check(
 );
 check(
   'và nối hỏng thì vẽ lại tab để dòng đó hiện ra, không chỉ alert',
-  /alert\(\(r\.error \|\| t\("ol\.err_connect"\)\)\);[\s\S]{0,240}renderModelsLocalTab\(el\);/.test(
+  /alert\(\(?resp\.error \|\| t\('ol\.err_connect'\)\)?\);[\s\S]{0,240}renderModelsLocalTab\(el\);/.test(
     OL,
   ),
 );
@@ -138,13 +138,13 @@ check(
 );
 check(
   'địa chỉ lấy từ server (goi_y_endpoint) chứ không tự chế ở giao diện',
-  /st\.goi_y_endpoint/.test(OL),
+  /info\.goi_y_endpoint/.test(OL),
 );
 // Có người thấy câu "điền địa chỉ này" mà không biết địa chỉ nào - vì nó nằm trong chữ
 // xám placeholder, trông như gợi ý chứ không như giá trị, lại bị ô hẹp cắt cụt giữa chừng.
 check(
   'và điền THẲNG vào ô nhập, không để trong chữ xám',
-  /st\.goi_y_endpoint \? ' value="' \+ esc\(st\.goi_y_endpoint\)/.test(OL),
+  /info\.goi_y_endpoint \? ' value="' \+ esc\(info\.goi_y_endpoint\)/.test(OL),
 );
 check(
   'câu hướng dẫn nói là đã điền sẵn, không bắt người dùng tự tìm',
@@ -170,7 +170,7 @@ check(
 check(
   'danh sách đã cài có nút đặt làm model chính',
   /ol-main/.test(OL) &&
-    /provider: "ollama-local", model: b\.dataset\.model/.test(OL) &&
+    /provider: 'ollama-local', model: btn\.dataset\.model/.test(OL) &&
     !!VI['ol.use_main'] &&
     !!EN['ol.use_main'],
 );
@@ -199,7 +199,7 @@ check(
 );
 // Quyết định "chat được hay không" phải do SERVER chốt: chỉ nó mới hỏi được Ollama qua
 // /api/show. Đoán qua tên ở giao diện trượt đúng những cái phổ biến nhất (all-minilm, bge-m3).
-check('giao diện đọc cờ của server chứ không tự đoán', /m\.chat_duoc === "boolean"/.test(OL));
+check('giao diện đọc cờ của server chứ không tự đoán', /model\.chat_duoc === 'boolean'/.test(OL));
 check('CANARY: vẫn còn lưới đỡ theo tên cho server cũ', /\/embed\/i\.test/.test(OL));
 
 // ============================================================
@@ -222,10 +222,10 @@ check(
   'huỷ tải bằng cách đóng luồng, không gọi endpoint huỷ',
   /AbortController/.test(OL) && !OL.includes('/pull/cancel'),
 );
-check('huỷ xong trả thẻ về nút Tải để bấm lại được', /olNoiNutTai\(act, xong\)/.test(OL));
+check('huỷ xong trả thẻ về nút Tải để bấm lại được', /olNoiNutTai\(box, onDone\)/.test(OL));
 check(
   'tiến độ đọc từ SSE và bỏ qua mốc đóng luồng',
-  /startsWith\("data: "\)/.test(OL) && /"__done__"/.test(OL),
+  /startsWith\('data: '\)/.test(OL) && /'__done__'/.test(OL),
 );
 
 // ============================================================
@@ -234,19 +234,19 @@ check(
 // Gợi ý ăn theo specs. Lưu specs xong mà không vẽ lại gợi ý thì màn hình đang nói dối.
 check(
   'lưu cấu hình xong vẽ lại CẢ phần gợi ý',
-  /await olVeSpecs\(el\);\s*\n\s*await olVeGoiY\(el\);/.test(OL),
+  /await olVeSpecs\(node\);\s*\n\s*await olVeGoiY\(node\);/.test(OL),
 );
 check('khai tay được nói rõ là thắng số tự đọc', /ưu tiên hơn/.test(VI['ol.specs_hint'] || ''));
 check(
   'chưa biết cấu hình thì nói thẳng, không đoán bừa',
   /ol\.specs_unknown/.test(OL) && /mức an toàn/.test(VI['ol.specs_unknown'] || ''),
 );
-check('mỗi thẻ model hiện lý do nó được gợi ý', /ol-card-note/.test(OL) && /m\.note/.test(OL));
+check('mỗi thẻ model hiện lý do nó được gợi ý', /ol-card-note/.test(OL) && /model\.note/.test(OL));
 
 // ============================================================
 // 5. i18n + icon
 // ============================================================
-const khoa = [...new Set((OL.match(/t\("([\w.]+)"/g) || []).map((s) => s.slice(3, -1)))];
+const khoa = [...new Set((OL.match(/t\(['"]([\w.]+)['"]/g) || []).map((s) => s.slice(3, -1)))];
 check('chuỗi đi qua t()', khoa.length > 30, String(khoa.length));
 const thieuVi = khoa.filter((k) => !(k in VI));
 const thieuEn = khoa.filter((k) => !(k in EN));
@@ -257,7 +257,9 @@ const MAN = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'dashboard', 'icons.manifest.json'), 'utf8'),
 );
 const co = new Set(Object.values(MAN.groups).flat());
-const icDung = [...new Set((OL.match(/ic\("([a-z0-9-]+)"/g) || []).map((s) => s.slice(4, -1)))];
+const icDung = [
+  ...new Set((OL.match(/ic\(['"]([a-z0-9-]+)['"]/g) || []).map((s) => s.slice(4, -1))),
+];
 check(
   'mọi icon dùng ở đây đều có thật',
   icDung.every((n) => co.has(n)),

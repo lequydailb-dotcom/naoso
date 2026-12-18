@@ -229,51 +229,51 @@ check(
 const tm = read('teams.js');
 check(
   'Create sends the picked documents with the team',
-  /client_req_id: st\.reqId, attachments: docs\.attachments, links: docs\.links \}/.test(tm),
+  /client_req_id: stateObj\.reqId,\s*attachments: docList\.attachments,\s*links: docList\.links,\s*\}/.test(tm),
 );
 check(
   'a failed upload stops Create with a clear line',
-  tm.includes('return pickFail(tw("teams.pick.doc_fix"))'),
+  tm.includes("return pickerFail(tr('teams.pick.doc_fix'))"),
 );
 check(
   "the server's count of documents left out is told once, after the team opens",
-  tm.includes('setNote(tw("teams.pick.docs_partial", { n: missed }))'),
+  tm.includes("showNote(tr('teams.pick.docs_partial', { n: wasMissed }))"),
 );
 // 2026-11-12: both searches (the create box, the Info tab) ask for folders too, so a whole folder can be picked.
 check(
   'the brain search asks /files/search by name, folders included, with a pause while typing',
-  tm.split('"/files/search?mode=name&include_dirs=true&limit=20&q="').length === 3 &&
+  tm.split("'/files/search?mode=name&include_dirs=true&limit=20&q='").length === 3 &&
     /\}, 280\);/.test(tm),
 );
 check(
   "both searches keep folder rows through team-picker's one rule, and a pick remembers it is a folder",
-  tm.includes('F.items = searchRows(items);') &&
-    tm.includes('S.pickSt.docResults = searchRows(items);') &&
-    tm.includes('brain_path: r.path, dir: !!r.dir'),
+  tm.includes('findState.items = searchLines(itemList);') &&
+    tm.includes('state.pickSt.docResults = searchLines(itemList);') &&
+    /brain_path: resp\.path,\s*dir: !!resp\.dir/.test(tm),
 );
 check(
   'a folder document in the Info tab opens on the Files page, it is never served as a raw file',
-  tm.includes('data-info-open-dir="') && tm.includes('window.NaotaOpenFiles(d.infoOpenDir)'),
+  tm.includes('data-info-open-dir="') && tm.includes('window.NaotaOpenFiles(data.infoOpenDir)'),
 );
 check(
   'Enter in the link box adds the link and never presses Create',
-  /contains\("tmp-link-input"\) && e\.key === "Enter"\) \{ e\.preventDefault\(\); pickAddLink\(\); return; \}/.test(
+  /contains\('tmp-link-input'\) &&\s*ev\.key === 'Enter'\s*\) \{\s*ev\.preventDefault\(\);\s*pickerAddLink\(\);\s*return;\s*\}/.test(
     tm,
   ) &&
-    /contains\("tmp-doc-search"\) && e\.key === "Enter"\) \{ e\.preventDefault\(\); return; \}/.test(
+    /contains\('tmp-doc-search'\) &&\s*ev\.key === 'Enter'\s*\) \{\s*ev\.preventDefault\(\);\s*return;\s*\}/.test(
       tm,
     ),
 );
 check(
   "Info tab: a search box for brain files, added through the team's own route",
   tm.includes('class="tm-info-fsearch"') &&
-    tm.includes(
-      'call("POST", teamUrl("/files"), { attachments: [{ brain_path: it.path, name: it.name }] })',
+    /request\('POST', teamPath\('\/files'\), \{\s*attachments: \[\{ brain_path: entryItem\.path, name: entryItem\.name \}\],\s*\}\)/.test(
+      tm,
     ),
 );
 check(
   'what was typed for one team is not shown in another',
-  tm.includes('S.info = null; S.infoFind = null;'),
+  /state\.info = null;\s*state\.infoFind = null;/.test(tm),
 );
 
 // ---- words ----

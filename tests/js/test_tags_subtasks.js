@@ -94,7 +94,7 @@ check(
 );
 check(
   'subtasks are drawn only for my own tasks',
-  /function subsLive\(it\) \{ return it\.src === "mine"/.test(src),
+  /function liveSubtasks\(entry\) \{\s*return \(\s*entry\.src === 'mine'/.test(src),
 );
 const vi = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'i18n', 'vi.json'), 'utf8'),
@@ -102,7 +102,7 @@ const vi = JSON.parse(
 const en = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'i18n', 'en.json'), 'utf8'),
 );
-const keys = (src.match(/tw\("(nv\.(?:t|sub|ln)\.[a-z_]+)"/g) || []).map((m) => m.slice(4, -1));
+const keys = (src.match(/phrase\('(nv\.(?:t|sub|ln)\.[a-z_]+)'/g) || []).map((m) => m.slice(8, -1));
 check(
   'the new keys exist in vi.json and en.json',
   keys.length > 10 && keys.every((k) => vi[k] && en[k]),

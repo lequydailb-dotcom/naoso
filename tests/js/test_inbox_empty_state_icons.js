@@ -51,13 +51,13 @@ check(
 );
 
 // The nested icons this protects are still there, and the illustration is still the first child.
-const at = CV.indexOf('box.innerHTML = \'<div class="ht-empty">\' + ic("messages-square")');
+const at = CV.search(/listEl\.innerHTML =\s*'<div class="ht-empty">' \+\s*ic\('messages-square'\)/);
 check('the empty inbox opens with the illustration as a direct child', at !== -1);
 const blk = CV.slice(at, at + 1200);
 check('the help icon sits inside the sentence', /'<b>'[^;]*infoBtn\(\)[^;]*'<\/b>'/.test(blk));
 check(
   'the Add channel button carries its own icon',
-  /class="s-btn ht-mo-kenh"[^;]*ic\("plug"\)/.test(blk),
+  /class="s-btn ht-mo-kenh"[^;]*ic\('plug'\)/.test(blk),
 );
 check(
   'the sentence and its help icon share one centred line',

@@ -23,19 +23,24 @@ function check(name, cond) {
   if (!cond) fails.push(name);
 }
 const fn = (src, name) =>
-  (src.match(new RegExp('  function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}')) || [''])[0];
+  (src.match(
+    new RegExp('(?:  |\\t)function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n(?:  |\\t)\\}'),
+  ) || [''])[0];
+// tasks.js is indented with tabs.
+const fnT = (src, name) =>
+  (src.match(new RegExp('\\tfunction ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n\\t\\}')) || [''])[0];
 
 const tasks = D('tasks.js'),
   css = D('tasks.css'),
   ws = D('workspace.js');
 
-// ───────── Tasks: put() writes only what changed, unless the page was touched ─────────
+// ───────── Tasks: patchHtml() writes only what changed, unless the page was touched ─────────
 {
-  const src = fn(tasks, 'put');
+  const src = fnT(tasks, 'patchHtml');
   check('found put()', src.length > 80);
   const S = { touched: false };
   const held = [];
-  const put = new Function('S', 'holdRow', 'backToRow', src + '\n  return put;')(
+  const put = new Function('state', 'keepRowInView', 'scrollBackToRow', src + '\n  return patchHtml;')(
     S,
     (el) => {
       held.push('hold');
@@ -110,12 +115,12 @@ const tasks = D('tasks.js'),
   const lib = new Function(
     'getComputedStyle',
     'window',
-    fn(tasks, 'scrollerOf') +
+    fnT(tasks, 'scrollParent') +
       '\n' +
-      fn(tasks, 'holdRow') +
+      fnT(tasks, 'keepRowInView') +
       '\n' +
-      fn(tasks, 'backToRow') +
-      '\n  return { holdRow: holdRow, backToRow: backToRow };',
+      fnT(tasks, 'scrollBackToRow') +
+      '\n  return { holdRow: keepRowInView, backToRow: scrollBackToRow };',
   )(() => ({ overflowY: 'auto' }), { scrollBy() {} });
   const ids = ['a', 'b', 'c', 'd', 'c', 'e', 'f', 'g', 'h', 'i'];
   let L = mk(
@@ -160,74 +165,74 @@ const tasks = D('tasks.js'),
   check('a task that is gone after the write moves nothing', L.sc.scrollTop === before);
 }
 {
-  const desk = fn(tasks, 'renderDesk'),
-    phone = fn(tasks, 'renderPhone'),
-    render = fn(tasks, 'render');
+  const desk = fnT(tasks, 'drawDesktop'),
+    phone = fnT(tasks, 'drawPhone'),
+    render = fnT(tasks, 'draw');
   check(
     'the wide layout is drawn through put() only',
-    (desk.match(/put\(/g) || []).length === 4 && !/\.innerHTML\s*=/.test(desk),
+    (desk.match(/patchHtml\(/g) || []).length === 4 && !/\.innerHTML\s*=/.test(desk),
   );
   check(
     'the phone layout is drawn through put() only',
-    (phone.match(/put\(/g) || []).length === 2 && !/\.innerHTML\s*=/.test(phone),
+    (phone.match(/patchHtml\(/g) || []).length === 2 && !/\.innerHTML\s*=/.test(phone),
   );
   check(
     'both lists hold the task at the top of the screen across a redraw',
-    /put\(D\.querySelector\("\.nv-view"\), viewHtml\(S\.view\), true\);/.test(desk) &&
-      /put\(el\.querySelector\("\.nv-pbody"\), phoneHtml\(\), true\);/.test(phone),
+    /patchHtml\(D\.querySelector\('\.nv-view'\), listViewHtml\(state\.view\), true\);/.test(desk) &&
+      /patchHtml\(node\.querySelector\('\.nv-pbody'\), phoneScreenHtml\(\), true\);/.test(phone),
   );
   check(
     'one draw builds only the layout that is on screen and empties the other',
-    /var phone = isPhone\(\);\n\s*if \(phone\) \{ clearDesk\(\); renderPhone\(\); \} else \{ renderDesk\(\); clearPhone\(\); \}/.test(
+    /const phone = phoneLayout\(\);\n\s*if \(phone\) \{\s*resetDesktop\(\);\s*drawPhone\(\);\s*\} else \{\s*drawDesktop\(\);\s*resetPhone\(\);\s*\}/.test(
       render,
     ),
   );
   check(
     "a draw ends the 'touched' state",
-    /S\.touched = false;/.test(render) && /S\.phoneDrawn = phone;/.test(render),
+    /state\.touched = false;/.test(render) && /state\.phoneDrawn = phone;/.test(render),
   );
   check(
     'the width where the layouts switch is the one in the stylesheet',
-    /function isPhone\(\) \{ return window\.innerWidth <= 760; \}/.test(tasks) &&
+    /function phoneLayout\(\) \{\s*return window\.innerWidth <= 760;\s*\}/.test(tasks) &&
       /@media \(max-width: 760px\) \{\n\s*\.nv-desk \{ display: none; \}\n\s*\.nv-phone \{ display: block; \}/.test(
         css,
       ),
   );
-  const resize = fn(tasks, 'onResize');
+  const resize = fnT(tasks, 'handleResize');
   check(
     'crossing that width draws the layout that just came on screen',
-    /if \(S && S\.ai && S\.phoneDrawn !== undefined && S\.phoneDrawn !== isPhone\(\)\) render\(\);/.test(
+    /if \(state && state\.ai && state\.phoneDrawn !== undefined && state\.phoneDrawn !== phoneLayout\(\)\)\s*draw\(\);/.test(
       resize,
     ) &&
-      /window\.addEventListener\("resize", onResize\);/.test(tasks) &&
-      /window\.removeEventListener\("resize", onResize\);/.test(tasks),
+      /window\.addEventListener\('resize', handleResize\);/.test(tasks) &&
+      /window\.removeEventListener\('resize', handleResize\);/.test(tasks),
   );
   check(
     'every click, key, edit, drop or paste inside the page marks it touched (capture phase, before the handlers)',
-    /\["click", "change", "submit", "input", "keydown", "dragstart", "drop", "paste"\]\.forEach\(function \(k\) \{ el\.addEventListener\(k, markTouched, true\); \}\);/.test(
+    /for \(const prop of \[\s*'click',\s*'change',\s*'submit',\s*'input',\s*'keydown',\s*'dragstart',\s*'drop',\s*'paste',\s*\]\) \{\s*node\.addEventListener\(prop, noteTouched, true\);\s*\}/.test(
       tasks,
-    ) && /function markTouched\(\) \{ if \(S\) S\.touched = true; \}/.test(tasks),
+    ) && /function noteTouched\(\) \{\s*if \(state\) state\.touched = true;\s*\}/.test(tasks),
   );
   check(
     'the search box redraws the list a moment after the last key, through put()',
-    /S\.qT = setTimeout\(function \(\) \{ if \(S && S\.root === el\) put\(S\.root\.querySelector\("\.nv-view"\), viewHtml\(S\.view\)\); \}, SEARCH_WAIT_MS\);/.test(
+    /state\.qT = setTimeout\(\(\) => \{\s*if \(state && state\.root === node\)\s*patchHtml\(state\.root\.querySelector\('\.nv-view'\), listViewHtml\(state\.view\)\);\s*\}, SEARCH_DELAY_MS\);/.test(
       tasks,
     ) &&
-      /var SEARCH_WAIT_MS = (\d+);/.test(tasks) &&
-      Number(/var SEARCH_WAIT_MS = (\d+);/.exec(tasks)[1]) <= 150,
+      /const SEARCH_DELAY_MS = (\d+);/.test(tasks) &&
+      Number(/const SEARCH_DELAY_MS = (\d+);/.exec(tasks)[1]) <= 150,
   );
   check(
     'closing the page drops the pending search redraw',
-    /clearTimeout\(S\.poll\);\n\s*clearTimeout\(S\.qT\);/.test(tasks),
+    /clearTimeout\(state\.poll\);\n\s*clearTimeout\(state\.qT\);/.test(tasks),
   );
   check(
     'the poll and the fresh answer still call render() (it is put() that decides)',
-    /await load\(\); render\(\); schedulePoll\(\);/.test(tasks) &&
-      /if \(!\(S\.sheet \|\| S\.layer \|\| S\.sel\)\) render\(\);/.test(tasks),
+    /await refreshData\(\);\s*draw\(\);\s*queuePoll\(\);/.test(tasks) &&
+      /if \(!\(state\.sheet \|\| state\.layer \|\| state\.sel\)\) draw\(\);/.test(tasks),
   );
   check(
     'the details layer is always written (forms and sheets live there)',
-    /L\.innerHTML = \(S\.layer === "form"/.test(fn(tasks, 'renderLayer')),
+    /bucket\.innerHTML =\s*\(state\.layer === 'form'/.test(fnT(tasks, 'drawLayer')),
   );
 }
 check(
@@ -241,17 +246,17 @@ check(
 
 // ───────── Partners: the same list is not drawn again ─────────
 {
-  const list = fn(ws, 'veDanhSach');
-  check('found veDanhSach()', list.length > 500);
-  const iSame = list.indexOf('if (host.__wsHtml === html) return;'),
-    iWrite = list.indexOf('host.innerHTML = html;');
+  const list = fn(ws, 'drawList');
+  check('found drawList()', list.length > 500);
+  const iSame = list.indexOf('if (box.__wsHtml === html) return;'),
+    iWrite = list.indexOf('box.innerHTML = html;');
   check(
     'the list returns before writing when the HTML is what the rows already show',
     iSame > 0 && iWrite > iSame,
   );
   check(
     'it remembers what it wrote',
-    /host\.innerHTML = html;\n\s*host\.__wsHtml = html;/.test(list),
+    /box\.innerHTML = html;\n\s*box\.__wsHtml = html;/.test(list),
   );
   check(
     "the 'Show more' button is part of the compared HTML",
@@ -259,21 +264,22 @@ check(
   );
   check(
     'nothing is bound or measured again for a list that was kept',
-    list.indexOf('noiDanhSach(host);') > iWrite && list.indexOf('watchCardTags(host);') > iWrite,
+    list.indexOf('wireList(box);') > iWrite && list.indexOf('watchChips(box);') > iWrite,
   );
   check(
     'the mini card is only hidden when the rows are really replaced',
-    (list.match(/anTheMini\(\);/g) || []).length === 3 &&
-      list.indexOf('anTheMini();   // the rows are about to be replaced') > iSame,
+    (list.match(/hideTip\(\);/g) || []).length === 3 &&
+      list.lastIndexOf('hideTip();') > iSame &&
+      list.lastIndexOf('hideTip();') < iWrite,
   );
   check(
     'the loading and the empty line forget the remembered list (so a real list after them is drawn)',
-    (list.match(/host\.__wsHtml = null;/g) || []).length === 2,
+    (list.match(/box\.__wsHtml = null;/g) || []).length === 2,
   );
 }
 {
-  const src = fn(ws, 'listSoon');
-  check('found listSoon()', src.length > 60);
+  const src = fn(ws, 'drawListSoon');
+  check('found drawListSoon()', src.length > 60);
   const timers = [];
   let draws = 0;
   const env = {
@@ -289,9 +295,9 @@ check(
   };
   const listSoon = new Function(
     'env',
-    'var active = env.active, S = env.S, veDanhSach = env.veDanhSach, setTimeout = env.setTimeout, listTimer = 0;\n' +
+    'var pageShown = env.active, view = env.S, drawList = env.veDanhSach, setTimeout = env.setTimeout, listDrawTimer = 0;\n' +
       src +
-      '\n  return listSoon;',
+      '\n  return drawListSoon;',
   )(env);
   listSoon();
   listSoon();
@@ -301,27 +307,34 @@ check(
   check('which then happens once', draws === 1);
   listSoon();
   check('a later answer asks again', timers.length === 1);
-  const load = (ws.match(/async function taiDanhSach\(\) \{[\s\S]*?\n  \}/) || [''])[0];
+  // fetchLists starts the three side requests through refreshSideState.
+  const load =
+    (ws.match(/async function fetchLists\(\) \{[\s\S]*?\n\t\}/) || [''])[0] +
+    (ws.match(/function refreshSideState\(\) \{[\s\S]*?\n\t\}/) || [''])[0];
   check(
     'the Auto state, the job counts and the unread marks share that one draw',
-    (load.match(/listSoon\(\);/g) || []).length === 3 &&
-      !/\.then\(function \(ok\) \{ if \(ok && active && S\.loai === "agent"\) veDanhSach\(\); \}\)/.test(
+    /refreshSideState\(\);/.test(load) &&
+      (load.match(/drawListSoon\(\);/g) || []).length === 3 &&
+      !/\.then\(function \(fresh\) \{\s*if \(fresh && pageShown && view\.loai === 'agent'\) drawList\(\);/.test(
         load,
       ),
   );
 }
 check(
   'the default choice is settled before the list is drawn (it used to be drawn, then drawn again with the row lit)',
-  (ws.match(/chonSan\(\); veTrai\(\); chonMacDinh\(\);/g) || []).length === 8 &&
-    !/[^ ]veTrai\(\); chonMacDinh\(\);/.test(
-      ws.replace(/chonSan\(\); veTrai\(\); chonMacDinh\(\);/g, ''),
+  /function reloadView\(\) \{\s*presetChoice\(\);\s*drawLeft\(\);\s*return openDefault\(\);\s*\}/.test(
+    ws,
+  ) &&
+    (ws.match(/reloadView\(\);/g) || []).length === 7 &&
+    !/drawLeft\(\);\s*(return )?openDefault\(\);/.test(
+      ws.replace(/presetChoice\(\);\s*drawLeft\(\);\s*return openDefault\(\);/, ''),
     ),
 );
 {
-  const src = fn(ws, 'chonSan');
+  const src = fn(ws, 'presetChoice');
   const mk = (list, chosen) => {
     const S = { loai: 'agent', chon: { agent: chosen } };
-    new Function('S', 'danhSach', src + '\n  chonSan();')(S, () => list);
+    new Function('view', 'currentList', src + '\n  presetChoice();')(S, () => list);
     return S.chon.agent;
   };
   check(
@@ -340,9 +353,9 @@ check(
 }
 check(
   "the tag fitting is not run a second time by the observer's first report (same column width)",
-  /S\.tagFitW = host\.clientWidth;/.test(fn(ws, 'fitCardTags')) &&
-    /if \(typeof w === "number" && w > 0 && w === S\.tagFitW\) return;\n\s*fitCardTags\(host\);/.test(
-      fn(ws, 'watchCardTags'),
+  /view\.tagFitW = box\.clientWidth;/.test(fn(ws, 'fitChips')) &&
+    /if \(typeof width === 'number' && width > 0 && width === view\.tagFitW\) return;\n\s*fitChips\(box\);/.test(
+      fn(ws, 'watchChips'),
     ),
 );
 

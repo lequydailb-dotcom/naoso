@@ -86,12 +86,29 @@ check(
 // ============================================================
 check(
   'có helper phân trang dùng chung',
-  /function pager\(box, items, perPage, renderPage, emptyHtml(, opts)?\)/.test(CONSOLE),
+  /function pager\(box, \w+, perPage, renderPage, \w+(, opts)?\)/.test(CONSOLE),
 );
 check('CSS thanh lật trang gom về một chỗ', /\.nt-pager \{/.test(CSS));
 
 // Ba chỗ dùng, và KHÔNG chỗ nào tự vẽ lại nút Trước/Sau.
-const dung = (CONSOLE.match(/\bpager\(/g) || []).length;
+// Count real code only (comments stripped): the definition, the calls in console.js, and the other
+// pages that reach it as window.NaotaPager.
+const khongChuThich = (s) => s.replace(/^\s*\/\/.*$/gm, '');
+const dung =
+  (khongChuThich(CONSOLE).match(/\bpager\(/g) || []).length +
+  fs
+    .readdirSync(path.join(ROOT, 'dashboard'))
+    .filter((f) => f.endsWith('.js') && f !== 'console.js')
+    .reduce(
+      (n, f) =>
+        n +
+        (
+          khongChuThich(fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8')).match(
+            /NaotaPager\(/g,
+          ) || []
+        ).length,
+      0,
+    );
 check('dùng ở ít nhất 4 chỗ (loop, nhật ký học, commit học, bảng lượt gần nhất)', dung >= 4, dung);
 check(
   'CANARY: khối phân trang cũ của trang Việc định kỳ đã gỡ, không còn bản thứ hai',
@@ -132,8 +149,8 @@ global.window = {
     ),
 };
 
-const src = CONSOLE.slice(CONSOLE.indexOf('function pager(box, items'));
-const body = src.slice(0, src.indexOf('\n  }\n') + 5);
+const src = CONSOLE.slice(CONSOLE.indexOf('function pager(box, '));
+const body = src.slice(0, src.indexOf('\n\t}\n') + 4);
 const pager = new Function('return ' + body.trim())();
 const box = {
   innerHTML: '',

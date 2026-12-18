@@ -46,7 +46,7 @@ check(
 );
 check(
   'console.js gắn handler thu/mở và lưu localStorage',
-  cjs.indexOf('"naota_vault_thu"') !== -1 &&
+  /['"]naota_vault_thu['"]/.test(cjs) &&
     cjs.indexOf('vtCollapse') !== -1 &&
     cjs.indexOf('vtExpand') !== -1,
 );
@@ -65,12 +65,12 @@ check(
 );
 check(
   'title-bar toggle uses the panel-left icon, not the clock',
-  /cp-side-toggle[^\n]*\n[^\n]*ic\("panel-left"\)/.test(cjs) &&
-    !/cp-side-toggle[^\n]*ic\("history"\)/.test(cjs),
+  /cp-side-toggle[^<]*?ic\(['"]panel-left['"]\)/.test(cjs) &&
+    !/cp-side-toggle[^<]*?ic\(['"]history['"]\)/.test(cjs),
 );
 check(
   'the corner collapse button closes the drawer on a phone',
-  /function _addSideFoldButtons\([\s\S]*?if \(narrow\(\)\) page\.classList\.remove\("side-open"\)/.test(
+  /function _addSideFoldButtons\((\w+),[\s\S]*?if \(narrow\(\)\) \1\.classList\.remove\(['"]side-open['"]\)/.test(
     cjs,
   ),
 );
@@ -81,9 +81,9 @@ check(
 );
 check(
   'có nút thu ngay trên panel (cside-thu-btn), gắn SAU NaotaChatSide.mount',
-  cjs.indexOf('foldBtn.className = "cside-thu-btn"') !== -1 &&
-    cjs.indexOf('window.NaotaChatSide.mount(el.querySelector("#chatPageSide"))') <
-      cjs.lastIndexOf('_addSideFoldButtons(page, sideEl)'),
+  cjs.indexOf("foldButton.className = 'cside-thu-btn'") !== -1 &&
+    cjs.indexOf("window.NaotaChatSide.mount(node.querySelector('#chatPageSide'))") <
+      cjs.lastIndexOf('_addSideFoldButtons(page, sideNode)'),
 );
 check(
   'luật thu khoá trong media min-width (không đụng drawer mobile)',
@@ -91,12 +91,9 @@ check(
 );
 check(
   'màn hẹp vẫn là drawer (side-open giữ nguyên)',
-  cjs.indexOf('page.classList.toggle("side-open")') !== -1,
+  cjs.indexOf("page.classList.toggle('side-open')") !== -1,
 );
-check(
-  'trạng thái thu cột lịch sử có nhớ qua localStorage',
-  cjs.indexOf('"naota_chatside_thu"') !== -1,
-);
+check('trạng thái thu cột lịch sử có nhớ qua localStorage', /['"]naota_chatside_thu['"]/.test(cjs));
 
 // ---- 3. Khung HỘI THOẠI (cột phải màn chính) - thu co VÀO BÊN PHẢI ----
 check(
@@ -134,7 +131,7 @@ check(
 );
 check(
   'console.js gắn handler + nhớ localStorage naota_chatcol_thu',
-  cjs.indexOf('"naota_chatcol_thu"') !== -1 &&
+  /['"]naota_chatcol_thu['"]/.test(cjs) &&
     cjs.indexOf('chatColThu') !== -1 &&
     cjs.indexOf('chatColMo') !== -1,
 );

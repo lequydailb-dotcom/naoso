@@ -116,18 +116,18 @@ function fakeDoc(execResult) {
 
   check(
     'Team copyMsg uses the shared helper and reports success or failure',
-    /var run = A && A\.copy \? A\.copy\(text\) : Promise\.resolve\(false\);/.test(teamsJs) &&
-      /setNote\(tw\(ok \? "teams\.copied" : "common\.copy_fail"\)\)/.test(teamsJs) &&
+    /var runFn = acts && acts\.copy \? acts\.copy\(textVal\) : Promise\.resolve\(false\);/.test(teamsJs) &&
+      /showNote\(tr\(isOk \? 'teams\.copied' : 'common\.copy_fail'\)\)/.test(teamsJs) &&
       !/navigator\.clipboard/.test(teamsJs),
   );
   check(
     'main chat copyText goes through the shared helper',
-    /function copyText\(s\) \{ return window\.NaotaActs\.copy\(s\); \}/.test(app) &&
+    /function copyText\(str\) \{\s*return window\.NaotaActs\.copy\(str\);\s*\}/.test(app) &&
       !/function copyFallback/.test(app),
   );
   check(
     'chat-render.js code and artifact copy use the shared helper when present',
-    /window\.NaotaActs && window\.NaotaActs\.copy\) return window\.NaotaActs\.copy\(text\)/.test(
+    /window\.NaotaActs && window\.NaotaActs\.copy\)\s*return window\.NaotaActs\.copy\(text\)/.test(
       render,
     ),
   );

@@ -158,7 +158,7 @@ check(
 js = (ROOT / 'dashboard/console.js').read_text(encoding='utf-8')
 check(
     "token mode names the sign-in's e-mail and plan while it runs",
-    'acctLine("anthropic-cli", d.auth_runs_on === "login" ? [d.email, d.plan] : [])' in js,
+    "acctLine('anthropic-cli', d.auth_runs_on === 'login' ? [d.email, d.plan] : [])" in js,
 )
 check(
     'the token row says which claude.ai account is in use',
@@ -167,8 +167,8 @@ check(
 check(
     'a button switches the claude.ai account',
     'data-conn-switch' in js
-    and 'startClaudeToken(el, box, "relogin")' in js
-    and 'CLAUDE_FLOWS.relogin = { ...CLAUDE_FLOWS.login, s1: "models.conn_s1_switch" }' in js,
+    and "startClaudeToken(el, box, 'relogin')" in js
+    and "CLAUDE_FLOWS.relogin = { ...CLAUDE_FLOWS.login, s1: 'models.conn_s1_switch' }" in js,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / f'dashboard/i18n/{lang}.json').read_text(encoding='utf-8'))
@@ -191,10 +191,10 @@ check(
 )
 check(
     'step 2 failing says step 1 is done, with a retry and Later that draws the card connected',
-    't("models.tok_backup_fail", { err })' in js
+    "t('models.tok_backup_fail', { err: errText })" in js
     and 'data-tok-retry' in js
     and 'data-tok-done' in js
-    and 'if (m0 && F.later)' in js,
+    and 'if (msgEl && F.later)' in js,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / f'dashboard/i18n/{lang}.json').read_text(encoding='utf-8'))

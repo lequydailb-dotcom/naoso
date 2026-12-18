@@ -163,7 +163,7 @@ check(
   'one card for the app (moved out of workspace.js)',
   crSrc.includes('el.id = "wsMiniTip"') &&
     !ws.includes('the.id = "wsMiniTip"') &&
-    ws.includes('window.NaotaColResize.miniTip.show(b,'),
+    ws.includes('window.NaotaColResize.miniTip.show(btn,'),
 );
 
 // pages
@@ -180,24 +180,26 @@ check(
 );
 check(
   'partners: the right panel folds away when let go narrow, keeping its width',
-  /if \(ben === "right" && tho && tho < NGUONG_AN_PHAI\) \{[\s\S]{0,400}luuBeRong\(ben, chanBeRong\(ben, w0, page\), page\);[\s\S]{0,80}datPhai\(false\);/.test(
+  /if \(side === 'right' && rawWidth && rawWidth < FOLD_RIGHT_AT\) \{[\s\S]{0,400}storeWidth\(side, clampWidth\(side, startWidth, pageEl\), pageEl\);[\s\S]{0,80}setRight\(false\);/.test(
     ws,
   ),
 );
 check(
   'team: list handle snaps to the 72px strip of team pictures (tm-mini), side panel folds with closeSide',
-  teams.includes('snap: { below: CR.FOLD_AT(220), to: LIST_MINI_W') &&
-    teams.includes('page.classList.toggle("tm-mini", !!on)') &&
-    teams.includes('collapse: { below: CR.FOLD_AT(300), run: function () { closeSide(); } }') &&
-    teams.includes('var LIST_MINI_W = 72;'),
+  /snap: \{\s*below: COL_RESIZE\.FOLD_AT\(220\),\s*to: LIST_COMPACT_WIDTH,/.test(teams) &&
+    teams.includes("pageEl.classList.toggle('tm-mini', !!isOn)") &&
+    /collapse: \{\s*below: COL_RESIZE\.FOLD_AT\(300\),\s*run: function \(\) \{\s*hideSidePanel\(\);\s*\},\s*\}/.test(
+      teams,
+    ) &&
+    teams.includes('var LIST_COMPACT_WIDTH = 72;'),
 );
 check(
   'team: the side handle is put back after every side redraw',
-  /attachSideResize\(side\);/.test(teams),
+  /wireSideResize\(sidePanel\);/.test(teams),
 );
 check(
   'team: hovering a team picture in the strip shows the shared card',
-  teams.includes('CR.miniTip.show(row, {'),
+  teams.includes('COL_RESIZE.miniTip.show(rowEl, {'),
 );
 check(
   'team CSS: widths from the handles, strip hides names and menus, handles only on wide screens',

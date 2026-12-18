@@ -1,36 +1,26 @@
-"""Bộ não thứ 10: Antigravity CLI (binary `agy`) - bản thay thế chính chủ của Gemini CLI.
+"""Antigravity CLI engine: drives Google's `agy` binary on the owner's own Google plan.
 
-**Vì sao có file này.** Ngày 18/06/2026 Google ngừng phục vụ Gemini CLI cho mọi tài khoản cá
-nhân (miễn phí, AI Pro, Ultra) với mã `UNSUPPORTED_CLIENT`, và chỉ sang Antigravity. Đường đi
-qua `gemini` vẫn giữ trong repo cho ai có giấy phép doanh nghiệp hoặc chạy bằng API key, còn
-người dùng cá nhân muốn xài gói Google của mình thì phải qua đây.
+Google stopped serving Gemini CLI to personal accounts on 2026-06-18 (`UNSUPPORTED_CLIENT`) and
+pointed them at Antigravity, so this is the route for anyone who wants their personal Google plan.
+The `gemini` route stays in the repo for enterprise licences and API keys. `agy` also exposes the
+exact model list of the Antigravity IDE picker, Claude models included.
 
-Cái được, so với Gemini CLI: `agy` cho chọn ĐÚNG những model hiện trong trình chọn của
-Antigravity IDE - gồm cả model không phải của Google (Claude). Nên "đổi model như Antigravity"
-làm được thật, không phải hứa.
+Ground rule of this module: ask the binary, never assume. Flags arrive and leave between `agy`
+releases (`--model` in 1.0.5, stable slugs in 1.1.5, `--output-format` for print mode in 1.1.8 and
+for `models`/`agents` in 1.1.12), so:
 
-**KỶ LUẬT CỦA FILE NÀY: ĐO, KHÔNG ĐOÁN.**
+- `agy --help` is read once, cached, and only flags it lists are ever passed;
+- the model list always comes from `agy models`, never from a table typed in here;
+- stream events are mapped across several shapes, and a line nobody understands is kept as text,
+  so a turn never ends as an empty bubble (the failure Gemini CLI used to show).
 
-Một driver CLI viết được chắc tay khi tác giả có binary trong tay và đọc `--help` thật. Ở đây
-KHÔNG có: máy dựng bản này bị chặn mạng nên không tải được `agy`, mà cờ dòng lệnh thì mỗi bản
-một khác (xem CHANGELOG của chính nó: `--model` có từ 1.0.5, slug ổn định từ 1.1.5,
-`--output-format` cho print mode từ 1.1.8, cho `models`/`agents` từ 1.1.12). Đoán cờ rồi ship
-là đúng kiểu sai mà file kia đã cố tránh.
-
-Nên file này KHÔNG cứng hoá gì cả. Nó:
-
-- đọc `agy --help` MỘT LẦN rồi nhớ, và chỉ truyền những cờ mà chính binary trên máy khai;
-- lấy danh sách model bằng `agy models`, không giữ bảng model chép tay (bảng chép tay là thứ
-  hỏng ngay lần Google đổi tên model, mà họ đổi liên tục);
-- ánh xạ sự kiện stream-json theo NHIỀU hình dạng, và cuối cùng luôn có lưới an toàn: dòng nào
-  không hiểu thì giữ nguyên làm chữ, chứ tuyệt đối không im lặng trả bong bóng rỗng - đó đúng
-  là triệu chứng đã gặp với Gemini CLI.
-
-Chỗ nào chưa đo được thì ghi thẳng "CHƯA ĐO" trong chú thích thay vì làm ra vẻ chắc chắn.
+Where a behaviour has not been measured on a real binary, the comment says so.
 """
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import os
@@ -48,2420 +38,2489 @@ import localefmt
 import own_writes
 from claude_cli import _ACTIVE_PROCS, _PROC_LOCK, _home_dir, _kill_tree, _no_window, tim_binary
 
-# Model mặc định khi người dùng chưa chọn gì. KHÔNG phải bảng model: chỉ là hạt giống để lượt
-# đầu chạy được nếu `agy models` chưa kịp trả lời. Danh sách thật luôn lấy từ CLI.
-MODEL_MAC_DINH = ""     # rỗng = không truyền --model, để CLI dùng model nó đang đặt
+# Empty means "pass no --model": the CLI keeps whatever model it has selected. This is only a
+# seed for a first turn, the real list always comes from `agy models`.
+DEFAULT_MODEL = ''
 
-# Lệnh cài chính chủ, hiện nguyên văn cho người dùng chép.
-LENH_CAI = {
-    "linux": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-    "mac": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-    "windows": "irm https://antigravity.google/cli/install.ps1 | iex",
+_INSTALL_URL = 'https://antigravity.google/cli/install'
+# The official one-line installers, shown verbatim so the owner can copy them.
+INSTALL_COMMANDS = {
+    'linux': f'curl -fsSL {_INSTALL_URL}.sh | bash',
+    'mac': f'curl -fsSL {_INSTALL_URL}.sh | bash',
+    'windows': f'irm {_INSTALL_URL}.ps1 | iex',
 }
 
 
 def lenh_cai() -> str:
-    return LENH_CAI["windows"] if os.name == "nt" else LENH_CAI["linux"]
+    """The install command for the OS this server runs on."""
+    platform = 'windows' if os.name == 'nt' else 'linux'
+    return INSTALL_COMMANDS[platform]
 
 
-def find_antigravity_cli() -> Optional[str]:
-    """Tìm binary `agy`. Cửa thoát NAOTA_AGY_BIN cho máy cài chỗ lạ.
-
-    Trình cài chính chủ thả vào `~/.local/bin/agy`, mà thư mục đó KHÔNG chắc nằm trong PATH của
-    tiến trình Naota - dịch vụ systemd và app trên macOS đều được cấp một PATH rất ngắn. Nên
-    phải soi tay chỗ đó thay vì tin mỗi `which`.
-    """
-    envp = (os.environ.get("NAOTA_AGY_BIN") or "").strip()
-    if envp:
-        try:
-            if Path(envp).exists():
-                return envp
-        except Exception:
-            pass
-    cli = tim_binary("agy")
-    if cli:
-        return cli
-    home = _home_dir()
-    ung_vien = [
-        home / ".local" / "bin" / "agy",
-        home / ".antigravity" / "bin" / "agy",
-        Path("/usr/local/bin/agy"),
-        Path("/opt/homebrew/bin/agy"),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "antigravity" / "agy.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe",   # official Windows installer
-        Path(os.environ.get("APPDATA", "")) / "npm" / "agy.cmd",
-    ]
-    for p in ung_vien:
-        try:
-            if p.exists():
-                return str(p)
-        except Exception:
-            pass
+def _first_existing(paths) -> Optional[str]:
+    for candidate in paths:
+        # an unreadable location just counts as absent
+        with contextlib.suppress(Exception):
+            if candidate.exists():
+                return str(candidate)
     return None
 
 
-# ---------------------------------------------------------------------------
-# Dò năng lực của binary đang cài (thay cho việc đoán cờ)
-# ---------------------------------------------------------------------------
-_HELP_CACHE: dict = {"path": None, "text": "", "ts": 0.0}
-_HELP_TTL = 300.0     # 5 phút: đủ để một phiên chat không đẻ tiến trình mỗi lượt, mà nâng cấp
-                      # bản CLI xong cũng không phải khởi động lại Naota mới nhận cờ mới.
-_HELP_TTL_LOI = 120.0  # kết quả RỖNG cũng phải nhớ: binary hỏng mà cứ chạy lại `--help` 20s
-                       # mỗi lượt gọi là tự biến một CLI hỏng thành cả app đơ (từng xảy ra:
-                       # mọi trang cùng đứng hình khi `agy` treo).
+def _install_locations() -> list:
+    """Where the installers put `agy`. systemd units and macOS apps get a very short PATH, so
+    `~/.local/bin` (the official target) is looked at by hand."""
+    user_home = _home_dir()
+    local_app = Path(os.environ.get('LOCALAPPDATA', ''))
+    roaming = Path(os.environ.get('APPDATA', ''))
+    return [
+        user_home / '.local' / 'bin' / 'agy',
+        user_home / '.antigravity' / 'bin' / 'agy',
+        Path('/usr/local/bin/agy'),
+        Path('/opt/homebrew/bin/agy'),
+        local_app / 'Programs' / 'antigravity' / 'agy.exe',
+        local_app / 'agy' / 'bin' / 'agy.exe',
+        roaming / 'npm' / 'agy.cmd',
+    ]
+
+
+def find_antigravity_cli() -> Optional[str]:
+    """Path of the `agy` binary, or None. NAOTA_AGY_BIN points at an unusual install."""
+    override = (os.environ.get('NAOTA_AGY_BIN') or '').strip()
+    if override and _first_existing([Path(override)]):
+        return override
+    on_path = tim_binary('agy')
+    if on_path:
+        return on_path
+    return _first_existing(_install_locations())
+
+
+# ---- What the installed binary supports (read from its --help) ----
+
+_HELP_CACHE: dict = {'path': None, 'text': '', 'ts': 0.0}
+# Five minutes keeps a chat from spawning `--help` every turn, yet an upgraded CLI is picked up
+# without restarting Naota.
+_HELP_FRESH_S = 300.0
+# An empty answer is cached too, for less time: re-running a hung `--help` (20 s) on every call
+# once froze every dashboard page together.
+_HELP_EMPTY_FRESH_S = 120.0
 
 
 def _help_text() -> str:
-    """Nội dung `agy --help`, nhớ trong RAM. Rỗng nếu không chạy được."""
-    cli = find_antigravity_cli()
-    if not cli:
-        return ""
-    now = time.time()
-    # Cache CẢ kết quả rỗng (TTL ngắn hơn): điều kiện cũ đòi text khác rỗng nên một binary
-    # hỏng là `--help` chạy lại đủ 20s ở MỌI lượt gọi - đúng lỗ đã góp phần treo cả dashboard.
-    if _HELP_CACHE["path"] == cli and now - _HELP_CACHE["ts"] < (
-            _HELP_TTL if _HELP_CACHE["text"] else _HELP_TTL_LOI):
-        return _HELP_CACHE["text"]
+    """`agy --help` output, cached in memory; '' when the binary cannot run."""
+    binary = find_antigravity_cli()
+    if not binary:
+        return ''
+    asked_at = time.time()
+    cached = _HELP_CACHE
+    ttl = _HELP_FRESH_S if cached['text'] else _HELP_EMPTY_FRESH_S
+    if cached['path'] == binary and asked_at - cached['ts'] < ttl:
+        return cached['text']
     try:
-        # stdin=DEVNULL: `agy` chưa đăng nhập (hoặc lần chạy đầu) là mở menu tương tác rồi
-        # ngồi chờ bàn phím - cắt stdin thì nó thoát ngay thay vì ăn trọn timeout.
-        r = subprocess.run([cli, "--help"], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=20, creationflags=_no_window(),
-                           stdin=subprocess.DEVNULL)
-        txt = (r.stdout or "") + "\n" + (r.stderr or "")
+        # With no session `agy` opens an interactive menu; a closed stdin makes it exit at once.
+        proc = subprocess.run(
+            [binary, '--help'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            creationflags=_no_window(),
+        )
+        help_out = '\n'.join((proc.stdout or '', proc.stderr or ''))
     except Exception:
-        txt = ""
-    _HELP_CACHE.update(path=cli, text=txt, ts=now)
-    return txt
+        help_out = ''
+    cached.update(path=binary, text=help_out, ts=asked_at)
+    return help_out
 
 
-def co_co(*ten_co: str) -> bool:
-    """Binary trên máy CÓ khai cờ này không (`--help` nhắc tới nó).
-
-    Truyền một cờ mà bản CLI chưa có là nó thoát ngay với "unknown flag" - hỏng cả lượt chat
-    chỉ vì một tuỳ chọn phụ. Hỏi trước rồi mới truyền thì bản cũ vẫn chạy, chỉ mất tính năng.
-    """
-    txt = _help_text()
-    if not txt:
-        return False
-    return any(c in txt for c in ten_co)
+# An unknown flag makes `agy` exit before answering, which would cost the whole turn for an
+# optional feature; asking first, an older CLI simply goes without it.
+def co_co(*flags: str) -> bool:
+    """True when the local `--help` mentions any of these flags."""
+    help_out = _help_text()
+    return bool(help_out) and any(flag in help_out for flag in flags)
 
 
-# ---- Mức effort: chỉ truyền khi CHÍNH `--help` khai cả cờ LẪN giá trị ----
-#
-# Cùng tinh thần `co_co` nhưng chặt hơn một nấc, vì ở đây sai không chỉ mất một tuỳ chọn: một
-# cờ `--effort` có thật mà chỉ nhận `low|high` thì gửi "medium" là CLI thoát ngay, hỏng trọn
-# lượt chat. Nên phải thấy TÊN CỜ trong help, và thấy CẢ GIÁ TRỊ định gửi, mới truyền.
-#
-# Hệ quả thành thật: bản CLI nào không liệt kê giá trị trong help thì Naota không truyền gì
-# cả, và độ sâu suy nghĩ rơi về câu nhắc trong prompt. Đó là chủ ý - thà mất một tuỳ chọn còn
-# hơn đoán một giá trị rồi làm hỏng lượt chat của người dùng. Khi CLI khai rõ ra thì phần này
-# tự chạy, khỏi sửa code.
-_CO_EFFORT = ("--effort", "--reasoning-effort")
+# ---- Reasoning effort ----
+# Passed only when --help lists both the flag and the very value: a real `--effort` that accepts
+# only `low|high` exits on "medium" and loses the turn. With nothing listed the prompt carries the
+# depth hint instead, and this starts working on its own once a CLI documents it.
+_EFFORT_FLAGS = ('--effort', '--reasoning-effort')
 
 
 def co_effort(muc: Optional[str]) -> list:
-    """['--effort', '<muc>'] nếu bản CLI này khai đủ cả hai, không thì [] (không truyền gì)."""
-    if not muc:
+    """['--effort', level] when this CLI documents both, else []."""
+    level = str(muc) if muc else ''
+    help_out = _help_text() if level else ''
+    if not (help_out and re.search(rf'\b{re.escape(level)}\b', help_out)):
         return []
-    txt = _help_text()
-    if not txt or not re.search(r"\b" + re.escape(str(muc)) + r"\b", txt):
-        return []
-    for co in _CO_EFFORT:
-        if co in txt:
-            return [co, str(muc)]
-    return []
+    flag = next((name for name in _EFFORT_FLAGS if name in help_out), None)
+    return [flag, level] if flag else []
 
 
-# ---- Model TỰ MANG mức nghĩ trong tên: truyền thêm `--effort` là XUNG ĐỘT ----
-#
-# `agy models` trả về tên model đã gắn sẵn mức nghĩ ở đuôi: `gemini-3.8-flash-medium`,
-# `gemini-3.6-flash-high`... Với những model đó, CHỌN MODEL CHÍNH LÀ CHỌN MỨC NGHĨ, nên `agy`
-# từ chối chạy khi còn kèm cờ (đã gặp):
-#
-#     invalid model selection (--model "gemini-3.8-flash-medium" --effort "high"):
-#     --model gemini-3.8-flash-medium conflicts with --effort=high
-#
-# `co_effort` KHÔNG bắt được ca này, và đó là chỗ đáng ghi lại: nó hỏi `--help` xem cờ có tồn
-# tại không, mà cờ tồn tại thật, giá trị "high" cũng được khai thật. Cái sai nằm ở chỗ GHÉP cờ
-# đúng với một model đã khoá - một điều kiện chỉ đọc được từ TÊN MODEL. Và nó hỏng nặng chứ
-# không nhẹ: CLI chết ngay lúc đọc cờ, chưa gọi tới model, nên MỌI lượt chat trên model đó đều
-# mất trắng cho tới khi người dùng tự đổi model hoặc hạ độ sâu suy nghĩ.
-_DUOI_KHOA_EFFORT = ("low", "medium", "high", "xhigh", "max", "minimal")
-_MODEL_XUNG_EFFORT: set = set()   # model bị CHÍNH CLI báo xung đột - nhớ để lượt sau khỏi thử
+# ---- Models whose name already fixes the effort ----
+# `agy models` lists names that end in an effort level (a "-medium" or "-high" flash model):
+# picking the model IS picking the effort, and agy refuses the pair with an "invalid model
+# selection ... conflicts with --effort=high" error. `co_effort` cannot catch it, since flag and
+# value are both real; only the model name tells.
+# The CLI dies while parsing flags, so every turn on that model would be lost.
+_EFFORT_SUFFIXES = ('low', 'medium', 'high', 'xhigh', 'max', 'minimal')
+# Models the CLI itself reported as conflicting, so the next turn skips the flag straight away.
+_EFFORT_REFUSED: set = set()
 
 
-def nho_model_xung_effort(model) -> None:
-    """Nhớ trong phiên: model này bị `agy` từ chối khi kèm `--effort`.
-
-    Để lượt sau đi thẳng đường không cờ thay vì tốn thêm một tiến trình hỏng nữa. Chỉ nhớ trong
-    RAM: một bản `agy` mới có thể bỏ luật xung đột, mà ghi ra đĩa thì cái nhớ sai sống dai hơn
-    cái sai nó vá.
-    """
-    ten = str(model or "").strip().lower()
-    if ten:
-        _MODEL_XUNG_EFFORT.add(ten)
+def _model_key(model) -> str:
+    return str(model or '').strip().lower()
 
 
+# Memory only, on purpose: a newer agy may drop the rule, and a stale note on disk would outlive
+# the bug it works around.
+def remember_effort_conflict(model) -> None:
+    """Note for this process that `agy` refused `--effort` with this model."""
+    key = _model_key(model)
+    if key:
+        _EFFORT_REFUSED.add(key)
+
+
+# A model really named `...-max` that does accept the flag loses it here and falls back to the
+# prompt hint. That is the cheap side of the mistake; the other side loses the turn.
 def model_khoa_effort(model) -> bool:
-    """Tên model này đã tự mang sẵn mức nghĩ -> KHÔNG được truyền `--effort` nữa.
-
-    Nói thẳng cái giá của cách nhận diện bằng đuôi tên: một model thật sự tên đuôi `-max` mà
-    vẫn nhận `--effort` sẽ bị bỏ cờ oan, và độ sâu rơi về câu nhắc trong prompt. Đó là hướng
-    sai ĐÚNG - bỏ sót một tuỳ chọn thì người dùng vẫn có câu trả lời, còn ghép sai là mất trọn
-    lượt chat kèm một câu lỗi tiếng Anh họ không sửa được gì.
-    """
-    ten = str(model or "").strip().lower()
-    if not ten:
-        return False
-    if ten in _MODEL_XUNG_EFFORT:
+    """True when the model name already carries an effort level, so `--effort` must not be sent."""
+    key = _model_key(model)
+    if key in _EFFORT_REFUSED:
+        # the CLI itself already said no for this one
         return True
-    duoi = ten.rsplit("-", 1)[-1] if "-" in ten else ""
-    return duoi in _DUOI_KHOA_EFFORT
+    _, dash, tail = key.rpartition('-')
+    return bool(dash) and tail in _EFFORT_SUFFIXES
 
 
-def _la_loi_xung_effort(loi: str) -> bool:
-    """Câu lỗi này có phải là "model đã khoá mức nghĩ mà còn kèm --effort" không.
+# Matched broadly on purpose for wordings not measured yet: a false hit costs one rerun without
+# the flag, a miss costs the owner the answer.
+def _is_effort_conflict(message: str) -> bool:
+    """The error says the model and `--effort` do not go together."""
+    low = (message or '').lower()
+    markers = (
+        'conflict',
+        'invalid model selection',
+        'cannot be used with',
+        'incompatible',
+        'not supported',
+        'not compatible',
+    )
+    return 'effort' in low and any(marker in low for marker in markers)
 
-    Lưới an toàn cho những hình dạng xung đột CHƯA ĐO ĐƯỢC (model không hỗ trợ suy nghĩ, bản
-    CLI đổi câu chữ, đuôi tên model kiểu mới). Nhận rộng có chủ đích: đoán nhầm thì cùng lắm
-    chạy lại một lượt không cờ, còn bỏ sót là người dùng mất câu trả lời.
-    """
-    l = (loi or "").lower()
-    if "effort" not in l:
-        return False
-    return any(k in l for k in ("conflict", "invalid model selection", "cannot be used with",
-                                "incompatible", "not supported", "not compatible"))
 
-
-# ---- Nhà cung cấp gãy TẠM THỜI: chờ một nhịp rồi hỏi lại, đừng giết cả lượt ----
-#
-# Nguyên văn thứ `agy` in ra rồi thoát mã 1:
-#
-#     failed to send message: send failed; already reported to the user: Eligibility check
-#     failed: failed to get load code assist response: UNAVAILABLE (code 503): The service is
-#     currently unavailable.
-#
-# 503 là phía Google đang trục trặc, KHÔNG phải cấu hình sai và cũng không phải hết hạn mức.
-# Việc đúng là chờ rồi hỏi lại - đúng cách `engine.py` đã đối xử với 429/503 của các API từ
-# lâu (xem `_RETRY_STATUS`). Đường CLI thì chưa có gì cả: gãy một cái là người dùng lãnh trọn
-# một câu tiếng Anh sáu dòng và mất lượt chat, dù chỉ cần đợi vài giây.
-_LOI_TAM_THOI = (
-    "unavailable", "temporarily", "try again", "timeout", "timed out", "deadline exceeded",
-    "connection reset", "connection refused", "eof", "bad gateway", "service unavailable",
-    "internal error", "overloaded", "too many requests",
+# ---- Provider hiccups: wait a beat and ask again instead of losing the turn ----
+# When Google's side is down agy exits with code 1 after a long chain ending in "UNAVAILABLE
+# (code 503): The service is currently unavailable." That is an outage, not a wrong setting and
+# not an exhausted quota, so the right move is to wait and retry, the same way `engine.py`
+# treats 429/503 from the APIs (`_RETRY_STATUS`).
+_TRANSIENT_WORDS = (
+    'unavailable',
+    'temporarily',
+    'try again',
+    'timeout',
+    'timed out',
+    'deadline exceeded',
+    'connection reset',
+    'connection refused',
+    'eof',
+    'bad gateway',
+    'service unavailable',
+    'internal error',
+    'overloaded',
+    'too many requests',
 )
-_MA_TAM_THOI = ("code 429", "code 500", "code 502", "code 503", "code 504",
-                "429", "500 ", "502 ", "503", "504 ")
+_TRANSIENT_CODES = tuple(f'code {n}' for n in (429, 500, 502, 503, 504)) + (
+    '429',
+    '500 ',
+    '502 ',
+    '503',
+    '504 ',
+)
+# Waiting cannot fix these: the plan's allowance is used up, or the request itself is wrong.
+_PERMANENT_WORDS = (
+    'quota',
+    'exhausted',
+    'rate limit exceeded',
+    'insufficient',
+    'not found',
+    'invalid',
+    'permission denied',
+    'unauthor',
+)
 
 
-def _la_het_gio_luot(loi: str) -> bool:
-    """`agy` stopped the turn itself because it ran past `--print-timeout` (the cap Naota sets).
-
-    Example: a 70-step turn ended with "[agy] print timeout after 15m0s
-    with turn in progress; returning partial output". The word "timeout" made Naota call it a
-    temporary Google outage and claim two retries. It is neither: the turn was simply too long,
-    and running it again would redo every step (messages sent, files written).
-    """
-    l = (loi or "").lower()
-    return "print timeout" in l or "returning partial output" in l or (
-        "timeout" in l and "turn in progress" in l)
+# Its tail reads like "[agy] print timeout after 15m0s with turn in progress; returning partial
+# output". The word "timeout" once made this look like a Google outage worth two retries. It is
+# neither: the turn was too long, and a rerun would repeat every step it already took.
+def _la_het_gio_luot(message: str) -> bool:
+    """agy ended the turn itself on reaching `--print-timeout`, the cap Naota passes."""
+    low = (message or '').lower()
+    if 'print timeout' in low or 'returning partial output' in low:
+        return True
+    return 'timeout' in low and 'turn in progress' in low
 
 
-# What Naota hands `agy --print-timeout` when there is no cap. Left unset, agy cuts itself off at minute 5, so
-# "no cap" still has to pass a number: 30 days is far past any real turn. Go duration syntax, like "900s".
-NO_CAP_PRINT_TIMEOUT = "720h"
-# The suggest mode does not auto-approve tools, and nobody has measured whether headless agy then stops to ask (which
-# would hang forever), so with no cap set that mode alone keeps the old 15-minute safety net.
-SUGGEST_MODE_CAP = 900.0
+# Sent as `agy --print-timeout` when there is no cap. Left unset agy stops itself at minute 5,
+# so "no cap" still needs a number; 30 days (Go duration syntax) is beyond any real turn.
+NO_CAP_PRINT_TIMEOUT = '720h'
+# suggest does not auto-approve tools and nobody has measured whether headless agy then waits
+# for an answer forever, so with no cap configured that mode alone keeps the 15-minute net.
+SUGGEST_MODE_CAP = 15 * 60.0
 
 
+# Long tool work kept hitting the old 15-minute default. Claude Code and Codex have no wall clock
+# either, and Stop still ends a turn whenever the owner wants.
 def turn_cap_seconds() -> float:
-    """The time cap for one `agy` turn from NAOTA_AGY_TIMEOUT, in seconds; 0 means no cap (the default).
-
-    heavy tool work kept hitting the old 15-minute default and stopping half way. Claude Code
-    and Codex have no wall-clock cap either; the Stop button still ends a turn at any moment.
-    """
+    """Seconds one `agy` turn may run, from NAOTA_AGY_TIMEOUT; 0 (the default) means no cap."""
+    raw = os.environ.get('NAOTA_AGY_TIMEOUT') or 0
     try:
-        return max(0.0, float(os.environ.get("NAOTA_AGY_TIMEOUT") or 0))
+        seconds = float(raw)
     except ValueError:
-        return 0.0
+        seconds = 0.0
+    return seconds if seconds > 0 else 0.0
 
 
-def _la_loi_tam_thoi(loi: str) -> bool:
-    """Câu lỗi này có phải kiểu CHỜ MỘT NHỊP LÀ HẾT không (nhà cung cấp gãy, không phải ta sai).
-
-    Nhận theo câu chữ vì `agy` không trả mã máy đọc được: nó gói lỗi upstream thành một chuỗi
-    tiếng Anh rồi thoát mã 1. Cố tình KHÔNG nhận những thứ chờ mãi cũng không hết (chưa đăng
-    nhập, hết hạn mức, model không tồn tại, xung đột cờ) - thử lại mấy cái đó chỉ tổ chậm gấp
-    đôi rồi vẫn hỏng.
-    """
-    l = (loi or "").lower()
-    if not l:
+# agy gives no machine-readable code, only English text and exit 1, so this goes by wording.
+# Sign-in problems, quota, missing models and flag conflicts are left out: retrying those only
+# doubles the wait before the same failure.
+def _la_loi_tam_thoi(message: str) -> bool:
+    """The error is the kind that clears by itself (provider trouble, not ours)."""
+    low = (message or '').lower()
+    known_other_cause = (
+        _la_loi_chua_dang_nhap(low) or _is_effort_conflict(low) or _la_het_gio_luot(low)
+    )
+    if not low or known_other_cause or any(word in low for word in _PERMANENT_WORDS):
         return False
-    if _la_loi_chua_dang_nhap(l) or _la_loi_xung_effort(l) or _la_het_gio_luot(l):
-        return False
-    if any(k in l for k in ("quota", "exhausted", "rate limit exceeded", "insufficient",
-                            "not found", "invalid", "permission denied", "unauthor")):
-        # "resource exhausted"/"quota" là hết phần được cấp - chờ vài giây không đổi được gì.
-        return False
-    return any(k in l for k in _LOI_TAM_THOI) or any(k in l for k in _MA_TAM_THOI)
+    return any(word in low for word in _TRANSIENT_WORDS + _TRANSIENT_CODES)
 
 
-# Chờ bao lâu trước mỗi lần hỏi lại. Ngắn thôi: người dùng đang ngồi nhìn màn hình chat, chờ
-# quá nửa phút thì thà báo lỗi để họ tự quyết còn hơn. Hai nhịp là đủ vượt một cơn 503 chớp
-# nhoáng, mà tổng thời gian xấu nhất vẫn dưới 10 giây cộng thời gian chạy.
+# Pauses before each retry. The owner is watching the chat, so keep it short: two pauses ride out
+# a brief 503 and the worst case stays under ten seconds plus the runs themselves.
 _NHIP_THU_LAI = (2.0, 6.0)
 
 
-def _cau_bao_tam_thoi(loi: str, so_lan: int = len(_NHIP_THU_LAI)) -> str:
-    """Câu nói cho người dùng khi thử lại hết nhịp mà vẫn gãy. Nói rõ LỖI CỦA AI.
-
-    `so_lan` is the number of retries that really ran: a turn that already used a tool is never
-    retried, and the old text claimed "retried 2 times" for it anyway.
-    """
-    vi_thu = ("Naota đã tự thử lại " + str(so_lan) + " lần, vẫn chưa được.\n\n" if so_lan
-              else "Lượt này đã làm được một phần nên Naota không tự chạy lại, tránh làm một việc hai lần.\n\n")
-    en_thu = ("Naota retried " + str(so_lan) + " times without success.\n\n" if so_lan
-              else "This turn had already done part of the work, so Naota did not run it again (that would repeat it).\n\n")
-    return localefmt.chu(
-        "Google (Antigravity) đang trục trặc tạm thời nên lượt này không gửi đi được. " + vi_thu +
-        "Chờ một lát rồi nhắn lại, hoặc đổi sang bộ não khác ở trang Models. Đây là lỗi "
-        "phía Google, không phải cấu hình của bạn.\n\n"
-        "_Nguyên văn:_ " + (loi or "")[:400],
-        "Google (Antigravity) is having a temporary problem, so this turn could not be sent. " + en_thu +
-        "Wait a moment and send again, or switch to another brain on the Models page. This is an error "
-        "on Google's side, not your configuration.\n\n"
-        "_Raw message:_ " + (loi or "")[:400])
+def _raw_tail(message: str) -> str:
+    return (message or '')[:400]
 
 
-def _cau_bao_het_gio(loi: str, giay: float) -> str:
-    """Say what really happened when `agy` stops a turn at its time cap (see `_la_het_gio_luot`)."""
-    if giay and giay > 0:
-        phut = str(max(1, int(round(giay / 60))))
-        vi_luot, en_luot = "Lượt này chạy quá " + phut + " phút", "This turn ran over " + phut + " minutes"
+# `retries` counts the retries that really ran: a turn that already used a tool is never rerun,
+# and the old text claimed two retries for it anyway.
+def _outage_notice(message: str, retries: int = len(_NHIP_THU_LAI)) -> str:
+    """What the owner reads when retries ran out. It says whose fault it is."""
+    if retries:
+        vi_retry = f'Naota đã tự thử lại {retries} lần, vẫn chưa được.\n\n'
+        en_retry = f'Naota retried {retries} times without success.\n\n'
     else:
-        vi_luot, en_luot = "Lượt này chạy quá lâu", "This turn ran too long"
-    return localefmt.chu(
-        vi_luot + " nên Antigravity CLI tự dừng. Đây là trần thời gian "
-        "Naota đặt cho một lượt, không phải lỗi của Google hay cấu hình của bạn. Các bước đã chạy xong "
-        "vẫn giữ kết quả.\n\n"
-        "Nhắn \"làm tiếp\" để làm nốt phần còn lại, hoặc giao việc dài như vậy thành việc nền ở trang "
-        "Việc. Trần này đến từ biến môi trường NAOTA_AGY_TIMEOUT (tính bằng giây): xoá biến đó hoặc đặt "
-        "bằng 0 để bỏ trần.\n\n"
-        "_Nguyên văn:_ " + (loi or "")[:400],
-        en_luot + ", so Antigravity CLI stopped it. That is the time "
-        "cap Naota sets for one turn, not a Google error or your configuration. Steps that finished keep "
-        "their results.\n\n"
-        "Send \"continue\" to finish the rest, or give a job this long to the background queue on the "
-        "Work page. The cap comes from the environment variable NAOTA_AGY_TIMEOUT (in seconds): remove it "
-        "or set it to 0 for no cap.\n\n"
-        "_Raw message:_ " + (loi or "")[:400])
+        vi_retry = (
+            'Lượt này đã làm được một phần nên Naota không tự chạy lại, '
+            'tránh làm một việc hai lần.\n\n'
+        )
+        en_retry = (
+            'This turn had already done part of the work, so Naota did not run it again '
+            '(that would repeat it).\n\n'
+        )
+    vi_text = ''.join(
+        (
+            'Google (Antigravity) đang trục trặc tạm thời nên lượt này không gửi đi được. ',
+            vi_retry,
+            'Chờ một lát rồi nhắn lại, hoặc đổi sang bộ não khác ở trang Models. ',
+            'Đây là lỗi phía Google, không phải cấu hình của bạn.\n\n',
+            '_Nguyên văn:_ ',
+            _raw_tail(message),
+        )
+    )
+    en_text = ''.join(
+        (
+            'Google (Antigravity) is having a temporary problem, so this turn could not be sent. ',
+            en_retry,
+            'Wait a moment and send again, or switch to another brain on the Models page. ',
+            "This is an error on Google's side, not your configuration.\n\n",
+            '_Raw message:_ ',
+            _raw_tail(message),
+        )
+    )
+    return localefmt.chu(vi_text, en_text)
 
 
+def _cau_bao_het_gio(message: str, seconds: float) -> str:
+    """Tell the owner plainly that the turn hit Naota's own time cap (see `_la_het_gio_luot`)."""
+    if seconds and seconds > 0:
+        minutes = max(1, int(round(seconds / 60)))
+        vi_head = f'Lượt này chạy quá {minutes} phút'
+        en_head = f'This turn ran over {minutes} minutes'
+    else:
+        vi_head = 'Lượt này chạy quá lâu'
+        en_head = 'This turn ran too long'
+    vi_body = (
+        ' nên Antigravity CLI tự dừng. Đây là trần thời gian Naota đặt cho một lượt, '
+        'không phải lỗi của Google hay cấu hình của bạn. '
+        'Các bước đã chạy xong vẫn giữ kết quả.\n\n'
+        'Nhắn "làm tiếp" để làm nốt phần còn lại, hoặc giao việc dài như vậy thành việc nền '
+        'ở trang Việc. Trần này đến từ biến môi trường NAOTA_AGY_TIMEOUT (tính bằng giây): '
+        'xoá biến đó hoặc đặt bằng 0 để bỏ trần.\n\n'
+        '_Nguyên văn:_ '
+    )
+    en_body = (
+        ', so Antigravity CLI stopped it. That is the time cap Naota sets for one turn, '
+        'not a Google error or your configuration. '
+        'Steps that finished keep their results.\n\n'
+        'Send "continue" to finish the rest, or give a job this long to the background queue '
+        'on the Work page. The cap comes from the environment variable NAOTA_AGY_TIMEOUT '
+        '(in seconds): remove it or set it to 0 for no cap.\n\n'
+        '_Raw message:_ '
+    )
+    tail = _raw_tail(message)
+    return localefmt.chu(vi_head + vi_body + tail, en_head + en_body + tail)
+
+
+# Only a hint now. It used to gate the stdin route, but no `agy --help` ever printed the word
+# (two real dumps compared), so the stdin branch never ran and long prompts crashed into the
+# Windows command-line limit. agy's own CHANGELOG (1.1.1, 1.1.2) says it reads stdin whenever no
+# prompt arrives through a flag; `agy -p` with nothing after it fails with "flag needs an
+# argument: -p", which is what made people conclude stdin was unsupported.
 def nhan_prompt_qua_stdin() -> bool:
-    """`--help` của bản này có TỰ KHAI là đọc prompt từ stdin không.
-
-    ĐỌC KỸ TRƯỚC KHI DÙNG LẠI HÀM NÀY. Nó từng là chốt chặn quyết định đường đi của prompt, và
-    đó là một bug im lặng: `agy --help` KHÔNG hề có chữ "stdin" ở bất kỳ bản
-    nào (đã đối chiếu hai bản dump help thật), nên hàm này trả False trên mọi máy, mọi phiên
-    bản, vĩnh viễn. Nhánh stdin trong `query()` chưa từng chạy một lần nào, mọi lượt rơi hết
-    xuống argv rồi đâm vào trần dòng lệnh của Windows.
-
-    Sự thật, theo CHANGELOG CHÍNH CHỦ của `agy` (nguồn cấp 1, không phải suy đoán):
-    - 1.1.1: "Fixed `agy -p` hanging when run inside a shell script or subprocess by no longer
-      reading stdin when a prompt is provided via a flag."
-    - 1.1.2: "... when stdin is consumed by a piped prompt."
-    Tức `agy` ĐỌC stdin, với đúng một điều kiện: prompt KHÔNG được cấp qua cờ. Truyền
-    `--print ""` (giá trị RỖNG) rồi bơm prompt qua stdin là công thức đúng - `_build_args()` đã
-    làm sẵn như vậy từ đầu.
-
-    Vì sao nhiều người đo ra "không nhận stdin": `agy` dùng Go stdlib `flag`, ở đó `--print` là
-    cờ chuỗi, nên gõ `agy -p` trần rồi pipe vào sẽ thoát ngay với "flag needs an argument: -p".
-    Đo trúng câu lỗi đó rồi kết luận nhầm là CLI không hỗ trợ stdin.
-
-    Nay hàm này chỉ còn là một GỢI Ý cộng thêm, không phải chốt chặn: bản nào tự khai stdin thì
-    khỏi cần lưới an toàn ở `query()` nữa.
-    """
-    txt = (_help_text() or "").lower()
-    return "stdin" in txt
+    """Whether this agy's `--help` itself says it reads the prompt from stdin."""
+    return 'stdin' in (_help_text() or '').lower()
 
 
 def phien_moi() -> str:
+    """A fresh thread id."""
     return str(uuid.uuid4())
 
 
-# ---------------------------------------------------------------------------
-# Prompt DÀI: trần dòng lệnh của hệ điều hành, và đường vòng khi argv không đủ chỗ
-# ---------------------------------------------------------------------------
-# ĐO, và con số này đảo ngược cả cách hiểu vấn đề: system prompt của Naota trên
-# một brain TRỐNG (chưa ký ức, chưa lịch sử) đã là 36.045 ký tự - riêng CLAUDE.md 27.172, cộng
-# lớp agentic, chỉ mục năng lực, router skill và khối kênh. Windows chặn TỔNG dòng lệnh của tiến
-# trình con ở 32767 (CreateProcess), nên trên Windows đường argv KHÔNG BAO GIỜ đủ chỗ, kể cả khi
-# người dùng chỉ gõ "hi em".
-#
-# Một bản cũ đọc nhầm triệu chứng thành "hội thoại quá dài" rồi dựng một câu báo lỗi khuyên mở
-# hội thoại mới. Mở bao nhiêu hội thoại mới cũng vẫn dính, vì phần vượt trần là phần CỐ ĐỊNH.
-# Tức bộ não này chết hẳn trên Windows suốt từ đó, mà lời báo lỗi lại chỉ sai hướng.
-#
-# Linux/macOS không có trần tổng, nhưng có trần cho MỘT tham số: MAX_ARG_STRLEN = 32 trang = 128KB.
-# Hội thoại thật sự dài vẫn chạm được, nên chừa luôn.
+# ---- Long prompts: OS command-line limits, and the routes around them ----
+# Measured: Naota's system prompt on an EMPTY brain is already 36,045 characters (CLAUDE.md alone
+# is 27,172). Windows caps a child's whole command line at 32,767 UTF-16 units (CreateProcess),
+# so on Windows the argv route never fits, not even for "hi". An earlier build read that as "the
+# conversation is too long" and told owners to open a new one, which could never help because
+# the part over the limit is the fixed part. Linux has no total cap but limits ONE argument to
+# MAX_ARG_STRLEN (32 pages, 128 KB), which a long chat can still reach.
 def _tran_argv() -> int:
-    """Quá bao nhiêu ĐƠN VỊ thì phải bỏ đường argv. Đọc `os.name` lúc gọi, không phải lúc import.
-
-    Đơn vị ở đây KHÔNG phải ký tự Python - xem `_do_dai_argv`.
-    """
-    if os.name == "nt":
-        return 30000        # trần thật 32767 (đơn vị UTF-16), chừa chỗ cho binary và các cờ
-    return 120000           # Linux: MAX_ARG_STRLEN 131072 BYTE cho MỘT tham số
+    """Units past which argv is not used (see `_do_dai_argv`). `os.name` is read on each call."""
+    # Windows: real cap 32767 UTF-16 units, with room left for the binary and flags.
+    # Linux: MAX_ARG_STRLEN is 131072 bytes for a single argument.
+    return 30000 if os.name == 'nt' else 120000
 
 
-def _do_dai_argv(s: str) -> int:
-    """Độ dài của một tham số theo ĐÚNG đơn vị hệ điều hành đếm khi áp trần.
-
-    Vì sao không dùng thẳng `len()`: `len()` đếm KÝ TỰ Unicode, còn nhân Linux áp
-    MAX_ARG_STRLEN theo BYTE của chuỗi đã mã hoá UTF-8. Tiếng Việt tốn ~1.3 byte mỗi ký tự
-    (dấu tổ hợp còn hơn), nên một prompt 120.000 ký tự tiếng Việt là ~156.000 byte - vượt
-    131.072 mà phép đo cũ vẫn kết luận "vừa argv", rồi Popen nổ
-    `OSError: [Errno 7] Argument list too long`. Đúng lỗi từng gặp khi chat
-    dài bằng tiếng Việt; hội thoại tiếng Anh cùng độ dài thì lọt, nên nó trông như ngẫu nhiên.
-
-    Windows đếm theo đơn vị mã UTF-16 của dòng lệnh, không phải byte UTF-8 - đo đúng thứ nó
-    đếm thay vì quy đổi gần đúng.
-    """
-    s = str(s or "")
-    if os.name == "nt":
-        return len(s.encode("utf-16-le", errors="replace")) // 2
-    return len(s.encode("utf-8", errors="replace"))
+# Not `len()`: Linux applies MAX_ARG_STRLEN to UTF-8 bytes, and Vietnamese costs about 1.3 bytes a
+# character, so a 120,000-character Vietnamese prompt (~156,000 bytes) passed the old check and
+# Popen raised `[Errno 7] Argument list too long`. Windows counts UTF-16 code units.
+def _do_dai_argv(value: str) -> int:
+    """Size of one argument in the unit the OS limit counts."""
+    text = str(value or '')
+    if os.name == 'nt':
+        return len(text.encode('utf-16-le', errors='replace')) // 2
+    return len(text.encode('utf-8', errors='replace'))
 
 
-_NHO_DUONG = "antigravity-duong-prompt.json"
-_HAN_NHO_AM = 86400.0     # "stdin không ăn" chỉ nhớ 24 giờ, xem `duong_prompt_dai`
+_ROUTE_FILE = 'antigravity-duong-prompt.json'
+# "No stdin recipe worked" is remembered for 24 hours only (see `duong_prompt_dai`).
+_HAN_NHO_AM = 86400.0
 
 
-def _tep_nho_duong() -> Path:
-    """File nhớ đường gửi prompt đã đo được. Nhớ ra ĐĨA vì kết quả đo tốn một lượt gọi model."""
+def _state_dir() -> Path:
     try:
         import config
-        base = Path(config.STATE_DIR)
+
+        return Path(config.STATE_DIR)
     except Exception:
-        base = Path(os.environ.get("NAOTA_STATE_DIR") or Path(__file__).parent)
-    return base / _NHO_DUONG
+        return Path(os.environ.get('NAOTA_STATE_DIR') or Path(__file__).parent)
 
 
-def _chu_ky_cli(cli: str) -> str:
-    """Vân tay của binary. Nâng cấp `agy` là chữ ký đổi -> tự đo lại thay vì tin bản nhớ cũ."""
+def _route_memory_path() -> Path:
+    """Where the measured prompt route is kept. On disk, because measuring costs a model call."""
+    return _state_dir() / _ROUTE_FILE
+
+
+def _chu_ky_cli(binary: str) -> str:
+    """Fingerprint of the binary: an `agy` upgrade changes it, so the route gets measured again."""
     try:
-        st = os.stat(cli)
-        return f"{cli}|{int(st.st_mtime)}|{st.st_size}"
+        info = os.stat(binary)
     except Exception:
-        return cli or ""
+        return binary or ''
+    return '|'.join((str(binary), str(int(info.st_mtime)), str(info.st_size)))
 
 
 def _doc_nho_duong() -> dict:
+    """The stored route record, {} when there is none or it cannot be read."""
+    stored = None
+    with contextlib.suppress(Exception):
+        stored = json.loads(_route_memory_path().read_text(encoding='utf-8'))
+    return stored or {}
+
+
+def _ghi_nho_duong(record: dict):
     try:
-        return json.loads(_tep_nho_duong().read_text(encoding="utf-8")) or {}
-    except Exception:
-        return {}
+        target = _route_memory_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception as exc:
+        print(f'[antigravity duong prompt] {exc}', file=sys.stderr)
 
 
-def _ghi_nho_duong(d: dict):
-    try:
-        p = _tep_nho_duong()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as e:
-        print(f"[antigravity duong prompt] {e}", file=sys.stderr)
+# Three ways to feed the prompt on stdin. agy's CHANGELOG 1.1.1 says it reads stdin "when no
+# prompt is provided via a flag" without giving the syntax, so all three readings are tried:
+#   trong - no `-p` at all; the CLI notices stdin is a pipe;
+#   gach  - `-p -`, the Unix "read stdin" convention;
+#   rong  - `-p ""`, the fix agy2api uses for WinError 206.
+# Measured on Windows: one build rejects `rong` with
+# 'Error: empty prompt. Usage: agy --print "your prompt here"' (it checks the flag value before
+# looking at stdin). Docs cannot settle this, so each recipe is tried with a tiny prompt carrying
+# a canary code, and whichever echoes it back wins.
+_STDIN_RECIPES = (('trong', []), ('gach', ['-p', '-']), ('rong', ['-p', '']))
+_CANARY = 'NAOTA-STDIN-OK-7413'
 
 
-# Ba công thức bơm prompt qua stdin, và không công thức nào chắc chắn đúng cho mọi bản `agy`.
-# CHANGELOG 1.1.1 của Google nói nó đọc stdin "khi prompt không được cấp qua cờ", nhưng KHÔNG nói
-# cú pháp. Ba cách hiểu câu đó, xếp theo mức sát nghĩa:
-#   trong - không truyền `-p` gì cả, để CLI tự nhận ra stdin là ống dẫn chứ không phải bàn phím.
-#   gach  - `-p -`, dấu gạch là quy ước "đọc stdin" của Unix (dpd-db dùng cách này với agy).
-#   rong  - `-p ""`, cách agy2api dùng để chữa đúng lỗi WinError 206.
-# ĐO trên máy Windows: một bản CHỐI công thức `rong` bằng
-# "Error: empty prompt. Usage: agy --print \"your prompt here\"" rồi thoát mã 1 - tức nó kiểm tra
-# giá trị cờ TRƯỚC khi ngó tới stdin. Bài học không phải "đổi sang công thức khác" mà là: chuyện
-# này không suy luận từ tài liệu được, phải hỏi thẳng binary trên máy đó. Nên thử lần lượt bằng
-# một prompt tí hon có mã canary, cái nào vọng lại canary thì cái đó đúng.
-_CT_STDIN = (("trong", []), ("gach", ["-p", "-"]), ("rong", ["-p", ""]))
-_MA_CANARY = "NAOTA-STDIN-OK-7413"
-
-
-def _do_stdin(cli: str, timeout: float = 75.0) -> str:
-    """Hỏi thẳng binary: công thức stdin nào ăn. Trả tên công thức, hoặc "" nếu không cái nào.
-
-    Công thức sai thường thoát ngay lập tức với một câu usage (không tốn lượt gọi model nào), nên
-    phép đo này rẻ. Chỉ công thức ĐÚNG mới tốn đúng một lượt tí hon, và chỉ tốn một lần cho mỗi
-    bản CLI vì kết quả nhớ ra đĩa.
-    """
-    for ten, co in _CT_STDIN:
+# A wrong recipe usually exits at once with a usage line (no model call), and only the right one
+# costs a single tiny turn, once per CLI build, since the answer is stored on disk.
+def _probe_stdin(cli: str, timeout: float = 75.0) -> str:
+    """Ask the binary which stdin recipe it accepts; its name, or '' when none does."""
+    question = f'Trả lời đúng một dòng, chỉ gồm mã này, không thêm chữ nào: {_CANARY}'
+    for recipe, recipe_flags in _STDIN_RECIPES:
         try:
-            r = subprocess.run(
-                [cli] + co,
-                input=f"Trả lời đúng một dòng, chỉ gồm mã này, không thêm chữ nào: {_MA_CANARY}",
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout, creationflags=_no_window())
+            proc = subprocess.run(
+                [cli, *recipe_flags],
+                input=question,
+                timeout=timeout,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                creationflags=_no_window(),
+            )
         except Exception:
             continue
-        if _MA_CANARY in ((r.stdout or "") + (r.stderr or "")):
-            print(f"[antigravity] công thức stdin dùng được: {ten}", file=sys.stderr)
-            return ten
-    return ""
+        if _CANARY in (proc.stdout or '') + (proc.stderr or ''):
+            print(f'[antigravity] công thức stdin dùng được: {recipe}', file=sys.stderr)
+            return recipe
+    return ''
 
 
-# Dấu hiệu "prompt không tới nơi" trong thứ CLI in ra. Nhận ra thì phải đổi đường ngay chứ không
-# được đưa nguyên câu tiếng Anh cho người dùng rồi bỏ mặc - họ không sửa được gì với nó.
-#
-# Chỉ khớp những câu nói về CHÍNH prompt đầu vào. Bản trước khớp "prompt" + "required"/"missing"
-# ở bất kỳ đâu trong câu lỗi, nên một lỗi kiểu "permission prompt required" (tool cần duyệt khi
-# chạy nền) cũng bị đọc thành "CLI từ chối stdin" - và cả máy bị hạ xuống đường file ngữ cảnh,
-# dù agy 1.4.12 nhận stdin hoàn toàn bình thường.
-def _la_loi_thieu_prompt(loi: str) -> bool:
-    l = (loi or "").lower()
-    return (("empty prompt" in l) or ("no prompt" in l)
-            or ("prompt" in l and "usage:" in l)
-            or ("prompt is required" in l) or ("prompt required" in l and "permission" not in l)
-            or ("missing prompt" in l) or ("as its prompt" in l)
-            or ("flag needs an argument" in l))
+# Signs in the CLI output that the prompt itself never arrived. Matched narrowly: an earlier
+# version also matched "permission prompt required" (a tool waiting for approval) and pushed
+# the whole machine onto the context-file route although agy 1.4.12 reads stdin fine.
+_MISSING_PROMPT_SIGNS = (
+    'empty prompt',
+    'no prompt',
+    'prompt is required',
+    'missing prompt',
+    'as its prompt',
+    'flag needs an argument',
+)
 
 
+def _la_loi_thieu_prompt(message: str) -> bool:
+    low = (message or '').lower()
+    if any(sign in low for sign in _MISSING_PROMPT_SIGNS):
+        return True
+    if 'prompt' in low and 'usage:' in low:
+        return True
+    return 'prompt required' in low and 'permission' not in low
+
+
+def _remembered_stdin(stored: dict) -> str:
+    route = str(stored.get('duong') or '')
+    if route.startswith('stdin:') and route != 'stdin:':
+        return route
+    # `-p ""` is refused by agy 1.4.12 ("Error: empty prompt"); no `-p` works there.
+    return 'stdin:trong'
+
+
+# stdin is preferred because the model receives exactly what Naota sent; the file route depends on
+# the model choosing to open the file. Preferred is not assumed, though: the binary is asked
+# (`_probe_stdin`) and the file route is used only when no recipe works.
+
+
+# The answer is stored per binary fingerprint. A working recipe is kept for good, a failure only
+# for 24 hours: it may have been a moment without sign-in, network or quota, and the fingerprint
+# changes only on upgrade. Override: NAOTA_AGY_PROMPT_DAI=stdin|file|argv.
 def duong_prompt_dai(cli: Optional[str] = None) -> str:
-    """Prompt không nhét vừa argv thì đi đường nào: "stdin:<công thức>" hay "file".
-
-    Ưu tiên stdin vì nó là đường TRUNG THỰC: prompt tới model nguyên vẹn, đúng thứ Naota gửi.
-    Đường file phải nhờ chính model chịu mở file ra đọc, tức có xác suất trượt. Nhưng "ưu tiên"
-    không có nghĩa là "mặc định tin": một bản cũ mặc định stdin theo tài liệu và người dùng lĩnh
-    trọn "Error: empty prompt" ngay lượt đầu. Nên ở đây HỎI BINARY (xem `_do_stdin`), và chỉ khi
-    không công thức nào ăn mới xuống đường file.
-
-    Nhớ ra đĩa theo vân tay binary. Bất đối xứng có chủ ý: kết quả dương tính nhớ mãi, âm tính
-    chỉ nhớ 24 giờ. Cửa thoát: NAOTA_AGY_PROMPT_DAI=stdin|file|argv.
-    """
-    ep = (os.environ.get("NAOTA_AGY_PROMPT_DAI") or "").strip().lower()
-    if ep in ("file", "argv"):
-        return ep
-    nho = _doc_nho_duong()
-    if ep == "stdin":
-        # Ép stdin thì dùng công thức đã đo dương tính nếu có, không thì "trong" (không `-p`):
-        # đo được trên agy 1.4.12. "rong" (`-p ""`) thì 1.4.12 chối
-        # bằng "Error: empty prompt", nên mặc định cũ "stdin:rong" làm cửa thoát này hỏng hẳn.
-        d = str(nho.get("duong") or "")
-        return d if d.startswith("stdin:") and d != "stdin:" else "stdin:trong"
-    cli = cli or find_antigravity_cli()
-    if not cli:
-        return "file"
-    if nho.get("chu_ky") == _chu_ky_cli(cli):
-        duong = str(nho.get("duong") or "")
-        if duong.startswith("stdin"):
-            return duong        # dương tính: nhớ mãi, bằng chứng chắc chắn rồi
-        # Kết quả ÂM TÍNH có hạn, kết quả dương tính thì không. Bất đối xứng này là cố ý: "stdin
-        # chạy được" là bằng chứng chắc chắn, còn "không công thức nào ăn" có thể chỉ là một lúc
-        # chưa đăng nhập, mạng lỗi, hay quota hết. Nhớ vĩnh viễn theo chiều âm là đóng đinh cả
-        # máy vào đường kém trung thực hơn vì đúng một lượt xui, mà chữ ký binary chỉ đổi khi
-        # nâng cấp `agy` nên không có gì gỡ ra được.
-        if duong == "file" and time.time() - float(nho.get("ts") or 0) <= _HAN_NHO_AM:
-            return "file"
-    ten = _do_stdin(cli)
-    duong = f"stdin:{ten}" if ten else "file"
-    _ghi_nho_duong({"chu_ky": _chu_ky_cli(cli), "duong": duong,
-                    "vi_sao": "đo bằng mã canary", "ts": time.time()})
-    return duong
+    """Route for a prompt too long for argv: "stdin:<recipe>" or "file"."""
+    forced = (os.environ.get('NAOTA_AGY_PROMPT_DAI') or '').strip().lower()
+    if forced in ('file', 'argv'):
+        return forced
+    stored = _doc_nho_duong()
+    if forced == 'stdin':
+        return _remembered_stdin(stored)
+    binary = cli or find_antigravity_cli()
+    if not binary:
+        return 'file'
+    if stored.get('chu_ky') == _chu_ky_cli(binary):
+        route = str(stored.get('duong') or '')
+        if route.startswith('stdin'):
+            return route
+        age = time.time() - float(stored.get('ts') or 0)
+        if route == 'file' and age <= _HAN_NHO_AM:
+            return 'file'
+    recipe = _probe_stdin(binary)
+    route = f'stdin:{recipe}' if recipe else 'file'
+    _ghi_nho_duong(
+        {
+            'chu_ky': _chu_ky_cli(binary),
+            'duong': route,
+            'vi_sao': 'đo bằng mã canary',
+            'ts': time.time(),
+        }
+    )
+    return route
 
 
-def nho_duong(cli: Optional[str], duong: str, vi_sao: str = ""):
-    """Ghi lại đường đã dùng được cho đúng bản binary này."""
-    cli = cli or find_antigravity_cli()
-    if not cli:
-        return
-    _ghi_nho_duong({"chu_ky": _chu_ky_cli(cli), "duong": duong, "vi_sao": vi_sao,
-                    "ts": time.time()})
+def nho_duong(cli: Optional[str], duong: str, vi_sao: str = ''):
+    """Store the route that worked for this exact binary."""
+    binary = cli or find_antigravity_cli()
+    if binary:
+        record = {'chu_ky': _chu_ky_cli(binary), 'duong': duong, 'vi_sao': vi_sao}
+        record['ts'] = time.time()
+        _ghi_nho_duong(record)
 
 
-_THU_MUC_NGU_CANH = ".naota-agy"
-_HAN_NGU_CANH = 3600.0      # file mồ côi quá một giờ thì dọn
+_CONTEXT_DIR = '.naota-agy'
+# Orphaned context files older than an hour get removed.
+_CONTEXT_MAX_AGE_S = 3600.0
 
 
-def _don_ngu_canh_cu(thu_muc: Path):
-    """Xoá file ngữ cảnh mồ côi. Bình thường mỗi lượt tự dọn file của mình trong `finally`, nhưng
-    `kill -9`, mất điện, hay restart container giữa lượt thì không có `finally` nào chạy - mà thứ
-    nằm lại là bản sao ký ức của người dùng, không phải một file tạm vô hại."""
-    try:
-        gio = time.time()
-        for f in thu_muc.glob("ngu-canh-*.md"):
-            try:
-                if gio - f.stat().st_mtime > _HAN_NGU_CANH:
-                    f.unlink()
-            except Exception:
-                pass
-    except Exception:
-        pass
+# Each turn deletes its own file in `finally`, but `kill -9`, a power cut or a container restart
+# skips that, and what stays behind is a copy of the owner's memory, not a harmless temp file.
+def _don_ngu_canh_cu(folder: Path):
+    """Remove orphaned context files."""
+    cutoff = time.time() - _CONTEXT_MAX_AGE_S
+    with contextlib.suppress(Exception):
+        for leftover in folder.glob('ngu-canh-*.md'):
+            with contextlib.suppress(Exception):
+                if leftover.stat().st_mtime < cutoff:
+                    leftover.unlink()
 
 
-def _viet_file_ngu_canh(cwd: str, noi_dung: str) -> tuple[str, str]:
-    """Ghi cả gói (system prompt + hội thoại + câu hỏi) ra file, trả (đường tuyệt đối, đường nhắc).
-
-    Ghi vào STATE_DIR của Naota chứ KHÔNG vào brain, và đây là chỗ đã suýt sai một cách đắt giá.
-    Đặt trong brain thì tiện hơn (agent luôn đọc được file trong cwd của nó), nhưng file này là
-    bản sao của system prompt + MEMORY.md + toàn bộ lịch sử hội thoại, mà đường sao lưu git của
-    brain (`git_brain._backup_skip`) chỉ chặn theo danh sách cố định rồi cho qua mọi file .md.
-    Một lượt đồng bộ chạy trúng lúc `agy` đang chạy là nguyên gói đó được commit và push lên
-    remote của người dùng, và git giữ blob vĩnh viễn. Ngay bên cạnh, `Memory/conversations/` bị
-    chặn khỏi backup CÓ CHỦ ĐÍCH vì "có thể chứa secret" - đi vòng qua đúng cái rào đó bằng cửa
-    sau thì không phải là đánh đổi, mà là lỗi.
-
-    STATE_DIR cũng chữa luôn ca cwd không ghi được: đường fast path gọi engine này với
-    `cwd = os.getcwd()`, tức `/app` trong Docker - thư mục của root trong khi tiến trình chạy
-    bằng user `naota`.
-
-    Đổi lại phải cho `agy` quyền đọc thư mục đó bằng `--add-dir`, việc của người gọi.
-    """
-    try:
-        import config
-        goc = Path(config.STATE_DIR)
-    except Exception:
-        goc = Path(os.environ.get("NAOTA_STATE_DIR") or Path(__file__).parent)
-    thu_muc = goc / _THU_MUC_NGU_CANH
-    thu_muc.mkdir(parents=True, exist_ok=True)
-    _don_ngu_canh_cu(thu_muc)
-    ten = f"ngu-canh-{uuid.uuid4().hex[:12]}.md"
-    p = thu_muc / ten
-    p.write_text(noi_dung, encoding="utf-8")
-    try:
-        os.chmod(p, 0o600)      # có thể chứa ký ức riêng của người dùng
-    except Exception:
-        pass
-    # Nhắc bằng đường TUYỆT ĐỐI vì file không còn nằm trong cwd nữa.
-    return str(p), str(p)
+# The file goes to Naota's STATE_DIR, never into the brain: the brain's git backup only skips a
+# fixed list and lets every .md through, so a sync during an `agy` run would push the system
+# prompt, MEMORY.md and the whole chat to the owner's remote, where git keeps it for good, right
+# past the rule that keeps `Memory/conversations/` out of backups. STATE_DIR also covers the fast
+# path whose cwd is `/app` in Docker, owned by root while Naota runs as `naota`. The caller must
+# grant `agy` read access to that folder with `--add-dir`.
+def _viet_file_ngu_canh(cwd: str, content: str) -> tuple[str, str]:
+    """Write the whole bundle (system prompt, history, question) to a file; returns (path, path)."""
+    folder = _state_dir() / _CONTEXT_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    _don_ngu_canh_cu(folder)
+    target = folder / f'ngu-canh-{uuid.uuid4().hex[:12]}.md'
+    target.write_text(content, encoding='utf-8')
+    with contextlib.suppress(Exception):
+        os.chmod(target, 0o600)  # may hold the owner's private memory
+    # Absolute in both slots: the file no longer sits inside cwd.
+    return str(target), str(target)
 
 
+# `agy` does not resume threads here, so every turn carries the history packed by
+# `compaction.bootstrap_prompt`: old turns first, then a marker line, then the current request
+# LAST. Whatever needs "the real question" takes the part after that marker. An older build
+# took the first 1500 characters instead, i.e. an old question, and a model that did not read
+# the whole context file answered that one. Without a marker the whole prompt is the question.
 def cau_hoi_moi_nhat(prompt: str) -> str:
-    """Bóc ĐÚNG tin nhắn mới nhất của người dùng ra khỏi gói prompt Naota gửi cho `agy`.
-
-    Vì `agy` không nối lại mạch, mỗi lượt Naota gửi cả lịch sử hội thoại đã gói bằng
-    `compaction.bootstrap_prompt`: lịch sử cũ ở trên, rồi một dòng đánh dấu, rồi câu hỏi hiện
-    tại ở CUỐI. Chỗ nào cần "câu hỏi thật" (lời nhắc trên dòng lệnh khi đi đường file) phải lấy
-    phần SAU dấu đó. Bản trước lấy 1500 ký tự ĐẦU của cả gói, tức là tiêu đề khối lịch sử cộng
-    một câu hỏi CŨ, rồi dán lên dòng lệnh dưới nhãn "tin nhắn mới nhất của người dùng". Model
-    nào không đọc hết file ngữ cảnh (file dài hàng trăm nghìn ký tự, tool đọc file cắt cụt) là
-    trả lời đúng câu hỏi cũ đó - chính cảnh "chat dài thì trả lời không liên quan, mở chat mới
-    thì lại bình thường" mà người dùng từng báo.
-    Không có dấu (phiên mới, chưa có lịch sử) thì cả prompt là câu hỏi.
-    """
-    raw = str(prompt or "")
+    """The owner's newest message, cut out of the bundle Naota sends to `agy`."""
+    bundle = str(prompt or '')
     try:
         import compaction
-        dau = compaction.CURRENT_REQUEST_MARKER
+
+        marker = compaction.CURRENT_REQUEST_MARKER
     except Exception:
-        dau = "[YÊU CẦU HIỆN TẠI]"
-    i = raw.rfind(dau)
-    if i < 0:
-        return raw.strip()
-    return raw[i + len(dau):].strip()
+        marker = '[YÊU CẦU HIỆN TẠI]'
+    head, found, tail = bundle.rpartition(marker)
+    return tail.strip() if found else bundle.strip()
 
 
-# Câu hỏi chép lại trên dòng lệnh khi đi đường file được dài tới đâu. Trần thật là dòng lệnh
-# Windows (~30.000 đơn vị, xem `_tran_argv`) trừ đi phần lời nhắc và các cờ, nên 6.000 còn xa
-# trần; 1.500 của bản trước quá ít, dán một bài viết là mất luôn câu chốt ở cuối.
-# Dài hơn trần thì giữ đầu + đuôi, lược đoạn giữa.
-_TRAN_NHAC_CAU_HOI = 6000
-_DAU_NHAC_CAU_HOI = 4000
-_DUOI_NHAC_CAU_HOI = 2000
+# How much of the request is repeated on the command line on the file route. The real ceiling
+# is the Windows line (~30,000 units, `_tran_argv`) minus the instruction and flags, so 6,000 is
+# far below it; the old 1,500 lost the closing sentence of a pasted article. Longer requests keep
+# their head and tail and drop the middle.
+_KEEP_HEAD = 4000
+_KEEP_TAIL = 2000
+_TRAN_NHAC_CAU_HOI = _KEEP_HEAD + _KEEP_TAIL
 
 
-def _clip_request(request: str) -> str:
-    """Keep the head and the tail of a long request: the instruction sits in its first or its last sentence."""
-    if len(request) <= _TRAN_NHAC_CAU_HOI:
-        return request
-    return (request[:_DAU_NHAC_CAU_HOI].rstrip()
-            + "\n[... middle left out here, the full text is at the end of this message ...]\n"
-            + request[-_DUOI_NHAC_CAU_HOI:].lstrip())
+def _head_and_tail(text: str, gap_note: str) -> str:
+    """Keep the opening and closing of a long text: instructions live in its first or last lines."""
+    if len(text) <= _TRAN_NHAC_CAU_HOI:
+        return text
+    head = text[:_KEEP_HEAD].rstrip()
+    tail = text[-_KEEP_TAIL:].lstrip()
+    return f'{head}\n{gap_note}\n{tail}'
 
 
-# The first message of a new agy thread carries Naota's whole context: no system prompt flag exists, so the
-# instructions go in front and the user's message comes LAST. agy cuts the END of a message that is too long and
-# leaves "<truncated N bytes>" in its place (owner report: an assistant with a 52.8 KB memory file, asked
-# "can you make images?", saw its memory cut at line 234 and answered "your request was cut off, please resend
-# it"). Past this size the latest message is also copied to the TOP, so whatever agy cuts, the question survives.
-# Below it nothing changes. NAOTA_AGY_FIRST_MESSAGE_GUARD (bytes) moves the line; 0 copies it on every first message.
-FIRST_MESSAGE_GUARD_BYTES = 32000
+# A new agy thread's first message carries all of Naota's context (there is no system-prompt
+# flag): instructions in front, the user's message LAST. agy cuts the END of an over-long message
+# and leaves "<truncated N bytes>" there; one owner with a 52.8 KB memory file asked "can you make
+# images?" and was told their request was cut off. Past this size the newest message is also
+# copied to the TOP, so it survives whatever agy cuts. NAOTA_AGY_FIRST_MESSAGE_GUARD (bytes) moves
+# the line; 0 copies it on every first message.
+FIRST_MESSAGE_GUARD_BYTES = 32_000
 
 
-def _first_message_guard_bytes() -> int:
+def _guard_bytes() -> int:
+    raw = os.environ.get('NAOTA_AGY_FIRST_MESSAGE_GUARD') or FIRST_MESSAGE_GUARD_BYTES
     try:
-        return max(0, int(os.environ.get("NAOTA_AGY_FIRST_MESSAGE_GUARD") or FIRST_MESSAGE_GUARD_BYTES))
+        limit = int(raw)
     except ValueError:
-        return FIRST_MESSAGE_GUARD_BYTES
+        limit = FIRST_MESSAGE_GUARD_BYTES
+    return max(0, limit)
+
+
+_TOP_COPY_HEADER = (
+    '[LATEST USER MESSAGE, copied to the top because this message is long and its end may be '
+    'cut off. The same message is at the very end. Read the instructions below, then answer it '
+    "once. If you see a '<truncated' marker further down, part of the context is missing: still "
+    'answer this message as well as you can, never ask the user to send it again.]'
+)
 
 
 def first_message(instructions: Optional[str], prompt: str) -> str:
-    """The text that opens a new thread: instructions, then the prompt, with the latest message copied on top
-    when the whole is long enough for agy to cut its end (see FIRST_MESSAGE_GUARD_BYTES)."""
-    instr = (instructions or "").strip()
-    text = (instr + "\n\n" + prompt) if instr else prompt
-    if len(text.encode("utf-8", errors="replace")) <= _first_message_guard_bytes():
-        return text
-    request = cau_hoi_moi_nhat(prompt)
-    if not request:
-        return text
-    return ("[LATEST USER MESSAGE, copied to the top because this message is long and its end may be cut off. "
-            "The same message is at the very end. Read the instructions below, then answer it once. If you see a "
-            "'<truncated' marker further down, part of the context is missing: still answer this message as well "
-            "as you can, never ask the user to send it again.]\n"
-            f"{_clip_request(request)}\n[END OF COPY]\n\n" + text)
+    """Opening text of a new thread: instructions then prompt, plus a copy of the newest message
+    on top when the whole is big enough for agy to cut its end (FIRST_MESSAGE_GUARD_BYTES)."""
+    preamble = (instructions or '').strip()
+    body = f'{preamble}\n\n{prompt}' if preamble else prompt
+    if len(body.encode('utf-8', errors='replace')) <= _guard_bytes():
+        return body
+    latest = cau_hoi_moi_nhat(prompt)
+    if not latest:
+        return body
+    clipped = _head_and_tail(
+        latest, '[... middle left out here, the full text is at the end of this message ...]'
+    )
+    return f'{_TOP_COPY_HEADER}\n{clipped}\n[END OF COPY]\n\n{body}'
 
 
-def _loi_nhac_file(duong_dan: str, cau_hoi: str) -> str:
-    """Prompt NGẮN thay cho cả gói: bảo model tự mở file ngữ cảnh ra đọc.
+# The newest message is repeated in it, head and tail kept: a CLI that will not open the file still
+# answers the right question, only without Naota's own rules.
+def _loi_nhac_file(path: str, request: str) -> str:
+    """Short prompt that stands in for the bundle and tells the model to read the context file."""
+    latest = _head_and_tail(
+        cau_hoi_moi_nhat(request),
+        '[... đoạn giữa đã lược, bản đầy đủ nằm trong file ngữ cảnh ...]',
+    )
+    lines = (
+        f'BẮT BUỘC LÀM TRƯỚC: mở và đọc HẾT file `{path}`.',
+        'File đó chứa toàn bộ chỉ dẫn hệ thống, bộ nhớ và lịch sử hội thoại của bạn. Đọc xong '
+        'thì hành xử đúng theo nó và trả lời tin nhắn mới nhất của người dùng (nằm ở cuối '
+        'file, và được chép lại ở cuối lời nhắc này). Các câu hỏi cũ hơn trong file ĐÃ được '
+        'trả lời rồi, không trả lời lại. Không nhắc tới file này trong câu trả lời, không tóm '
+        'tắt nó.',
+        'Nếu KHÔNG mở được file (không có quyền, không tìm thấy), đừng im lặng và cũng đừng '
+        'đoán: trả lời câu hỏi dưới đây rồi nói thẳng ở cuối là bạn không đọc được file ngữ '
+        'cảnh.',
+        '(Phải đi qua file vì hệ điều hành chặn độ dài dòng lệnh, không nhét thẳng vào đây '
+        'được.)',
+        '',
+        'Tin nhắn mới nhất của người dùng:',
+        latest,
+    )
+    return '\n'.join(lines)
 
-    Câu hỏi thật vẫn được nhắc lại ở đây (cắt ngắn) chứ không chỉ nằm trong file. Đó là lưới an
-    toàn: bản CLI nào bướng không chịu đọc file thì ít ra vẫn trả lời đúng câu người dùng hỏi,
-    chỉ thiếu luật riêng của Naota, chứ không trả lời trống trơn. Phải là câu hỏi MỚI NHẤT
-    (xem `cau_hoi_moi_nhat`), không phải đoạn đầu của gói lịch sử.
-    """
-    hoi = cau_hoi_moi_nhat(cau_hoi)
-    if len(hoi) > _TRAN_NHAC_CAU_HOI:
-        # Giữ CẢ ĐẦU LẪN ĐUÔI chứ không chỉ đầu: người dùng dán một bài dài thì chỉ dẫn hay
-        # nằm ở câu mở ("viết lại đoạn sau") hoặc ở câu chốt cuối ("đoạn trên hãy tóm tắt").
-        # Cắt đầu là mất câu chốt, cắt đuôi là mất câu mở; đoạn giữa mới là phần ít quan
-        # trọng nhất và vẫn có đủ trong file ngữ cảnh.
-        hoi = (hoi[:_DAU_NHAC_CAU_HOI].rstrip()
-               + "\n[... đoạn giữa đã lược, bản đầy đủ nằm trong file ngữ cảnh ...]\n"
-               + hoi[-_DUOI_NHAC_CAU_HOI:].lstrip())
-    return (
-        f"BẮT BUỘC LÀM TRƯỚC: mở và đọc HẾT file `{duong_dan}`.\n"
-        "File đó chứa toàn bộ chỉ dẫn hệ thống, bộ nhớ và lịch sử hội thoại của bạn. Đọc xong "
-        "thì hành xử đúng theo nó và trả lời tin nhắn mới nhất của người dùng (nằm ở cuối file, "
-        "và được chép lại ở cuối lời nhắc này). Các câu hỏi cũ hơn trong file ĐÃ được trả lời "
-        "rồi, không trả lời lại. Không nhắc tới file này trong câu trả lời, không tóm tắt nó.\n"
-        "Nếu KHÔNG mở được file (không có quyền, không tìm thấy), đừng im lặng và cũng đừng đoán: "
-        "trả lời câu hỏi dưới đây rồi nói thẳng ở cuối là bạn không đọc được file ngữ cảnh.\n"
-        "(Phải đi qua file vì hệ điều hành chặn độ dài dòng lệnh, không nhét thẳng vào đây được.)\n\n"
-        f"Tin nhắn mới nhất của người dùng:\n{hoi}"
+
+# Notes appended to an answer when the context file route went wrong (Vietnamese, English).
+_NOTE_FILE_UNOPENED = (
+    '\n\n_(Lưu ý của Naota: bản `agy` trên máy này không mở file ngữ cảnh, nên lượt vừa rồi '
+    'trả lời mà chưa có system prompt và bộ nhớ của Naota. Muốn chuẩn thì nâng cấp `agy` lên '
+    'bản mới (nhận prompt qua stdin), hoặc đổi bộ não khác ở trang Models.)_',
+    '\n\n_(Note from Naota: the `agy` version on this machine does not open the context file, '
+    "so the last answer was given without Naota's system prompt and memory. To fix this, "
+    'upgrade `agy` to a newer version (that takes the prompt over stdin), or switch to another '
+    'brain on the Models page.)_',
+)
+_NOTE_BROKEN_DIACRITICS = (
+    '\n\n_(Lưu ý của Naota: bản `agy` trên máy này làm hỏng dấu tiếng Việt khi nhận prompt '
+    'dài (chữ biến thành `\ufffd`), và đổi đường gửi cũng không cứu được. Lỗi nằm trong chính '
+    'CLI, Naota không vá được - nâng cấp `agy` lên bản mới, hoặc đổi bộ não khác ở trang '
+    'Models.)_',
+    '\n\n_(Note from Naota: the `agy` version on this machine breaks Vietnamese diacritics in '
+    'long prompts (letters turn into `\ufffd`), and switching the delivery route did not help. '
+    'The bug is in the CLI itself, Naota cannot patch it - upgrade `agy`, or switch to another '
+    'brain on the Models page.)_',
+)
+_NOTE_FILE_UNREADABLE = (
+    '\n\n_(Lưu ý của Naota: `agy` có thử mở file ngữ cảnh nhưng KHÔNG đọc được (thường là do '
+    'mức quyền hoặc sandbox chặn), nên lượt vừa rồi trả lời mà chưa có system prompt và bộ nhớ '
+    'của Naota. `agy` từ bản 1.1.1 nhận prompt qua stdin và Naota tự đo lại đường đó mỗi '
+    'ngày; muốn ép ngay thì đặt biến môi trường NAOTA_AGY_PROMPT_DAI=stdin.)_',
+    '\n\n_(Note from Naota: `agy` tried to open the context file but could NOT read it '
+    '(usually blocked by the permission level or sandbox), so the last answer was given '
+    "without Naota's system prompt and memory. `agy` 1.1.1 and later takes the prompt over "
+    'stdin, and Naota re-measures that route daily; to force it now, set the environment '
+    'variable NAOTA_AGY_PROMPT_DAI=stdin.)_',
+)
+
+
+def _localized(pair: tuple) -> str:
+    return localefmt.chu(*pair)
+
+
+# Stdin is fed in 4096-byte pieces, one pipe page: small enough to arrive as separate reads,
+# large enough not to need tens of thousands of write calls.
+_STDIN_PIECE = 4096
+
+
+def _utf8_cut(data: bytes, start: int) -> int:
+    """End of the piece starting at `start`, moved back so no UTF-8 character is split."""
+    # continuation bytes look like 10xxxxxx and may never open a piece
+    end = min(start + _STDIN_PIECE, len(data))
+    while end < len(data) and data[end] & 0xC0 == 0x80:
+        end -= 1
+    return end
+
+
+# Seen on Windows: Vietnamese letters (3 bytes each) arrived as three U+FFFD each. That is the
+# mark of a reader that decodes every pipe chunk on its own. Naota's own reader was measured
+# clean (a test cuts bytes mid-character and the text comes back whole), and the broken words
+# were all from the system prompt, so the damage happens on the way IN, inside agy's stdin
+# reader. Naota cannot fix agy but can place the boundaries: every piece ends between whole
+# characters and is flushed. Writing bytes also keeps `\\n` from turning into `\\r\\n`.
+def _ghi_stdin(proc, text: str) -> None:
+    """Write the prompt to the child's stdin without ever splitting a UTF-8 character."""
+    data = text.encode('utf-8')
+    sink = getattr(proc.stdin, 'buffer', None) or proc.stdin
+    as_bytes = sink is not proc.stdin or 'b' in getattr(proc.stdin, 'mode', '')
+    start = 0
+    while start < len(data):
+        end = _utf8_cut(data, start)
+        piece = data[start:end]
+        sink.write(piece if as_bytes else piece.decode('utf-8'))
+        with contextlib.suppress(Exception):
+            sink.flush()
+        start = end
+
+
+_READ_FAILURE_WORDS = (
+    'error',
+    'fail',
+    'denied',
+    'not found',
+    'no such',
+    'permission',
+    'cannot',
+    "can't",
+    'unable',
+)
+
+
+def _sounds_failed(text: str) -> bool:
+    low = text.lower()
+    return any(word in low for word in _READ_FAILURE_WORDS)
+
+
+# Two stream shapes exist. The first build only knew `{"type": "tool_result", ...}`, while agy 1.x
+# (measured on 1.4.12) wraps everything in a `step_update` event whose payload holds
+# `step_type: tool`, a `state` of DONE and a `tool_info` with the `read_file` name, its
+# `parameters.Path` and an `output` such as "1 lines, 34 bytes". Without that shape every event
+# naming the file counted as a failed read, and every file-route turn got the "could NOT read"
+# note although the model had read it all.
+def _context_read_verdict(ev: dict, file_name: str) -> str:
+    """What one agy event says about reading the context file: "doc_duoc", "da_thu" or ""."""
+    if not file_name or file_name not in str(ev):
+        return ''
+    step = ev.get('step_update')
+    if isinstance(step, dict):
+        return _step_read_verdict(step, file_name)
+    kind = str(ev.get('type') or ev.get('event') or '').lower()
+    if kind not in ('tool_result', 'tool_output'):
+        return 'da_thu'
+    output = str(ev.get('output') or ev.get('content') or '')[:300]
+    summary = f'{ev.get("status") or ""} {output}'
+    return 'da_thu' if _sounds_failed(summary) else 'doc_duoc'
+
+
+def _step_read_verdict(step: dict, file_name: str) -> str:
+    # A text step that names the file proves nothing; neither does a tool step that is still
+    # ACTIVE, failed, or was about another path.
+    if str(step.get('step_type') or '').lower() != 'tool':
+        return 'da_thu'
+    info = step.get('tool_info')
+    if not isinstance(info, dict):
+        info = {}
+    if file_name not in str(info.get('parameters') or ''):
+        return 'da_thu'
+    if str(step.get('state') or '').upper() != 'DONE':
+        return 'da_thu'
+    problem = step.get('error') or info.get('error') or ''
+    report = f'{info.get("output") or ""} {problem}'
+    return 'da_thu' if _sounds_failed(report[:300]) else 'doc_duoc'
+
+
+# ---- Permission levels ----
+# Only `--dangerously-skip-permissions` (auto-approve every tool) and `--sandbox` (restrict the
+# terminal) are documented. agy has no read-only switch like Gemini CLI's
+# `--approval-mode plan`, so `suggest` relies on the sandbox plus the system prompt rather than
+# a hard CLI lock; the docs must say so.
+def co_quyen_cho_mode(mode: Optional[str]) -> list[str]:
+    """Naota's three levels as `agy` flags; anything unknown gets the strictest (fail closed)."""
+    level = str(mode or '').strip().lower()
+    if level not in ('full', 'auto'):
+        # suggest and unknown values: sandbox when the CLI has it. suggest never auto-approves,
+        # so it does not hit the broken pair described below.
+        return ['--sandbox'] if co_co('--sandbox') else []
+    # auto may write drafts in the brain. Headless agy stopping to ask would hang until the
+    # deadline, so tools are approved automatically; money/order/post guards live in the MCP hub.
+    # No `--sandbox` here (measured on agy 1.2.7, four runs each way): together with
+    # --dangerously-skip-permissions the shell tool runs as a background task and one-shot mode
+    # kills it after 5 s ("terminating 1 background task(s) on exit") with no output, while the
+    # model still answers fluently and no log shows an error. Dropping the sandbox loses no real
+    # defence, since outside actions are fenced by the hub.
+    skip = '--dangerously-skip-permissions'
+    return [skip] if co_co(skip) else []
+
+
+# ---- Models ----
+_LIST_KEYS = ('models', 'data', 'items', 'result')
+_NAME_KEYS = ('slug', 'id', 'model', 'name', 'label', 'display_name')
+
+
+def _entry_name(entry) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        for key in _NAME_KEYS:
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ''
+
+
+# The real JSON keys have not been measured, so both string lists and dict lists with the usual
+# keys are accepted: being picky about one wrong key would leave the model picker empty.
+def _models_from_json(parsed) -> list[str]:
+    """Model names from `agy models` JSON, accepting several shapes."""
+    entries = parsed
+    if isinstance(parsed, dict):
+        entries = next(
+            (parsed[key] for key in _LIST_KEYS if isinstance(parsed.get(key), list)), parsed
+        )
+    names: list[str] = []
+    for entry in entries if isinstance(entries, list) else []:
+        name = _entry_name(entry)
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+# Measured on 1.1.12 (the owner sent `cat -A`): a "Fetching available models..." notice, then one
+# model per line as `<slug><TAB><display name>`. The first build split columns on `\\s{2,}`, which
+# misses a single tab, so the whole line became the model id and every turn failed; it also
+# listed the notice as a model. An id is a slug and never contains a space; every notice does.
+def _models_from_text(output: str) -> list[str]:
+    """Model ids from plain `agy models` output."""
+    names: list[str] = []
+    for raw in output.splitlines():
+        line = raw.strip().lstrip('*->•').strip()
+        if not line or line.endswith(':'):
+            continue
+        slug = re.split(r'\t|\s{2,}', line)[0].strip()
+        if slug and ' ' not in slug and slug not in names:
+            names.append(slug)
+    return names
+
+
+# cli path -> fingerprint (`_chu_ky_cli`) of a build that refused `models --output-format json`.
+# An upgrade changes the fingerprint, so a newer agy gets asked again.
+_JSON_MODELS_REFUSED: dict = {}
+
+
+def _run_models(cli: str, extra: list, env) -> subprocess.CompletedProcess:
+    # stdin closed for the same reason as `_help_text`: no session means an interactive menu.
+    return subprocess.run(
+        [cli, 'models', *extra],
+        stdin=subprocess.DEVNULL,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        creationflags=_no_window(),
     )
 
 
-_CANH_BAO_CHUA_DOC = (
-    "\n\n_(Lưu ý của Naota: bản `agy` trên máy này không mở file ngữ cảnh, nên lượt vừa rồi trả "
-    "lời mà chưa có system prompt và bộ nhớ của Naota. Muốn chuẩn thì nâng cấp `agy` lên bản mới "
-    "(nhận prompt qua stdin), hoặc đổi bộ não khác ở trang Models.)_"
-)
-_CANH_BAO_CHUA_DOC_EN = (
-    "\n\n_(Note from Naota: the `agy` version on this machine does not open the context file, so the last "
-    "answer was given without Naota's system prompt and memory. To fix this, upgrade `agy` to a newer version "
-    "(that takes the prompt over stdin), or switch to another brain on the Models page.)_"
-)
-# Bơm stdin theo mẩu bao nhiêu byte. 4096 là kích thước một trang ống dẫn: đủ nhỏ để bên đọc
-# nhận từng mẩu rời, đủ lớn để không tốn hàng chục nghìn lời gọi ghi.
-_MAU_STDIN = 4096
-
-
-def _ghi_stdin(proc, s: str) -> None:
-    """Bơm prompt vào stdin, KHÔNG BAO GIỜ cắt giữa một ký tự UTF-8.
-
-    Vì sao phải cẩn thận tới mức này (đã gặp): chat qua Antigravity
-    trên Windows ra chữ hỏng kiểu "gm", "hn", "tng" - mỗi ký tự tiếng Việt 3 byte
-    biến thành đúng 3 dấu hỏi kim cương (U+FFFD). Đó là chữ ký của một bên đọc gọi
-    `buffer.toString("utf8")` trên TỪNG MẨU ống dẫn thay vì dùng bộ giải mã tăng dần: mẩu nào
-    kết thúc giữa một ký tự thì mấy byte lẻ thành U+FFFD hết.
-
-    ĐÃ ĐO trên máy này: lớp đọc của Naota KHÔNG dính lỗi đó (test `_gia` cắt byte giữa ký tự,
-    chữ vẫn ghép lại nguyên vẹn - `io.TextIOWrapper` dùng bộ giải mã tăng dần đúng chuẩn). Và
-    các chữ hỏng đã gặp ("gồm", "hạn", "từng", "đồng bộ") đều là từ trong system prompt
-    của Naota, tức chúng hỏng trên đường VÀO chứ không phải đường ra. Nên bên cắt nhầm là bộ
-    đọc stdin của `agy`.
-
-    Naota không sửa được `agy`, nhưng chỉnh được chỗ mình ĐẶT ranh giới: ghi từng mẩu kết thúc
-    đúng biên ký tự rồi flush. Bên kia đọc bao nhiêu mẩu cũng được, ranh giới nào cũng rơi vào
-    giữa hai ký tự trọn vẹn. Ghi thẳng dạng BYTE còn tránh luôn chuyện `\\n` bị dịch thành
-    `\\r\\n` trên Windows (chế độ text làm vậy) - prompt tới nơi đúng nguyên văn.
-    """
-    b = s.encode("utf-8")
-    f = getattr(proc.stdin, "buffer", None) or proc.stdin
-    nhi_phan = f is not proc.stdin or "b" in getattr(proc.stdin, "mode", "")
-    i = 0
-    while i < len(b):
-        j = min(i + _MAU_STDIN, len(b))
-        # Lùi về biên ký tự: byte 10xxxxxx là byte NỐI, không được đứng đầu một mẩu.
-        while j < len(b) and (b[j] & 0xC0) == 0x80:
-            j -= 1
-        mau = b[i:j]
-        f.write(mau if nhi_phan else mau.decode("utf-8"))
-        try:
-            f.flush()
-        except Exception:
-            pass
-        i = j
-
-
-_CANH_BAO_HONG_DAU = (
-    "\n\n_(Lưu ý của Naota: bản `agy` trên máy này làm hỏng dấu tiếng Việt khi nhận prompt dài "
-    "(chữ biến thành `�`), và đổi đường gửi cũng không cứu được. Lỗi nằm trong chính CLI, "
-    "Naota không vá được - nâng cấp `agy` lên bản mới, hoặc đổi bộ não khác ở trang Models.)_"
-)
-_CANH_BAO_HONG_DAU_EN = (
-    "\n\n_(Note from Naota: the `agy` version on this machine breaks Vietnamese diacritics in long prompts "
-    "(letters turn into `�`), and switching the delivery route did not help. The bug is in the CLI itself, "
-    "Naota cannot patch it - upgrade `agy`, or switch to another brain on the Models page.)_"
-)
-_CANH_BAO_DOC_HONG = (
-    "\n\n_(Lưu ý của Naota: `agy` có thử mở file ngữ cảnh nhưng KHÔNG đọc được (thường là do mức "
-    "quyền hoặc sandbox chặn), nên lượt vừa rồi trả lời mà chưa có system prompt và bộ nhớ của "
-    "Naota. `agy` từ bản 1.1.1 nhận prompt qua stdin và Naota tự đo lại đường đó mỗi ngày; muốn "
-    "ép ngay thì đặt biến môi trường NAOTA_AGY_PROMPT_DAI=stdin.)_"
-)
-_CANH_BAO_DOC_HONG_EN = (
-    "\n\n_(Note from Naota: `agy` tried to open the context file but could NOT read it (usually blocked by "
-    "the permission level or sandbox), so the last answer was given without Naota's system prompt and "
-    "memory. `agy` 1.1.1 and later takes the prompt over stdin, and Naota re-measures that route daily; "
-    "to force it now, set the environment variable NAOTA_AGY_PROMPT_DAI=stdin.)_"
-)
-
-
-_TU_LOI_DOC = ("error", "fail", "denied", "not found", "no such", "permission",
-               "cannot", "can't", "unable")
-
-
-def _su_kien_doc_file(ev: dict, ten_ngan: str) -> str:
-    """Một sự kiện của `agy` nói gì về chuyện đọc file ngữ cảnh: "doc_duoc", "da_thu" hay "".
-
-    Phải nhận HAI hình dạng stream. Bản đầu chỉ biết `{"type": "tool_result", ...}`, còn `agy`
-    1.x (đo trên 1.4.12) phát mọi thứ dưới dạng
-    `{"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE",
-    "tool_info": {"name": "read_file", "parameters": {"Path": ...}, "output": "1 lines, 34 bytes"}}}`.
-    Không có chữ `tool_result` nào, nên MỌI sự kiện nhắc tên file bị tính là "đã thử mà hỏng" và
-    mọi lượt đi đường file bị dán câu "KHÔNG đọc được" - trong khi model đọc trọn file. Người
-    dùng thấy cảnh báo, tin rằng Naota quên luật, mà thật ra không quên gì.
-    """
-    if not ten_ngan or ten_ngan not in str(ev):
-        return ""
-    su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else None
-    if su is not None:
-        if str(su.get("step_type") or "").lower() != "tool":
-            return "da_thu"       # câu trả lời nhắc tên file: chưa chứng minh được gì
-        ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
-        if ten_ngan not in str(ti.get("parameters") or ""):
-            return "da_thu"
-        trang_thai = str(su.get("state") or "").upper()
-        if trang_thai != "DONE":
-            return "da_thu"       # ACTIVE (đang chạy) hoặc ERROR/CANCELED
-        tt = (str(ti.get("output") or "") + " " + str(su.get("error") or ti.get("error") or ""))
-        if any(k in tt[:300].lower() for k in _TU_LOI_DOC):
-            return "da_thu"
-        return "doc_duoc"
-    t = str(ev.get("type") or ev.get("event") or "").lower()
-    if t in ("tool_result", "tool_output"):
-        tt = (str(ev.get("status") or "") + " "
-              + str(ev.get("output") or ev.get("content") or "")[:300]).lower()
-        return "da_thu" if any(k in tt for k in _TU_LOI_DOC) else "doc_duoc"
-    return "da_thu"
-
-
-# ---------------------------------------------------------------------------
-# Mức quyền
-# ---------------------------------------------------------------------------
-def co_quyen_cho_mode(mode: Optional[str]) -> list[str]:
-    """Ba mức quyền của Naota -> cờ của `agy`. Giá trị lạ về nấc CHẶT NHẤT (fail-closed).
-
-    Chỉ có `--dangerously-skip-permissions` (tự duyệt mọi tool) và `--sandbox` (siết terminal)
-    là thấy trong tài liệu. KHÔNG có nấc "chỉ đọc" tương đương `--approval-mode plan` của Gemini
-    CLI, nên `suggest` ở đây được siết bằng SANDBOX cộng với lời dặn trong system prompt, chứ
-    không phải một cái chốt cứng của CLI. Khác biệt này phải nói thật ở tài liệu, đừng để người
-    dùng tưởng mức Chỉ đọc do CLI chặn như bên Gemini.
-    """
-    m = str(mode or "").strip().lower()
-    co: list[str] = []
-    if m in ("full", "auto"):
-        # auto = được ghi file nháp trong brain. Headless mà dừng lại hỏi duyệt là treo tới hết
-        # giờ, nên vẫn phải tự duyệt; rào tiền/đơn/đăng bài nằm ở MCP Hub chứ không ở đây.
-        #
-        # auto KHÔNG còn kèm `--sandbox` (đo trên agy 1.2.7):
-        # `agy --sandbox --dangerously-skip-permissions -p "ls"` in "root agent idle; waiting up
-        # to 5s for 1 background task(s)" rồi "terminating 1 background task(s) on exit" mà KHÔNG
-        # có kết quả nào. Hai cờ đi cùng nhau khiến tool shell của agy chạy như một việc nền, và
-        # chế độ in một lượt (-p) tự huỷ nó sau 5 giây trước khi tool kịp trả lời. Bỏ `--sandbox`
-        # là chạy đúng (đo 4 lần mỗi bên). Mọi việc Kanban/Loop/Workflow ở mức auto cần shell
-        # hay ghi file thật đều chết câm vì tổ hợp này, còn model vẫn trả lời trôi chảy nên log
-        # không có lấy một dòng lỗi. Rào hành động ra ngoài vốn nằm ở MCP Hub chứ không ở
-        # `--sandbox`, nên bỏ cờ không mất lớp phòng vệ thật nào.
-        if co_co("--dangerously-skip-permissions"):
-            co.append("--dangerously-skip-permissions")
-        return co
-    # suggest + mọi giá trị lạ: bật sandbox nếu bản CLI có. suggest không tự duyệt tool nên
-    # không dính tổ hợp hỏng ở trên.
-    if co_co("--sandbox"):
-        co.append("--sandbox")
-    return co
-
-
-# ---------------------------------------------------------------------------
-# Model
-# ---------------------------------------------------------------------------
-def _tach_model(doc) -> list[str]:
-    """Bóc danh sách model từ thứ `agy models` trả về, chấp NHIỀU hình dạng.
-
-    CHƯA ĐO được khoá thật của JSON, nên nhận cả list chuỗi lẫn list dict với các khoá hay gặp.
-    Thà rộng còn hơn kén: kén sai một khoá là trình chọn model rỗng trơn.
-    """
-    if isinstance(doc, dict):
-        for k in ("models", "data", "items", "result"):
-            if isinstance(doc.get(k), list):
-                doc = doc[k]
-                break
-    if not isinstance(doc, list):
-        return []
-    ra: list[str] = []
-    for m in doc:
-        if isinstance(m, str):
-            ten = m.strip()
-        elif isinstance(m, dict):
-            ten = ""
-            for k in ("slug", "id", "model", "name", "label", "display_name"):
-                v = m.get(k)
-                if isinstance(v, str) and v.strip():
-                    ten = v.strip()
-                    break
-        else:
-            ten = ""
-        if ten and ten not in ra:
-            ra.append(ten)
-    return ra
-
-
-# cli path -> the binary signature (`_chu_ky_cli`) that refused `models --output-format json`.
-# An upgrade changes the signature, so a newer agy is asked again.
-_MODELS_JSON_REFUSED: dict = {}
-
-
+# No typed-in table: Google renames models often, and only the account knows what it is offered.
+# `agy models` prints what the Antigravity IDE picker shows.
 def list_models(env: Optional[dict] = None) -> Optional[list]:
-    """Danh sách model hỏi thẳng CLI. None = chưa cài CLI (phía trên còn biết mà nói lý do).
+    """Models as the CLI reports them; None when the CLI is not installed (callers say why).
 
-    `env`: variables of the plan account to ask (`plan_accounts.run_env`), merged over the server's own; None or {}
-    asks account 1 (an extra account may be offered other models than account 1).
-
-    Không giữ bảng model chép tay: Google đổi tên model liên tục, và chính người dùng mới là
-    người biết tài khoản mình được cấp những gì. `agy models` trả đúng thứ hiện trong trình
-    chọn của Antigravity IDE.
-    """
-    cli = find_antigravity_cli()
-    if not cli:
+    `env`: the plan account's variables (`plan_accounts.run_env`) laid over the server's own;
+    None or {} asks account 1 (another account may be offered other models)."""
+    binary = find_antigravity_cli()
+    if not binary:
         return None
-    run_env = {**child_env.for_engine(), **env} if env else None   # `agy models` only lists, no agent turn
-    # Bản >= 1.1.12 có --output-format cho `models`; bản cũ thì chỉ in chữ. Thử JSON trước.
-    # 1.5.15 dropped the flag from `models` again ("flags provided but not defined"), so every
-    # refresh paid for a failing process first. A binary that refused it once is not asked again.
-    if co_co("--output-format") and _MODELS_JSON_REFUSED.get(cli) != _chu_ky_cli(cli):
-        try:
-            r = subprocess.run([cli, "models", "--output-format", "json"], capture_output=True,
-                               text=True, encoding="utf-8", errors="replace", timeout=30,
-                               creationflags=_no_window(), stdin=subprocess.DEVNULL, env=run_env)
-            if r.returncode == 0 and (r.stdout or "").strip():
-                ds = _tach_model(json.loads(r.stdout))
-                if ds:
-                    return ds
-            elif "not defined" in ((r.stderr or "") + (r.stdout or "")):
-                _MODELS_JSON_REFUSED[cli] = _chu_ky_cli(cli)
-        except Exception:
-            pass
+    # `agy models` only lists, it runs no agent turn.
+    run_env = {**child_env.for_engine(), **env} if env else None
+    # >= 1.1.12 knows --output-format for `models`; 1.5.15 dropped it again ("flags provided but
+    # not defined"), so a build that refused once is not asked again.
+    if co_co('--output-format') and _JSON_MODELS_REFUSED.get(binary) != _chu_ky_cli(binary):
+        with contextlib.suppress(Exception):
+            listed = _run_models(binary, ['--output-format', 'json'], run_env)
+            if listed.returncode == 0 and (listed.stdout or '').strip():
+                parsed = _models_from_json(json.loads(listed.stdout))
+                if parsed:
+                    return parsed
+            elif 'not defined' in (listed.stderr or '') + (listed.stdout or ''):
+                _JSON_MODELS_REFUSED[binary] = _chu_ky_cli(binary)
     try:
-        # stdin=DEVNULL cùng lý do với _help_text: chưa đăng nhập là `agy` mở menu chờ bàn
-        # phím; cắt stdin cho nó thoát nhanh thay vì ngồi đủ 30 giây.
-        r = subprocess.run([cli, "models"], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=30, creationflags=_no_window(),
-                           stdin=subprocess.DEVNULL, env=run_env)
+        plain = _run_models(binary, [], run_env)
     except Exception:
         return []
-    if r.returncode != 0:
-        return []
-    # In chữ thuần. Đo trên `agy models` 1.1.12 (người dùng gửi kèm `cat -A`):
-    #
-    #     Fetching available models...
-    #     gemini-3.6-flash-high^IGemini 3.6 Flash (High)$
-    #     claude-sonnet-4-6^IClaude Sonnet 4.6 (Thinking)$
-    #
-    # Hai chỗ bản đầu làm sai, và cả hai đều hỏng LẶNG LẼ:
-    #
-    # 1. Cắt cột bằng `\s{2,}` - biểu thức đó KHÔNG khớp một tab đơn. Nên cả dòng
-    #    "gemini-3.6-flash-high\tGemini 3.6 Flash (High)" bị lấy làm mã model, rồi truyền nguyên
-    #    vào `--model`. `agy` không có model tên như vậy nên thoát mã 1 ở MỌI lượt chat - tức
-    #    provider này không dùng được ở bất kỳ máy nào.
-    # 2. Dòng thông báo "Fetching available models..." không bị lọc nên hiện như một model
-    #    trong trình chọn.
-    #
-    # Lọc theo khoảng trắng là đủ và đúng bản chất: mã model là một slug, không bao giờ có
-    # khoảng trắng; còn mọi câu thông báo thì luôn có.
-    ra: list[str] = []
-    for dong in (r.stdout or "").splitlines():
-        d = dong.strip().lstrip("*->•").strip()
-        if not d or d.endswith(":"):
-            continue
-        d = re.split(r"\t|\s{2,}", d)[0].strip()
-        if not d or " " in d:
-            continue
-        if d not in ra:
-            ra.append(d)
-    return ra
+    return _models_from_text(plain.stdout or '') if plain.returncode == 0 else []
 
 
-# ---------------------------------------------------------------------------
-# Đăng nhập
-# ---------------------------------------------------------------------------
-_AUTH_CACHE: dict = {"ts": 0.0, "val": None}
-_AUTH_TTL = 60.0
+# ---- Sign-in ----
+_AUTH_CACHE: dict = {'ts': 0.0, 'val': None}
+_AUTH_FRESH_S = 60.0
 
-
-# ---- Disconnect from the Models page ----
-#
-# `agy` keeps its Google session in the OS keyring, which Naota cannot touch. Until 05/11/2026 the card had no Disconnect
-# button at all for that reason, so an owner whose Google plan ran out had no way to tell Naota "stop using this one"
-#. Disconnect now does what it honestly can: it runs the CLI's own sign-out when the
-# binary on this machine lists one in `--help`, and otherwise switches the card off IN NAOTA (`model.antigravity_off`).
-# The keyring session stays; "Connect again" on the card switches it back on.
-_OFF_KEY = "antigravity_off"
+# Disconnect on the Models page. `agy` keeps its Google session in the OS keyring, out of
+# Naota's reach, so until 2026-11-05 the card had no Disconnect at all and an owner whose plan
+# ran out could not say "stop using this". Disconnect now runs the CLI's own sign-out when this
+# build lists one in `--help`, and otherwise switches the card off inside Naota
+# (`model.antigravity_off`). The keyring session stays; "Connect again" turns the card back on.
+_OFF_KEY = 'antigravity_off'
 
 
 def naota_off() -> bool:
-    """The owner switched this card off in Naota. Read from settings (cached by mtime, so cheap on every call)."""
-    try:
+    """The owner switched this card off in Naota. Cheap: settings are cached by mtime."""
+    switched_off = False
+    with contextlib.suppress(Exception):
         import config as cfgmod
-        return bool((cfgmod.read_settings().get("model") or {}).get(_OFF_KEY))
-    except Exception:
-        return False
+
+        model_settings = cfgmod.read_settings().get('model') or {}
+        switched_off = bool(model_settings.get(_OFF_KEY))
+    return switched_off
 
 
-def _off_status() -> dict:
-    return {"connected": False, "method": "", "email": "", "naota_off": True,
-            "error": localefmt.chu("Đã ngắt khỏi Naota. Bấm Kết nối lại để dùng tiếp.",
-                                   "Disconnected from Naota. Tap Connect again to use it.")}
+def _status(connected: bool = False, method: str = '', error: str = '', **extra) -> dict:
+    return {'connected': connected, 'method': method, 'email': '', 'error': error, **extra}
+
+
+def _switched_off_status() -> dict:
+    notice = localefmt.chu(
+        'Đã ngắt khỏi Naota. Bấm Kết nối lại để dùng tiếp.',
+        'Disconnected from Naota. Tap Connect again to use it.',
+    )
+    state = {'connected': False, 'method': '', 'email': '', 'naota_off': True}
+    state['error'] = notice
+    return state
 
 
 def logout_argv() -> Optional[list]:
-    """The sign-out command of the `agy` on this machine, or None when its `--help` lists none.
-
-    Measured, not guessed (see the top of this file): a subcommand the binary does not list is never run."""
-    cli = find_antigravity_cli()
-    txt = _help_text() if cli else ""
-    if not txt:
+    """The sign-out command of this machine's `agy`, or None when its `--help` lists none."""
+    # Measured, not guessed: a subcommand the binary does not list is never run.
+    binary = find_antigravity_cli()
+    help_out = _help_text() if binary else ''
+    if not help_out:
         return None
-    for words in (("auth", "logout"), ("logout",), ("signout",), ("sign-out",)):
-        if re.search(r"(?m)^\s*" + r"\s+".join(map(re.escape, words)) + r"\b", txt):
-            return [cli, *words]
+    for command in (('auth', 'logout'), ('logout',), ('signout',), ('sign-out',)):
+        pattern = r'(?m)^\s*' + r'\s+'.join(re.escape(word) for word in command) + r'\b'
+        if re.search(pattern, help_out):
+            return [binary, *command]
     return None
 
 
 def forget_status() -> None:
-    """Drop the cached sign-in answer so the next look asks again."""
+    """Forget the cached sign-in state; the next check asks the CLI again."""
     _AUTH_CACHE.update(ts=0.0, val=None)
 
 
 def logout() -> dict:
-    """Run the CLI's own sign-out when there is one. {ok, cli_logout, error}. Never raises."""
-    argv = logout_argv()
-    if not argv:
-        return {"ok": True, "cli_logout": False}
+    """Run the CLI's own sign-out when it has one. Returns {ok, cli_logout, error}; never raises."""
+    command = logout_argv()
+    if not command:
+        return {'ok': True, 'cli_logout': False}
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=30, creationflags=_no_window(), stdin=subprocess.DEVNULL)
-    except Exception as e:
-        return {"ok": True, "cli_logout": False, "error": f"{type(e).__name__}: {e}"}
+        proc = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            creationflags=_no_window(),
+        )
+    except Exception as exc:
+        return {'ok': True, 'cli_logout': False, 'error': f'{type(exc).__name__}: {exc}'}
     forget_status()
-    if r.returncode != 0:
-        return {"ok": True, "cli_logout": False,
-                "error": ((r.stderr or r.stdout or "").strip()[:300] or f"exit {r.returncode}")}
-    return {"ok": True, "cli_logout": True}
+    if proc.returncode == 0:
+        return {'ok': True, 'cli_logout': True}
+    detail = (proc.stderr or proc.stdout or '').strip()[:300]
+    return {'ok': True, 'cli_logout': False, 'error': detail or f'exit {proc.returncode}'}
 
 
-def auth_status(bo_qua_cache: bool = False) -> dict:
-    """Đã đăng nhập chưa: {connected, method, email, error}.
-
-    Khác Gemini CLI ở một điểm quyết định cách viết hàm này: `agy` giữ phiên trong KEYRING của
-    hệ điều hành, không có file credential nào để soi. Nên không có đường nào rẻ hơn là hỏi
-    chính CLI - và vì trang Models gọi hàm này mỗi lần mở, phải nhớ kết quả một phút, đúng lý
-    do mà một `auth_status()` đọc-file cố tránh đẻ tiến trình.
-
-    Dùng `models` làm phép thử vì nó cần tài khoản mới trả được danh sách, lại rẻ hơn nhiều so
-    với chạy hẳn một lượt chat.
-    """
-    cli = find_antigravity_cli()
-    if not cli:
-        return {"connected": False, "method": "", "email": "",
-                "error": _chua_cai()}
-    if naota_off():
-        return _off_status()
-    now = time.time()
-    if not bo_qua_cache and _AUTH_CACHE["val"] and now - _AUTH_CACHE["ts"] < _AUTH_TTL:
-        return _hien_auth(_AUTH_CACHE["val"])
-    ds = list_models()
-    if ds:
-        d = {"connected": True, "method": _METHOD_KEYRING, "email": "", "error": ""}
-    else:
-        # Nói rõ chuyện ĐÚNG USER: nhiều người đã đăng nhập agy thành công qua SSH
-        # nhưng bằng user khác (vd root), còn Naota chạy bằng user riêng nên không thấy gì -
-        # "đã cài rồi mà Naota không nhận". Trang Code của dashboard mở shell bằng chính user
-        # của Naota nên đăng nhập ở đó là chắc ăn nhất.
-        d = {"connected": False, "method": "", "email": "",
-             "error": "Đã cài Antigravity CLI nhưng phiên của Naota chưa đăng nhập. Mở trang "
-                      "Code (Terminal) NGAY TRONG Naota, gõ `agy` rồi làm theo hướng dẫn - "
-                      "phải đăng nhập bằng ĐÚNG user đang chạy Naota; SSH bằng user khác "
-                      "(vd root) đăng nhập xong Naota vẫn không thấy."}
-    _AUTH_CACHE.update(ts=now, val=dict(d))
-    return _hien_auth(d)
-
-
-# Cache trạng thái giữ chữ tiếng Việt (nó được làm mới ở thread nền, không có ai đang nhìn);
-# lúc trả ra mới chọn theo ngôn ngữ giao diện của người hỏi.
-_METHOD_KEYRING = "google (keyring của máy)"
-_AUTH_EN = {
-    _METHOD_KEYRING: "google (machine keyring)",
-    "Đã cài Antigravity CLI nhưng phiên của Naota chưa đăng nhập. Mở trang "
-    "Code (Terminal) NGAY TRONG Naota, gõ `agy` rồi làm theo hướng dẫn - "
-    "phải đăng nhập bằng ĐÚNG user đang chạy Naota; SSH bằng user khác "
-    "(vd root) đăng nhập xong Naota vẫn không thấy.":
-        "Antigravity CLI is installed but Naota's session is not signed in. Open the "
-        "Terminal page RIGHT IN Naota, type `agy` and follow the steps - "
-        "you must sign in as the SAME user that runs Naota; signing in over SSH as another user "
-        "(e.g. root) still leaves Naota unable to see it.",
+# The cache keeps Vietnamese (a background thread refreshes it with nobody watching); the
+# viewer's language is picked when the status is handed out.
+_METHOD_KEYRING = 'google (keyring của máy)'
+_NOT_SIGNED_IN_VI = (
+    'Đã cài Antigravity CLI nhưng phiên của Naota chưa đăng nhập. Mở trang '
+    'Code (Terminal) NGAY TRONG Naota, gõ `agy` rồi làm theo hướng dẫn - '
+    'phải đăng nhập bằng ĐÚNG user đang chạy Naota; SSH bằng user khác '
+    '(vd root) đăng nhập xong Naota vẫn không thấy.'
+)
+_STATUS_ENGLISH = {
+    _METHOD_KEYRING: 'google (machine keyring)',
+    _NOT_SIGNED_IN_VI: "Antigravity CLI is installed but Naota's session is not signed in. Open "
+    'the Terminal page RIGHT IN Naota, type `agy` and follow the steps - you must sign in as '
+    'the SAME user that runs Naota; signing in over SSH as another user (e.g. root) still '
+    'leaves Naota unable to see it.',
 }
 
 
-def _chua_cai() -> str:
-    return localefmt.chu(f"Chưa cài Antigravity CLI. Cài một lần: {lenh_cai()}",
-                         f"Antigravity CLI is not installed. Install it once: {lenh_cai()}")
+def _not_installed_text() -> str:
+    command = lenh_cai()
+    return localefmt.chu(
+        f'Chưa cài Antigravity CLI. Cài một lần: {command}',
+        f'Antigravity CLI is not installed. Install it once: {command}',
+    )
 
 
-def _hien_auth(d: dict) -> dict:
-    ra = dict(d)
-    for k in ("method", "error"):
-        v = ra.get(k) or ""
-        if v in _AUTH_EN:
-            ra[k] = localefmt.chu(v, _AUTH_EN[v])
-    return ra
+def _for_viewer(state: dict) -> dict:
+    shown = dict(state)
+    for field in ('method', 'error'):
+        stored = shown.get(field) or ''
+        english = _STATUS_ENGLISH.get(stored)
+        if english is not None:
+            shown[field] = localefmt.chu(stored, english)
+    return shown
 
 
-_AUTH_LAM_MOI = {"dang_chay": False}   # single-flight: một thread làm mới là đủ
+def _cache_is_fresh(now: float) -> bool:
+    return bool(_AUTH_CACHE['val']) and now - _AUTH_CACHE['ts'] < _AUTH_FRESH_S
 
 
-def auth_status_nen() -> dict:
-    """Trạng thái đăng nhập cho HOT PATH (/settings, /providers): trả NGAY từ cache, KHÔNG
-    bao giờ đẻ tiến trình trong luồng gọi. Cache hết hạn thì đá một thread nền làm mới
-    (single-flight), kết quả dùng cho lượt hỏi sau.
-
-    Vì sao phải có bản riêng thay vì gọi auth_status(): auth_status hỏi chính `agy` (một
-    `--help` 20s + hai lượt `models` 30s khi binary treo), mà _providers_view chạy NGAY TRONG
-    handler async của GET /settings - tức trên event loop. Một `agy` hỏng là MỌI trang của
-    dashboard cùng đứng hình theo: nút xám hết, không đổi được model, trang Cập nhật báo
-    "không kiểm tra được phiên bản", và cài đè source mới cũng không hết vì binary hỏng vẫn
-    nằm trên PATH (đã gặp đúng cảnh này).
-
-    Đánh đổi nói thẳng: lần hỏi ĐẦU TIÊN sau khi khởi động trả "chưa rõ, đang kiểm" thay vì
-    chặn để chờ câu trả lời thật - thẻ Models có thể hiện "chưa kết nối" vài giây rồi tự đúng
-    lại ở lượt vẽ sau. Đó là cái giá đúng để đổi lấy việc app không bao giờ chết theo CLI.
-    """
-    cli = find_antigravity_cli()
-    if not cli:
-        return {"connected": False, "method": "", "email": "",
-                "error": _chua_cai()}
+# `agy` keeps its session in the OS KEYRING, so there is no credential file to look at; the
+# only check is asking the CLI. `models` serves as the probe (it needs an account and is far
+# cheaper than a chat turn), and the answer is cached for a minute because the Models page
+# calls this on every open.
+def auth_status(bo_qua_cache: bool = False) -> dict:
+    """Whether agy is signed in: {connected, method, email, error}."""
+    if not find_antigravity_cli():
+        return _status(error=_not_installed_text())
     if naota_off():
-        return _off_status()
-    now = time.time()
-    cu = _AUTH_CACHE["val"]
-    if cu and now - _AUTH_CACHE["ts"] < _AUTH_TTL:
-        return _hien_auth(cu)
-    if not _AUTH_LAM_MOI["dang_chay"]:
-        _AUTH_LAM_MOI["dang_chay"] = True
-
-        def _lam_moi():
-            try:
-                auth_status(bo_qua_cache=True)
-            except Exception as e:   # không để thread nền chết câm mang theo cờ single-flight
-                print(f"[antigravity] làm mới auth_status lỗi: {e}", file=sys.stderr)
-            finally:
-                _AUTH_LAM_MOI["dang_chay"] = False
-
-        threading.Thread(target=_lam_moi, daemon=True, name="agy-auth-refresh").start()
-    if cu:
-        return _hien_auth(cu)   # cache cũ còn hơn chặn cả app: sai lệch tối đa một vòng làm mới
-    return {"connected": False, "method": "", "email": "", "error": "", "dang_kiem": True}
+        return _switched_off_status()
+    checked_at = time.time()
+    if not bo_qua_cache and _cache_is_fresh(checked_at):
+        return _for_viewer(_AUTH_CACHE['val'])
+    if list_models():
+        state = _status(connected=True, method=_METHOD_KEYRING)
+    else:
+        # The usual cause is the SAME-USER problem: people sign in to agy over SSH as root while
+        # Naota runs as its own user. The dashboard terminal opens a shell as Naota's user.
+        state = _status(error=_NOT_SIGNED_IN_VI)
+    _AUTH_CACHE.update(ts=checked_at, val=dict(state))
+    return _for_viewer(state)
 
 
+_AUTH_LAM_MOI = {'dang_chay': False}  # single flight: one refresh thread at a time
+
+
+def _refresh_in_background() -> None:
+    _AUTH_LAM_MOI['dang_chay'] = True
+
+    def refresh():
+        try:
+            auth_status(bo_qua_cache=True)
+        except Exception as exc:  # never let the thread die holding the single-flight flag
+            print(f'[antigravity] làm mới auth_status lỗi: {exc}', file=sys.stderr)
+        finally:
+            _AUTH_LAM_MOI['dang_chay'] = False
+
+    threading.Thread(target=refresh, daemon=True, name='agy-auth-refresh').start()
+
+
+# `auth_status` asks `agy` itself (a 20 s `--help` plus two 30 s `models` runs when the binary
+# hangs), and `_providers_view` runs inside the async GET /settings handler, so a broken `agy`
+# used to freeze every dashboard page with it. The price: the first look after start-up says
+# "checking" and the Models card may read "not connected" for a few seconds.
+def auth_status_nen() -> dict:
+    """Sign-in status for hot paths (/settings, /providers): answered from cache at once, never
+    spawning a process on the calling thread. A stale cache starts one background refresh."""
+    if not find_antigravity_cli():
+        return _status(error=_not_installed_text())
+    if naota_off():
+        return _switched_off_status()
+    cached = _AUTH_CACHE['val']
+    if _cache_is_fresh(time.time()):
+        return _for_viewer(cached)
+    if not _AUTH_LAM_MOI['dang_chay']:
+        _refresh_in_background()
+    if cached:
+        # A stale answer beats blocking the app; it is at most one refresh behind.
+        return _for_viewer(cached)
+    return _status(dang_kiem=True)
+
+
+# `agy` keeps its token in the OS keyring, so Naota cannot bridge it the way it once did for
+# Gemini CLI, and a "Sign in" button that can do nothing is worse than one honest command.
+
+
+# For VPS owners: `agy` detects a remote session from `SSH_CONNECTION` and prints a link to open
+# elsewhere. Naota's terminal is a local pty, so before `terminal._env` started setting that
+# variable on headless servers agy waited on a loopback port the remote browser could never
+# reach. The steps below describe the paste-the-address flow that now runs.
 def login_huong_dan() -> dict:
-    """Hướng dẫn đăng nhập. KHÔNG có nút bấm trên dashboard, và đó là quyết định có lý do.
-
-    `agy` giữ token trong keyring hệ điều hành chứ không phải file, nên Naota không bắc cầu
-    token hộ được như Naota từng làm với Gemini CLI (đường đó đã gỡ). Dựng một nút
-    "Đăng nhập" rồi bên dưới không làm gì được thì tệ hơn là nói thẳng phải gõ một lệnh.
-
-    Điểm sáng cho người chạy VPS: `agy` tự nhận biết phiên từ xa và IN RA một đường link để mở
-    trên máy có trình duyệt, nên không cần màn hình ở phía máy chủ. Nhận biết đó dựa vào biến
-    `SSH_CONNECTION`; terminal của Naota là pty ngay trên máy chủ nên trước đây không có
-    biến này và `agy` rơi vào luồng "trình duyệt cùng máy" - in link xong nằm chờ một cổng
-    loopback mà trình duyệt ở máy khác không với tới, không hỏi mã, không báo lỗi.
-    Nay `terminal._env` đặt biến đó khi máy chủ không có màn hình, nên luồng dán mã
-    chạy đúng; hướng dẫn dưới đây mô tả CHÍNH luồng đó.
-    """
+    """Sign-in instructions. There is deliberately no button on the dashboard."""
     return {
-        "cai": lenh_cai(),
-        "dang_nhap": "agy",
-        "ghi_chu": localefmt.chu(
-            "Dùng trang Terminal (nhóm Năng lực) NGAY TRONG Naota - nó mở shell bằng đúng user "
-            "đang chạy Naota, đăng nhập ở đó là Naota nhận liền. (SSH bằng user khác, "
-            "vd root, đăng nhập xong Naota vẫn không thấy - đây là lý do hay gặp nhất "
-            "của cảnh 'cài rồi mà không nhận'.) Gõ `agy`: nó in ra một đường link. Mở "
-            "link đó trên máy của bạn, đăng nhập Google xong trình duyệt nhảy sang một "
-            "địa chỉ localhost báo không mở được - đó là bước ĐÚNG, copy nguyên địa "
-            "chỉ trên thanh URL rồi dán ngược vào terminal và Enter. Chỉ phải làm một "
-            "lần.",
-            "Use the Terminal page RIGHT IN Naota - it opens a shell as the same user "
-            "running Naota, so signing in there is picked up right away. (Signing in over SSH as another user, "
-            "e.g. root, still leaves Naota unable to see it - the most common reason "
-            "for 'installed but not recognized'.) Type `agy`: it prints a link. Open "
-            "that link on your own machine; after the Google sign-in the browser jumps to a "
-            "localhost address that fails to load - that is the CORRECT step, copy the whole "
-            "address from the URL bar, paste it back into the terminal and press Enter. You only do this "
-            "once."),
-        "cuu_ho": localefmt.chu(
-            "Nếu terminal không hiện chỗ dán (bản `agy` cũ): mở thêm một phiên terminal "
-            "rồi chạy curl \"<địa chỉ localhost vừa copy>\" - cổng đó đang mở ngay "
-            "trên máy chạy Naota nên mã về đúng chỗ.",
-            "If the terminal shows no place to paste (older `agy`): open another terminal session "
-            "and run curl \"<the localhost address you copied>\" - that port is open right "
-            "on the machine running Naota, so the code lands in the right place."),
+        'cai': lenh_cai(),
+        'dang_nhap': 'agy',
+        'ghi_chu': localefmt.chu(
+            'Dùng trang Terminal (nhóm Năng lực) NGAY TRONG Naota - nó mở shell bằng đúng '
+            'user đang chạy Naota, đăng nhập ở đó là Naota nhận liền. (SSH bằng user khác, '
+            'vd root, đăng nhập xong Naota vẫn không thấy - đây là lý do hay gặp nhất của '
+            "cảnh 'cài rồi mà không nhận'.) Gõ `agy`: nó in ra một đường link. Mở link đó trên "
+            'máy của bạn, đăng nhập Google xong trình duyệt nhảy sang một địa chỉ localhost '
+            'báo không mở được - đó là bước ĐÚNG, copy nguyên địa chỉ trên thanh URL rồi dán '
+            'ngược vào terminal và Enter. Chỉ phải làm một lần.',
+            'Use the Terminal page RIGHT IN Naota - it opens a shell as the same user running '
+            'Naota, so signing in there is picked up right away. (Signing in over SSH as another '
+            'user, e.g. root, still leaves Naota unable to see it - the most common reason for '
+            "'installed but not recognized'.) Type `agy`: it prints a link. Open that link on "
+            'your own machine; after the Google sign-in the browser jumps to a localhost address '
+            'that fails to load - that is the CORRECT step, copy the whole address from the URL '
+            'bar, paste it back into the terminal and press Enter. You only do this once.',
+        ),
+        'cuu_ho': localefmt.chu(
+            'Nếu terminal không hiện chỗ dán (bản `agy` cũ): mở thêm một phiên terminal rồi '
+            'chạy curl "<địa chỉ localhost vừa copy>" - cổng đó đang mở ngay trên máy chạy '
+            'Naota nên mã về đúng chỗ.',
+            'If the terminal shows no place to paste (older `agy`): open another terminal '
+            'session and run curl "<the localhost address you copied>" - that port is open '
+            'right on the machine running Naota, so the code lands in the right place.',
+        ),
     }
 
 
-# ---------------------------------------------------------------------------
-# MCP: đấu hub của Naota vào CLI
-# ---------------------------------------------------------------------------
-# ĐO bằng nguồn cấp 1 chứ không phải suy từ tài liệu bên thứ ba: tài liệu MCP
-# chính chủ của Antigravity, tài liệu di trú Gemini CLI → Antigravity của Google, và hai issue
-# trên chính repo `google-antigravity/antigravity-cli` (một cái dán nguyên một cấu
-# hình CHẠY ĐƯỢC). Vẫn KHÔNG phải đo trên binary: máy dựng bản này bị chặn mạng nên `agy` không
-# tải về được - chỗ nào còn phải đoán thì có cửa thoát bằng biến môi trường, ghi rõ ở dưới.
-#
-# Kết quả lật ngược cả hai bản trước. Một bản cũ đoán
-# `.antigravity/mcp.json` + `.antigravity/settings.json`; bản sau thêm `.agents/mcp_config.json`
-# rồi ghi vào CHANGELOG là "Antigravity giờ dùng được tool của Naota". Cả ba lần đều KHÔNG chạy,
-# vì có tới hai chỗ sai chồng lên nhau và cả hai đều hỏng lặng lẽ:
-#
-# 1. SAI TÊN KHOÁ. Naota ghi `{"httpUrl": ...}` - đó là schema của **Gemini CLI**, chép nguyên từ
-#    `_apply_gemini_hub`. `agy` đọc khoá `serverUrl` (tài liệu chính chủ, và một issue của
-#    google-antigravity/antigravity-cli dán đúng cấu hình chạy được). Tài liệu di trú Gemini →
-#    Antigravity nói thẳng: `url` được ĐỔI TÊN thành `serverUrl`. Entry không có khoá nào `agy`
-#    hiểu = server không có địa chỉ = không bao giờ được khởi động, và không có câu lỗi nào.
-#
-# 2. SAI CHỖ ĐẶT. `agy` nạp MCP từ cấu hình tầng HOME:
-#       ~/.gemini/config/mcp_config.json          (hiện hành, dùng chung với Antigravity 2.0/IDE)
-#       ~/.gemini/antigravity-cli/mcp_config.json (đường cũ trước lần dọn thư mục)
-#    Tầng workspace `<project>/.agents/mcp_config.json` là đường CÓ THẬT trong tài liệu, nhưng
-#    có issue ghi nhận `agy` tìm thấy cấu hình project rồi BỎ QUA `mcpServers` trong đó - chỉ
-#    tầng HOME mới thật sự dựng server. Nên phải ghi CẢ HAI tầng: HOME để chạy được ngay hôm nay,
-#    workspace để bản nào vá xong issue đó thì tự có luôn cách ly theo brain.
-#
-# Đánh đổi của việc phải ghi vào HOME, nói thẳng ra chứ không giấu: file đó là của NGƯỜI DÙNG và
-# dùng chung với Antigravity IDE, nên (a) IDE cũng sẽ nhìn thấy tool của Naota, (b) hai brain
-# chạy `agy` cùng lúc thì brain sau ghi đè header `X-Naota-Vault` của brain trước. Bên Codex chỗ
-# này chữa bằng override argv (`mcp_hub.codex_vault_override`); ở đây chưa đo được `agy` có cờ
-# tương đương nên `_build_args` hỏi `co_co("--mcp-config")` rồi mới truyền - có thì hết race,
-# không có thì vẫn chạy như cũ. Ai không muốn Naota đụng HOME thì đặt NAOTA_AGY_MCP_HOME=0.
+# ---- MCP: wiring Naota's hub into the CLI ----
+# Sources: Antigravity's official MCP docs, Google's Gemini CLI -> Antigravity migration guide,
+# and two issues on `google-antigravity/antigravity-cli` (one pastes a WORKING config). Still not
+# measured on a binary: where guessing remains there is an environment override, noted below.
 
-# Hai đường ĐOÁN của các bản trước. Không còn ghi vào nữa, nhưng phải DỌN: chúng chứa hub token
-# và nằm trong brain, mà brain thì có đường sao lưu git đẩy lên remote của người dùng.
-_MCP_DUONG_BO = (".antigravity/mcp.json", ".antigravity/settings.json")
+# Three earlier attempts (`.antigravity/mcp.json` + `.antigravity/settings.json`, then
+# `.agents/mcp_config.json`) never worked, for two stacked silent reasons:
+# 1. Wrong key. Naota wrote `{"httpUrl": ...}`, the Gemini CLI schema copied from
+#    `_apply_gemini_hub`. agy reads `serverUrl`; the migration guide says `url` was renamed to it.
+#    An entry without a key agy knows has no address, so the server never starts and nothing
+#    says why.
+# 2. Wrong place. agy loads MCP from the HOME level:
+#       ~/.gemini/config/mcp_config.json          (current, shared with Antigravity 2.0/IDE)
+#       ~/.gemini/antigravity-cli/mcp_config.json (the path before the folder cleanup)
+#    The workspace file `<project>/.agents/mcp_config.json` is documented, but an issue reports
+#    agy finds it and IGNORES its `mcpServers`. So both levels are written: HOME works today,
+#    the workspace copy gives per-brain isolation once that bug is fixed.
+
+# The cost of writing HOME, stated openly: that file belongs to the owner and is shared with the
+# Antigravity IDE, so (a) the IDE sees Naota's tools too and (b) two brains running agy at once
+# overwrite each other's `X-Naota-Vault` header. Codex avoids this with an argv override
+# (`mcp_hub.codex_vault_override`); here `_build_args` passes `--mcp-config` only when
+# `co_co` finds it. NAOTA_AGY_MCP_HOME=0 keeps Naota out of HOME entirely.
+
+# Where earlier builds guessed. Nothing is written there any more, but the files hold the hub
+# token inside the brain (which git backup pushes to the owner's remote), so they get cleaned.
+_OLD_GUESSED_PATHS = ('.antigravity/mcp.json', '.antigravity/settings.json')
 
 
+# `serverUrl` is the documented key, and the working config in the upstream issue holds only
+# `serverUrl` + `headers`. `url` rides along as an alias for 1.0.x builds: a reader skips an extra
+# key, but a missing one silences the server. No `httpUrl`/`trust`/`timeout` (all Gemini CLI;
+# `httpUrl` is what kept this brain without Naota's tools for several releases).
+
+
+# NAOTA_AGY_MCP_KEY=serverUrl|url is a latch for a strict agy that rejects unknown keys. The file
+# is rewritten every chat turn, so a hand edit would not stick.
 def hub_entry(url: str, headers: Optional[dict] = None) -> dict:
-    """Một entry `mcpServers` theo ĐÚNG schema của `agy` (không phải của Gemini CLI).
-
-    `serverUrl` là khoá chính chủ: tài liệu hiện hành dùng nó, và một issue của
-    google-antigravity/antigravity-cli dán một cấu hình chạy được chỉ gồm `serverUrl` + `headers`.
-    `url` ghi kèm làm bí danh cho các bản 1.0.x còn nhận tên cũ - JSON thừa khoá thì bộ đọc bỏ
-    qua, còn thiếu khoá thì server câm luôn, nên chọn phía thừa.
-
-    KHÔNG có `httpUrl`/`trust`/`timeout`: cả ba là của Gemini CLI, và chính `httpUrl` là thứ đã
-    làm bộ não này chạy suốt mấy bản mà không có lấy một tool nào của Naota.
-
-    Cửa thoát `NAOTA_AGY_MCP_KEY=serverUrl|url` cho ai gặp một bản `agy` khó tính từ chối entry
-    có khoá lạ. Đây là chỗ KHÔNG đo được trên máy dựng bản này (mạng bị chặn không tải nổi
-    binary), nên phải có một cái lẫy thay vì bắt người dùng chờ bản sau - file cấu hình bị Naota
-    ghi đè mỗi lượt chat, sửa tay không giữ được.
-    """
-    khoa = (os.environ.get("NAOTA_AGY_MCP_KEY") or "").strip()
-    if khoa == "serverUrl":
-        e: dict = {"serverUrl": url}
-    elif khoa == "url":
-        e = {"url": url}
-    else:
-        e = {"serverUrl": url, "url": url}
-    if headers:
-        e["headers"] = dict(headers)
-    e["disabled"] = False
-    return e
+    """One `mcpServers` entry in agy's own schema (not Gemini CLI's)."""
+    choice = (os.environ.get('NAOTA_AGY_MCP_KEY') or '').strip()
+    keys = {'serverUrl': ('serverUrl',), 'url': ('url',)}.get(choice, ('serverUrl', 'url'))
+    entry: dict = dict.fromkeys(keys, url)
+    entry.update({'headers': dict(headers)} if headers else {})
+    entry['disabled'] = False
+    return entry
 
 
 def _duong_mcp_home() -> list[Path]:
-    """Cấu hình MCP tầng HOME mà `agy` thật sự nạp. Rỗng nếu người dùng tắt bằng env."""
-    if (os.environ.get("NAOTA_AGY_MCP_HOME") or "").strip() in ("0", "false", "no"):
+    """HOME-level MCP configs that `agy` really loads; empty when the owner opted out."""
+    opted_out = (os.environ.get('NAOTA_AGY_MCP_HOME') or '').strip() in ('0', 'false', 'no')
+    if opted_out:
         return []
-    rieng = (os.environ.get("NAOTA_AGY_MCP_CONFIG") or "").strip()
-    if rieng:
-        return [Path(rieng).expanduser()]
-    h = _home_dir()
-    return [h / ".gemini" / "config" / "mcp_config.json",
-            h / ".gemini" / "antigravity-cli" / "mcp_config.json"]
+    custom = (os.environ.get('NAOTA_AGY_MCP_CONFIG') or '').strip()
+    if custom:
+        return [Path(custom).expanduser()]
+    gemini = _home_dir() / '.gemini'
+    return [gemini / 'config' / 'mcp_config.json', gemini / 'antigravity-cli' / 'mcp_config.json']
 
 
 def duong_mcp(vault_root=None) -> list[Path]:
-    """Mọi file cấu hình MCP Naota ghi cho `agy`, HOME trước rồi tới workspace."""
-    ds = _duong_mcp_home()
-    if vault_root:
-        try:
-            ds.append(Path(vault_root).expanduser() / ".agents" / "mcp_config.json")
-        except Exception:
-            pass
-    return ds
+    """Every MCP config Naota writes for `agy`: HOME first, then the workspace."""
+    found = _duong_mcp_home()
+    if not vault_root:
+        return found
+    with contextlib.suppress(Exception):
+        found.append(Path(vault_root).expanduser() / '.agents' / 'mcp_config.json')
+    return found
 
 
-def _ghi_mot_mcp(p: Path, hub: Optional[dict], xoa_khi_rong: bool = False) -> bool:
-    """Đặt/gỡ entry `naota` trong MỘT file mcp_config, giữ nguyên phần của người dùng."""
-    # Recorded as the server's own write, so a gated team step running meanwhile is not blamed for it.
-    with own_writes.server_write(p):
-        return _write_one_mcp(p, hub, xoa_khi_rong)
+def _load_json_object(path: Path) -> dict:
+    """The file's JSON object; {} when it is missing, unreadable or not an object."""
+    loaded = None
+    if path.exists():
+        with contextlib.suppress(Exception):
+            loaded = json.loads(path.read_text(encoding='utf-8'))
+    return loaded if isinstance(loaded, dict) else {}
 
 
-def _write_one_mcp(p: Path, hub: Optional[dict], delete_when_empty: bool) -> bool:
-    cu: dict = {}
-    if p.exists():
-        try:
-            cu = json.loads(p.read_text(encoding="utf-8")) or {}
-        except Exception:
-            cu = {}
-    if not isinstance(cu, dict):
-        cu = {}
-    servers = cu.get("mcpServers")
-    if not isinstance(servers, dict):
-        servers = {}
+def _set_hub_in_file(path: Path, hub: Optional[dict], remove_if_empty: bool = False) -> bool:
+    """Put or remove the `naota` entry in ONE mcp_config file, leaving the owner's own servers."""
+    # Recorded as the server's own write, so a gated team step running meanwhile is not blamed.
+    with own_writes.server_write(path):
+        return _rewrite_mcp_file(path, hub, remove_if_empty)
+
+
+def _rewrite_mcp_file(path: Path, hub: Optional[dict], remove_if_empty: bool) -> bool:
+    config = _load_json_object(path)
+    current = config.get('mcpServers')
+    servers = current if isinstance(current, dict) else {}
     if hub:
-        servers["naota"] = hub
+        servers['naota'] = hub
+    elif 'naota' in servers:
+        del servers['naota']
+    if not servers:
+        config.pop('mcpServers', None)
     else:
-        servers.pop("naota", None)
-    if servers:
-        cu["mcpServers"] = servers
-    else:
-        cu.pop("mcpServers", None)
-    # Chỉ xoá file khi ĐÓ LÀ FILE CỦA NAOTA (hai đường đoán cũ) và không còn gì trong đó. File
-    # HOME là của người dùng, không bao giờ xoá - cùng lắm để lại `{}`, vẫn là JSON hợp lệ.
-    if delete_when_empty and not cu:
+        config['mcpServers'] = servers
+    # Only Naota's own old guessed files are ever deleted, and only when empty. The HOME file is
+    # the owner's: at worst it is left as `{}`, still valid JSON.
+    if remove_if_empty and not config:
         try:
-            if p.exists():
-                p.unlink()
+            path.unlink(missing_ok=True)
         except Exception:
             return False
         return True
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cu, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(p, 0o600)   # chứa hub token
-    except Exception:
-        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
+    with contextlib.suppress(Exception):
+        os.chmod(path, 0o600)  # holds the hub token
     return True
 
 
+def _anchor_project(vault_root) -> None:
+    # agy walks up from cwd and stops at a folder holding `.antigravitycli/`. Without that anchor
+    # it picks an ancestor as the project root and the brain's `.agents/mcp_config.json` is out
+    # of reach. Only the empty folder is created: a file inside it is the ignored project-local
+    # path, and an empty mcp_config crashes the 1.x reader.
+    try:
+        (Path(vault_root).expanduser() / '.antigravitycli').mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        print(f'[antigravity mcp settings] neo project: {exc}', file=sys.stderr)
+
+
+def _clean_old_guesses(vault_root) -> None:
+    for relative in _OLD_GUESSED_PATHS:
+        try:
+            stale = Path(vault_root).expanduser() / relative
+            if stale.exists():
+                _set_hub_in_file(stale, None, remove_if_empty=True)
+        except Exception as exc:
+            print(f'[antigravity mcp settings] dọn {relative}: {exc}', file=sys.stderr)
+
+
+# `hub=None` (hub off) removes `naota` everywhere and keeps servers the owner added. The answer is
+# the FIRST file written (the HOME one, which agy really loads), or None when none was.
 def ghi_mcp_settings(vault_root, hub: Optional[dict]) -> Optional[str]:
-    """Đấu hub của Naota vào `agy`: ghi entry `naota` vào cấu hình HOME + workspace.
-
-    `hub=None` (hub tắt) → GỠ entry `naota` khỏi mọi chỗ, giữ nguyên MCP người dùng tự thêm.
-    Trả về đường dẫn file ĐẦU TIÊN ghi được (file HOME - chỗ `agy` thật sự nạp), None nếu không
-    ghi được chỗ nào. Lý do chọn từng đường dẫn: xem khối chú thích dài ngay trên.
-    """
-    ra = None
-    # Thư mục neo: `agy` đi ngược lên từ cwd để tìm gốc project và dừng ở thư mục có
-    # `.antigravitycli/`. Không có neo thì nó nhận nhầm một thư mục tổ tiên làm gốc, và
-    # `.agents/mcp_config.json` của brain nằm ngoài tầm. Chỉ tạo THƯ MỤC rỗng, không tạo file:
-    # `.antigravitycli/mcp_config.json` chính là đường project-local bị bỏ qua, còn
-    # file mcp_config rỗng thì làm bộ đọc của bản 1.x nổ.
-    if vault_root:
+    """Wire Naota's hub into `agy`: the `naota` entry goes into the HOME and workspace configs."""
+    has_brain = bool(vault_root)
+    if has_brain:
+        _anchor_project(vault_root)
+    written_paths = []
+    for path in duong_mcp(vault_root):
         try:
-            (Path(vault_root).expanduser() / ".antigravitycli").mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            print(f"[antigravity mcp settings] neo project: {e}", file=sys.stderr)
-    for p in duong_mcp(vault_root):
-        try:
-            if _ghi_mot_mcp(p, hub) and ra is None:
-                ra = str(p)
-        except Exception as e:
-            print(f"[antigravity mcp settings] {p}: {e}", file=sys.stderr)
-    # Dọn hai đường ĐOÁN của các bản trước. Không chỉ vì gọn: chúng giữ hub token trong brain.
-    if vault_root:
-        for ten in _MCP_DUONG_BO:
-            try:
-                p = Path(vault_root).expanduser() / ten
-                if p.exists():
-                    _ghi_mot_mcp(p, None, xoa_khi_rong=True)
-            except Exception as e:
-                print(f"[antigravity mcp settings] dọn {ten}: {e}", file=sys.stderr)
-    return ra
+            if _set_hub_in_file(path, hub):
+                written_paths.append(str(path))
+        except Exception as exc:
+            print(f'[antigravity mcp settings] {path}: {exc}', file=sys.stderr)
+    if has_brain:
+        _clean_old_guesses(vault_root)
+    return written_paths[0] if written_paths else None
 
 
+# It reads back the files instead of trusting the write: three times in a row the write succeeded
+# with a wrong path or key, agy ran fine without a single tool, and nobody noticed.
 def trang_thai_mcp(vault_root=None) -> dict:
-    """Hub đã thật sự nằm trong cấu hình `agy` chưa - để trang Models nói được sự thật.
-
-    Đọc lại chính file vừa ghi thay vì tin là đã ghi xong. Đây là lớp canh cho đúng hạng lỗi đã
-    xảy ra ba lần liên tiếp ở khối trên: file ghi thành công, đường dẫn sai hoặc khoá sai, `agy`
-    chạy ngon lành mà không có tool nào, và không ai biết.
-    """
-    ds, thieu = [], []
-    for p in duong_mcp(vault_root):
-        try:
-            doc = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-        except Exception:
-            doc = {}
-        e = ((doc or {}).get("mcpServers") or {}).get("naota") or {}
-        # Nhận cả hai tên khoá: NAOTA_AGY_MCP_KEY=url thì entry chỉ có `url`, soi mỗi
-        # `serverUrl` là báo "chưa đấu" cho một cấu hình hoàn toàn đúng.
-        dia_chi = str(e.get("serverUrl") or e.get("url") or "")
-        ds.append({"path": str(p), "co_naota": bool(dia_chi), "url": dia_chi})
-        co = bool(dia_chi)
-        if not co:
-            thieu.append(str(p))
-    return {"ok": any(d["co_naota"] for d in ds), "files": ds, "thieu": thieu}
+    """Whether the hub really sits in agy's configs, so the Models page tells the truth."""
+    files, missing = [], []
+    for path in duong_mcp(vault_root):
+        config_doc = {}
+        if path.exists():
+            with contextlib.suppress(Exception):
+                config_doc = json.loads(path.read_text(encoding='utf-8'))
+        entry = ((config_doc or {}).get('mcpServers') or {}).get('naota') or {}
+        # Both key names count: with NAOTA_AGY_MCP_KEY=url the entry only has `url`.
+        address = str(entry.get('serverUrl') or entry.get('url') or '')
+        files.append({'path': str(path), 'co_naota': bool(address), 'url': address})
+        if not address:
+            missing.append(str(path))
+    return {'ok': any(item['co_naota'] for item in files), 'files': files, 'thieu': missing}
 
 
-# ---------------------------------------------------------------------------
-# Một lượt chạy
-# ---------------------------------------------------------------------------
-# How long agy may take to exit on its own once its `result` line is in. It needs 2-3 s to close
-# its language server, SQLite and file watchers (agy 1.5.15); a kill in the middle of that could
-# leave its conversation database half written.
+# ---- One turn ----
+# Seconds agy gets to quit by itself after its `result` line. Shutting down its language server,
+# SQLite and file watchers takes it 2-3 s (agy 1.5.15); killing it halfway through that risks a
+# half-written conversation database.
 EXIT_GRACE_S = 20.0
 
 
+# Work agy started in the background (a render, a build) lives in its process group, belongs to
+# the owner and is adopted after the turn (tien_trinh_nen); `_kill_tree` would take it down too.
 def end_engine_only(held: dict) -> None:
-    """Past the exit grace: stop agy itself, never its process group.
-
-    A command agy started in the background (a render, a build) lives in that group, belongs to the
-    owner and is adopted after the turn (tien_trinh_nen). `_kill_tree` would take it down with agy.
-    """
-    proc = held.get("proc") if isinstance(held, dict) else None
-    if proc is None or proc.poll() is not None:
+    """After the exit grace: stop agy itself, never its process group."""
+    agy_proc = held.get('proc') if isinstance(held, dict) else None
+    if agy_proc is None or agy_proc.poll() is not None:
         return
     try:
-        proc.terminate()
-        proc.wait(timeout=3)
-    except Exception:  # noqa: BLE001
-        try:
-            proc.kill()
-        except Exception:  # noqa: BLE001
-            pass
+        agy_proc.terminate()
+        agy_proc.wait(timeout=3)
+    except Exception:  # noqa: BLE001 - a polite stop failed, force it
+        with contextlib.suppress(Exception):
+            agy_proc.kill()
 
 
+def _event_kind(ev: dict) -> str:
+    return str(ev.get('type') or ev.get('event') or '').lower()
+
+
+# An error result does not count: its details may still arrive on stderr and in the exit code,
+# which the retry logic in `query()` reads, so such a turn waits for the process.
 def is_success_result(ev) -> bool:
-    """A raw agy line that closes the turn without an error (`{"event":"result","result":{"status":"SUCCESS"}}`).
+    """A raw agy line that closes the turn cleanly (a `result` event whose status is SUCCESS)."""
+    if not (isinstance(ev, dict) and _event_kind(ev) == 'result'):
+        return False
+    inner = ev.get('result')
+    payload = inner if isinstance(inner, dict) else ev
+    return str(payload.get('status') or 'SUCCESS').upper() == 'SUCCESS'
 
-    An error result is not one: its details may still come on stderr and in the exit code, which
-    the retry logic in `query()` reads, so that turn waits for the process as before.
-    """
-    if not isinstance(ev, dict):
-        return False
-    kind = str(ev.get("type") or ev.get("event") or "").lower()
-    if kind != "result":
-        return False
-    sub = ev.get(kind) if isinstance(ev.get(kind), dict) else ev
-    return str(sub.get("status") or "SUCCESS").upper() == "SUCCESS"
+
+def _with_dirs(args: list, folders) -> list:
+    if co_co('--add-dir'):
+        for folder in folders:
+            args += ['--add-dir', str(folder)]
+    return args
+
+
+def _bot_session_failed(reason: str) -> str:
+    return localefmt.chu(
+        f'Antigravity CLI không mở được phiên riêng cho bot ({reason}).',
+        f"Antigravity CLI could not open the bot's own session ({reason}).",
+    )
 
 
 class AntigravityCLI:
-    """Một lượt chạy `agy` headless. Cùng hợp đồng sự kiện với ClaudeSDK/CodexCLI/GeminiCLI."""
+    """One headless `agy` turn. Same event contract as ClaudeSDK/CodexCLI/GeminiCLI."""
 
-    def __init__(self, cwd: Optional[str] = None, tag: str = "chat", model: Optional[str] = None,
-                 instructions: Optional[str] = None):
+    def __init__(
+        self,
+        cwd: Optional[str] = None,
+        tag: str = 'chat',
+        model: Optional[str] = None,
+        instructions: Optional[str] = None,
+    ):
         self.cli_path = find_antigravity_cli()
         self.cwd = cwd or os.getcwd()
-        self.agy_home = None   # an extra Google account's HOME (plan_accounts); None = the machine's own login
         self.tag = tag
         self.model = model
         self.instructions = instructions
-        self.session_id = None          # có giá trị -> nối lại mạch cũ
-        self._session_moi = None
-        self.mode = "suggest"
-        # File mcp_config riêng cho ĐÚNG lượt này. Chỉ dùng được nếu bản `agy` trên máy có cờ
-        # nhận file cấu hình (hỏi `co_co` trước khi truyền). Có thì hết cảnh hai brain chạy cùng
-        # lúc ghi đè header X-Naota-Vault của nhau trong file HOME dùng chung.
+        self.mode = 'suggest'
+        # An extra Google account's HOME (plan_accounts); None runs the machine's own login.
+        self.agy_home = None
+        # Set means "resume this thread".
+        self.session_id = None
+        # Per-turn mcp_config file, passed only if this agy accepts a config-file flag. With it
+        # two brains running at once stop overwriting each other's X-Naota-Vault header in HOME.
         self.mcp_config: Optional[str] = None
-        # The hub entry main wrote for this turn (`_apply_antigravity_hub`). `agy acp` does not read the workspace
-        # mcp_config, so agy_acp passes this one to the session itself.
+        # The hub entry main wrote for this turn (`_apply_antigravity_hub`). `agy acp` ignores
+        # the workspace mcp_config, so agy_acp hands this one to the session itself.
         self.hub_entry: Optional[dict] = None
         self.extra_args: list[str] = []
-        # Độ sâu suy nghĩ (`main._cli_do_sau_khac` đặt). None = không truyền cờ nào.
-        # Chỉ tới được dòng lệnh khi `co_effort` thấy bản CLI này khai đủ cờ lẫn giá trị.
-        self.effort = None
         self.include_dirs: list[str] = []
-        # The stream path (agy_warm.py). main sets these for the owner's dashboard chat only:
-        #   stream_turns  - run the turn on a long-lived agy that can resume `session_id`;
-        #   warm_key      - the conversation, so the process stays in warm_pool for the next turn;
-        #   resume_prompt - what to send when the thread really continues (per-turn facts + the new
-        #                   message); `query(prompt)` then carries the whole context for a new thread.
-        # After the turn `session_id` is the thread agy ran and `resumable` says it may be stored.
+        # Reasoning depth set by `main._cli_do_sau_khac`; None sends no flag. It reaches the
+        # command line only when `co_effort` finds both flag and value in --help.
+        self.effort = None
+        # Stream path (agy_warm.py), set by main for the owner's dashboard chat only:
+        #   stream_turns  - run on a long-lived agy that can resume `session_id`;
+        #   warm_key      - the conversation, so the process waits in warm_pool for the next turn;
+        #   resume_prompt - what to send when the thread really continues (per-turn facts plus
+        #                   the new message); `query(prompt)` then carries the full context.
+        # Afterwards `session_id` is the thread agy ran and `resumable` says it may be stored.
         self.stream_turns = False
-        self.warm_key = ""
+        self.warm_key = ''
         self.resume_prompt: Optional[str] = None
         self.resumable = False
         self.retry_one_shot = False
-        # A customer bot's turn (main._antigravity_bot_stream): `agy acp` only, held to the bot's own
-        # access (agy_acp's docstring). `bot_tripped` names the native step that ended the turn, "" when none did.
+        # A customer bot's turn (main._antigravity_bot_stream): `agy acp` only, held to the bot's
+        # own access (see agy_acp). `bot_tripped` names the native step that ended the turn.
         self.bot_turn = False
-        self.bot_tripped = ""
-        # Time cap for one turn in seconds, 0 = none (the default since 2026-11-07, see `turn_cap_seconds`). The old
-        # 900s default stopped heavy tool work half way. Read it through `turn_cap()`, which adds the suggest-mode net.
+        self.bot_tripped = ''
+        # Seconds per turn, 0 = none (the default since 2026-11-07, see `turn_cap_seconds`).
+        # Read it through `turn_cap()`, which adds the suggest-mode net.
         self.timeout = turn_cap_seconds()
 
     def turn_cap(self) -> float:
-        """The cap this turn really runs under, in seconds; 0 = none.
-
-        full/auto pass --dangerously-skip-permissions, so agy never stops to ask and an uncapped turn ends on its own,
-        on Stop, or on a server restart. suggest keeps SUGGEST_MODE_CAP unless NAOTA_AGY_TIMEOUT sets one.
-        """
-        if self.timeout and self.timeout > 0:
-            return float(self.timeout)
-        return 0.0 if str(self.mode or "").strip().lower() in ("full", "auto") else SUGGEST_MODE_CAP
+        """The cap this turn really runs under, in seconds; 0 means none."""
+        # full/auto pass --dangerously-skip-permissions, so agy never stops to ask and an uncapped
+        # turn ends on its own, on Stop, or on a restart. suggest keeps SUGGEST_MODE_CAP unless
+        # NAOTA_AGY_TIMEOUT sets one.
+        configured = self.timeout or 0
+        if configured > 0:
+            return float(configured)
+        auto_approved = str(self.mode or '').strip().lower() in ('full', 'auto')
+        return 0.0 if auto_approved else SUGGEST_MODE_CAP
 
     def is_available(self) -> bool:
         return self.cli_path is not None
 
     def engine_env(self):
-        """The environment agy starts with: the server's own without Naota's secrets (child_env, after
-        Harness2#37), so an `env` agy's shell prints never shows the admin password or a Naota token."""
+        """agy's environment: the server's own minus Naota's secrets (child_env, after
+        Harness2#37), so `env` in agy's shell never shows the admin password or a Naota token."""
         base = child_env.for_engine()
-        try:   # what agy's shell leaves running is adopted after the turn (tien_trinh_nen.ENV_MARK)
+        result_env = base
+        # what agy's shell leaves running is adopted after the turn (tien_trinh_nen.ENV_MARK)
+        with contextlib.suppress(Exception):
             import tien_trinh_nen
-            env = tien_trinh_nen.mark_env(base, self.tag)
-        except Exception:  # noqa: BLE001
-            env = base
-        # An extra Google account (plan_accounts, Linux only): agy runs with that account's own HOME and keeps
-        # its token in a file there instead of the machine's one keyring login.
-        if getattr(self, "agy_home", None):
-            env = dict(env)
-            env["HOME"] = self.agy_home
-            env["GEMINI_FORCE_FILE_STORAGE"] = "true"
-        return env
 
-    def stream_args(self, conversation_id: str = "") -> list[str]:
-        """argv of an agy that stays up and takes one turn per stdin line (agy_warm.py).
+            result_env = tien_trinh_nen.mark_env(base, self.tag)
+        # Extra Google account (plan_accounts, Linux only): its own HOME, token kept in a file
+        # there instead of the machine's single keyring login.
+        account_home = getattr(self, 'agy_home', None)
+        if not account_home:
+            return result_env
+        return {**result_env, 'HOME': account_home, 'GEMINI_FORCE_FILE_STORAGE': 'true'}
 
-        Same model, permission, effort, MCP and folder flags as `_build_args`, but no `-p` and no
-        `--print-timeout`: in this mode the timeout would cap the life of the whole process, so
-        agy_warm keeps its own deadline per turn.
-        """
-        args = [self.cli_path]
-        if self.model and co_co("--model"):
-            args += ["--model", self.model]
-        args += co_quyen_cho_mode(self.mode)
-        if not model_khoa_effort(self.model):
-            args += co_effort(self.effort)
-        if self.mcp_config and co_co("--mcp-config", "--mcp-config-file"):
-            args += ["--mcp-config", self.mcp_config]
-        args += ["--input-format", "stream-json", "--output-format", "stream-json"]
-        if conversation_id:
-            args += ["--conversation", conversation_id]
-        if co_co("--add-dir"):
-            for d in self.include_dirs:
-                args += ["--add-dir", str(d)]
-        args += list(self.extra_args)
-        return args
+    def _common_flags(self) -> list[str]:
+        """Model, permission, effort and per-turn MCP flags shared by every way of running agy."""
+        flags: list[str] = []
+        if self.model and co_co('--model'):
+            flags += ['--model', self.model]
+        flags += co_quyen_cho_mode(self.mode)
+        # Both checks matter: `co_effort` knows whether this CLI has the flag at all,
+        # `model_khoa_effort` whether the chosen model already fixes the effort.
+        effort_locked = model_khoa_effort(self.model)
+        flags += [] if effort_locked else co_effort(self.effort)
+        if self.mcp_config and co_co('--mcp-config', '--mcp-config-file'):
+            flags += ['--mcp-config', self.mcp_config]
+        return flags
+
+    def stream_args(self, conversation_id: str = '') -> list[str]:
+        """argv of a long-lived agy that takes one turn per stdin line (agy_warm.py)."""
+        # Same flags as `_build_args` minus `-p` and `--print-timeout`: in this mode the timeout
+        # would cap the whole process, so agy_warm keeps its own deadline per turn.
+        argv = [self.cli_path, *self._common_flags()]
+        argv += ['--input-format', 'stream-json', '--output-format', 'stream-json']
+        argv += ['--conversation', conversation_id] if conversation_id else []
+        _with_dirs(argv, self.include_dirs)
+        return argv + list(self.extra_args)
 
     def acp_args(self) -> list[str]:
-        """argv of `agy acp`, the Agent Client Protocol server (agy_acp.py). It takes no --model or --effort: those
-        are set on the session. The permission and folder flags are the same as on the other paths."""
+        """argv of `agy acp`, the Agent Client Protocol server (agy_acp.py). No --model or
+        --effort: those are set on the session. Permission and folder flags as elsewhere."""
         if self.bot_turn:
-            # Never --dangerously-skip-permissions for a customer: every permission request reaches agy_acp's BOT_POLICY.
-            return [self.cli_path, "acp"] + co_quyen_cho_mode("suggest")
-        args = [self.cli_path, "acp"] + co_quyen_cho_mode(self.mode)
-        if co_co("--add-dir"):
-            for d in self.include_dirs:
-                args += ["--add-dir", str(d)]
-        return args
+            # Never auto-approve for a customer: every permission request reaches BOT_POLICY.
+            return [self.cli_path, 'acp', *co_quyen_cho_mode('suggest')]
+        return _with_dirs([self.cli_path, 'acp', *co_quyen_cho_mode(self.mode)], self.include_dirs)
 
-    def _build_args(self, prompt_argv: Optional[str], noi_mach: bool = True,
-                    them: Optional[list] = None, ct_stdin: str = "") -> list[str]:
-        args = [self.cli_path]
-        if self.model and co_co("--model"):
-            args += ["--model", self.model]
-        args += co_quyen_cho_mode(self.mode)
-        # Hai điều kiện, thiếu một là hỏng lượt chat: `co_effort` biết bản CLI này CÓ cờ hay
-        # không, `model_khoa_effort` biết model đang chọn đã tự mang mức nghĩ trong tên chưa.
-        if not model_khoa_effort(self.model):
-            args += co_effort(self.effort)
-        if self.mcp_config and co_co("--mcp-config", "--mcp-config-file"):
-            args += ["--mcp-config", self.mcp_config]
-        if co_co("--output-format"):
-            args += ["--output-format", "stream-json"]
-        if noi_mach and self.session_id and co_co("--conversation"):
-            args += ["--conversation", self.session_id]
-        if co_co("--add-dir"):
-            for d in self.include_dirs:
-                args += ["--add-dir", str(d)]
-        args += list(them or [])
-        # Trần thời gian của CHÍNH `agy` trong print mode, mặc định 5 phút. Không đặt thì việc
-        # nền dài bị chính CLI cắt ở phút thứ 5 trong khi Naota còn ngồi đợi tới 15 - và cắt kiểu
-        # đó trả về câu trả lời dở dang chứ không báo lỗi, nên rất khó đoán ra.
-        if co_co("--print-timeout"):
-            cap = self.turn_cap()
-            args += ["--print-timeout", f"{int(cap)}s" if cap > 0 else NO_CAP_PRINT_TIMEOUT]
-        args += list(self.extra_args)
-        # Cờ prompt PHẢI nằm CUỐI CÙNG. `agy` bỏ qua mọi cờ đứng sau `-p`, nên chèn thêm cờ ở
-        # dưới là `--output-format stream-json` bị rơi, CLI in chữ thuần, bộ đọc stream không
-        # hiểu và người dùng nhận một bong bóng rỗng - hỏng lặng lẽ, không có lấy một câu lỗi.
-        if prompt_argv is not None:
-            args += ["-p", prompt_argv]
-        else:
-            # Đi stdin: cú pháp lấy từ công thức đã ĐO được trên chính máy này, không phải công
-            # thức đoán. Xem `_CT_STDIN` và `_do_stdin`.
-            args += list(dict(_CT_STDIN).get(ct_stdin or "trong", []))
-        return args
+    def _build_args(
+        self,
+        prompt_arg: Optional[str],
+        resume: bool = True,
+        extra: Optional[list] = None,
+        stdin_recipe: str = '',
+    ) -> list[str]:
+        args = [self.cli_path, *self._common_flags()]
+        if co_co('--output-format'):
+            args += ['--output-format', 'stream-json']
+        if resume and self.session_id and co_co('--conversation'):
+            args += ['--conversation', self.session_id]
+        _with_dirs(args, self.include_dirs)
+        args += list(extra or [])
+        # agy's own print-mode cap defaults to 5 minutes. Unset, long background work was cut at
+        # minute 5 with a half answer and no error while Naota still waited.
+        if co_co('--print-timeout'):
+            turn_limit = self.turn_cap()
+            limit_text = f'{int(turn_limit)}s' if turn_limit > 0 else NO_CAP_PRINT_TIMEOUT
+            args += ['--print-timeout', limit_text]
+        args.extend(self.extra_args)
+        # The prompt flag goes LAST: agy ignores every flag after `-p`, so anything added below it
+        # would drop `--output-format stream-json`, the CLI would print plain text and the stream
+        # reader would hand the owner an empty bubble without a word of error.
+        if prompt_arg is not None:
+            return args + ['-p', prompt_arg]
+        # stdin route: the syntax measured on this very machine (`_STDIN_RECIPES`, `_probe_stdin`).
+        return args + list(dict(_STDIN_RECIPES).get(stdin_recipe or 'trong', []))
 
+    # Synchronous and possibly slow (the first call runs `agy --help`, up to 20 s), so `query()`
+    # runs it on a worker thread rather than in the event loop.
     def _chon_duong(self, full: str) -> str:
-        """Prompt này đi đường nào: argv, stdin hay file ngữ cảnh.
-
-        Tách hàm riêng vì nó ĐỒNG BỘ và có thể chậm (lần đầu phải chạy `agy --help`, trần 20
-        giây), nên `query()` đẩy nó sang worker thay vì gọi thẳng trong event loop.
-        """
-        ep = (os.environ.get("NAOTA_AGY_PROMPT_DAI") or "").strip().lower()
-        if ep in ("stdin", "file", "argv"):
-            return duong_prompt_dai(self.cli_path) if ep == "stdin" else ep
-        # Đo bằng _do_dai_argv chứ KHÔNG bằng len(): trần của hệ điều hành tính theo byte
-        # (Linux) hoặc đơn vị UTF-16 (Windows), mà tiếng Việt tốn ~1.3 byte mỗi ký tự.
-        do_dai = _do_dai_argv(full) + sum(_do_dai_argv(a) + 3 for a in self._build_args(""))
-        if do_dai <= _tran_argv():
-            return "argv"     # vừa dòng lệnh thì cứ đường cũ, đã chạy tốt trên Linux/macOS
+        """Route for this prompt: argv, stdin or context file."""
+        forced = (os.environ.get('NAOTA_AGY_PROMPT_DAI') or '').strip().lower()
+        if forced in ('file', 'argv'):
+            return forced
+        if forced != 'stdin':
+            # Sized with _do_dai_argv, never len(): the OS counts bytes (Linux) or UTF-16 units
+            # (Windows), and Vietnamese takes about 1.3 bytes a character.
+            flags_size = sum(_do_dai_argv(piece) + 3 for piece in self._build_args(''))
+            if _do_dai_argv(full) + flags_size <= _tran_argv():
+                return 'argv'
         return duong_prompt_dai(self.cli_path)
 
-    async def _bot_query(self, prompt: str) -> AsyncIterator[dict]:
-        """A customer bot's turn: `agy acp` only, held to the bot's own access (agy_acp's docstring).
-        No stream-json or one-shot way, even with NAOTA_AGY_ACP=0: both load agy's HOME MCP servers as they are."""
+    # There is no stream-json or one-shot way for a bot, not even with NAOTA_AGY_ACP=0: both load
+    # agy's HOME MCP servers as they are.
+    async def _customer_bot_turn(self, prompt: str) -> AsyncIterator[dict]:
+        """A customer bot's turn: `agy acp` only, held to the bot's own access (see agy_acp)."""
         import agy_acp
         import agy_warm
-        self.bot_tripped = ""
-        if not agy_acp.available():
-            yield {"type": "error", "content": localefmt.chu(
-                "Bản Antigravity CLI trên máy chưa có lệnh `agy acp`, thứ Naota cần để cho bot trả lời khách mà "
-                "không chạm vào công cụ và cấu hình MCP của máy. Cập nhật agy (cài lại bằng lệnh trên trang Models) "
-                "rồi nhắn lại.",
-                "This Antigravity CLI has no `agy acp` command, which Naota needs so a bot can answer customers "
-                "without touching the machine's own tools and MCP config. Update agy (reinstall with the command on "
-                "the Models page), then send the message again.")}
+
+        self.bot_tripped = ''
+        if agy_acp.available():
+            try:
+                async for event in agy_acp.run(self, prompt):
+                    yield event
+            except agy_warm.Fallback as exc:
+                yield {'type': 'error', 'content': _bot_session_failed(str(exc)[:200])}
+        else:
+            yield {
+                'type': 'error',
+                'content': localefmt.chu(
+                    'Bản Antigravity CLI trên máy chưa có lệnh `agy acp`, thứ Naota cần để cho bot '
+                    'trả lời khách mà không chạm vào công cụ và cấu hình MCP của máy. Cập nhật '
+                    'agy (cài lại bằng lệnh trên trang Models) rồi nhắn lại.',
+                    'This Antigravity CLI has no `agy acp` command, which Naota needs so a bot can '
+                    "answer customers without touching the machine's own tools and MCP config. "
+                    'Update agy (reinstall with the command on the Models page), then send the '
+                    'message again.',
+                ),
+            }
+
+    # `agy acp` goes first (it streams the model's thinking, agy_acp.py), then stream-json mode
+    # (agy_warm.py). Each raises Fallback before yielding anything when it cannot start, and the
+    # next way is tried. `finished['done']` is set when the turn is complete.
+    async def _warm_turn(self, prompt: str, finished: dict) -> AsyncIterator[dict]:
+        """Run the turn on a warm process that resumes the conversation."""
+        import agy_acp
+        import agy_warm
+
+        candidates = []
+        if agy_acp.enabled() and agy_acp.available():
+            candidates.append(('acp', agy_acp.run))
+        if co_co('--input-format'):
+            candidates.append(('stream-json', agy_warm.run))
+        self.retry_one_shot = False
+        for label, runner in candidates:
+            try:
+                async for event in runner(self, prompt):
+                    yield event
+            except agy_warm.Fallback as exc:
+                print(f'[antigravity] {label} path unavailable ({exc})', file=sys.stderr)
+                continue
+            if self.retry_one_shot:
+                print(
+                    f'[antigravity] {label} turn failed before any work, one-shot turn instead',
+                    file=sys.stderr,
+                )
+                break
+            finished['done'] = True
             return
-        try:
-            async for ev in agy_acp.run(self, prompt):
-                yield ev
-        except agy_warm.Fallback as e:
-            yield {"type": "error", "content": localefmt.chu(
-                f"Antigravity CLI không mở được phiên riêng cho bot ({str(e)[:200]}).",
-                f"Antigravity CLI could not open the bot's own session ({str(e)[:200]}).")}
+        if candidates:
+            # The one-shot turn opens a new thread with the whole context, never kept for resume.
+            self.session_id = None
+            self.resumable = False
+
+    def _missing_cli_text(self) -> str:
+        command = lenh_cai()
+        return localefmt.chu(
+            'Không tìm thấy Antigravity CLI (`agy`). Cài một lần trên máy chạy Naota:\n\n'
+            f'`{command}`\n\nRồi gõ `agy` một lần để đăng nhập Google.',
+            'Antigravity CLI (`agy`) not found. Install it once on the machine running Naota:\n\n'
+            f'`{command}`\n\nThen type `agy` once to sign in to Google.',
+        )
 
     async def query(self, prompt: str) -> AsyncIterator[dict]:
-        """Một lượt chat. Tự chọn đường đưa prompt, và tự thử lại nếu đường đó không tới nơi."""
-        if not self.cli_path:
-            yield {"type": "error",
-                   "content": localefmt.chu(
-                       f"Không tìm thấy Antigravity CLI (`agy`). Cài một lần trên máy "
-                       f"chạy Naota:\n\n`{lenh_cai()}`\n\nRồi gõ `agy` một lần để đăng "
-                       f"nhập Google.",
-                       f"Antigravity CLI (`agy`) not found. Install it once on the machine "
-                       f"running Naota:\n\n`{lenh_cai()}`\n\nThen type `agy` once to sign "
-                       f"in to Google.")}
+        """One chat turn. Picks how the prompt travels and retries when it did not arrive."""
+        if self.cli_path:
+            self.resumable = False
+        else:
+            yield {'type': 'error', 'content': self._missing_cli_text()}
             return
-        self.resumable = False
         if self.bot_turn:
-            async for ev in self._bot_query(prompt):
-                yield ev
+            async for event in self._customer_bot_turn(prompt):
+                yield event
             return
         import agy_warm
-        if self.stream_turns and agy_warm.enabled():
-            # A warm process that resumes the conversation: `agy acp` first (it streams the model's thinking,
-            # agy_acp.py), then the stream-json mode (agy_warm.py). Either one raises Fallback before it yields
-            # anything when it cannot start, and the turn moves on to the next way.
-            import agy_acp
-            ways = []
-            if agy_acp.enabled() and agy_acp.available():
-                ways.append(("acp", agy_acp.run))
-            if co_co("--input-format"):
-                ways.append(("stream-json", agy_warm.run))
-            self.retry_one_shot = False
-            for label, way in ways:
-                try:
-                    async for ev in way(self, prompt):
-                        yield ev
-                    if not self.retry_one_shot:
-                        return
-                    print(f"[antigravity] {label} turn failed before any work, one-shot turn instead",
-                          file=sys.stderr)
-                    break
-                except agy_warm.Fallback as e:
-                    print(f"[antigravity] {label} path unavailable ({e})", file=sys.stderr)
-            if ways:
-                # The one-shot turn opens a new thread carrying the whole context, never stored for a resume.
-                self.session_id = None
-                self.resumable = False
-        full = first_message(self.instructions, prompt)
-        # Ba đường đưa prompt cho CLI, xếp theo mức trung thực giảm dần:
-        #   argv  - nhét thẳng vào dòng lệnh. Nguyên vẹn, nhưng đụng trần của hệ điều hành.
-        #   stdin - bơm qua ống dẫn. Cũng nguyên vẹn, không trần. Đường ĐÚNG khi prompt dài.
-        #   file  - ghi ra file rồi bảo model tự đọc. Không trần, nhưng phụ thuộc model chịu mở.
-        duong = await asyncio.to_thread(self._chon_duong, full)
-        ket: dict = {}
-        # Lượt đi stdin là lượt CÓ THỂ HỎNG rồi thử lại, nên giữ lỗi của nó lại thay vì bắn ngay
-        # ra màn hình. Từng thấy đúng cảnh ngược lại: hai bong bóng đỏ "Error: empty
-        # prompt" và "thoát với mã 1" hiện lên, rồi mới tới câu trả lời - người dùng không có
-        # cách nào biết cái đỏ đó Naota đã tự xử xong.
-        # `giu_loi=True` cho MỌI đường, kể cả đường file. Trước đây chỗ này truyền
-        # `giu_loi=(duong != "file")`, và nó đẻ ra lỗi kép: đường file vừa bắn lỗi ra ngay tại
-        # chỗ, vừa gom vào `cac_loi` để nhánh `else` cuối hàm bắn ra LẦN NỮA - người dùng nhận
-        # hai bong bóng đỏ y hệt nhau cho cùng một sự cố. Giữ hết ở `cac_loi` thì chỉ còn đúng
-        # một chỗ phát lỗi, mà lượt thử lại bên dưới cũng không bị lộ câu lỗi của lượt hỏng.
-        async for ev in self._mot_luot(full, prompt, duong, ket, giu_loi=True):
-            yield ev
-        # Model đã khoá mức nghĩ mà Naota còn kèm `--effort`: `agy` chết ngay lúc đọc cờ (xem
-        # `model_khoa_effort`). Bỏ cờ rồi chạy lại NGAY trong lượt này - người dùng vẫn nhận
-        # câu trả lời, chỉ mất phần độ sâu mà chính tên model đã ấn định sẵn.
-        if self.effort and any(_la_loi_xung_effort(x) for x in ket.get("cac_loi") or []):
-            print(f"[antigravity] model {self.model} không nhận --effort, chạy lại không cờ",
-                  file=sys.stderr)
-            nho_model_xung_effort(self.model)
-            self.effort = None
-            ket = {}
-            async for ev in self._mot_luot(full, prompt, duong, ket, giu_loi=True):
-                yield ev
-        # Nhà cung cấp gãy TẠM THỜI (503 UNAVAILABLE, timeout, bad gateway...): chờ một nhịp rồi
-        # hỏi lại. Ba điều kiện, thiếu một là không thử:
-        #   - lỗi thuộc loại chờ-là-hết (xem `_la_loi_tam_thoi`), không phải chưa đăng nhập/hết
-        #     hạn mức - mấy cái đó thử lại chỉ tổ chậm gấp đôi rồi vẫn hỏng;
-        #   - lượt đó KHÔNG lấy được chữ nào (đã nhả chữ mà chạy lại là câu trả lời hiện hai lần);
-        #   - lượt đó KHÔNG chạy tool nào (đã gửi tin, đã ghi file, đã đặt lịch thì chạy lại là
-        #     làm hai lần) - cùng luật với đường API trong `engine.py`.
-        _da_thu = 0      # retries that really ran, for the message (see `_cau_bao_tam_thoi`)
-        for _nhip in _NHIP_THU_LAI:
-            if ket.get("text") or ket.get("co_tool"):
+
+        warm_state: dict = {}
+        warm = self.stream_turns and agy_warm.enabled()
+        if warm:
+            async for event in self._warm_turn(prompt, warm_state):
+                yield event
+        if warm_state.get('done'):
+            return
+        opening = first_message(self.instructions, prompt)
+        # Routes, most faithful first: argv (whole, but hits the OS limit), stdin (whole, no
+        # limit, the right one for long prompts), file (no limit, but the model must open it).
+        route = await asyncio.to_thread(self._chon_duong, opening)
+        # Every run below holds its errors instead of showing them at once: a run may still be
+        # retried another way, and a red bubble followed by the real answer only confuses. One
+        # build showed errors at once on the file route AND again at the end, i.e. twice.
+        outcome: dict = {}
+        async for event in self._mot_luot(opening, prompt, route, outcome, True):
+            yield event
+
+        # The model's name fixes the effort but `--effort` was sent: agy dies while parsing flags
+        # (see `model_khoa_effort`). Drop the flag and rerun within this turn.
+        conflicts = [e for e in outcome.get('cac_loi') or [] if _is_effort_conflict(e)]
+        if self.effort and conflicts:
+            print(
+                f'[antigravity] model {self.model} không nhận --effort, chạy lại không cờ',
+                file=sys.stderr,
+            )
+            remember_effort_conflict(self.model)
+            self.effort, outcome = None, {}
+            async for event in self._mot_luot(opening, prompt, route, outcome, True):
+                yield event
+
+        # Provider hiccup (503, timeout, bad gateway...): wait and ask again, but only when the
+        # error is the waiting kind (`_la_loi_tam_thoi`), no text came out (it would show twice)
+        # and no tool ran (a rerun would repeat sent messages or written files), the same rule
+        # the API path follows in `engine.py`.
+        retries = 0
+        for pause in _NHIP_THU_LAI:
+            produced = outcome.get('text') or outcome.get('co_tool')
+            waitable = any(_la_loi_tam_thoi(e) for e in outcome.get('cac_loi') or [])
+            if produced or not waitable:
                 break
-            if not any(_la_loi_tam_thoi(x) for x in ket.get("cac_loi") or []):
-                break
-            _da_thu += 1
-            print(f"[antigravity] nhà cung cấp gãy tạm thời, chờ {_nhip}s rồi hỏi lại",
-                  file=sys.stderr)
-            await asyncio.sleep(_nhip)
-            _ket_hong = ket
-            ket = {}
-            async for ev in self._mot_luot(full, prompt, duong, ket, giu_loi=True):
-                yield ev
-            if not ket.get("text") and not (ket.get("cac_loi") or []):
-                ket = _ket_hong      # lượt sau câm hẳn thì giữ câu lỗi cũ, đừng để trắng tay
-        # Vượt trần dòng lệnh: chạy lại NGAY bằng đường không có trần. Không có nhánh này thì
-        # người dùng nhận nguyên "OSError: [Errno 7] Argument list too long" - một câu họ không
-        # sửa được gì, và lượt chat coi như mất trắng (chat dài tiếng Việt).
-        if ket.get("qua_tran_argv"):
-            _duong_lui = await asyncio.to_thread(duong_prompt_dai, self.cli_path)
-            if _duong_lui == "argv":      # cửa thoát env đang ép argv, mà argv vừa nổ
-                _duong_lui = "file"
-            print(f"[antigravity] prompt vượt trần dòng lệnh, chuyển sang {_duong_lui}",
-                  file=sys.stderr)
-            ket = {}
-            async for ev in self._mot_luot(full, prompt, _duong_lui, ket, giu_loi=True):
-                yield ev
-            duong = _duong_lui
-        # Prompt KHÔNG TỚI NƠI có hai hình dạng, và bản trước chỉ bắt được một:
-        #   - chạy xong, không lỗi, không lấy một chữ (bản CLI nuốt stdin);
-        #   - thoát mã 1 kèm "Error: empty prompt. Usage: agy --print ..." (bản CLI kiểm giá trị
-        #     cờ TRƯỚC khi ngó tới stdin).
-        # Ca thứ hai rơi vào nhánh "có lỗi" nên bản trước bỏ mặc, và người dùng lĩnh trọn câu
-        # tiếng Anh mà họ không sửa được gì với nó. Cả hai nay đều đổi sang đường file NGAY trong
-        # lượt này.
-        _loi_thieu_prompt = any(_la_loi_thieu_prompt(x) for x in ket.get("cac_loi") or [])
-        # Hình dạng thứ BA của "prompt không tới nơi", tinh vi hơn hai cái trên vì nó vẫn trả lời
-        # trôi chảy: prompt tới nơi nhưng HỎNG DẤU. Đã gặp: chữ trong
-        # câu trả lời thành "gm", "hn", mỗi ký tự tiếng Việt 3 byte hoá 3 dấu U+FFFD.
-        # Đó là bên đọc cắt mẩu ống dẫn giữa một ký tự rồi giải mã từng mẩu rời. Naota không sửa
-        # được `agy`, nhưng phát hiện được: U+FFFD gần như không bao giờ xuất hiện trong câu trả
-        # lời lành lặn.
-        _hong_dau = "�" in (ket.get("text") or "")
-        _thu_lai = duong.startswith("stdin") and (
-            _hong_dau or (not ket.get("text") and (_loi_thieu_prompt or not ket.get("loi"))))
-        if _thu_lai:
-            _vi_sao = ("stdin làm hỏng dấu tiếng Việt" if _hong_dau
-                       else "công thức stdin bị CLI từ chối" if _loi_thieu_prompt
-                       else "stdin trả về rỗng")
-            print(f"[antigravity] {_vi_sao}, chuyển sang file ngữ cảnh", file=sys.stderr)
-            await asyncio.to_thread(nho_duong, self.cli_path, "file", _vi_sao)
-            _ket_cu = ket
-            ket = {}
-            async for ev in self._mot_luot(full, prompt, "file", ket):
-                yield ev
-            # Đường file cũng hỏng dấu, mà lượt stdin thì có chữ: giữ lượt nào cũng vậy thôi,
-            # lấy lượt sau cho nhất quán rồi nói thẳng là lỗi nằm trong CLI.
-            if _hong_dau and not ket.get("text"):
-                ket = _ket_cu
-        elif duong.startswith("stdin") and ket.get("text"):
-            await asyncio.to_thread(nho_duong, self.cli_path, duong, "đã chạy được")
+            retries += 1
+            print(
+                f'[antigravity] nhà cung cấp gãy tạm thời, chờ {pause}s rồi hỏi lại',
+                file=sys.stderr,
+            )
+            await asyncio.sleep(pause)
+            failed_run = outcome
+            outcome = {}
+            async for event in self._mot_luot(opening, prompt, route, outcome, True):
+                yield event
+            if not outcome.get('text') and not (outcome.get('cac_loi') or []):
+                # A silent rerun keeps the earlier error rather than leaving nothing.
+                outcome = failed_run
+
+        # Over the command-line limit: rerun at once on a route without one, instead of handing
+        # the owner "[Errno 7] Argument list too long".
+        if outcome.get('qua_tran_argv'):
+            measured = await asyncio.to_thread(duong_prompt_dai, self.cli_path)
+            # the env override may force argv, and argv just failed
+            fallback = 'file' if measured == 'argv' else measured
+            print(
+                f'[antigravity] prompt vượt trần dòng lệnh, chuyển sang {fallback}',
+                file=sys.stderr,
+            )
+            outcome = {}
+            async for event in self._mot_luot(opening, prompt, fallback, outcome, True):
+                yield event
+            route = fallback
+
+        async for event in self._stdin_fallback(opening, prompt, route, outcome, retries):
+            yield event
+
+    async def _stdin_fallback(
+        self, full: str, prompt: str, route: str, outcome: dict, retries: int
+    ) -> AsyncIterator[dict]:
+        """Move to the context file when stdin did not deliver, then close the turn."""
+        # "The prompt did not arrive" takes three shapes: a clean run with no text (the CLI ate
+        # stdin), exit 1 with an "empty prompt" usage error (the flag value is checked before
+        # stdin), and an answer with broken diacritics (U+FFFD, a reader that decodes pipe chunks
+        # one by one; it almost never shows up in a healthy answer).
+        text = outcome.get('text') or ''
+        refused = any(_la_loi_thieu_prompt(e) for e in outcome.get('cac_loi') or [])
+        garbled = '\ufffd' in text
+        on_stdin = route.startswith('stdin')
+        lost = not text and (refused or not outcome.get('loi'))
+        if on_stdin and (garbled or lost):
+            reason = (
+                'stdin làm hỏng dấu tiếng Việt'
+                if garbled
+                else 'công thức stdin bị CLI từ chối'
+                if refused
+                else 'stdin trả về rỗng'
+            )
+            print(f'[antigravity] {reason}, chuyển sang file ngữ cảnh', file=sys.stderr)
+            await asyncio.to_thread(nho_duong, self.cli_path, 'file', reason)
+            stdin_run = outcome
+            outcome = {}
+            async for event in self._mot_luot(full, prompt, 'file', outcome):
+                yield event
+            # The file route garbles too while stdin at least had text: keep that one and say the
+            # bug is in the CLI.
+            if garbled and not outcome.get('text'):
+                outcome = stdin_run
+        elif on_stdin and text:
+            await asyncio.to_thread(nho_duong, self.cli_path, route, 'đã chạy được')
         else:
-            for _l in ket.get("cac_loi") or []:      # không thử lại thì phải đưa lỗi ra
-                # Gãy tạm thời mà thử lại hết nhịp vẫn không xong: người dùng cần biết ĐÂY LÀ
-                # LỖI PHÍA GOOGLE và Naota đã tự thử lại rồi, chứ không phải một câu tiếng Anh
-                # sáu dòng nghe như mình cấu hình sai.
-                if _la_het_gio_luot(_l):
-                    _noi = _cau_bao_het_gio(_l, self.turn_cap())
-                elif _la_loi_tam_thoi(_l):
-                    _noi = _cau_bao_tam_thoi(_l, _da_thu)
-                else:
-                    _noi = _l
-                yield {"type": "error", "content": _noi}
-        text = ket.get("text") or ""
-        if text:
-            # Không nuốt chuyện này: trả lời mà thiếu system prompt thì vẫn trôi chảy, người dùng
-            # không tài nào nhận ra Naota vừa quên hết luật và bộ nhớ của mình. Đó đúng là kiểu
-            # sai âm thầm mà file này viết ra để tránh. Nhưng chỉ nói khi BIẾT CHẮC - dán một câu
-            # cảnh báo vào mọi lượt vì không đo được cũng là một kiểu nói sai.
-            if ket.get("biet_doc_hay_khong", True) and not ket.get("doc_duoc", True):
-                print(f"[antigravity] model không đọc được file ngữ cảnh "
-                      f"{ket.get('ten_ngu_canh')} (đã thử: {ket.get('da_thu_doc')})",
-                      file=sys.stderr)
-                text += (localefmt.chu(_CANH_BAO_DOC_HONG, _CANH_BAO_DOC_HONG_EN) if ket.get("da_thu_doc")
-                         else localefmt.chu(_CANH_BAO_CHUA_DOC, _CANH_BAO_CHUA_DOC_EN))
-            # Đổi đường rồi mà chữ vẫn hỏng dấu: hết cách trong tầm Naota. Nói thẳng, đừng để
-            # người dùng ngồi đoán xem mình gõ sai hay máy hỏng.
-            elif "�" in text:
-                print("[antigravity] câu trả lời vẫn còn ký tự hỏng sau khi đổi đường",
-                      file=sys.stderr)
-                text += localefmt.chu(_CANH_BAO_HONG_DAU, _CANH_BAO_HONG_DAU_EN)
-            yield {"type": "final", "content": text}
-        elif not ket.get("loi") and ket.get("co_tool"):
-            # The CLI ran its own tools, then ended with no answer. Its output arrived, so this is not
-            # the old lost-stdout bug below; saying "upgrade the CLI" sent owners the wrong way.
-            yield {"type": "error",
-                   "content": localefmt.chu(
-                       "Antigravity CLI đã dùng công cụ nhưng kết thúc mà không viết câu trả lời nào. Hỏi lại; "
-                       "nếu lặp lại, báo nhà phát triển qua GitHub Issues.",
-                       "Antigravity CLI used its tools but ended without writing an answer. Ask again; if it "
-                       "happens again, tell the developer via GitHub Issues.")}
-        elif not ket.get("loi"):
-            # Lưới an toàn cuối. Bản 1.0.0 của agy có lỗi nuốt stdout khi chạy qua ống dẫn
-            # (issue trên google-antigravity/antigravity-cli); im lặng ở đây thì người dùng
-            # lại thấy đúng cái bong bóng rỗng như hồi Gemini CLI.
-            yield {"type": "error",
-                   "content": localefmt.chu(
-                       "Antigravity CLI chạy xong nhưng không trả về nội dung nào. Bản "
-                       "CLI quá cũ có lỗi mất stdout khi chạy nền - thử nâng cấp: "
-                       f"`{lenh_cai()}`",
-                       "Antigravity CLI finished but returned nothing. Very old "
-                       "CLI versions lose stdout when run in the background - try upgrading: "
-                       f"`{lenh_cai()}`")}
+            # Not retried, so the held errors come out now, each explained.
+            for message in outcome.get('cac_loi') or []:
+                yield {'type': 'error', 'content': self._explain_error(message, retries)}
+        for event in self._closing_events(outcome):
+            yield event
 
-    async def _mot_luot(self, full: str, prompt: str, duong: str, ket: dict,
-                        giu_loi: bool = False) -> AsyncIterator[dict]:
-        """Chạy ĐÚNG một tiến trình `agy` theo đường đã chọn.
+    def _explain_error(self, message: str, retries: int) -> str:
+        # A hiccup that outlasted the retries is Google's fault, and Naota already retried:
+        # say so, instead of six lines of English that sound like a setup mistake.
+        if _la_het_gio_luot(message):
+            return _cau_bao_het_gio(message, self.turn_cap())
+        if _la_loi_tam_thoi(message):
+            return _outage_notice(message, retries)
+        return message
 
-        Chỉ phát ra sự kiện dọc đường (tool_call, usage, error). Kết quả tổng của lượt đổ vào
-        `ket` để `query()` quyết có phải thử lại đường khác không - phát `final` ở đây thì lượt
-        thử lại sẽ đẩy ra hai câu trả lời.
+    def _closing_events(self, outcome: dict) -> list:
+        text = outcome.get('text') or ''
+        if not text:
+            return self._empty_turn_events(outcome)
+        # An answer without the system prompt still reads fluently, so the owner could never tell
+        # Naota forgot its rules and memory. Only said when it is KNOWN, though.
+        if outcome.get('biet_doc_hay_khong', True) and not outcome.get('doc_duoc', True):
+            print(
+                f'[antigravity] model không đọc được file ngữ cảnh '
+                f'{outcome.get("ten_ngu_canh")} (đã thử: {outcome.get("da_thu_doc")})',
+                file=sys.stderr,
+            )
+            tried = outcome.get('da_thu_doc')
+            text += _localized(_NOTE_FILE_UNREADABLE if tried else _NOTE_FILE_UNOPENED)
+        elif '\ufffd' in text:
+            # Still garbled after switching routes: nothing left within Naota's reach.
+            print('[antigravity] câu trả lời vẫn còn ký tự hỏng sau khi đổi đường', file=sys.stderr)
+            text += _localized(_NOTE_BROKEN_DIACRITICS)
+        return [{'type': 'final', 'content': text}]
 
-        `giu_loi=True` thì lỗi được gom vào `ket["cac_loi"]` thay vì bắn ra ngay: lượt này còn có
-        thể được thử lại bằng đường khác, mà một câu lỗi tiếng Anh hiện lên rồi câu trả lời hiện
-        sau chỉ làm người dùng hoang mang.
-        """
-        tep_ngu_canh = ten_ngu_canh = ""
-        prompt_argv = full
-        them_args: list[str] = []
-        if duong == "file":
+    @staticmethod
+    def _empty_turn_events(outcome: dict) -> list:
+        """What closes a turn that produced no answer text."""
+        if outcome.get('loi'):
+            # its errors were already shown, one by one
+            return []
+        if outcome.get('co_tool'):
+            # The CLI ran its tools and then stopped without an answer. Its output did arrive,
+            # so this is not the lost-stdout bug below, and "upgrade" would be the wrong advice.
+            notice = localefmt.chu(
+                'Antigravity CLI đã dùng công cụ nhưng kết thúc mà không viết câu trả lời nào. '
+                'Hỏi lại; nếu lặp lại, báo nhà phát triển qua GitHub Issues.',
+                'Antigravity CLI used its tools but ended without writing an answer. Ask again; '
+                'if it happens again, tell the developer via GitHub Issues.',
+            )
+        else:
+            # Last net: agy 1.0.0 lost stdout when run through a pipe (upstream issue). Silence
+            # here would bring back the empty bubble of the Gemini CLI days.
+            command = lenh_cai()
+            notice = localefmt.chu(
+                'Antigravity CLI chạy xong nhưng không trả về nội dung nào. Bản CLI quá cũ có lỗi '
+                f'mất stdout khi chạy nền - thử nâng cấp: `{command}`',
+                'Antigravity CLI finished but returned nothing. Very old CLI versions lose stdout '
+                f'when run in the background - try upgrading: `{command}`',
+            )
+        return [{'type': 'error', 'content': notice}]
+
+    def _context_write_error(self, exc: Exception) -> str:
+        detail = f'{type(exc).__name__}: {exc}'
+        return localefmt.chu(
+            f'Không ghi được file ngữ cảnh cho Antigravity CLI ({detail}). Prompt của Naota dài '
+            'hơn trần dòng lệnh của hệ điều hành nên phải đi qua file. Kiểm tra quyền ghi của '
+            'thư mục state, hoặc đổi bộ não khác ở trang Models.',
+            f'Could not write the context file for Antigravity CLI ({detail}). '
+            "Naota's prompt is longer than the operating system's command-line limit, so it "
+            'must go through a file. Check write permission on the state folder, or switch to '
+            'another brain on the Models page.',
+        )
+
+    async def _mot_luot(
+        self, full: str, prompt: str, duong: str, ket: dict, hold_errors: bool = False
+    ) -> AsyncIterator[dict]:
+        """Run exactly one `agy` process on the chosen route."""
+        # Only in-flight events leave here (tool_call, usage, error, delta). The turn's outcome is
+        # written into `ket` for `query()` to judge, because a `final` from this level would show
+        # two answers as soon as a retry runs. `hold_errors` collects errors in `ket["cac_loi"]`
+        # rather than showing them: this run may still be retried another way.
+        context_path = context_name = ''
+        prompt_arg = full
+        extra_flags: list[str] = []
+        if duong == 'file':
             try:
-                tep_ngu_canh, ten_ngu_canh = _viet_file_ngu_canh(self.cwd, full)
-            except Exception as e:
-                ket.update(text="", loi=True, doc_duoc=True, ten_ngu_canh="",
-                           cac_loi=[])
-                yield {"type": "error",
-                       "content": localefmt.chu(
-                           f"Không ghi được file ngữ cảnh cho Antigravity CLI "
-                           f"({type(e).__name__}: {e}). Prompt của Naota dài hơn trần "
-                           f"dòng lệnh của hệ điều hành nên phải đi qua file. Kiểm tra "
-                           f"quyền ghi của thư mục state, hoặc đổi bộ não khác ở trang "
-                           f"Models.",
-                           f"Could not write the context file for Antigravity CLI "
-                           f"({type(e).__name__}: {e}). Naota's prompt is longer than the operating "
-                           f"system's command-line limit, so it must go through a file. Check "
-                           f"write permission on the state folder, or switch to another brain on the "
-                           f"Models page.")}
+                context_path, context_name = _viet_file_ngu_canh(self.cwd, full)
+            except Exception as exc:
+                ket.update(text='', loi=True, doc_duoc=True, ten_ngu_canh='', cac_loi=[])
+                yield {'type': 'error', 'content': self._context_write_error(exc)}
                 return
-            prompt_argv = _loi_nhac_file(ten_ngu_canh, prompt)
-            # File nằm ngoài cwd (xem `_viet_file_ngu_canh`) nên phải mở quyền đọc cho đúng thư
-            # mục đó, không thì model nhìn thấy đường dẫn mà mở không được.
-            if co_co("--add-dir"):
-                them_args = ["--add-dir", str(Path(tep_ngu_canh).parent)]
-        # Không nối mạch cũ khi đi đường file: lịch sử phía CLI còn nguyên câu "đọc file X" của
-        # lượt trước, mà file đó đã bị xoá cuối lượt trước - model đi mở lại là tốn một vòng tool
-        # để nhận lỗi. Nối mạch cũng chẳng tiết kiệm được gì vì Naota gửi lại đủ ngữ cảnh mỗi lượt.
-        qua_stdin = duong.startswith("stdin")
-        args = self._build_args(None if qua_stdin else prompt_argv,
-                                noi_mach=(duong != "file"), them=them_args,
-                                ct_stdin=duong.partition(":")[2])
-        loop = asyncio.get_running_loop()
-        hang: asyncio.Queue = asyncio.Queue()
-        HET = object()
+            prompt_arg = _loi_nhac_file(context_name, prompt)
+            # The file lives outside cwd, so its folder must be readable or the model sees the
+            # path and cannot open it.
+            if co_co('--add-dir'):
+                extra_flags = ['--add-dir', str(Path(context_path).parent)]
+        via_stdin = duong.startswith('stdin')
+        # No resume on the file route: the CLI's history still says "read file X" from the last
+        # turn, and that file is gone; Naota resends the full context anyway.
+        args = self._build_args(
+            None if via_stdin else prompt_arg,
+            resume=duong != 'file',
+            extra=extra_flags,
+            stdin_recipe=duong.partition(':')[2],
+        )
+        event_loop = asyncio.get_running_loop()
+        inbox: asyncio.Queue = asyncio.Queue()
+        end_of_stream = object()
         stop_requested = threading.Event()
-        reader_finished = threading.Event()
-        deadline_expired = threading.Event()
-        # Set once agy itself has exited (not its children). Adoption of left-behind work waits on it.
-        agy_gone = threading.Event()
-        held: dict = {}
+        reader_done = threading.Event()
+        cap_hit = threading.Event()
+        # Set once agy itself has exited (not its children); adopting left-behind work waits on it.
+        agy_exited = threading.Event()
+        proc_box: dict = {}
 
-        # agy stops itself at --print-timeout and still prints a partial answer; the watchdog only steps in after
-        # that, so it does not win the race and lose the partial output (its clock starts earlier, at Popen).
-        # No cap means no watchdog deadline: wait(None) returns only when the turn ends or is stopped.
-        cap = self.turn_cap()
-        deadline = (cap + (60 if co_co("--print-timeout") else 0)) if cap > 0 else None
+        # agy stops itself at --print-timeout and still prints a partial answer, so the watchdog
+        # (whose clock starts earlier, at Popen) waits a minute longer rather than win that race.
+        # No cap means no watchdog deadline at all.
+        cap_s = self.turn_cap()
+        own_timeout_slack = 60 if co_co('--print-timeout') else 0
+        deadline = cap_s + own_timeout_slack if cap_s > 0 else None
 
-        def publish(event):
-            # Cancellation can close the consumer's loop before the reader exits.
-            try:
-                loop.call_soon_threadsafe(hang.put_nowait, event)
-            except RuntimeError:
-                pass
+        def publish(item):
+            # A cancelled consumer may have closed its loop before the reader is done.
+            with contextlib.suppress(RuntimeError):
+                event_loop.call_soon_threadsafe(inbox.put_nowait, item)
 
-        def doc_luong():
+        def wait_for_exit(proc):
+            with contextlib.suppress(Exception):
+                proc.wait()
+            agy_exited.set()
+
+        def guard(proc):
+            # Cleanup must not depend on the asyncio task (which may be cancelled even before
+            # Popen returns), and the deadline must fire while readline or a stdin write blocks.
+            stopped_in_time = stop_requested.wait(deadline)
+            if not stopped_in_time:
+                cap_hit.set()
+            if proc.poll() is None:
+                _kill_tree(proc)
+
+        def start_watchers(proc):
+            threads = (
+                (wait_for_exit, f'naota-agy-exit-{self.tag}'),
+                (guard, f'naota-agy-watch-{self.tag}'),
+            )
+            for target, label in threads:
+                threading.Thread(target=target, args=(proc,), daemon=True, name=label).start()
+
+        def worker():
             proc = None
             try:
-                _env = self.engine_env()
+                child_env_vars = self.engine_env()
                 proc = subprocess.Popen(
-                    args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    cwd=self.cwd, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                    creationflags=_no_window(), start_new_session=(os.name != "nt"), env=_env,
+                    args,
+                    cwd=self.cwd,
+                    env=child_env_vars,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    bufsize=1,
+                    creationflags=_no_window(),
+                    start_new_session=(os.name != 'nt'),
                 )
                 with _PROC_LOCK:
                     _ACTIVE_PROCS[proc] = self.tag
-                held["proc"] = proc
-
-                def watch_exit(p=proc):
-                    try:
-                        p.wait()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    agy_gone.set()
-
-                threading.Thread(target=watch_exit, daemon=True,
-                                 name=f"naota-agy-exit-{self.tag}").start()
-
-                def watch_stop():
-                    # Keep cleanup independent of the cancelled asyncio task, including
-                    # a cancellation that arrives before Popen returns.
-                    # The deadline must run while stdout.readline or stdin.write is
-                    # blocked, rather than only after stdout has reached EOF.
-                    if not stop_requested.wait(deadline):
-                        deadline_expired.set()
-                    if proc.poll() is None:
-                        _kill_tree(proc)
-
-                threading.Thread(target=watch_stop, daemon=True,
-                                 name=f"naota-agy-watch-{self.tag}").start()
-                try:   # lệnh chạy ngầm agy bỏ lại sẽ được theo dõi sau lượt (tien_trinh_nen)
+                proc_box['proc'] = proc
+                start_watchers(proc)
+                # commands agy leaves running are followed after the turn (tien_trinh_nen)
+                with contextlib.suppress(Exception):
                     import tien_trinh_nen
+
                     tien_trinh_nen.ghi_nhom(self.tag, proc.pid)
-                except Exception:
-                    pass
-                try:
-                    if qua_stdin:
+                with contextlib.suppress(Exception):
+                    if via_stdin:
                         _ghi_stdin(proc, full)
                     proc.stdin.close()
-                except Exception:
-                    pass
-                # Đọc stderr SONG SONG ở luồng riêng. Bản cũ đọc hết stdout rồi mới đọc stderr:
-                # agy mà ghi quá ~64KB vào stderr (log MCP, cảnh báo) thì ống đầy, nó đứng chờ
-                # ghi, còn mình đứng chờ stdout đóng - lượt treo tới khi bị cắt.
-                phan_loi: list = []
+                # stderr is drained on its own thread: reading it only after stdout closed let a
+                # chatty agy (>64 KB of MCP logs) fill the pipe and block both sides until the cap.
+                stderr_lines: list = []
 
-                def _doc_loi():
-                    try:
-                        for dl in iter(proc.stderr.readline, ""):
-                            phan_loi.append(dl)
-                    except Exception:
-                        pass
+                def drain_stderr():
+                    with contextlib.suppress(Exception):
+                        stderr_lines.extend(iter(proc.stderr.readline, ''))
 
-                luong_loi = threading.Thread(target=_doc_loi, daemon=True,
-                                             name=f"naota-agy-err-{self.tag}")
-                luong_loi.start()
-                for line in iter(proc.stdout.readline, ""):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        publish(json.loads(line))
-                    except json.JSONDecodeError:
-                        publish({"_raw": line})
-                ma = proc.wait(timeout=cap or None)
-                luong_loi.join(timeout=5)
-                err = "".join(phan_loi).strip()
-                if deadline_expired.is_set():
-                    # Reuse the existing time-cap classification: never retry a turn
-                    # that may already have performed outside actions.
-                    publish({"_exit": -1, "_err":
-                             f"[agy] print timeout after {cap:g}s with turn in progress"})
-                elif ma != 0 or err:
-                    publish({"_exit": ma, "_err": err})
+                stderr_thread = threading.Thread(
+                    target=drain_stderr, daemon=True, name=f'naota-agy-err-{self.tag}'
+                )
+                stderr_thread.start()
+                for raw_line in iter(proc.stdout.readline, ''):
+                    stripped = raw_line.strip()
+                    if stripped:
+                        publish(_parse_line(stripped))
+                exit_code = proc.wait(timeout=cap_s or None)
+                stderr_thread.join(timeout=5)
+                stderr_text = ''.join(stderr_lines).strip()
+                if cap_hit.is_set():
+                    # Reported as agy's own time cap, which is never retried: the turn may
+                    # already have acted outside.
+                    message = f'[agy] print timeout after {cap_s:g}s with turn in progress'
+                    publish({'_exit': -1, '_err': message})
+                elif exit_code != 0 or stderr_text:
+                    publish({'_exit': exit_code, '_err': stderr_text})
             except subprocess.TimeoutExpired:
-                publish({"_exit": -1, "_err": localefmt.chu(
-                        f"Antigravity CLI chạy quá {int(cap)}s nên bị "
-                        f"cắt. Nếu việc thật sự dài thì nâng biến môi trường "
-                        f"NAOTA_AGY_TIMEOUT.",
-                        f"Antigravity CLI ran over {int(cap)}s and was cut off. "
-                        f"If the job really is long, raise the environment variable "
-                        f"NAOTA_AGY_TIMEOUT.")})
-            except OSError as e:
-                # E2BIG = prompt vượt trần dòng lệnh của hệ điều hành. Phép đo ở `_chon_duong`
-                # có thể vẫn hụt (biến môi trường to chiếm chỗ trong ARG_MAX chung, hoặc bản
-                # `agy` nào đó tự nối thêm), nên đây là lưới an toàn CUỐI: đánh dấu để `query()`
-                # chạy lại bằng stdin/file thay vì ném "OSError: [Errno 7] Argument list too
-                # long" thẳng vào mặt người dùng - câu đó họ không sửa được gì.
-                qua_tran = getattr(e, "errno", None) in (errno.E2BIG, errno.ENAMETOOLONG)
-                publish({"_exit": -1, "_err": f"{type(e).__name__}: {e}", "_qua_tran": qua_tran})
-            except Exception as e:
-                publish({"_exit": -1, "_err": f"{type(e).__name__}: {e}"})
+                limit = int(cap_s)
+                message = localefmt.chu(
+                    f'Antigravity CLI chạy quá {limit}s nên bị cắt. Nếu việc thật sự dài thì '
+                    'nâng biến môi trường NAOTA_AGY_TIMEOUT.',
+                    f'Antigravity CLI ran over {limit}s and was cut off. If the job really is '
+                    'long, raise the environment variable NAOTA_AGY_TIMEOUT.',
+                )
+                publish({'_exit': -1, '_err': message})
+            except OSError as exc:
+                # E2BIG: over the OS command-line limit after all (a large environment shares
+                # ARG_MAX, or agy appends its own). Marked so `query()` reruns on stdin or file.
+                too_long = getattr(exc, 'errno', None) in (errno.E2BIG, errno.ENAMETOOLONG)
+                publish(
+                    {'_exit': -1, '_err': f'{type(exc).__name__}: {exc}', '_qua_tran': too_long}
+                )
+            except Exception as exc:
+                publish({'_exit': -1, '_err': f'{type(exc).__name__}: {exc}'})
             finally:
                 stop_requested.set()
-                try:
-                    if proc and proc.poll() is None:
-                        _kill_tree(proc)
-                    if proc:
+                if proc is not None:
+                    with contextlib.suppress(Exception):
+                        if proc.poll() is None:
+                            _kill_tree(proc)
                         proc.wait(timeout=5)
-                except Exception:
-                    pass
-                if proc:
                     with _PROC_LOCK:
                         _ACTIVE_PROCS.pop(proc, None)
-                # Dọn file ngữ cảnh ở ĐÂY chứ không ở vòng đọc sự kiện: luồng này luôn chạy hết,
-                # kể cả khi người dùng đóng tab giữa chừng và không ai đọc nốt hàng đợi nữa.
-                # Để sót là rác tích dần trong brain của người dùng.
-                if tep_ngu_canh and not os.environ.get("NAOTA_AGY_GIU_NGU_CANH"):
-                    try:
-                        os.unlink(tep_ngu_canh)
-                    except Exception:
-                        pass
+                # The context file is removed here, not in the event loop: this thread always
+                # finishes, even when the owner closed the tab and nobody drains the queue.
+                if context_path and not os.environ.get('NAOTA_AGY_GIU_NGU_CANH'):
+                    with contextlib.suppress(Exception):
+                        os.unlink(context_path)
                 if proc is None:
-                    agy_gone.set()
-                reader_finished.set()
-                publish(HET)
+                    agy_exited.set()
+                reader_done.set()
+                publish(end_of_stream)
 
-        threading.Thread(target=doc_luong, name=f"naota-agy-{self.tag}", daemon=True).start()
+        threading.Thread(target=worker, name=f'naota-agy-{self.tag}', daemon=True).start()
 
-        cac_manh: list[str] = []
-        cac_loi: list[str] = []
-        chan: dict = {}          # trạng thái phụ của vòng đọc; hiện giữ "toan_van" (xem _chot_van)
-        da_loi = False
-        # Đi đường file thì phải biết model có ĐỌC ĐƯỢC file không, và phải phân biệt cho đúng ba
-        # trạng thái chứ không phải hai. Bản đầu chỉ dò tên file trong bất kỳ sự kiện nào, và nó
-        # sai theo cả hai chiều:
-        #   - Sự kiện `tool_call` phát ra TRƯỚC khi biết đọc được hay không. Sandbox chặn, quyền
-        #     bị từ chối, file mất - vẫn có tên file trong đó, vẫn bị tính là "đã đọc". Tức lưới
-        #     an toàn mù đúng lúc cần nhất.
-        #   - Bản CLI cũ không có `--output-format` thì stdout là chữ thuần, không có sự kiện có
-        #     cấu trúc nào cả. Lúc đó cờ luôn tắt và MỌI lượt bị dán cảnh báo oan.
-        # Nên: chỉ tính "đọc được" khi thấy KẾT QUẢ tool không lỗi có nhắc tên file, và khi không
-        # có sự kiện cấu trúc nào thì thành thật ghi nhận là KHÔNG BIẾT, không dán gì.
-        ten_ngan = ten_ngu_canh.replace("\\", "/").rsplit("/", 1)[-1]
-        doc_duoc = (duong != "file")
-        da_thu_doc = False
-        # Đo được hay không = có xin `--output-format stream-json` VÀ CLI có trả về JSON thật.
-        # Bản cũ không có cờ đó, hoặc bản 1.0.0 dính lỗi nuốt stdout, đều cho ra toàn dòng `_raw`
-        # - lúc đó vắng sự kiện tool KHÔNG chứng minh được gì.
-        co_stream = co_co("--output-format")
-        co_json = False
-        qua_tran_argv = False
-        co_tool = False
-        sau_tool = False   # a tool call came since the last text: the next text starts a new paragraph
-        finished_early = False
+        log = _TurnLog(duong, context_name, co_co('--output-format'))
+        answered = False
         import text_breaks
+
         try:
-            while True:
-                ev = await hang.get()
-                if ev is HET:
+            while not answered:
+                event = await inbox.get()
+                if event is end_of_stream:
                     break
-                result_line = is_success_result(ev)
-                if ev.get("_qua_tran"):
-                    qua_tran_argv = True      # query() sẽ chạy lại bằng stdin/file
-                if duong == "file" and not doc_duoc:
-                    if "_raw" not in ev and "_exit" not in ev:
-                        co_json = True
-                    _kq = _su_kien_doc_file(ev, ten_ngan)
-                    if _kq == "doc_duoc":
-                        doc_duoc = True
-                    elif _kq == "da_thu":
-                        da_thu_doc = True
-                _n = len(cac_manh)
-                for ra in self._doi_su_kien(ev, cac_manh, chan):
-                    if ra.get("type") == "tool_call":
-                        co_tool = True      # đã đụng thế giới bên ngoài -> KHÔNG được chạy lại
-                        sau_tool = True
-                    if ra.get("type") == "error":
-                        da_loi = True
-                        cac_loi.append(str(ra.get("content") or ""))
-                        if giu_loi:
-                            continue      # lượt này còn có thể thử lại bằng đường khác
-                    yield ra
-                # 2026-11-16: text before and after a tool call used to reach the chat glued together.
-                if sau_tool and len(cac_manh) > _n and "_raw" not in ev:
-                    text_breaks.break_after_tool(cac_manh, _n)
-                    sau_tool = False
-                # chữ xem trước, ra ngay từng mẩu. Câu trả lời thật vẫn là `final` cuối lượt
-                # (đã qua `_chot_van`); nơi nào không biết `delta` thì bỏ qua. Dòng `_raw` không hiện trước.
-                if len(cac_manh) > _n and "_raw" not in ev:
-                    for _m in cac_manh[_n:]:
-                        if _m:
-                            yield {"type": "delta", "content": _m}
-                if result_line:
-                    # The answer is complete. agy still spends 2-3 s shutting its language server
-                    # down before it exits (measured on 1.5.15), and the chat used to wait for that
-                    # with the answer already in hand. Close the turn now; the reader thread lets
-                    # agy finish on its own and only steps in after EXIT_GRACE_S.
-                    finished_early = True
-                    break
+                closes_turn = is_success_result(event)
+                log.watch_raw(event)
+                before = len(log.pieces)
+                for out in self._doi_su_kien(event, log.pieces, log.side):
+                    if out.get('type') == 'tool_call':
+                        # it touched the outside world, so this run must never be repeated
+                        log.used_tool = log.after_tool = True
+                    if out.get('type') == 'error':
+                        log.had_error = True
+                        log.errors.append(str(out.get('content') or ''))
+                        if hold_errors:
+                            continue
+                    yield out
+                grew = len(log.pieces) > before and '_raw' not in event
+                if grew and log.after_tool:
+                    # 2026-11-16: text before and after a tool call reached the chat glued.
+                    text_breaks.break_after_tool(log.pieces, before)
+                    log.after_tool = False
+                if grew:
+                    # Live preview; the real answer is still the `final` at the end (after
+                    # `_chot_van`). Raw lines are not previewed.
+                    for piece in log.pieces[before:]:
+                        if piece:
+                            yield {'type': 'delta', 'content': piece}
+                # A clean result means the answer is complete. agy still needs 2-3 s to shut its
+                # language server down (1.5.15) and the chat used to wait for that; the worker now
+                # lets agy exit on its own and only steps in after EXIT_GRACE_S.
+                answered = closes_turn
         finally:
-            if finished_early:
-                _t = threading.Timer(EXIT_GRACE_S, end_engine_only, args=(held,))
-                _t.daemon = True
-                _t.start()
-                try:   # adoption of left-behind work waits for agy itself to be gone (tien_trinh_nen)
+            if answered:
+                grace = threading.Timer(EXIT_GRACE_S, end_engine_only, args=(proc_box,))
+                grace.daemon = True
+                grace.start()
+                # adopting left-behind work waits until agy itself is gone (tien_trinh_nen)
+                with contextlib.suppress(Exception):
                     import tien_trinh_nen
-                    tien_trinh_nen.note_engine_exiting(self.tag, agy_gone)
-                except Exception:  # noqa: BLE001
-                    pass
+
+                    tien_trinh_nen.note_engine_exiting(self.tag, agy_exited)
             else:
                 stop_requested.set()
-                # A second Stop may interrupt this wait; the worker still owns cleanup.
-                await asyncio.to_thread(reader_finished.wait, 5)
-        ket.update(text=_chot_van("".join(cac_manh).strip(), chan.get("toan_van", "")),
-                   loi=da_loi, cac_loi=cac_loi,
-                   ten_ngu_canh=ten_ngu_canh, qua_tran_argv=qua_tran_argv,
-                   doc_duoc=doc_duoc, da_thu_doc=da_thu_doc, co_tool=co_tool,
-                   biet_doc_hay_khong=(duong != "file") or (co_stream and co_json))
+                # This wait may be cut short by a second Stop; cleanup stays with the worker.
+                await asyncio.to_thread(reader_done.wait, 5)
+        ket.update(log.summary())
 
+    # Field names are not fully measured, so every usual "text to show" shape is accepted, and a
+    # line nobody recognises is kept as text: an ugly line beats a lost answer.
     def _doi_su_kien(self, ev: dict, cac_manh: list, chan: Optional[dict] = None) -> list:
-        """Một dòng NDJSON của `agy` -> 0..n sự kiện theo hợp đồng của Naota.
-
-        CHƯA ĐO được tên trường thật, nên nhận rộng: gom mọi hình dạng "có chữ để hiện" mà một
-        stream sự kiện hay dùng. Dòng lạ hoàn toàn thì giữ nguyên làm chữ ở cuối hàm - mất công
-        đẹp còn hơn mất câu trả lời.
-        """
-        if "_raw" in ev:
-            cac_manh.append(str(ev["_raw"]))
+        """One NDJSON line from `agy` -> zero or more events in Naota's contract."""
+        if '_raw' in ev:
+            # not JSON at all: shown as it came
+            cac_manh.append(str(ev['_raw']))
             return []
-        if "_exit" in ev:
-            loi = str(ev.get("_err") or "").strip()
-            if ev.get("_exit") == 0 and not loi:
-                return []
-            if _la_loi_chua_dang_nhap(loi):
-                return [{"type": "error",
-                         "content": localefmt.chu(
-                             "Antigravity CLI chưa đăng nhập. Mở terminal trên máy chạy "
-                             "Naota, gõ `agy` rồi làm theo hướng dẫn (qua SSH thì nó in "
-                             "ra một link để mở trên máy bạn).",
-                             "Antigravity CLI is not signed in. Open a terminal on the machine running "
-                             "Naota, type `agy` and follow the steps (over SSH it prints "
-                             "a link to open on your own machine).")}]
-            if not loi:
-                loi = localefmt.chu(f"Antigravity CLI thoát với mã {ev.get('_exit')}.",
-                                    f"Antigravity CLI exited with code {ev.get('_exit')}.")
-            return [{"type": "error", "content": loi[:1500]}]
-
-        t = str(ev.get("type") or ev.get("event") or "").lower()
-
-        # `agy` gói payload LỒNG dưới đúng tên sự kiện, đo trên 1.1.12:
-        #
-        #   {"event":"init","conversation_id":"...","init":{"model":"...","cwd":"/app"}}
-        #   {"event":"step_update","step_update":{"step_type":"agent_response",
-        #                                        "text_delta":"Xin chào!","usage":{...}}}
-        #   {"event":"result","result":{"status":"SUCCESS","response":"Xin chào!","usage":{...}}}
-        #
-        # Bản đầu chỉ đọc tầng NGOÀI CÙNG nên không thấy gì - `agy` chạy thành công mà bong bóng
-        # trả lời rỗng. Trải phẳng một tầng để phần dưới đọc như mọi stream phẳng khác. Giữ khoá
-        # tầng ngoài khi trùng tên là cố ý: `conversation_id` nằm ở ngoài chứ không ở trong.
-        _sub = ev.get(t)
-        if isinstance(_sub, dict):
-            _gop = dict(_sub)
-            _gop.update({k: v for k, v in ev.items() if k != t})
-            ev = _gop
-
-        # Usage per model call rides on the agent_response steps (agy 1.5.15): input_tokens leaves the
-        # cached part out, so one call's context is input + cache_read. The `result` total is the sum
-        # for a one-shot process but the RUNNING TOTAL of the whole process in stream mode, so the
-        # turn's own numbers are summed here and the last call gives the thread's size.
-        if isinstance(chan, dict) and str(ev.get("step_type") or "").lower() == "agent_response":
-            _u = ev.get("usage")
-            if isinstance(_u, dict) and _u:
-                _tot = chan.setdefault("_turn_usage", {"input_tokens": 0, "output_tokens": 0,
-                                                       "cache_read_tokens": 0})
-                for _k in _tot:
-                    _tot[_k] += int(_u.get(_k) or 0)
-                chan["_context_tokens"] = int(_u.get("input_tokens") or 0) + int(_u.get("cache_read_tokens") or 0)
-
-        # LOẠI bước thật nằm ở `step_type`, không phải ở tầng ngoài. Đo trên agy 1.2.8: mọi
-        # bước đều đi chung một tên sự kiện `step_update`, và bước gọi công cụ là
-        #   {"step_type":"tool","tool_name":"run_command","state":"ACTIVE"|"DONE",
-        #    "step_index":2,"tool_info":{"name":...,"parameters":{...}}}
-        # Nhánh `tool_use/tool_call/tool` bên dưới chỉ khớp khi loại nằm ở tầng ngoài, hình
-        # dạng CLI thật không dùng - nên trước bản này mọi lần agy gọi công cụ đều rơi vào hư
-        # không: khung chat không vẽ được tiến trình nào, và `co_tool` không bật lên nên Naota
-        # tưởng lượt đó chưa đụng gì bên ngoài và cho phép chạy lại.
-        if str(ev.get("step_type") or "").lower() == "tool":
-            # `state` đi ACTIVE rồi DONE cho CÙNG một `step_index`, nên phải đếm theo index
-            # chứ không theo số dòng - không thì một lần gọi hiện thành hai bước.
-            kho = chan if isinstance(chan, dict) else {}
-            da_bao = kho.setdefault("_buoc_tool", set())
-            idx = str(ev.get("step_index") or ev.get("tool_id") or ev.get("id") or "")
-            info = ev.get("tool_info") if isinstance(ev.get("tool_info"), dict) else {}
-            name = str(ev.get("tool_name") or info.get("name") or "")
-            params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
-            name, params = unwrap_mcp_call(name, params)
-            ra = []
-            if idx not in da_bao:
-                da_bao.add(idx)
-                ra.append({"type": "tool_call", "name": name, "id": idx, "input": params})
-            if str(ev.get("state") or "").upper() == "DONE":
-                # The DONE line carries the tool's output in tool_info.output (agy 1.5.15). The chat
-                # shows a short tail of it under the step, as it does for Claude Code and Codex.
-                ra.append({"type": "tool_result", "id": idx, "status": "",
-                           "content": str(info.get("output") or "")[:2000]})
-            return ra
-
-        # Mở mạch: nhặt id hội thoại để lượt sau nối lại được.
-        if t in ("init", "session", "conversation", "start", "system"):
-            for k in ("conversation_id", "session_id", "conversationId", "sessionId", "id"):
-                v = ev.get(k)
-                if isinstance(v, str) and v.strip():
-                    self.session_id = v.strip()
-                    break
+        if '_exit' in ev:
+            return _exit_events(ev)
+        kind = _event_kind(ev)
+        # agy nests the payload under the event's own name (measured on 1.1.12), e.g. an `init`
+        # event carries `conversation_id` outside and `{"model", "cwd"}` under "init", a
+        # `step_update` carries `step_type`/`text_delta` under "step_update", and `result` carries
+        # `status`/`response`/`usage` under "result".
+        # Reading only the outer level gave empty bubbles. One level is flattened; outer keys win
+        # on a clash because `conversation_id` sits outside.
+        nested = ev.get(kind)
+        if isinstance(nested, dict):
+            ev = {**nested, **{key: value for key, value in ev.items() if key != kind}}
+        step_type = str(ev.get('step_type') or '').lower()
+        if step_type == 'agent_response' and isinstance(chan, dict):
+            _add_step_usage(chan, ev.get('usage'))
+        # The real step kind is `step_type` (agy 1.2.8): every step arrives as `step_update`, and
+        # a tool step looks like {"step_type":"tool","tool_name":"run_command","state":"ACTIVE"|
+        # "DONE","step_index":2,"tool_info":{...}}. Before this branch tool calls vanished: no
+        # progress in the chat, and `co_tool` stayed off so the turn looked safe to rerun.
+        if step_type == 'tool':
+            return _tool_step_events(ev, chan)
+        if kind in ('init', 'session', 'conversation', 'start', 'system'):
+            # A thread opens: keep its id so the next turn can resume it.
+            self._pick_session_id(ev)
             return []
-
-        if t in ("tool_use", "tool_call", "tool"):
-            return [{"type": "tool_call",
-                     "name": str(ev.get("tool_name") or ev.get("name") or ""),
-                     "id": str(ev.get("tool_id") or ev.get("id") or ""),
-                     "input": ev.get("parameters") or ev.get("input") or {}}]
-        if t in ("tool_result", "tool_output"):
-            return [{"type": "tool_result", "id": str(ev.get("tool_id") or ev.get("id") or ""),
-                     "status": str(ev.get("status") or ""),
-                     "content": str(ev.get("output") or ev.get("content") or "")[:2000]}]
-        if t == "error":
-            tin = str(ev.get("message") or ev.get("error")
-                      or localefmt.chu("Antigravity CLI lỗi.", "Antigravity CLI error."))
-            if _la_loi_chua_dang_nhap(tin):
-                return [{"type": "error",
-                         "content": localefmt.chu("Antigravity CLI chưa đăng nhập. Gõ `agy` một lần trên máy "
-                                                  "chạy Naota.",
-                                                  "Antigravity CLI is not signed in. Type `agy` once on the machine "
-                                                  "running Naota.")}]
-            if str(ev.get("severity") or "error") == "warning":
-                return []
-            return [{"type": "error", "content": tin[:1500]}]
-
-        ra = []
-        if t in ("result", "final", "done", "complete"):
-            st = ev.get("stats") or ev.get("usage") or {}
-            # Only a stream turn (agy_warm) sums its steps: there `result` is the process's running total. A one-shot
-            # process reports the turn's own numbers in `result` already.
-            _steps = chan.get("_turn_usage") if isinstance(chan, dict) and chan.get("stream_turn") else None
-            if _steps:
-                st = dict(_steps, total_tokens=_steps["input_tokens"] + _steps["output_tokens"])
-            if isinstance(st, dict) and st:
-                _cached = int(st.get("cache_read_tokens") or st.get("cached") or 0)
-                ra.append({"type": "usage",
-                           # the thread's size at the turn's last model call (0 = not reported)
-                           "context_tokens": int((chan or {}).get("_context_tokens") or 0)
-                           or int(st.get("input_tokens") or 0) + _cached,
-                           "input_tokens": int(st.get("input_tokens")
-                                               or st.get("prompt_tokens") or 0),
-                           "output_tokens": int(st.get("output_tokens")
-                                                or st.get("completion_tokens") or 0),
-                           "total_tokens": int(st.get("total_tokens") or 0),
-                           # agy names it cache_read_tokens (1.5.15), and its input_tokens leaves
-                           # the cached part out.
-                           "cached": int(st.get("cache_read_tokens") or st.get("cached") or 0)})
-            if str(ev.get("status") or "").lower() == "error":
-                e = ev.get("error") or {}
-                tin = str(e.get("message") if isinstance(e, dict) else e) or ""
-                ra.append({"type": "error",
-                           "content": tin[:1500] or localefmt.chu("Antigravity CLI kết thúc với lỗi.",
-                                                                  "Antigravity CLI ended with an error.")})
-                return ra
-            # Sự kiện kết thúc mang LẠI TOÀN VĂN câu trả lời trong `response`, trong khi các
-            # `text_delta` trước đó đã gom đủ rồi -> gom tiếp là câu trả lời hiện HAI LẦN.
-            #
-            # Nhưng cũng KHÔNG được bỏ hẳn: lượt trả lời ngắn có bản chỉ phát mỗi `result`,
-            # không có delta nào. Nên chỉ lấy khi tay trắng - đúng một lần, và không bao giờ
-            # rỗng vì lý do "đã bỏ qua chỗ duy nhất có chữ".
+        if kind in ('tool_use', 'tool_call', 'tool'):
+            return [
+                {
+                    'type': 'tool_call',
+                    'name': str(ev.get('tool_name') or ev.get('name') or ''),
+                    'id': _event_id(ev),
+                    'input': ev.get('parameters') or ev.get('input') or {},
+                }
+            ]
+        if kind in ('tool_result', 'tool_output'):
+            output = str(ev.get('output') or ev.get('content') or '')
+            return [
+                {
+                    'type': 'tool_result',
+                    'id': _event_id(ev),
+                    'status': str(ev.get('status') or ''),
+                    'content': output[:2000],
+                }
+            ]
+        if kind == 'error':
+            return _error_line_events(ev)
+        produced: list = []
+        if kind in ('result', 'final', 'done', 'complete'):
+            usage = _usage_event(ev, chan)
+            if usage:
+                produced.append(usage)
+            if str(ev.get('status') or '').lower() == 'error':
+                produced.append(_result_error(ev))
+                return produced
+            # The closing event repeats the WHOLE answer in `response` although the
+            # `text_delta`s already built it, so adding it again would show it twice. It is not
+            # dropped either: short answers on some builds come only as `result`. So it is
+            # taken only when nothing else came, and otherwise kept for `_chot_van`.
             if cac_manh:
-                # Vẫn GIỮ LẠI toàn văn để `_chot_van` gọt phần chữ thừa đứng trước nó.
-                if chan is not None:
-                    for k in ("response", "content", "text", "output"):
-                        v = ev.get(k)
-                        if isinstance(v, str) and v.strip():
-                            chan["toan_van"] = v.strip()
-                            break
-                return ra
+                keys = ('response', 'content', 'text', 'output')
+                whole = _first_text(ev, keys) if chan is not None else ''
+                if whole:
+                    chan['toan_van'] = whole.strip()
+                return produced
+        # Anything else that looks like assistant text joins the answer. This is the catch-all
+        # for shapes not measured yet, so it is broad on purpose.
+        role = str(ev.get('role') or 'assistant').lower()
+        if role in ('assistant', 'model', 'agent', ''):
+            piece = _assistant_text(ev)
+            if piece:
+                cac_manh.append(piece)
+        return produced
 
-        # Còn lại: mọi thứ trông như chữ của trợ lý đều gom vào câu trả lời. Đây là chỗ hứng
-        # những hình dạng chưa đo được, nên viết rộng có chủ đích.
-        if str(ev.get("role") or "assistant").lower() in ("assistant", "model", "agent", ""):
-            for k in ("text_delta", "content", "text", "delta", "message", "response", "output"):
-                v = ev.get(k)
-                if isinstance(v, str) and v:
-                    cac_manh.append(v)
-                    break
-                if isinstance(v, dict):
-                    vv = v.get("text") or v.get("content")
-                    if isinstance(vv, str) and vv:
-                        cac_manh.append(vv)
-                        break
-        return ra
-
-
-_MCP_CALL = "call_mcp_tool"
-_HUB_RUN_TOOL = "naota_run_tool"
+    def _pick_session_id(self, ev: dict) -> None:
+        keys = ('conversation_id', 'session_id', 'conversationId', 'sessionId', 'id')
+        ids = (ev.get(key) for key in keys)
+        found = next(
+            (value.strip() for value in ids if isinstance(value, str) and value.strip()), ''
+        )
+        if found:
+            self.session_id = found
 
 
-def unwrap_mcp_call(name: str, params: dict) -> tuple[str, dict]:
-    """agy's `call_mcp_tool` step -> the tool really called, with its own arguments.
+class _TurnLog:
+    """What one agy process produced, gathered while its events stream past."""
 
-    agy reaches every MCP tool through one native tool (measured on agy 1.5.15):
+    def __init__(self, route: str, context_name: str, streaming: bool):
+        self.route = route
+        self.context_name = context_name
+        self.short_name = context_name.replace('\\', '/').rsplit('/', 1)[-1]
+        # `--output-format stream-json` was requested; only then can missing tool events prove
+        # anything (an old CLI, or 1.0.0 losing stdout, yields nothing but `_raw` lines).
+        self.streaming = streaming
+        self.pieces: list[str] = []
+        self.errors: list[str] = []
+        self.side: dict = {}  # reader side state; holds "toan_van" for `_chot_van`
+        self.had_error = False
+        self.too_long = False
+        self.used_tool = False
+        # a tool call came since the last text, so the next text opens a new paragraph
+        self.after_tool = False
+        # On the file route: did the model READ the file? Three states, not two. A `tool_call`
+        # naming the file comes before anyone knows whether the read worked, and an old CLI
+        # without stream output has no structured events at all, so the read counts only when a
+        # tool RESULT without errors names the file, and no events means "unknown".
+        self.read_ok = route != 'file'
+        self.tried_read = False
+        self.saw_json = False
 
-        {"ServerName": "naota", "ToolName": "naota_run_tool",
-         "Arguments": {"name": "naota_workflow", "args": {"op": "runs"}},
-         "toolAction": "Calling naota_workflow", "toolSummary": "List workflow runs"}
+    def watch_raw(self, event: dict) -> None:
+        if event.get('_qua_tran'):
+            self.too_long = True  # query() reruns on stdin or file
+        if self.route != 'file' or self.read_ok:
+            return
+        if '_raw' not in event and '_exit' not in event:
+            self.saw_json = True
+        verdict = _context_read_verdict(event, self.short_name)
+        if verdict == 'doc_duoc':
+            self.read_ok = True
+        elif verdict == 'da_thu':
+            self.tried_read = True
 
-    and Naota's hub wraps once more behind `naota_run_tool` (the lazy tool tier). Shown as is, the
-    chat read "call_mcp_tool" for every hub call and nothing else. The model's own `toolSummary`
-    rides along so the step label stays readable. Anything else comes back untouched.
-    """
-    if name != _MCP_CALL or not isinstance(params, dict):
-        return name, params if isinstance(params, dict) else {}
-    lowered = {str(k).lower(): v for k, v in params.items()}
-    tool = lowered.get("toolname")
-    args = lowered.get("arguments")
-    if isinstance(args, str) and args.strip()[:1] == "{":
-        try:
-            args = json.loads(args)
-        except Exception:  # noqa: BLE001 - a label must never break a turn
-            args = None
-    if not isinstance(tool, str) or not tool.strip():
-        return name, params
-    tool = tool.strip()
-    args = args if isinstance(args, dict) else {}
-    if tool == _HUB_RUN_TOOL and isinstance(args.get("name"), str) and args["name"].strip():
-        tool = args["name"].strip()
-        args = args.get("args") if isinstance(args.get("args"), dict) else {}
-    summary = lowered.get("toolsummary")
-    if isinstance(summary, str) and summary.strip() and "toolSummary" not in args:
-        args = {**args, "toolSummary": summary.strip()}
-    return tool, args
-
-
-def _chot_van(gom: str, toan_van: str) -> str:
-    """Bỏ phần chữ TRUNG GIAN lọt vào TRƯỚC câu trả lời cuối.
-
-    Sự cố từng gặp: bản tin giá vàng gửi ra Telegram mở đầu bằng "The task has been started
-    in the background. Waiting for results." Không phải lỗi dữ liệu - đó là câu model tự nói
-    ở bước chờ tác vụ nền, và vòng đọc sự kiện dưới kia cố ý gom RỘNG ("mọi thứ trông như chữ
-    của trợ lý"), nên câu trạng thái đó bị nối thẳng vào đầu câu trả lời thật.
-
-    Trọng tài là `response` của sự kiện `result`: `agy` mang TOÀN VĂN câu trả lời cuối ở đó.
-    Chỗ gom mà KẾT THÚC bằng đúng toàn văn ấy nhưng dài hơn thì phần dôi ra nằm ở ĐẦU, và
-    theo định nghĩa nó không thuộc câu trả lời -> cắt.
-
-    Cố ý chỉ xét `endswith`, KHÔNG xét "toàn văn nằm đâu đó trong chỗ gom": bản `agy` nào cắt
-    ngắn `response` cho câu trả lời dài thì bản cắt ngắn ấy vẫn là chuỗi con, và tin theo nó
-    là tự tay xén mất phần đuôi. Không khớp thì giữ nguyên chỗ gom - thà thừa một dòng lạ
-    người đọc nhận ra ngay, còn hơn thiếu một đoạn không ai biết là đã mất.
-    """
-    if not toan_van or not gom or gom == toan_van:
-        return gom
-    if gom.endswith(toan_van):
-        return toan_van
-    return gom
+    def summary(self) -> dict:
+        answer = _chot_van(''.join(self.pieces).strip(), self.side.get('toan_van', ''))
+        knows_read = self.route != 'file' or (self.streaming and self.saw_json)
+        return {
+            'text': answer,
+            'loi': self.had_error,
+            'cac_loi': self.errors,
+            'ten_ngu_canh': self.context_name,
+            'qua_tran_argv': self.too_long,
+            'doc_duoc': self.read_ok,
+            'da_thu_doc': self.tried_read,
+            'co_tool': self.used_tool,
+            'biet_doc_hay_khong': knows_read,
+        }
 
 
-def _la_loi_chua_dang_nhap(loi: str) -> bool:
-    """Câu này có phải chuyện chưa đăng nhập không.
+def _not_signed_in_event(long_form: bool) -> dict:
+    if long_form:
+        notice = localefmt.chu(
+            'Antigravity CLI chưa đăng nhập. Mở terminal trên máy chạy Naota, gõ `agy` rồi làm '
+            'theo hướng dẫn (qua SSH thì nó in ra một link để mở trên máy bạn).',
+            'Antigravity CLI is not signed in. Open a terminal on the machine running Naota, '
+            'type `agy` and follow the steps (over SSH it prints a link to open on your own '
+            'machine).',
+        )
+    else:
+        notice = localefmt.chu(
+            'Antigravity CLI chưa đăng nhập. Gõ `agy` một lần trên máy chạy Naota.',
+            'Antigravity CLI is not signed in. Type `agy` once on the machine running Naota.',
+        )
+    return {'type': 'error', 'content': notice}
 
-    "select login method" nằm trong danh sách vì bản `agy` chưa có phiên KHÔNG báo lỗi - nó mở
-    thẳng menu chọn cách đăng nhập rồi ngồi chờ bàn phím. Với một
-    lượt chạy nền thì đó chính là "chưa đăng nhập", chỉ khác cách nói.
-    """
-    l = (loi or "").lower()
-    return any(k in l for k in ("not signed in", "not logged in", "sign in", "login required",
-                                "unauthenticated", "no active session", "authentication",
-                                "select login method"))
+
+def _exit_events(ev: dict) -> list:
+    """Events for the worker's own exit record (`_exit` / `_err`)."""
+    code = ev.get('_exit')
+    message = str(ev.get('_err') or '').strip()
+    if code == 0 and not message:
+        return []
+    if _la_loi_chua_dang_nhap(message):
+        return [_not_signed_in_event(long_form=True)]
+    if not message:
+        message = localefmt.chu(
+            f'Antigravity CLI thoát với mã {code}.', f'Antigravity CLI exited with code {code}.'
+        )
+    return [{'type': 'error', 'content': message[:1500]}]
 
 
-def kiem_tra_nhanh(timeout: float = 60.0) -> dict:
-    """Chạy thử một lượt cực ngắn cho nút "Kiểm tra lại" ở trang Models.
-
-    Chỉ đọc trạng thái từ `models` thì mới biết tài khoản còn sống, chưa biết luồng chat có
-    chạy không - mà đúng chỗ đó là chỗ Gemini CLI gãy. Nên ở đây chạy thật một lượt.
-    """
-    cli = find_antigravity_cli()
-    if not cli:
-        return {"ok": False, "error": localefmt.chu(f"Chưa cài Antigravity CLI. {lenh_cai()}",
-                                                    f"Antigravity CLI is not installed. {lenh_cai()}")}
-    args = [cli]
-    if co_co("--output-format"):
-        args += ["--output-format", "json"]
-    args += ["-p", "Trả lời đúng một chữ: ok"]
+def _parse_line(line: str):
+    """One stdout line: its JSON, or `{'_raw': line}` when it is not JSON."""
     try:
-        # stdin=DEVNULL: chưa đăng nhập thì `agy` mở menu "Select login method" chờ bàn phím
-        # (xem chú thích dưới) - cắt stdin để nó thoát ngay với mã lỗi thay vì treo đủ timeout.
-        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout, creationflags=_no_window(),
-                           stdin=subprocess.DEVNULL, env=child_env.for_engine())   # a real agent turn
-    except subprocess.TimeoutExpired as e:
-        # Hết giờ ở đây gần như LUÔN là "chưa đăng nhập" chứ không phải máy chậm: chưa có phiên
-        # thì `agy` mở menu "Select login method" rồi ngồi chờ bàn phím, mà ở đây không có ai
-        # gõ. Câu "không trả lời kịp" đúng về mặt kỹ thuật nhưng chỉ sai đường - người dùng bấm
-        # Kiểm tra lại và ngồi nhìn "Đang thử..." mà không biết việc phải làm là đăng nhập
-        # Vì vậy: soi thứ nó kịp in ra để nói cho đúng.
-        _ra = ""
-        for _t in (getattr(e, "stdout", None), getattr(e, "stderr", None), getattr(e, "output", None)):
-            if isinstance(_t, bytes):
-                _t = _t.decode("utf-8", "replace")
-            if _t:
-                _ra += _t
-        if _la_loi_chua_dang_nhap(_ra) or "select login method" in _ra.lower():
-            return {"ok": False,
-                    "error": localefmt.chu("Chưa đăng nhập - CLI đang đứng ở màn chọn cách đăng nhập. Mở "
-                                           "terminal trên máy chạy Naota, gõ `agy` rồi làm theo hướng dẫn.",
-                                           "Not signed in - the CLI is waiting at the sign-in method menu. Open a "
-                                           "terminal on the machine running Naota, type `agy` and follow the steps.")}
-        return {"ok": False, "error": localefmt.chu("Antigravity CLI không trả lời kịp.",
-                                                    "Antigravity CLI did not answer in time.")}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-    out = (r.stdout or "").strip()
-    if r.returncode != 0:
-        loi = (r.stderr or out or "").strip()
-        if _la_loi_chua_dang_nhap(loi):
-            return {"ok": False, "error": localefmt.chu("Chưa đăng nhập. Gõ `agy` một lần trên máy chạy Naota.",
-                                                        "Not signed in. Type `agy` once on the machine running Naota.")}
-        return {"ok": False, "error": loi[:400] or localefmt.chu(f"Thoát mã {r.returncode}",
-                                                                 f"Exit code {r.returncode}")}
-    if not out:
-        return {"ok": False,
-                "error": localefmt.chu("CLI chạy xong nhưng không in ra gì. Bản cũ có lỗi mất stdout khi chạy "
-                                       f"nền - nâng cấp bằng: {lenh_cai()}",
-                                       "The CLI finished but printed nothing. Old versions lose stdout when run in "
-                                       f"the background - upgrade with: {lenh_cai()}")}
-    try:
-        d = json.loads(out)
+        return json.loads(line)
     except json.JSONDecodeError:
-        return {"ok": True, "reply": out[:200]}
-    if isinstance(d, dict) and d.get("error"):
-        e = d["error"]
-        return {"ok": False,
-                "error": str(e.get("message") if isinstance(e, dict) else e)[:400]}
-    tra = ""
-    if isinstance(d, dict):
-        for k in ("response", "result", "content", "text", "output"):
-            if isinstance(d.get(k), str):
-                tra = d[k]
-                break
-    return {"ok": True, "reply": (tra or out)[:200]}
+        return {'_raw': line}
+
+
+def _event_id(ev: dict) -> str:
+    return str(ev.get('tool_id') or ev.get('id') or '')
+
+
+def _error_line_events(ev: dict) -> list:
+    fallback = localefmt.chu('Antigravity CLI lỗi.', 'Antigravity CLI error.')
+    message = str(ev.get('message') or ev.get('error') or fallback)
+    if _la_loi_chua_dang_nhap(message):
+        return [_not_signed_in_event(long_form=False)]
+    if str(ev.get('severity') or 'error') == 'warning':
+        return []
+    return [{'type': 'error', 'content': message[:1500]}]
+
+
+_USAGE_FIELDS = ('input_tokens', 'output_tokens', 'cache_read_tokens')
+
+
+# input_tokens leaves the cached part out, so a call's context is input + cache_read. The `result`
+# total is per turn for a one-shot process but the RUNNING total of the process in stream mode,
+# so the turn's own numbers are summed here and the last call gives the size.
+def _add_step_usage(side: dict, usage) -> None:
+    """Sum a model call's usage into the turn (agy 1.5.15 puts it on agent_response steps)."""
+    if not (isinstance(usage, dict) and usage):
+        return
+    totals = side.setdefault('_turn_usage', dict.fromkeys(_USAGE_FIELDS, 0))
+    for field in totals:
+        totals[field] += int(usage.get(field) or 0)
+    side['_context_tokens'] = int(usage.get('input_tokens') or 0) + int(
+        usage.get('cache_read_tokens') or 0
+    )
+
+
+def _usage_event(ev: dict, side: Optional[dict]) -> Optional[dict]:
+    stats = ev.get('stats') or ev.get('usage') or {}
+    # Only a stream turn (agy_warm) sums its steps; a one-shot process reports its own turn in
+    # `result` already.
+    summed = side.get('_turn_usage') if isinstance(side, dict) and side.get('stream_turn') else None
+    if summed:
+        stats = dict(summed, total_tokens=summed['input_tokens'] + summed['output_tokens'])
+    if not isinstance(stats, dict) or not stats:
+        return None
+    # agy calls it cache_read_tokens (1.5.15), and its input_tokens excludes the cached part.
+    cached = int(stats.get('cache_read_tokens') or stats.get('cached') or 0)
+    fresh_input = int(stats.get('input_tokens') or 0)
+    # how big the thread was at the turn's final model call; 0 when agy did not say
+    context = int((side or {}).get('_context_tokens') or 0) or fresh_input + cached
+    return {
+        'type': 'usage',
+        'context_tokens': context,
+        'input_tokens': int(stats.get('input_tokens') or stats.get('prompt_tokens') or 0),
+        'output_tokens': int(stats.get('output_tokens') or stats.get('completion_tokens') or 0),
+        'total_tokens': int(stats.get('total_tokens') or 0),
+        'cached': cached,
+    }
+
+
+def _result_error(ev: dict) -> dict:
+    problem = ev.get('error') or {}
+    message = str(problem.get('message') if isinstance(problem, dict) else problem) or ''
+    fallback = localefmt.chu(
+        'Antigravity CLI kết thúc với lỗi.', 'Antigravity CLI ended with an error.'
+    )
+    return {'type': 'error', 'content': message[:1500] or fallback}
+
+
+def _first_text(ev: dict, keys: tuple) -> str:
+    candidates = (ev.get(key) for key in keys)
+    return next((value for value in candidates if _nonblank(value)), '')
+
+
+def _assistant_text(ev: dict) -> str:
+    for key in ('text_delta', 'content', 'text', 'delta', 'message', 'response', 'output'):
+        value = ev.get(key)
+        if isinstance(value, str) and value:
+            return value
+        if isinstance(value, dict):
+            inner = value.get('text') or value.get('content')
+            if isinstance(inner, str) and inner:
+                return inner
+    return ''
+
+
+def _tool_step_events(ev: dict, side: Optional[dict]) -> list:
+    """Events for an agy tool step. ACTIVE then DONE arrive for the SAME `step_index`, so steps
+    are counted by index, not by line, or one call would show as two."""
+    store = side if isinstance(side, dict) else {}
+    announced = store.setdefault('_buoc_tool', set())
+    step_id = str(ev.get('step_index') or ev.get('tool_id') or ev.get('id') or '')
+    raw_info = ev.get('tool_info')
+    info = raw_info if isinstance(raw_info, dict) else {}
+    raw_params = info.get('parameters')
+    params = raw_params if isinstance(raw_params, dict) else {}
+    name, params = unwrap_mcp_call(str(ev.get('tool_name') or info.get('name') or ''), params)
+    events = []
+    if step_id not in announced:
+        announced.add(step_id)
+        events.append({'type': 'tool_call', 'name': name, 'id': step_id, 'input': params})
+    if str(ev.get('state') or '').upper() == 'DONE':
+        # The DONE line carries the tool's output (agy 1.5.15); the chat shows its tail under
+        # the step, as for Claude Code and Codex.
+        output = str(info.get('output') or '')[:2000]
+        events.append({'type': 'tool_result', 'id': step_id, 'status': '', 'content': output})
+    return events
+
+
+_MCP_CALL = 'call_mcp_tool'
+_HUB_RUN_TOOL = 'naota_run_tool'
+
+
+def _nonblank(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+# Measured on agy 1.5.15: every MCP tool is reached through ONE native tool whose parameters hold
+# `ServerName`, `ToolName` (for Naota: `naota_run_tool`), `Arguments` (the hub's own
+# `{"name": <real tool>, "args": {...}}`), `toolAction` and a one-line `toolSummary`. With the hub
+# wrapping once more behind `naota_run_tool` (the lazy tool tier), the chat showed
+# "call_mcp_tool" for every hub call. The model's `toolSummary` rides along so the step label
+# stays readable. Anything else comes back untouched.
+def unwrap_mcp_call(name: str, params: dict) -> tuple[str, dict]:
+    """agy's `call_mcp_tool` step -> the tool really called, with its own arguments."""
+    if not isinstance(params, dict):
+        return name, {}
+    by_lower = {str(key).lower(): value for key, value in params.items()}
+    target = by_lower.get('toolname')
+    if name != _MCP_CALL or not _nonblank(target):
+        return name, params
+    target = target.strip()
+    arguments = by_lower.get('arguments')
+    if isinstance(arguments, str) and arguments.strip()[:1] == '{':
+        # a label must never break a turn
+        with contextlib.suppress(Exception):
+            arguments = json.loads(arguments)
+    if not isinstance(arguments, dict):
+        arguments = {}
+    inner = arguments.get('name')
+    if target == _HUB_RUN_TOOL and _nonblank(inner):
+        target = inner.strip()
+        nested_args = arguments.get('args')
+        arguments = nested_args if isinstance(nested_args, dict) else {}
+    summary = by_lower.get('toolsummary')
+    if _nonblank(summary) and 'toolSummary' not in arguments:
+        arguments = {**arguments, 'toolSummary': summary.strip()}
+    return target, arguments
+
+
+# Seen: a gold-price bulletin on Telegram opened with "The task has been started in the
+# background. Waiting for results." - the model's own words while waiting, swept up by the
+# deliberately broad text catch in `_doi_su_kien`. The referee is `response` on the `result`
+# event, the full final answer: when the gathered text ENDS with it and is longer, the extra
+# part is at the front and is cut.
+
+
+# Only `endswith` on purpose: a build that shortens `response` would still match as a substring,
+# and trusting that would cut the real tail. No match keeps everything: a stray line the reader
+# spots beats a paragraph nobody knows is missing.
+def _chot_van(gathered: str, whole: str) -> str:
+    """Trim interim text that slipped in FRONT of the final answer."""
+    has_prefix = bool(whole) and bool(gathered) and gathered != whole and gathered.endswith(whole)
+    return whole if has_prefix else gathered
+
+
+_SIGN_IN_WORDS = (
+    'not signed in',
+    'not logged in',
+    'sign in',
+    'login required',
+    'unauthenticated',
+    'no active session',
+    'authentication',
+    'select login method',
+)
+
+
+# "select login method" is listed because agy without a session reports no error: it opens the
+# sign-in menu and waits for a key, which for a background run is the same thing.
+def _la_loi_chua_dang_nhap(message: str) -> bool:
+    """Whether the text is about a missing sign-in."""
+    low = (message or '').lower()
+    return any(word in low for word in _SIGN_IN_WORDS)
+
+
+def _captured_output(exc: subprocess.TimeoutExpired) -> str:
+    collected = ''
+    for chunk in (
+        getattr(exc, 'stdout', None),
+        getattr(exc, 'stderr', None),
+        getattr(exc, 'output', None),
+    ):
+        if isinstance(chunk, bytes):
+            chunk = chunk.decode('utf-8', 'replace')
+        if chunk:
+            collected += chunk
+    return collected
+
+
+def _check_failed(vi_text: str, en_text: str) -> dict:
+    return {'ok': False, 'error': localefmt.chu(vi_text, en_text)}
+
+
+def _reply_from_json(doc) -> str:
+    fields = doc if isinstance(doc, dict) else {}
+    texts = (fields.get(key) for key in ('response', 'result', 'content', 'text', 'output'))
+    return next((value for value in texts if isinstance(value, str)), '')
+
+
+# `models` alone proves the account is alive, not that chat works, and chat is exactly where
+# Gemini CLI used to break, so this runs a real turn.
+def kiem_tra_nhanh(timeout: float = 60.0) -> dict:
+    """One tiny real turn for the "Check again" button on the Models page."""
+    binary = find_antigravity_cli()
+    if not binary:
+        command = lenh_cai()
+        return _check_failed(
+            f'Chưa cài Antigravity CLI. {command}', f'Antigravity CLI is not installed. {command}'
+        )
+    json_flags = ['--output-format', 'json'] if co_co('--output-format') else []
+    argv = [binary, *json_flags, '-p', 'Trả lời đúng một chữ: ok']
+    try:
+        # A closed stdin makes an agy without a session exit with an error instead of sitting in
+        # its "Select login method" menu until the timeout.
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            env=child_env.for_engine(),  # a real agent turn
+            capture_output=True,
+            timeout=timeout,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            creationflags=_no_window(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        # A timeout here almost always means "not signed in": with no session agy waits at the
+        # sign-in menu and nobody types. "Did not answer in time" is true but sends the owner
+        # the wrong way, so whatever it printed is checked first.
+        printed = _captured_output(exc)
+        if _la_loi_chua_dang_nhap(printed) or 'select login method' in printed.lower():
+            return _check_failed(
+                'Chưa đăng nhập - CLI đang đứng ở màn chọn cách đăng nhập. Mở terminal trên máy '
+                'chạy Naota, gõ `agy` rồi làm theo hướng dẫn.',
+                'Not signed in - the CLI is waiting at the sign-in method menu. Open a terminal '
+                'on the machine running Naota, type `agy` and follow the steps.',
+            )
+        return _check_failed(
+            'Antigravity CLI không trả lời kịp.', 'Antigravity CLI did not answer in time.'
+        )
+    except Exception as exc:
+        return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+    stdout_text = (proc.stdout or '').strip()
+    code = proc.returncode
+    if code != 0:
+        problem = (proc.stderr or stdout_text or '').strip()
+        if _la_loi_chua_dang_nhap(problem):
+            return _check_failed(
+                'Chưa đăng nhập. Gõ `agy` một lần trên máy chạy Naota.',
+                'Not signed in. Type `agy` once on the machine running Naota.',
+            )
+        fallback = localefmt.chu(f'Thoát mã {code}', f'Exit code {code}')
+        return {'ok': False, 'error': problem[:400] or fallback}
+    if not stdout_text:
+        command = lenh_cai()
+        return _check_failed(
+            'CLI chạy xong nhưng không in ra gì. Bản cũ có lỗi mất stdout khi chạy nền - nâng '
+            f'cấp bằng: {command}',
+            'The CLI finished but printed nothing. Old versions lose stdout when run in the '
+            f'background - upgrade with: {command}',
+        )
+    try:
+        doc = json.loads(stdout_text)
+    except json.JSONDecodeError:
+        return {'ok': True, 'reply': stdout_text[:200]}
+    reported = doc.get('error') if isinstance(doc, dict) else None
+    if reported:
+        detail = reported.get('message') if isinstance(reported, dict) else reported
+        return {'ok': False, 'error': str(detail)[:400]}
+    return {'ok': True, 'reply': (_reply_from_json(doc) or stdout_text)[:200]}

@@ -661,8 +661,8 @@ check(
 )
 check(
     'Kanban runs still route with tag dispatch:<id>:<suffix>',
-    "tag=f\"dispatch:{task['id']}:" in TASK_SRC
-    and 'aux_engine.apply(self.deps, cli, mode=mode, tag=cli.tag)' in TASK_SRC,
+    "tag=f'dispatch:{task[\"id\"]}:" in TASK_SRC
+    and 'aux_engine.apply(self.deps, engine, mode=mode, tag=engine.tag)' in TASK_SRC,
 )
 check(
     'loops still route with tag="loop"',

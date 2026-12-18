@@ -129,15 +129,15 @@ check(
 );
 check(
   'each decision click carries its own key (retry replays, second tab is told)',
-  /decision_key: dkey/.test(teamsJs) && /\/approvals\/" \+ q\(apId\) \+ "\/decide"/.test(teamsJs),
+  /decision_key: dayKey/.test(teamsJs) && /\/approvals\/' \+ qv\(approvalId\) \+ '\/decide'/.test(teamsJs),
 );
 check(
   'reject and changes need words from the reply box before sending (no browser prompt any more)',
-  /if \(!words\) \{/.test(teamsJs) &&
-    /if \(d\.apSend !== "ask"\) return apDecide\(btn, d\.ap, d\.apRev, d\.apSend, words\);/.test(
+  /if \(!wordList\) \{/.test(teamsJs) &&
+    /if \(data\.apSend !== 'ask'\)\s*return decideApproval\(button, data\.ap, data\.apRev, data\.apSend, wordList\);/.test(
       teamsJs,
     ) &&
-    !/prompt\(tw\(dec === "reject"/.test(teamsJs),
+    !/prompt\(tr\(decimals === 'reject'/.test(teamsJs),
 );
 check('card text is 16px for phones', /\.tm-ap \{[^}]*font-size: 16px/.test(css));
 

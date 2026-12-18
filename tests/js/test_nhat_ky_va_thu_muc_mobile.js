@@ -62,7 +62,7 @@ const esc = (s) =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-const src = /function _clInline\(s\) \{[\s\S]*?\n  \}/.exec(CON);
+const src = /function _clInline\(\w+\) \{[\s\S]*?\n\t\}/.exec(CON);
 check('bóc được hàm dựng dòng nhật ký', !!src);
 let _clInline = null;
 if (src)
@@ -97,13 +97,13 @@ if (_clInline) {
 // trong thẻ cập nhật. Sót một chỗ là chỗ đó vẫn hiện dấu thô.
 check(
   'CANARY: trang Nhật ký dùng hàm dựng',
-  /\(s\.items \|\| \[\]\)\.map\(it => `<li>\$\{_clInline\(it\)\}<\/li>`\)/.test(CON),
+  /\((\w+)\.items \|\| \[\]\)\.map\(\(?(\w+)\)? => `<li>\$\{_clInline\(\2\)\}<\/li>`\)/.test(CON),
 );
 check(
   "CANARY: khối 'Bản mới có gì' cũng dùng hàm dựng",
-  /items\.map\(it => `<li>\$\{_clInline\(it\)\}<\/li>`\)/.test(CON),
+  /\$\{(\w+)\.map\(\(?(\w+)\)? => `<li>\$\{_clInline\(\2\)\}<\/li>`\)/.test(CON),
 );
-check('không còn chỗ nào in dòng nhật ký bằng esc thô', !/<li>\$\{esc\(it\)\}<\/li>/.test(CON));
+check('không còn chỗ nào in dòng nhật ký bằng esc thô', !/<li>\$\{esc\(\w+\)\}<\/li>/.test(CON));
 
 // Đường dẫn dài trong đoạn mã phải ngắt được: trang đọc chữ mà cuộn ngang là hỏng trên điện thoại.
 check('đoạn mã dài ngắt dòng được', /\.cl-sec li code[^}]*overflow-wrap:anywhere/.test(CON));

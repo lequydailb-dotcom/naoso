@@ -261,7 +261,7 @@ check(
     VI['settings.textsize.xl'] === 'Rất lớn',
 );
 const iBox = CON.indexOf('id="vpTextSizeBox"'),
-  iSys = CON.indexOf('t("settings.grp_system")');
+  iSys = CON.search(/t\(['"]settings\.grp_system['"]\)/);
 check(
   'the box is the first thing on the General tab, above the System group',
   iBox !== -1 &&
@@ -273,7 +273,7 @@ check(
 );
 check(
   'the Settings page draws it through the lazy group, so start-up does not carry the box',
-  /NaotaNapCham\.goi\("textsize", \(\) => window\.NaotaTextSizeBox\.render\(el\.querySelector\("#vpTextSizeBox"\)\)\)/.test(
+  /NaotaNapCham\.goi\(['"]textsize['"], \(\) =>\s*window\.NaotaTextSizeBox\.render\(node\.querySelector\(['"]#vpTextSizeBox['"]\)\),?\s*\)/.test(
     CON,
   ) &&
     /"textsize": \[\s*"\/static\/text-size-box\.js\?v=\d+"\s*\]/.test(HTML) &&

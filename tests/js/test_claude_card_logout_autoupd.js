@@ -27,7 +27,10 @@ function check(name, cond, extra) {
 function grab(head) {
   const i = SRC.indexOf(head);
   if (i === -1) return '';
-  return SRC.slice(i, SRC.indexOf('\n  }\n', i) + 4);
+  // the function ends at the first closing brace back at its own indentation
+  const indent = SRC.slice(SRC.lastIndexOf('\n', i) + 1, i);
+  const end = '\n' + indent + '}\n';
+  return SRC.slice(i, SRC.indexOf(end, i) + end.length);
 }
 const fnCard = grab('async function refreshClaudeCard(');
 const fnUpd = grab('function veCapNhatClaude(');
@@ -83,7 +86,7 @@ function load(opts) {
   const ctx = {
     t: (k, v) => k + (v ? JSON.stringify(v) : ''),
     esc: (s) => String(s == null ? '' : s),
-    SECRET_ATTRS: (SRC.match(/const SECRET_ATTRS = '([^']+)'/) || [])[1], // key boxes are masked text
+    SECRET_ATTRS: (SRC.match(/const SECRET_ATTRS =\s*'([^']+)'/) || [])[1], // key boxes are masked text
     Icons: { warn: (s) => 'WARN:' + s },
     CHECK_ICON: '',
     LOC: () => 'en-US',

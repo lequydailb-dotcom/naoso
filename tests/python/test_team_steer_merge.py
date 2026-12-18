@@ -314,12 +314,12 @@ check(
     and '.tm-mrow-lead' in CSS
     and '.tm-lead-badge' in CSS,
 )
-check('4 the deputy is listed first among members', 'b.agent_key === team.leader_key' in JS)
+check('4 the deputy is listed first among members', 'other.agent_key === teamObj.leader_key' in JS)
 for k in ('teams.leader_role', 'teams.reply.steered', 'teams.reply.merged'):
     check(f'4 i18n {k} in vi and en', bool(VI.get(k)) and bool(EN.get(k)))
 check(
     '4 merged replies keep one quiet line',
-    'x.reason === "merged"' in JS and '.tm-reply-merged' in CSS,
+    "it.reason === 'merged'" in JS and '.tm-reply-merged' in CSS,
 )
 check(
     'no em dash in the new words',
@@ -380,7 +380,7 @@ check(
     and not inbox.lay(a2['id']).get('read'),
 )
 check('5 an empty key clears nothing', inbox.read_by_dedup('') == 0)
-check('5 the dashboard sends the card id with a Reply', 'approval_id: d.ap' in JS)
+check('5 the dashboard sends the card id with a Reply', 'approval_id: data.ap' in JS)
 check(
     "5 the host wires notify(ref) to the bell's dedup and clears it",
     'dedup=str(ref or "")' in SRC_MAIN and 'notice_done=_team_notice_done' in SRC_MAIN,

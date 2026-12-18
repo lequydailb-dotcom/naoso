@@ -32,7 +32,7 @@ def test_splash_is_in_the_page_from_the_first_paint_and_hides_after_the_first_pa
     assert html.index('/static/i18n/index.js') < html.index('/static/boot-splash.js')
     con = _read('console.js')
     assert re.search(
-        r'khoiPhucTrang\(\);\s*\n\s*//[^\n]*\n\s*try \{ if \(window\.NaotaBoot\) window\.NaotaBoot\.pageStarted\(\); \}',
+        r'khoiPhucTrang\(\);\s*\n\s*//[^\n]*\n\s*try \{\s*if \(window\.NaotaBoot\) window\.NaotaBoot\.pageStarted\(\);\s*\}',
         con,
     )
     root = (
@@ -162,10 +162,11 @@ def test_waiting_screens_share_the_loading_look():
     con = _read('console.js')
     assert (
         'ic("loader", { cls: "ic-xl ic-spin" })}</div><div>${esc(t("common.loading"))}' not in con
+        and "ic('loader', { cls: 'ic-xl ic-spin' })}</div><div>${esc(t('common.loading'))}" not in con
     )
     assert con.count('<div class="pg-loading pg-page">') >= 9
-    lazy = con.split('const nhomCan = NHOM_TRANG[id];', 1)[1].split(
-        'await window.NaotaNapCham.cho(nhomCan);', 1
+    lazy = con.split('const neededGroup = NHOM_TRANG[key];', 1)[1].split(
+        'await window.NaotaNapCham.cho(neededGroup);', 1
     )[0]
     assert (
         'placeholder(' not in lazy and 'pg-loading pg-page' in lazy
@@ -185,7 +186,7 @@ def test_waiting_screens_share_the_loading_look():
 
 def test_graph_counts_show_only_on_the_graph_screen():
     assert 'body.in-console .graph-stats { display: none; }' in _read('style.css')
-    assert 'document.body.classList.toggle("in-console", id !== "home");' in _read('console.js')
+    assert "document.body.classList.toggle('in-console', id !== 'home');" in _read('console.js')
 
 
 def test_graph_counts_sit_inside_the_graph_not_the_top_bar():

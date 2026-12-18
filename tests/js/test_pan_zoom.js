@@ -109,27 +109,31 @@ check(
 // ---- 3. wiring ----
 check(
   'diagram viewer: a drawn mermaid diagram gets zoom and pan',
-  /renderMermaid\(art\.code, elBody\.querySelector\("\.nt-ap-mermaid"\), function \(host\)/.test(
+  /drawMermaid\(item\.code, viewerBody\.querySelector\('\.nt-ap-mermaid'\), \(holder\) =>/.test(
     CR,
   ) &&
-    /zoomOn\(host, svg, window\.NaotaPanZoom\.svgSize\(svg\)\)/.test(CR) &&
-    /if \(done\) done\(host\)/.test(CR),
+    /enablePanZoom\(holder, svgEl, window\.NaotaPanZoom\.svgSize\(svgEl\)\)/.test(CR) &&
+    /if \(after\) after\(holder\)/.test(CR),
 );
 check(
   'SVG picture: an <img> (no scripts run), not an iframe, so it zooms',
-  /new Blob\(\[art\.code\], \{ type: "image\/svg\+xml" \}\)/.test(CR) &&
-    /zoomOn\(box, img, nat\)/.test(CR) &&
-    !/frame\("",/.test(CR),
+  /new Blob\(\[item\.code\], \{ type: 'image\/svg\+xml' \}\)/.test(CR) &&
+    /enablePanZoom\(holder, pic, natural\)/.test(CR) &&
+    !/sandboxFrame\('',/.test(CR),
 );
 check(
   'one zoom at a time: switching tab or closing the viewer drops it',
-  /function renderTab\(\) \{\s*var art = curArt; if \(!art \|\| !elBody\) return;\s*dropZoom\(\);/.test(
+  /const fillViewer = \(\) => \{\s*var item = shownArtifact;\s*if \(!item \|\| !viewerBody\) return;\s*disposePanZoom\(\);/.test(
     CR,
-  ) && /function closePanel\(\) \{\s*if \(!panel\) return;[\s\S]{0,200}dropZoom\(\);/.test(CR),
+  ) &&
+    /const hideViewer = \(\) => \{\s*if \(!viewer\) return;[\s\S]{0,200}disposePanZoom\(\);/.test(
+      CR,
+    ) &&
+    /const enablePanZoom = \(holder, target, size\) => \{\s*disposePanZoom\(\);/.test(CR),
 );
 check(
   'a picture opened in the editor zooms too, dropped on the next open and on close',
-  /_nePz = window\.NaotaPanZoom\.attach\(pic\.parentNode, pic, \{ w: pic\.naturalWidth, h: pic\.naturalHeight \}\)/.test(
+  /_nePz = window\.NaotaPanZoom\.attach\((\w+)\.parentNode, \1, \{\s*w: \1\.naturalWidth,\s*h: \1\.naturalHeight,?\s*\}\)/.test(
     CON,
   ) && (CON.match(/_neDropPz\(\);/g) || []).length >= 2,
 );

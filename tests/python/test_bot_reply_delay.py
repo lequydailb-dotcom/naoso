@@ -307,14 +307,14 @@ rt_src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check('the live transports ask for the wait', '_make_answer_fn(bot_id, reply_delay=True)' in rt_src)
 check(
     "only the test suite's flag skips the real wait (other tests drive live bots)",
-    '_reply_sleep = _no_reply_sleep if os.environ.get("NAOTA_NO_REPLY_DELAY") == "1" else asyncio.sleep'
+    "_reply_sleep = asyncio.sleep if os.environ.get('NAOTA_NO_REPLY_DELAY') != '1' else _no_reply_sleep"
     in rt_src
     and '"NAOTA_NO_REPLY_DELAY"' not in (SERVER / 'main.py').read_text(encoding='utf-8'),
 )
 check(
     'the wait sits before the stale-turn check (a customer writing again gets one answer)',
     rt_src.index('await _pace_reply(')
-    < rt_src.index('if not loi_ky_thuat and dap and _luot_cu(meta):'),
+    < rt_src.index('if not failure and reply and _luot_cu(meta):'),
 )
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
@@ -325,10 +325,11 @@ check('update accepts the field', 'reply_delay_s' in chatbot_store._PATCHABLE)
 js = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
 check(
     'form: two number boxes, checked and saved',
-    'id="cbDelayMin"' in js
-    and 'id="cbDelayMax"' in js
-    and 'reply_delay_s: delay,' in js
-    and 'window.t("cb.reply_delay_sai")' in js,
+    "box('cbDelayMin', 0, '3'" in js
+    and "box('cbDelayMax', 1, '10'" in js
+    and 'reply_delay_s: timing.delay,' in js
+    and "return { error: 'cb.reply_delay_sai' }" in js
+    and 'if (timing.error) return alert(window.t(timing.error));' in js,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

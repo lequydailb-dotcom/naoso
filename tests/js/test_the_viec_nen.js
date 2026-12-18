@@ -135,21 +135,21 @@ check(
 check('dòng giao: có tên việc', m._bubble._html.indexOf('doanh thu hôm nay') !== -1);
 
 // ---- 4. Nối vào app.js ----
-const i0 = APP.indexOf('function appendNaotaMessage(');
+const i0 = APP.indexOf('function addAssistantMessage(');
 const than = APP.slice(i0, APP.indexOf('\n}\n', i0));
 check(
   'appendNaotaMessage bóc khối trước khi render markdown',
-  /NaotaViec\.tach\(text\)/.test(than) && /markdownToHtml\(tv\.clean/.test(than),
+  /NaotaViec\.tach\(txt\)/.test(than) && /markdownToHtml\(taskInfo\.clean/.test(than),
 );
-check('appendNaotaMessage vẽ thẻ khi có khối', /NaotaViec\.ve\(div, tv\.viec\)/.test(than));
+check('appendNaotaMessage vẽ thẻ khi có khối', /NaotaViec\.ve\(elem, taskInfo\.viec\)/.test(than));
 check(
   'tin push đọc thành tiếng phần chữ, không đọc khối ẩn',
-  /const _doc = window\.NaotaViec \? window\.NaotaViec\.tach\(data\.content/.test(APP),
+  /const taskCard = window\.NaotaViec\s*\? window\.NaotaViec\.tach\(pkt\.content/.test(APP),
 );
-check('dòng voice-nen cũ đã bỏ', APP.indexOf('"voice-nen"') === -1);
+check('dòng voice-nen cũ đã bỏ', APP.indexOf('"voice-nen"') === -1 && APP.indexOf("'voice-nen'") === -1);
 check(
   'giao việc bằng giọng: lưu cục bộ KÈM khối để F5 còn dòng giao',
-  /_ghi = finalText \+ "\\n\\n<!-- NAOTA_VIEC: " \+ JSON\.stringify\(_v\)/.test(APP),
+  /persistText = answerText \+ '\\n\\n<!-- NAOTA_VIEC: ' \+ JSON\.stringify\(voiceJob\)/.test(APP),
 );
 check('index.html nạp chat-viec.js', HTML.indexOf('/static/chat-viec.js') !== -1);
 

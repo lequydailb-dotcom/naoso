@@ -809,7 +809,7 @@ vi = json.loads((Path(ROOT) / 'dashboard' / 'i18n' / 'vi.json').read_text(encodi
 en = json.loads((Path(ROOT) / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
 check(
     'the voice settings card explains a paused card in both languages',
-    'locked: "settings.vc_detail_locked"' in con
+    "locked: 'settings.vc_detail_locked'" in con
     and vi.get('settings.vc_detail_locked')
     and en.get('settings.vc_detail_locked'),
 )

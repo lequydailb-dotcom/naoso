@@ -79,28 +79,29 @@ check(
 
 # ---- 3. Đường cứu hộ phải có thật trong vòng gọi tool ----
 _eng = (ROOT / 'server' / 'engine.py').read_text(encoding='utf-8')
-check('vòng gọi tool có đếm số lần model vấp', 'tool_fumbles' in _eng)
+check('vòng gọi tool có đếm số lần model vấp', 'syntax_slips += 1' in _eng)
 check(
     'nấc 1: thử lại y nguyên (sinh chữ ngẫu nhiên, lần sau thường trúng)',
-    'if _is_tool_syntax_failure(body_text) and tool_fumbles < 2:' in _eng,
+    'if syntax_slips < 2 and _is_tool_syntax_failure(body_text):' in _eng,
 )
 check('nấc 2: BỎ TOOL để cứu lấy câu trả lời', 'tools = []' in _eng)
 check('nấc 2: nói cho người dùng biết vì sao không dùng công cụ', 'naota_no_tools' in _eng)
-check('có trần, không thử lại vô hạn', 'tool_fumbles < 2' in _eng)
+check('có trần, không thử lại vô hạn', 'syntax_slips < 2' in _eng)
 
 # Hai bẫy khi bỏ tool giữa chừng, cả hai đều làm request sau 400 ngay:
 check(
     'bỏ tool thì KHÔNG gửi khoá tools rỗng (vài endpoint từ chối)',
-    'if tools:\n            payload["tools"] = tools' in _eng,
+    "if tools:\n            payload['tools'] = tools" in _eng,
 )
 # "requirement_pending = False" còn xuất hiện ở chỗ khác trong file, nên phải kiểm ĐÚNG khối
 # cứu hộ chứ không đếm chuỗi rời - nếu không, gỡ dòng này ở đây mà test vẫn xanh.
-_block = _eng[_eng.find('if _is_tool_syntax_failure(body_text)') :][:900]
+_block = _eng[_eng.find('_is_tool_syntax_failure(body_text):') :][:900]
 check(
     'bỏ tool thì thôi ép gọi tool đã gỡ (kiểm trong ĐÚNG khối cứu hộ)',
-    'requirement_pending = False' in _block,
+    'state.pending = False' in _block,
 )
-check('và chỗ dựng payload cũng chỉ ép khi còn tool', 'if requirement_pending and tools:' in _eng)
+_pay = _eng[_eng.find("if tools:\n            payload['tools'] = tools") :][:300]
+check('và chỗ dựng payload cũng chỉ ép khi còn tool', 'if state.pending:' in _pay)
 
 print()
 if _fails:

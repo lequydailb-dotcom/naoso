@@ -160,7 +160,8 @@ const linked = () => /nt-flocal/.test(mdToHtml('`' + DECK + '`'));
 
 check(
   'click handler posts to /files/open-local',
-  /closest\("a\.nt-flocal"\)/.test(CR) && /"\/files\/open-local"/.test(CR),
+  /closest\('a\.nt-flocal'\)/.test(CR) &&
+    /fetch\('\/files\/open-local', \{ method: 'POST'/.test(CR),
 );
 for (const k of [
   'crender.open_local',

@@ -18,6 +18,7 @@ Chạy:
 
 import asyncio
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -125,12 +126,17 @@ check('có khung riêng cho trình sửa trong trang Tệp tin', 'id="fmEdit"' i
 check(
     'mở file = MƯỢN đúng #noteEditor của khung chat, không dựng trình sửa thứ hai',
     'function moTrongTrang(' in CONSOLE
-    and '_borrowNoteEditor(slot)' in CONSOLE
-    and CONSOLE.index('_borrowNoteEditor(slot)') < CONSOLE.index('openNote(rel, { name: ten'),
+    and re.search(
+        r'const (\w+) = el\.querySelector\(\'#fmEdit\'\);[\s\S]{0,600}_borrowNoteEditor\(\1\);\s*'
+        r'openNote\(relPath, \{ name: label',
+        CONSOLE,
+    )
+    is not None,
 )
 check(
     'bấm tên file / nút Sửa / nút Xem đều đi vào trình sửa dính',
-    CONSOLE.count('moTrongTrang(rel, it)') >= 2 and 'moTrongTrang(it.path, target)' in CONSOLE,
+    CONSOLE.count('moTrongTrang(relPath, entry)') >= 2
+    and 'moTrongTrang(entry.path, fileInfo)' in CONSOLE,
 )
 # khung mặc định KHÔNG còn tra theo danh sách id viết cứng. Danh sách đó đã cắn hai
 # lần đúng một kiểu (trang Cộng sự, trang Coding): trang mới có khung tên khác,
@@ -139,10 +145,18 @@ check(
 # cho đường gọi không truyền gì) nhưng canh theo cơ chế mới, cộng chốt danh sách cứng không về.
 check(
     '_borrowNoteEditor nhận khung để mượn (chat và Tệp tin dùng chung một hàm)',
-    'function _borrowNoteEditor(into)' in CONSOLE
-    and 'into = into || document.querySelector("[data-ne-host]")' in CONSOLE
-    and 'document.getElementById("chatPageEdit") || document.getElementById("wsEdit")'
-    not in CONSOLE,
+    re.search(
+        r'function _borrowNoteEditor\((\w+)\) \{[^}]*\1 = \1 \|\| document\.querySelector\('
+        r"['\"]\[data-ne-host\]['\"]\)",
+        CONSOLE,
+    )
+    is not None
+    and re.search(
+        r"document\.getElementById\(['\"]chatPageEdit['\"]\) \|\| "
+        r"document\.getElementById\(['\"]wsEdit['\"]\)",
+        CONSOLE,
+    )
+    is None,
 )
 check(
     'CANARY: mọi trang mượn khung chat đều khai khung trình sửa của mình',
@@ -152,7 +166,11 @@ check(
 )
 check(
     'trả trình sửa về theo CHA hiện tại, không tra cứng khung của trang Trò chuyện',
-    'const into = s.node.parentNode;' in CONSOLE,
+    re.search(
+        r'const \w+ = (\w+)\.node\.parentNode;',
+        CONSOLE.split('function _returnNoteEditor(', 1)[-1][:600],
+    )
+    is not None,
 )
 check(
     'rời trang Tệp tin thì TRẢ trình sửa về khoang não (kẻo mất node)',
@@ -160,13 +178,14 @@ check(
 )
 check(
     'vào lại trang Tệp tin cũng trả node trước khi ghi đè DOM',
-    'if (document.getElementById("fmEdit")) _fmRoiTrang();' in CONSOLE,
+    re.search(r"if \(document\.getElementById\(['\"]fmEdit['\"]\)\) _fmRoiTrang\(\);", CONSOLE)
+    is not None,
 )
 check(
     'đóng trình sửa thì danh sách file nạp lại (đổi tên/xoá ngay trong đó)',
     '_fmSauKhiDong' in CONSOLE
     and 'function closeNote()' in CONSOLE
-    and '_fmSauKhiDong' in CONSOLE.split('function closeNote()', 1)[1].split('\n  }', 1)[0],
+    and '_fmSauKhiDong' in CONSOLE.split('function closeNote()', 1)[1].split('\n\t}', 1)[0],
 )
 check(
     'CSS: trình sửa chiếm chỗ danh sách, không nổi lên như popup',
@@ -188,12 +207,12 @@ check(
 # =====================================================================
 check(
     'trình sửa: không thấy file thì tự đi tìm theo tên',
-    'async function _neTimFileGan(' in CONSOLE and '_neTimFileGan(String(rel).split' in CONSOLE,
+    'async function _neTimFileGan(' in CONSOLE and '_neTimFileGan(String(relPath).split' in CONSOLE,
 )
 check(
     'trang Tệp tin: link hụt cũng có gợi ý bấm là mở',
     'async function khongThayFile(' in CONSOLE
-    and 'if (d.missing) khongThayFile(d.missing, d.home)' in CONSOLE,
+    and 'if (data.missing) khongThayFile(data.missing, data.home)' in CONSOLE,
 )
 check(
     'gợi ý dùng đúng đường tìm không phân biệt dấu (mode=name)',
@@ -201,11 +220,11 @@ check(
 )
 check(
     'đường dẫn hoá ra là FILE thì MỞ THẲNG chứ không chỉ tô sáng',
-    'if (d && d.focus)' in CONSOLE and 'moTrongTrang(cur ? cur' in CONSOLE,
+    'if (data && data.focus)' in CONSOLE and 'moTrongTrang(cur ? cur' in CONSOLE,
 )
 check(
     'server cũ trả 400 thì client vẫn lùi về thư mục cha (không đứng nhìn lỗi)',
-    'resp.status === 400 && lui.includes' in CONSOLE,
+    re.search(r'(\w+)\.status === 400 && (\w+)\.includes', CONSOLE) is not None,
 )
 
 print()

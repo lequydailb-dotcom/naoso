@@ -93,14 +93,14 @@ check(
 );
 check(
   'sessions-ui đóng drawer bằng #chatPage chứ không phải .chat-stage',
-  SESS.indexOf('getElementById("chatPage")') !== -1 &&
+  SESS.indexOf("getElementById('chatPage')") !== -1 &&
     khongComment(SESS).indexOf('.chat-stage') === -1,
 );
 // Mốc màn hẹp phải KHỚP @media của trang Trò chuyện, nếu không có dải cỡ màn mà drawer mở
 // ra rồi chọn xong không tự đóng.
 check(
   'mốc màn hẹp khớp trang Trò chuyện (860px)',
-  /innerWidth >= 860/.test(SESS) && CONSOLE.indexOf('@media (max-width:860px)') !== -1,
+  /const NARROW_SCREEN_PX = 860;/.test(SESS) && /window\.innerWidth < NARROW_SCREEN_PX/.test(SESS) && CONSOLE.indexOf('@media (max-width:860px)') !== -1,
 );
 
 // ---- 7. Ô nhập cao hơn: mốc phải chuyển sang trang chat ----
@@ -109,7 +109,8 @@ check(
 // - canary giữ đúng Ý ĐỊNH gốc: mốc phân biệt là body.on-chat, không phải .chat-zoomed.
 check(
   'CANARY: ô nhập trang chat cao hơn, mốc bám body.on-chat (không phải .chat-zoomed)',
-  /classList\.contains\("on-chat"\)\s*\?\s*Math\.round\(window\.innerHeight \* 0\.4\)/.test(APP) &&
+  /classList\.contains\('on-chat'\)\s*\?\s*Math\.round\(window\.innerHeight \* 0\.4\)/.test(APP) &&
+    APP.indexOf("classList.contains('chat-zoomed')") === -1 &&
     APP.indexOf('classList.contains("chat-zoomed")') === -1,
 );
 

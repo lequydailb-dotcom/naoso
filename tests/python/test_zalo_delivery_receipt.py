@@ -240,7 +240,10 @@ check(
 )
 
 frontend = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
-check('inbox renders receipts', 'zalo_delivery' in frontend and 'deliveryHtml' in frontend)
+check(
+    'inbox renders receipts',
+    'zalo_delivery' in frontend and 'RECEIPT_KEYS[zaloDelivery.state]' in frontend,
+)
 check('poll refreshes metadata on existing message IDs', 'messages?limit=30' in frontend)
 check(
     'only a pending reply inside the refreshed window keeps the second request going',

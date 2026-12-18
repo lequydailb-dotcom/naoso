@@ -104,7 +104,9 @@ src = (Path(ROOT) / 'server' / 'team_api.py').read_text(encoding='utf-8')
 check(
     'source: GET /teams/{id} builds its answer without the usage block',
     'view["quality_usage"]' not in src
-    and '"team": api.view(team), "typing": api.teams().active_turns(team_id)' in src,
+    and "'team': team_view, 'typing': typing, 'pinned': pinned" in src
+    and 'team_view = api.view(team)' in src
+    and 'typing = api.teams().active_turns(team_id)' in src,
 )
 dash = ''.join(p.read_text(encoding='utf-8') for p in (Path(ROOT) / 'dashboard').glob('*.js'))
 check('dashboard: no page reads quality_usage from the team record', 'quality_usage' not in dash)

@@ -15,6 +15,7 @@ Chạy:
 import asyncio
 import json
 import os
+import re
 
 # vòng tool mặc định gọi model dạng stream. File này thử logic vòng tool trên đường non-stream
 # (giả lập client.post / máy chủ trả JSON), đường đó vẫn là đường lui. Đường stream: test_api_stream_vong.py.
@@ -64,7 +65,10 @@ check(
 check('aux_engine coi groq là provider API', 'groq' in aux_engine.API_PROVIDERS)
 check('aux_engine map được key field', aux_engine._KEY_FIELD.get('groq') == 'groq_api_key')
 
-check('giao diện biết ô nhập key nào là của groq', '"groq": "groq_api_key"' in CONSOLE_JS)
+check(
+    'giao diện biết ô nhập key nào là của groq',
+    re.search(r'[\'"]groq[\'"]: [\'"]groq_api_key[\'"]', CONSOLE_JS) is not None,
+)
 
 check('_api_label có tên người đọc được', main._api_label('groq') == 'Groq')
 _cfg = {'model': {}}

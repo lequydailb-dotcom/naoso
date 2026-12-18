@@ -372,7 +372,7 @@ check(
     'CANARY: không còn danh sách ba model ghi cứng trong HTML',
     '<option value="sonnet">' not in _html and '<option value="opus">' not in _html,
 )
-check('model đang chạy luôn có mặt trong ô, dù server không trả nó', 'ids.indexOf(cur) < 0' in _app)
+check('model đang chạy luôn có mặt trong ô, dù server không trả nó', 'idList.indexOf(current) < 0' in _app)
 
 
 # ============================================================

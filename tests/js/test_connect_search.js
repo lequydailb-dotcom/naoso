@@ -25,13 +25,13 @@ function check(name, cond, extra) {
 function grab(sig) {
   const start = SRC.indexOf(sig);
   if (start < 0) return '';
-  return SRC.slice(start, SRC.indexOf('\n  }\n', start) + 4);
+  return SRC.slice(start, SRC.indexOf('\n\t}\n', start) + 3);
 }
 const code = [
-  '  function ambientName(',
-  '  function ambientHost(',
-  '  function ambientCard(',
-  '  function ambientList(',
+  '\tfunction ambientName(',
+  '\tfunction ambientHost(',
+  '\tfunction ambientCard(',
+  '\tfunction ambientList(',
 ].map(grab);
 check('the four ambient helpers exist', code.every(Boolean));
 const ctx = {
@@ -108,7 +108,7 @@ check(
 
 check(
   'Connected tab has a search box once there are more than 3 accounts',
-  SRC.includes('conns.length > 3 ? \'<input class="js-input conn-search" id="connQ"'),
+  /\(conns\.length > 3\s*\?\s*'<input class="js-input conn-search" id="connQ"/.test(SRC),
 );
 check(
   'the search covers accounts and built-in sources',

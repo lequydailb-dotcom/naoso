@@ -40,11 +40,15 @@ check(
 );
 check(
   'app.js: việc nền trả kết quả là một khoảnh khắc',
-  /data\.type === "inbox"[\s\S]{0,600}NaotaStar\.moment\("work"\)/.test(APP),
+  // prettier spreads the branch over more lines, hence 700 instead of 600; the moment must
+  // still sit behind the `cleared` guard of the inbox branch.
+  /pkt\.type === 'inbox'[\s\S]{0,700}if \(!pkt\.cleared\) \{\s*try \{\s*if \(window\.NaotaStar\) window\.NaotaStar\.moment\('work'\)/.test(
+    APP,
+  ),
 );
 check(
   'app.js: lượt làm từ 3 bước trở lên là một khoảnh khắc',
-  /t\.buoc\.so\) \|\| 0\) >= 3[\s\S]{0,40}NaotaStar\.moment\("work"\)/.test(APP),
+  /run\.buoc\.so\) \|\| 0\) >= 3[\s\S]{0,40}NaotaStar\.moment\('work'\)/.test(APP),
 );
 check('mở app thì hỏi server có cột mốc / bản mới không', /moment\("load"\)/.test(SN));
 check(

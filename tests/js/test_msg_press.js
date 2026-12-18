@@ -101,7 +101,7 @@ const cr = fs.readFileSync(path.join(D, 'chat-reactions.js'), 'utf8');
 const tm = fs.readFileSync(path.join(D, 'teams.js'), 'utf8');
 check(
   'main chat and Teams name their bubble for the lifted copy',
-  /bubble: "\.bubble",/.test(cr) && /bubble: "\.tm-bubble",/.test(tm),
+  /bubble: "\.bubble",/.test(cr) && /bubble: '\.tm-bubble',/.test(tm),
 );
 const ccss = fs.readFileSync(path.join(D, 'console.css'), 'utf8');
 //
@@ -110,7 +110,7 @@ check(
   /var onBtn = opts\.holdOn && t\.closest\(opts\.holdOn\);/.test(src) &&
     /if \(!onBtn && t\.closest\("button, a,/.test(src) &&
     /holdOn: "\.jr-rx-btn",/.test(cr) &&
-    /holdOn: "\.tm-rx-btn",/.test(tm),
+    /holdOn: '\.tm-rx-btn',/.test(tm),
 );
 check(
   'the chat never scrolls sideways (phone: app felt loose)',
@@ -233,7 +233,7 @@ check(
     !/actions:/.test(cr) &&
     !/pressActions|mpress\./.test(cr) &&
     !/holdOnly/.test(tm) &&
-    /actions: function \(m\)/.test(tm) &&
+    /actions: function \(msg\)/.test(tm) &&
     !/\.mp-host \.msg\b/.test(css) &&
     !/\.msg-naota\[data-mid\] \{ -webkit-touch-callout: none; \}/.test(css) &&
     !Object.keys(vi).some((k) => k.startsWith('mpress.')) &&

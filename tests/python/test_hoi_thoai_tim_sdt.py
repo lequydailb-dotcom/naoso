@@ -297,8 +297,8 @@ check('tìm chữ không đụng tới Zalo', r['phone_lookup'] is None and GOI 
 
 # ---- 6. Giao diện ----
 js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
-check('ô tìm có dòng báo kết quả hỏi Zalo', 'class="ht-sdt"' in js and 'function veSdt(' in js)
-check('kết quả cũ không đè kết quả mới khi gõ tiếp', 'if (hoi !== _q) return;' in js)
+check('ô tìm có dòng báo kết quả hỏi Zalo', 'class="ht-sdt"' in js and 'function drawPhoneHint(' in js)
+check('kết quả cũ không đè kết quả mới khi gõ tiếp', 'if (askedQuery !== _q) return;' in js)
 check('luật nhận số của giao diện khớp server', '84[35789]\\d{8}|0[35789]\\d{8}' in js)
 import json  # noqa: E402
 

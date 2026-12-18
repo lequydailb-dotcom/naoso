@@ -51,21 +51,32 @@ check(
     'no autocorrect on a code',
     'autocapitalize="off"' in js[i : i + 400] and 'spellcheck="false"' in js[i : i + 400],
 )
-body = js[
-    js.find('const ci = box.querySelector("#cliTokCode")') : js.find(
-        '// ---- ChatGPT OAuth device-code'
-    )
-]
+# ci = the code box, cb = its send button (the code picks the names)
+_q = r"""['"]"""
+_ci = re.search(
+    rf'const (\w+) = box\.querySelector\({_q}#cliTokCode{_q}\),\s*(\w+) = box\.querySelector\({_q}#cliTokCodeBtn{_q}\)',
+    js,
+)
+body = js[_ci.start() if _ci else len(js) : js.find('// ---- ChatGPT OAuth device-code')]
+ci, cb = _ci.groups() if _ci else ('\0', '\0')
 check('the code box is there', i > 0 and len(body) > 200, i)
-check('Enter sends', 'e.key === "Enter"' in body)
+check(
+    'Enter sends',
+    re.search(
+        rf'{ci}\.addEventListener\({_q}keydown{_q}, \((\w+)\) => \{{\s*if \(\1\.key === {_q}Enter{_q}\)',
+        body,
+    )
+    is not None,
+)
 check(
     'stray spaces and line breaks are removed from the pasted code',
-    '.replace(/\\s+/g, "")' in body,
+    re.search(rf'\.replace\(/\\s\+/g, {_q}{_q}\)', body) is not None,
     body[:400],
 )
 check('empty code: says what to do instead of sending', 'models.code_empty' in body)
 check(
-    'button locked while confirming', 'cb.disabled = true' in body and 'cb.disabled = false' in body
+    'button locked while confirming',
+    f'{cb}.disabled = true' in body and f'{cb}.disabled = false' in body,
 )
 
 if _fails:

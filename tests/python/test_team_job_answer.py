@@ -204,8 +204,9 @@ check('an unknown job: no answer', r.answer_blocked('t_nope', 'x') is None)
 api_src = (Path(SERVER) / 'team_api.py').read_text(encoding='utf-8')
 check(
     'route POST /teams/{team_id}/tasks/{task_id}/answer calls answer_blocked and wakes the runner',
-    '@app.post("/teams/{team_id}/tasks/{task_id}/answer")' in api_src
-    and 'api.runner().answer_blocked(task_id, answer, text=text, client_msg_id=cmid)' in api_src,
+    "@app.post('/teams/{team_id}/tasks/{task_id}/answer')" in api_src
+    and 'runner.answer_blocked(task_id, answer, text=text, client_msg_id=client_msg_id)' in api_src
+    and 'api.kick()' in api_src.split("tasks/{task_id}/answer')", 1)[1].split('@app.', 1)[0],
 )
 
 raise SystemExit(1 if fails else 0)

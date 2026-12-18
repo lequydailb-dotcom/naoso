@@ -113,7 +113,7 @@ function bocHam(src, khai) {
 }
 
 const consoleSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const than = bocHam(consoleSrc, 'function renderPetCard(host, tuMayChu) {');
+const than = bocHam(consoleSrc, 'function renderPetCard(host, fromServer) {');
 check(
   'bóc được hàm renderPetCard khỏi console.js',
   !!than && than.length > 2000,
@@ -136,7 +136,7 @@ const esc = (s) =>
 const host = nut();
 let noRender = null;
 try {
-  new Function('host', 'tuMayChu', 'window', 't', 'esc', 'SAVE_ICON', 'Icons', than)(
+  new Function('host', 'fromServer', 'window', 't', 'esc', 'SAVE_ICON', 'Icons', than)(
     host,
     null,
     win,

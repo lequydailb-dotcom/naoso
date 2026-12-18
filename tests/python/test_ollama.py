@@ -233,11 +233,14 @@ _console = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check('CANARY: giao diện không còn nhánh theo địa chỉ', 'needs_host' not in _console)
 check('CANARY: không còn nút Kiểm tra địa chỉ', 'data-ph=' not in _console)
 # Thiếu dòng này thì thẻ Ollama hiện "Đổi key (•••)" với bốn ký tự cuối của... không gì cả.
-check('bảng key của giao diện biết ollama', '"ollama": "ollama_key"' in _console)
+check(
+    'bảng key của giao diện biết ollama',
+    re.search(r"""['"]ollama['"]: ['"]ollama_key['"]""", _console) is not None,
+)
 _mcp_ui = re.search(r'const MCP_PROVIDERS = \[([^\]]*)\]', _console)
 check(
     'ollama vẫn nằm trong danh sách provider có MCP',
-    bool(_mcp_ui) and '"ollama"' in _mcp_ui.group(1),
+    bool(_mcp_ui) and re.search(r"""['"]ollama['"]""", _mcp_ui.group(1)) is not None,
 )
 
 print()

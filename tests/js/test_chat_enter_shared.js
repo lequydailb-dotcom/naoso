@@ -62,17 +62,17 @@ check(
 
 check(
   'Team onKey sends only when the shared helper says so',
-  /A && A\.enterSends\(e, S\.composing && S\.composing\(\)\)\) \{\s*e\.preventDefault\(\);\s*send\(\);/.test(
+  /acts &&\s*acts\.enterSends\(ev, state\.composing && state\.composing\(\)\)\s*\) \{\s*ev\.preventDefault\(\);\s*sendFn\(\);/.test(
     teamsJs,
   ),
 );
 check(
   'Team tracks IME composition on its page root',
-  /S\.composing = AC && AC\.trackComposition \? AC\.trackComposition\(el\) : null;/.test(teamsJs),
+  /state\.composing =\s*attachCtl && attachCtl\.trackComposition \? attachCtl\.trackComposition\(node\) : null;/.test(teamsJs),
 );
 check(
   'the old Team rule (Enter sends everywhere) is gone',
-  !/contains\("tm-input"\) && e\.key === "Enter" && !e\.shiftKey && !e\.isComposing/.test(teamsJs),
+  !/contains\('tm-input'\) && ev\.key === 'Enter' && !ev\.shiftKey && !ev\.isComposing/.test(teamsJs),
 );
 
 if (fails) {

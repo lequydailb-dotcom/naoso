@@ -4,10 +4,10 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('dashboard/app.js', 'utf8');
 
-const a = source.indexOf('const _VE_STREAM_MS');
-const b = source.indexOf('function huyVeStream');
+const a = source.indexOf('const streamPaintDelay');
+const b = source.indexOf('function cancelStreamPaint');
 assert.ok(a > 0 && b > a, 'helpers present');
-const helpers = source.slice(a, source.indexOf('\n', b) + 1);
+const helpers = source.slice(a, source.indexOf('\n}\n', b) + 3);
 
 let now = 0,
   timers = [],
@@ -26,14 +26,14 @@ const ctx = {
     ve++;
     return s;
   },
-  scrollBottom: () => {
+  stickToBottom: () => {
     cuon++;
   },
 };
 vm.createContext(ctx);
 vm.runInContext(
   helpers.replace(/^const /m, 'var ') +
-    '\nthis.henVeStream=henVeStream;this.huyVeStream=huyVeStream;',
+    '\nthis.henVeStream=scheduleStreamPaint;this.huyVeStream=cancelStreamPaint;',
   ctx,
 );
 function chay(den) {
@@ -107,16 +107,16 @@ test('bong bong da roi khung thi khong cuon', () => {
 });
 
 test('nhanh stream va chot luot goi dung ham gom', () => {
-  const i = source.indexOf('data.type === "stream"');
-  const j = source.indexOf('data.type === "response"', i);
+  const i = source.indexOf("pkt.type === 'stream'");
+  const j = source.indexOf("pkt.type === 'response'", i);
   const nhanh = source.slice(i, j);
-  assert.ok(nhanh.includes('henVeStream(t)'));
+  assert.ok(nhanh.includes('scheduleStreamPaint(run)'));
   assert.ok(
-    !nhanh.includes('markdownToHtml(t.text'),
+    !nhanh.includes('markdownToHtml(run.text'),
     'stream branch must not rebuild the whole answer per piece',
   );
-  const k = source.indexOf('const finalText = askClean', j);
-  assert.ok(source.slice(j, k).includes('huyVeStream(t)'));
+  const k = source.indexOf('const answerText = askStripped', j);
+  assert.ok(source.slice(j, k).includes('cancelStreamPaint(run)'));
 });
 
 if (failures) process.exit(1);

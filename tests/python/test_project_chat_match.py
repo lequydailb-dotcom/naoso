@@ -236,9 +236,9 @@ check(
 ui = (ROOT / 'dashboard/sessions-ui.js').read_text(encoding='utf-8')
 check(
     'the project menu has the switch',
-    'window.t("sess.auto_project")' in ui
-    and 'toggleAutoProject()' in ui
-    and 'JSON.stringify({ auto_project: want })' in ui,
+    "window.t('sess.auto_project')" in ui
+    and 'run: () => flipAutoFiling(),' in ui
+    and 'JSON.stringify({ auto_project: enable })' in ui,
 )
 doi = (ROOT / 'dashboard/chat-doi.js').read_text(encoding='utf-8')
 check(

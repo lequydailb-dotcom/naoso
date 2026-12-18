@@ -63,14 +63,19 @@ function harness() {
   });
   const hooks = `
     window.test = {
-      projectNeedsAttention, renderProjBar, openProjMenu, loadProjects, refreshProjects, refresh,
-      select: setCurProject,
-      state: () => projects,
+      projectNeedsAttention: projectHasNews,
+      renderProjBar: drawProjectBar,
+      openProjMenu: showProjectPicker,
+      loadProjects: fetchProjects,
+      refreshProjects: queueProjectsReload,
+      refresh: scheduleRefresh,
+      select: storePickedProject,
+      state: () => projectList,
       seed: function(items) {
-        projects = items; projBar = window.bar; side = {}; lastBrain = brain();
-        menuEl = window.menu;
-        fillProjTags = function() {}; renderProjChip = function() {}; loadList = function() {};
-        openMenu = function(anchor, rows) { window.menuRows = rows; };
+        projectList = items; projectBar = window.bar; columnEl = {}; listedBrain = activeBrain();
+        popoverEl = window.menu;
+        paintProjectTags = function() {}; drawChatChips = function() {}; reloadHistory = function() {};
+        showPopover = function(anchor, rows) { window.menuRows = rows; };
       }
     };
   `;

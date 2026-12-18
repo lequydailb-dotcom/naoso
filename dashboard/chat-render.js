@@ -1,2078 +1,2532 @@
-/* chat-render.js - bo render chat "chan that nhu Claude" cho NAOTA.
-   Thay bo markdownToHtml regex cu trong app.js: markdown day du (heading h1-h6,
-   danh sach co thu tu + long + checkbox, blockquote, duong ke ngang, in nghieng,
-   gach ngang, link, anh), code block co nhan ngon ngu + to mau cu phap, render an
-   toan khi dang stream (code fence chua dong van hien dep), va ARTIFACT: HTML/SVG/
-   mermaid/code dai hien thanh the gon trong chat, bam mo panel ben phai (Xem truoc /
-   Ma nguon / Copy / Tai ve). Tach rieng de khong dung logic khac cua app.js.
-
-   An toan XSS: render theo whitelist (moi text deu escape, chi dung dung the ta sinh
-   ra), href/src duoc loc; artifact HTML chay trong iframe sandbox co lap (khong
-   allow-same-origin), SVG render trong iframe khong cho script. Khong phu thuoc CDN
-   tru mermaid (lazy-load khi can, offline thi suy giam nhe nhang thanh ma nguon).
-   Ghi chu: KHONG dung ky tu em dash o bat ky dau.
-
-   Placeholder dung 2 ky tu vung private-use  /  lam moc (khong bao gio
-   xuat hien trong text AI) -> tranh nuot nham chuoi kieu " 3 " trong cau. */
+// Markdown renderer for chat bubbles and the note editor's rendered view, plus the pieces that
+// hang off it: code blocks with syntax colours, artifact cards and their viewer (HTML, SVG,
+// mermaid, long code), KaTeX formulas, links into the brain, and the picture lightbox.
+//
+// Safety: every piece of text is escaped and only markup built here reaches the page. Link and
+// image targets are filtered, artifact HTML runs in a sandboxed iframe without same-origin, and
+// SVG is shown through an <img>, which never runs its scripts. Finished fragments wait in
+// placeholders made of two private-use characters plus a random per-render tag, so nothing in
+// the source text can forge one.
+//
+// The file also loads under node (tests require it), where neither window nor document exist;
+// anything that touches them checks first.
 (function () {
-  "use strict";
+	'use strict';
 
-  // Chữ hiện ra lấy từ từ điển. Trong trình duyệt là window.t (i18n/index.js nạp trước mọi
-  // module này); dưới node - nơi test require() thẳng file này - `window` CHƯA KHAI BÁO nên
-  // đọc window.t là ReferenceError chứ không phải undefined, phải hỏi bằng typeof. Ở đó đọc
-  // thẳng vi.json để hàm vẫn trả về chữ thật, không phải mã khoá trần.
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var s = require("./i18n/vi.json")[khoa] || khoa;
-      return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
+	// i18n lookup. In the browser window.t is ready before this file runs. Under node `window` is
+	// not even declared, so it is probed with typeof, and the Vietnamese dictionary answers instead.
+	const tw = (key, vars) => {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, vars);
+		try {
+			var template = require('./i18n/vi.json')[key] || key;
+			return String(template).replace(/\{(\w+)\}/g, (whole, name) =>
+				vars && vars[name] != null ? String(vars[name]) : whole,
+			);
+		} catch {
+			return key;
+		}
+	};
 
-  var OPEN = String.fromCharCode(0xE000), CLOSE = String.fromCharCode(0xE001);   // sentinel placeholder (private-use, khong xuat hien trong text)
-  // Security (2026-11-10): a placeholder also carries a random tag drawn for each render. The source text, and anything
-  // decoded from it later (%EE%80%80 in a link target, a \uE000 escape in a card's JSON), can hold the two sentinel
-  // characters but can never name the tag, so it cannot make the last pass splice a finished fragment into the middle
-  // of an attribute value. Before this, `[a](x%EE%80%801%EE%80%81) [b](https://e.com/onmouseover=...)` put a working
-  // event handler on the first link. Sentinels found in the source are dropped as well: they are never text.
-  var SENTINEL_RE = new RegExp("[" + OPEN + CLOSE + "]", "g");
-  var _phTag = "", _phSeq = 0;
-  function newPlaceholderTag() {
-    var rnd = "";
-    try {
-      var c = (typeof crypto !== "undefined" && crypto.getRandomValues) ? crypto : null;
-      if (c) { var a = new Uint32Array(2); c.getRandomValues(a); rnd = a[0].toString(36) + a[1].toString(36); }
-    } catch (e) { rnd = ""; }
-    if (!rnd) rnd = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-    _phSeq = (_phSeq + 1) % 1679616;
-    return rnd + _phSeq.toString(36) + "z";
-  }
+	// Placeholder markers. A slot reads PH_START + tag + index + PH_END. The tag changes on every
+	// render and is never derivable from the input, so a crafted link target holding the marker
+	// characters cannot splice a stored fragment into an attribute. Stray markers in the input are
+	// removed before parsing.
+	var PH_START = String.fromCharCode(0xe000),
+		PH_END = String.fromCharCode(0xe001);
+	var SENTINELS = new RegExp(`[${PH_START}${PH_END}]`, 'g');
+	var slotTag = '',
+		slotCounter = 0;
+	const randomWord = () => {
+		var cryptoApi = typeof crypto !== 'undefined' && crypto.getRandomValues ? crypto : null;
+		if (!cryptoApi) return '';
+		var words = new Uint32Array(2);
+		cryptoApi.getRandomValues(words);
+		return words[0].toString(36) + words[1].toString(36);
+	};
+	const drawSlotTag = () => {
+		var random = '';
+		try {
+			random = randomWord();
+		} catch {
+			random = '';
+		}
+		if (!random) random = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+		slotCounter = (slotCounter + 1) % 1679616;
+		return `${random}${slotCounter.toString(36)}z`;
+	};
 
-  // ---------------------------------------------------------------- helpers
-  // File này chạy hai chế độ: trong trình duyệt và dưới node (test require nó).
-  // Dưới node không có window nên không có ic() - trả về chuỗi rỗng để phần logic
-  // vẫn test được mà không phải kéo cả tầng icon vào. Trong trình duyệt thì
-  // icons.js đã nạp trước (index.html bảo đảm thứ tự, có test canh) nên lấy
-  // được hàm thật.
-  var ic = (typeof window !== "undefined" && window.ic) ? window.ic : function () { return ""; };
-  // The flame of a ticked habit, the same drawing as the Tasks page (tasks.js FLAME).
-  var MT_FLAME = '<svg class="nt-mt-flame" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5c.6 3.4 5.5 6 5.5 11.2A5.6 5.6 0 0 1 12 19.5a5.6 5.6 0 0 1-5.5-5.8c0-2.6 1.4-4.2 2.6-5.4.2 1.8 1 2.9 2.2 3.4C11 9 11 5.6 12 2.5z"/></svg>';
+	// Icons come from icons.js in the browser; under node they render as nothing.
+	var icon = typeof window !== 'undefined' && window.ic ? window.ic : () => '';
+	// Habit flame, the same drawing the Tasks page uses.
+	var FLAME_SVG =
+		'<svg class="nt-mt-flame" viewBox="0 0 24 24" aria-hidden="true">' +
+		'<path d="M12 2.5c.6 3.4 5.5 6 5.5 11.2A5.6 5.6 0 0 1 12 19.5a5.6 5.6 0 0 1-5.5-5.8c0-2.6 ' +
+		'1.4-4.2 2.6-5.4.2 1.8 1 2.9 2.2 3.4C11 9 11 5.6 12 2.5z"/></svg>';
 
-  function esc(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  function safeHref(x) {
-    x = String(x == null ? "" : x).trim();
-    return /^(https?:\/\/|mailto:|\/)/i.test(x) ? x : "";
-  }
-  // Brain GAN CHO LUOT RENDER hien tai. null = lay brain dang chon tren thanh cong cu.
-  // Vi sao can: duong dan anh trong tin nhan la tuong doi ("attachments/x.png"), khong mang
-  // brain. Truoc day moi lan ve lai deu ghep voi brain DANG chon, nen mo mot hoi thoai cu
-  // trong khi dang o brain khac la anh tro sai cho, 404, roi bi thay bang o xam - nguoi dung
-  // tuong Naota tu xoa anh di. Gan brain cua chinh hoi thoai do vao luot render thi het.
-  var _brainForRender = null;
-  function brainPath() {
-    if (_brainForRender != null) return _brainForRender;
-    try { return (typeof currentBrainPath === "function") ? currentBrainPath() : ""; }
-    catch (e) { return ""; }
-  }
-  function fileUrl(p, brainOverride) {
-    var b = brainOverride == null ? brainPath() : brainOverride;
-    return "/files/raw?brain=" + encodeURIComponent(b) +
-      "&path=" + encodeURIComponent(String(p || "").replace(/^\.?\//, ""));
-  }
-  function resolveSrc(s) {
-    s = String(s || "").trim();
-    return /^(https?:|data:|blob:|\/)/i.test(s) ? s : fileUrl(s);
-  }
-  // Ghep thu muc + duong dan tuong doi, thu gon "." va ".." NGAY TAI DAY. Khong thu gon thi
-  // chuoi ".." di thang toi server, va server dung tu choi no nhu mot cu vuot thu muc - anh
-  // hien ra o xam. Vuot len TREN goc brain thi tra null (bo ung vien do), khong tra mot duong
-  // dan nua voi.
-  function ghepDuong(thuMuc, rel) {
-    var manh = String(thuMuc || "").split("/").concat(String(rel || "").split("/"));
-    var ra = [];
-    for (var i = 0; i < manh.length; i++) {
-      var m = manh[i];
-      if (!m || m === ".") continue;
-      if (m === "..") { if (!ra.length) return null; ra.pop(); continue; }
-      ra.push(m);
-    }
-    return ra.length ? ra.join("/") : null;
-  }
-  // Cac cho CO THE chua tam anh, theo thu tu thu. Trinh duyet tai anh dau, hong thi ntImgGone
-  // thu cai ke tiep - khong phai hoi may chu truoc, va mot note tro dung duong van tai mot lan.
-  //
-  //   1. THEO THU MUC CUA CHINH FILE .md  - dung cach Obsidian, VS Code va GitHub hieu mot
-  //      duong dan tuong doi. Day la cai ma nguoi viet note mong doi, va la cai Naota thieu
-  //      truoc ban nay: no phan giai MOI duong dan theo GOC BRAIN, nen note nam trong thu muc
-  //      con ma viet ![](anh.jpg) thi di tim <brain>/anh.jpg, khong bao gio co.
-  //   2. THEO GOC BRAIN - dung hanh vi cu. Giu lai de note nao dang tro kieu do van chay.
-  //   3. attachments/<ten file> - cho Naota tu cat anh no sinh ra (quy uoc trong CLAUDE.md).
-  function ungVienAnh(src) {
-    var ra = [];
-    var raw = String(src || "").trim().replace(/^\.\//, "");
-    if (!raw) return ra;
-    function them(p) {
-      if (!p) return;
-      var u = fileUrl(p);
-      if (ra.indexOf(u) < 0) ra.push(u);
-    }
-    if (_thuMucForRender) them(ghepDuong(_thuMucForRender, raw));
-    them(ghepDuong("", raw));
-    var ten = raw.split("/").pop();
-    if (ten) them("attachments/" + ten);
-    return ra;
-  }
-  // Path tro toi file/thu muc TRONG vault (khong phai URL ngoai / data / o dia)?
-  function isVaultRel(p) {
-    p = String(p == null ? "" : p).trim();
-    return !!p && !/^(https?:|mailto:|data:|blob:|file:|\/)/i.test(p);
-  }
-  // Link `file:///brains/Brain%20Default/wiki/x.md` (hay file://localhost/..., file:/C:/...):
-  // harness cua Antigravity dan model "dung link markdown voi giao thuc file://", nen dang nay
-  // ve deu (bam link wiki vua ingest thi 404). Truoc day no lot qua isVaultRel
-  // (khong khop nhanh nao) roi thanh data-vault-path="file:///..." - server di tim mot file ten
-  // "file:" va tra 404. Tra ve duong dan da go giao thuc + giai ma %xx; khong phai file URI -> null.
-  var FILE_URI_RE = /^file:(?:\/\/[^/\\]*)?(?=[/\\])/i;
-  function fileUriPath(href) {
-    href = String(href == null ? "" : href).trim();
-    if (!FILE_URI_RE.test(href)) return null;
-    var p = decodeVaultPath(href.replace(FILE_URI_RE, "")).replace(/\\/g, "/");
-    if (/^\/[A-Za-z]:\//.test(p)) p = p.slice(1);          // /C:/x -> C:/x
-    return p;
-  }
-  function decodeQueryPart(s) {
-    try { return decodeURIComponent(String(s || "").replace(/\+/g, " ")); }
-    catch (e) { return ""; }
-  }
-  // Duong dan trong link/anh markdown la URL-ish: Obsidian, VS Code va ca AI deu ma hoa phan
-  // tram khi ghi ra, nen "07 - Wiki/LLM Wiki.md" thanh "07%20-%20Wiki/LLM%20Wiki.md". Ten THAT
-  // tren dia khong he co %20. Khong go o day thi ta di hoi server mot file ten "07%20-%20Wiki",
-  // khong bao gio co, va cu bam chet IM - dung trieu chung da gap: bam vao link khong
-  // mo ra gi ca. Con anh thi te hon mot bac: fileUrl() ma hoa THEM lan nua (%2520) nen server
-  // nhan lai dung chuoi %20 sau khi giai ma mot lan, ra 404, o anh thanh o xam.
-  //
-  // KHONG doi "+" thanh khoang trang: do la luat cua query string, con "+" la ky tu hop le
-  // trong ten file. Chuoi khong co %hh thi tra ve nguyen ven, va decodeURIComponent nem loi
-  // voi thu nhu "100%.md" - bat lai roi giu nguyen, vi ten that co the co dau % that.
-  function decodeVaultPath(s) {
-    s = String(s == null ? "" : s);
-    if (!/%[0-9a-f]{2}/i.test(s)) return s;
-    try { return decodeURIComponent(s); } catch (e) { return s; }
-  }
-  function currentBrainBase() {
-    var b = String(brainPath() || "").replace(/\\/g, "/").replace(/\/+$/, "");
-    return b === "brain" ? defaultBrainFolder() : (b.split("/").pop() || "");
-  }
-  // Folder of the default brain: the owner can choose another brain as the default, so "brain" no longer
-  // always means "Brain Default". brains-ui.js puts the folder on the picker's default entry.
-  function defaultBrainFolder() {
-    try {
-      var o = document.querySelector('#graphSource option[value="brain"]');
-      if (o && o.dataset && o.dataset.brainName) return o.dataset.brainName;
-    } catch (e) {}
-    return "Brain Default";
-  }
-  function currentBrainMatches(name) {
-    return String(currentBrainBase() || "").toLowerCase() === String(name || "").toLowerCase();
-  }
-  // An in-app file link (/files/raw, /brains/<brain>/<file>, a same-origin URL) -> {brain, path}. /brains only for the
-  // chat's own brain, so a same-named file in another brain is never opened.
-  function appFileRef(href) {
-    href = String(href == null ? "" : href).trim();
-    var fu = fileUriPath(href);
-    if (fu != null) {
-      // Full server path (/brains/<brain>/..., /home/x/brains/<brain>/..., C:/.../<brain>/...): keep what follows the
-      // chat's brain name. No brain name: the whole string is brain-relative (file:///wiki/x.md).
-      var base = currentBrainBase();
-      var idx = base ? fu.toLowerCase().indexOf("/" + base.toLowerCase() + "/") : -1;
-      if (idx >= 0) {
-        var sau = fu.slice(idx + base.length + 2).replace(/^\/+/, "");
-        return sau ? { path: sau, brain: brainPath() } : null;
-      }
-      if (/^\/brains\/[^/]+\//i.test(fu)) return null;   // brain KHAC: dung mo nham file trung ten
-      var rel0 = fu.replace(/^[A-Za-z]:/, "").replace(/^\/+/, "");
-      return rel0 ? { path: rel0, brain: brainPath() } : null;
-    }
-    if (/^https?:\/\//i.test(href) && typeof window !== "undefined" && window.location) {
-      try {
-        var u = new URL(href, window.location.href);
-        if (u.origin !== window.location.origin) return null;
-        href = u.pathname + u.search;
-      } catch (e) { return null; }
-    }
-    if (/^\/files\/(?:raw|download)(?:\?|$)/i.test(href)) {
-      var q = href.indexOf("?") >= 0 ? href.slice(href.indexOf("?") + 1) : "";
-      var pm = /(?:^|&)path=([^&]*)/i.exec(q);
-      if (!pm) return null;
-      var bm = /(?:^|&)brain=([^&]*)/i.exec(q);
-      var path = decodeQueryPart(pm[1]).replace(/\\/g, "/").replace(/^\.?\//, "");
-      return path ? { path: path, brain: bm ? decodeQueryPart(bm[1]) : brainPath() } : null;
-    }
-    var direct = /^\/brains\/([^/]+)\/(.+)$/i.exec(href);
-    if (direct) {
-      var brainName = decodeQueryPart(direct[1]);
-      var rel = decodeQueryPart(direct[2]).replace(/\\/g, "/").replace(/^\/+/, "");
-      if (rel && currentBrainMatches(brainName)) return { path: rel, brain: brainPath() };
-    }
-    var legacy = /^\/brain\/(.+)$/i.exec(href);
-    if (legacy && brainPath() === "brain") {
-      var legacyRel = decodeQueryPart(legacy[1]).replace(/\\/g, "/").replace(/^\/+/, "");
-      if (legacyRel) return { path: legacyRel, brain: "brain" };
-    }
-    return null;
-  }
-  function appFilePath(href) {
-    var ref = appFileRef(href);
-    return ref ? ref.path : "";
-  }
-  // A FULL path on the owner's computer, outside the brain: a deck Naota built in ~/Documents, a
-  // report in ~/Downloads. These used to render as dead text, because the file server only reaches
-  // the brain. A click now asks the server to open the file with the
-  // owner's own app (POST /files/open-local), which only works in a browser on that same machine.
-  //   localTarget("/Users/a/Documents/x.html") -> { local: "/Users/a/Documents/x.html" }
-  //   localTarget("/Users/a/brains/Brain Default/wiki/x.md") -> { vault: "wiki/x.md" } (stays in the app)
-  //   localTarget("wiki/x.md") / ("/files/raw?..") / ("file:///wiki/x.md") -> null (other rules apply)
-  var LOCAL_ABS_RE = /^(?:~\/|\/(?:Users|home|Volumes|mnt|media|private\/tmp|tmp)\/|[A-Za-z]:\/)/;
-  function localTarget(s) {
-    s = String(s == null ? "" : s).trim();
-    var p = fileUriPath(s);
-    if (p == null) p = decodeVaultPath(s);
-    p = p.replace(/\\/g, "/");
-    if (!LOCAL_ABS_RE.test(p)) return null;
-    if (/[\n<>"|?*]/.test(p.replace(/^[A-Za-z]:/, ""))) return null;
-    if (/(^|\/)\.\.(\/|$)/.test(p)) return null;
-    var base = currentBrainBase();
-    var idx = base ? p.toLowerCase().indexOf("/" + base.toLowerCase() + "/") : -1;
-    if (idx >= 0) {
-      var rest = p.slice(idx + base.length + 2).replace(/^\/+/, "");
-      return rest ? { vault: rest } : null;
-    }
-    return { local: p };
-  }
-  // Naota's own code in Docker (/app/server/engine.py:3126) is not in the Brain: code with a note, not a link.
-  function appCodePath(s) {
-    var p = fileUriPath(s);
-    if (p == null) p = String(s == null ? "" : s).trim();
-    return /^\/app\/\S+$/.test(p) ? p : "";
-  }
-  function appCodeHtml(p, inner) {
-    return '<code class="nt-appcode" title="' + esc(tw("crender.app_code") + "\n" + p) + '">' + inner + "</code>";
-  }
-  // Such a link is drawn ONLY where a click can work: a browser on the machine that runs Naota. On a VPS, a tunnel or
-  // a domain, or in Docker, the path stays text (copied whole), not a link that could only say "not on this computer".
-  //   - Not at a loopback address: never, and the server is not even asked.
-  //   - At a loopback address: yes, until the server says otherwise (GET /files/open-local: Docker, or a Linux box
-  //     with no desktop). It is asked once per page, the first time such a path is drawn. A "no" is remembered for
-  //     the next visits and turns the links already on screen back into plain paths.
-  var LOCAL_OPEN_KEY = "nt_local_open_off";
-  var _localOpen = null;        // null: not looked at yet. true / false: what is known for this page.
-  function onLoopback() {
-    try { return /^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname); } catch (e) { return false; }
-  }
-  function canOpenLocal() {
-    if (_localOpen != null) return _localOpen;
-    if (!onLoopback()) { _localOpen = false; return false; }
-    var off = false;
-    try { off = localStorage.getItem(LOCAL_OPEN_KEY) === "1"; } catch (e) {}
-    _localOpen = !off;
-    try {
-      fetch("/files/open-local").then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
-        if (!j || typeof j.available !== "boolean") return;
-        _localOpen = j.available;
-        try { j.available ? localStorage.removeItem(LOCAL_OPEN_KEY) : localStorage.setItem(LOCAL_OPEN_KEY, "1"); } catch (e) {}
-        if (!j.available) plainLocalLinks();
-      }).catch(function () {});
-    } catch (e) {}
-    return _localOpen;
-  }
-  // The server said no after some links were drawn: put the whole path back as text.
-  function plainLocalLinks() {
-    try {
-      var list = document.querySelectorAll("a.nt-flocal");
-      for (var i = 0; i < list.length; i++) {
-        var a = list[i], p = a.getAttribute("data-local-path") || "";
-        if (a.classList.contains("nt-fcode")) {
-          var code = document.createElement("code");
-          code.textContent = p;
-          a.parentNode.replaceChild(code, a);
-        } else {
-          a.removeAttribute("href"); a.removeAttribute("data-local-path"); a.removeAttribute("title");
-          a.classList.remove("nt-flocal");
-        }
-      }
-    } catch (e) {}
-  }
-  // Inline code is stricter than a markdown link: `/Users/a/bin/tool --x` is a command, not a file.
-  // Needs a file extension, or a trailing "/" for a folder.
-  function codeLocalTarget(c) {
-    var t = String(c == null ? "" : c).trim();
-    if (t.length > 400 || !(/\.[A-Za-z0-9]{1,8}\/?$/.test(t) || /\/$/.test(t))) return null;
-    return localTarget(t);
-  }
-  function localName(p) {
-    var parts = String(p || "").replace(/\/+$/, "").split("/");
-    return (parts.pop() || p) + (/\/$/.test(p) ? "/" : "");
-  }
-  function localLinkAttrs(p, extraCls) {
-    var href = /^\//.test(p) ? "file://" + encodeURI(p) : "#";
-    return 'href="' + esc(href) + '" data-local-path="' + esc(p) + '" class="nt-flocal' +
-      (extraCls ? " " + extraCls : "") + '" title="' + esc(tw("crender.open_local") + "\n" + p) + '"';
-  }
-  // File thanh pham/media trong brain: click o chat la TAI VE. Note .md va file nguon text
-  // van mo editor; URL http(s) duoc xu ly rieng va luon mo tab moi.
-  //
-  // .html KHONG con nam trong danh sach nay. No la file NGUON, va bat mot cu bam
-  // phai roi file xuong may la duong vong dai nhat: muon xem thi phai mo bang app khac,
-  // muon sua mot chu thi phai sua ngoai roi tai len lai. Trinh sua da co san ca hai nut
-  // "Mo tab moi" va "Tai ve", nen mo trinh sua la duong ngan hon cho CA hai y dinh.
-  var DOWNLOAD_EXT_RE = /\.(?:svg|png|jpe?g|gif|webp|bmp|ico|mp4|webm|mov|avi|mkv|m4v|mp3|wav|m4a|ogg|flac|pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz)$/i;
-  var AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|ogg|oga|opus)$/i, VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)$/i;
-  function isDownloadFile(rawpath) {
-    var clean = String(rawpath || "").split(/[?#]/)[0].replace(/\/+$/, "");
-    return DOWNLOAD_EXT_RE.test(clean);
-  }
-  function vaultDownload(rawpath, extraCls, brainOverride) {
-    var clean = String(rawpath || "").replace(/^\.?\//, "");
-    return 'href="' + esc(fileUrl(clean, brainOverride) + "&dl=1") + '" data-vault-path="' + esc(clean) +
-      '" class="nt-fdownload' + (extraCls ? " " + extraCls : "") +
-      '" download title="' + esc(tw("crender.dl_file") + "\n" + clean) + '"';
-  }
-  // Thuoc tinh <a> mo trang Tep tin dung vi tri file/thu muc. Giu href deep-link (#open=..) de
-  // Ctrl/giua chuot mo tab trinh duyet moi cung nhay dung cho; bam thuong -> mo trong app.
-  // Duoi file MO RA SUA DUOC. Giu khop voi VT_TEXT_EXTS trong console.js - danh sach nay chi
-  // dung de dat CHU cho dung, con quyet dinh mo o dau thi console.js lo.
-  var EDIT_EXT_RE = /\.(?:md|txt|json|ya?ml|csv|js|ts|py|html?|css|toml|ini|log|sh|bat|xml|svg|env)$/i;
-  function vaultLoc(rawpath, extraCls) {
-    var clean = String(rawpath || "").replace(/^\.?\//, "");
-    // Noi dung chuot dung viec cu bam do LAM: file sua duoc thi mo trinh sua, thu muc thi ve
-    // trang Tep tin. Chu cu ghi "Mo vi tri trong Tep tin" cho MOI thu, nen bam vao mot file
-    // .html roi thay trinh sua bung ra la mot bat ngo - dung huong nhung sai loi hua.
-    var tit = EDIT_EXT_RE.test(clean.split(/[?#]/)[0]) ? tw("crender.open_edit") : tw("crender.open_loc");
-    return 'href="#open=' + esc(encodeURIComponent(clean)) + '" data-vault-path="' + esc(clean) +
-      '" class="nt-floc' + (extraCls ? " " + extraCls : "") + '" title="' + esc(tit + "\n" + clean) + '"';
-  }
-  // An IDE-style line suffix on a file link: `x.md#L66`, `#L66-L75`, `#L66-75`, `#L66C3-L70C1` (any case). CLI engines
-  // cite files this way. The file is `x.md`; kept on the path, the click looked for a file literally
-  // named `x.md#L66-L75` and said "not found". A heading anchor like `x.md#lien-he` is not a line suffix.
-  var LINE_SUFFIX_RE = /#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
-  function splitLineSuffix(p) {
-    p = String(p == null ? "" : p);
-    var m = LINE_SUFFIX_RE.exec(p);
-    return m ? { path: p.slice(0, m.index), suffix: m[0] } : { path: p, suffix: "" };
-  }
-  function vaultLink(rawpath, extraCls, brainOverride) {
-    var sp = splitLineSuffix(rawpath);
-    var attrs = isDownloadFile(sp.path)
-      ? vaultDownload(sp.path, extraCls, brainOverride)
-      : vaultLoc(sp.path, extraCls);
-    // The suffix rides along in its own attribute so a note saved from the editor's rendered view writes the link
-    // back whole (console.js, turndown rule for vault links).
-    return sp.suffix ? attrs + ' data-vault-line="' + esc(sp.suffix) + '"' : attrs;
-  }
-  // Inline code chua DUONG DAN FILE vault (vd `Naota/loops/x.md`)? Tra ve path da chuan hoa, "" neu khong phai.
-  // Chi nhan khi trong giong path that: co duoi file + (co thu muc / la .md tran), khong ky tu cam cua ten file
-  // Windows (":" loai luon URL va lenh co cong cu), khong leo thang "..".
-  function codeFilePath(c) {
-    var t = String(c == null ? "" : c).trim().replace(/\\/g, "/").replace(/^\.?\//, "");
-    if (fileUriPath(t) != null) { var fr = appFileRef(t); if (!fr) return ""; t = fr.path; }
-    if (t.length < 4 || t.length > 240) return "";
-    if (!isVaultRel(t)) return "";
-    if (/[:<>"|?*\[\]]/.test(t)) return "";
-    if (!/\.[a-z0-9]{1,6}$/i.test(t)) return "";
-    if (!(t.indexOf("/") >= 0 || /\.md$/i.test(t))) return "";
-    if (/(^|\/)\.\.(\/|$)/.test(t)) return "";
-    return t;
-  }
-  // Wikilink [[target]] / [[target|alias]] -> the <a> dieu huong kieu Wikipedia. data-vault-path giu target GOC
-  // (round-trip WYSIWYG -> markdown van ra [[..]]); click se tu TIM file dich trong vault (wkResolve ben duoi).
-  function wikiLinkHtml(target, alias) {
-    var label = (alias != null && alias.trim()) ? alias.trim() : target;
-    return '<a href="#open=' + esc(encodeURIComponent(target)) + '" data-vault-path="' + esc(target) + '"' +
-      (label !== target ? ' data-wiki-alias="' + esc(label) + '"' : "") +
-      ' class="nt-wikilink" title="' + esc(tw("crender.open_note", { ten: label }) + "\n" + target) + '">' + esc(label) + "</a>";
-  }
-  // FNV-1a -> id ngan on dinh cho artifact (cung noi dung -> cung id qua cac lan re-render khi stream)
-  function hashId(s) {
-    var h = 0x811c9dc5;
-    for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = (h * 0x01000193) >>> 0; }
-    return "a" + h.toString(36);
-  }
+	var HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const escapeHtml = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => HTML_ENTITIES[ch]);
+	// Only web, mail and same-site targets may become an href.
+	const allowedHref = (href) => {
+		var text = String(href == null ? '' : href).trim();
+		return /^(https?:\/\/|mailto:|\/)/i.test(text) ? text : '';
+	};
 
-  // ---------------------------------------------------------------- to mau cu phap (nhe, da ngon ngu)
-  var KW = ("await async break case catch class const continue debugger default delete do else " +
-    "export extends finally for from function if implements import in instanceof interface let " +
-    "new package private protected public return static super switch this throw try typeof var " +
-    "void while with yield def elif except lambda nonlocal global pass raise as assert del print " +
-    "self and or not is None True False func fn fun struct type enum trait impl match where use " +
-    "mut pub end then local echo require include namespace foreach when unless begin module").split(/\s+/);
-  var KWSET = {}; KW.forEach(function (k) { KWSET[k] = 1; });
-  var RE_HASH = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|([A-Za-z_$][A-Za-z0-9_$]*)|([\s\S])/g;
-  var RE_NOHASH = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|([A-Za-z_$][A-Za-z0-9_$]*)|([\s\S])/g;
-  function highlight(code, lang) {
-    lang = (lang || "").toLowerCase();
-    var useHash = /^(py|python|sh|bash|zsh|shell|yaml|yml|ruby|rb|toml|ini|conf|r|perl|pl|make|makefile|dockerfile|nginx|env|properties|cmake)$/.test(lang) || /^#!/.test(code);
-    var re = useHash ? RE_HASH : RE_NOHASH;
-    re.lastIndex = 0;
-    var out = "", m;
-    while ((m = re.exec(code)) !== null) {
-      if (m[1] != null) out += '<span class="tok-c">' + esc(m[1]) + "</span>";
-      else if (m[2] != null) out += '<span class="tok-s">' + esc(m[2]) + "</span>";
-      else if (m[3] != null) out += '<span class="tok-n">' + esc(m[3]) + "</span>";
-      else if (m[4] != null) out += (KWSET[m[4]] ? '<span class="tok-k">' + esc(m[4]) + "</span>" : esc(m[4]));
-      else out += esc(m[5]);
-      if (re.lastIndex === m.index) re.lastIndex++;   // chong ket vong lap
-    }
-    return out;
-  }
+	// ---- which brain and folder a render belongs to ----
+	// Paths in a message are relative ("attachments/x.png"). They must resolve against the brain of
+	// the conversation being drawn, not whichever brain the toolbar shows now, or an old chat opened
+	// from another brain points at missing files. renderMarkdown sets this for one synchronous pass;
+	// null means "the selected brain".
+	var renderBrain = null;
+	const activeBrain = () => {
+		if (renderBrain != null) return renderBrain;
+		try {
+			return typeof currentBrainPath === 'function' ? currentBrainPath() : '';
+		} catch {
+			return '';
+		}
+	};
+	const rawFileUrl = (relPath, brainOverride) => {
+		var brain = brainOverride == null ? activeBrain() : brainOverride;
+		var clean = String(relPath || '').replace(/^\.?\//, '');
+		return `/files/raw?brain=${encodeURIComponent(brain)}&path=${encodeURIComponent(clean)}`;
+	};
+	const imageSrc = (src) => {
+		var text = String(src || '').trim();
+		return /^(https?:|data:|blob:|\/)/i.test(text) ? text : rawFileUrl(text);
+	};
+	// folder + relative path with "." and ".." folded here, since the server rightly refuses "..".
+	// Climbing above the brain root gives null, so that candidate is dropped.
+	const joinRelative = (folder, relPath) => {
+		var pieces = `${folder || ''}/${relPath || ''}`.split('/');
+		var kept = [];
+		for (var piece of pieces) {
+			if (!piece || piece === '.') continue;
+			if (piece !== '..') {
+				kept.push(piece);
+				continue;
+			}
+			if (!kept.length) return null;
+			kept.pop();
+		}
+		return kept.length ? kept.join('/') : null;
+	};
+	// Where a relative picture may live, best guess first. The browser loads the first one and
+	// onImageError walks the rest, so a correct note costs one request:
+	//   1. next to the .md being rendered (how Obsidian, VS Code and GitHub read it),
+	//   2. from the brain root (older notes rely on it),
+	//   3. attachments/<file name>, where Naota stores pictures it makes.
+	const imageCandidates = (source) => {
+		var urls = [];
+		var clean = String(source || '')
+			.trim()
+			.replace(/^\.\//, '');
+		if (!clean) return urls;
+		var name = clean.split('/').pop();
+		var guesses = [
+			renderFolder ? joinRelative(renderFolder, clean) : null,
+			joinRelative('', clean),
+			name ? 'attachments/' + name : null,
+		];
+		guesses.forEach((relPath) => {
+			if (!relPath) return;
+			var url = rawFileUrl(relPath);
+			if (urls.indexOf(url) < 0) urls.push(url);
+		});
+		return urls;
+	};
+	// A path inside the brain, as opposed to a URL, data:, a file: URI or an absolute path.
+	const isBrainRelative = (value) => {
+		var text = String(value == null ? '' : value).trim();
+		return !!text && !/^(https?:|mailto:|data:|blob:|file:|\/)/i.test(text);
+	};
+	// file:///brains/x/wiki/a.md, file://localhost/..., file:/C:/...: some engines are told to
+	// cite files this way. Returns the decoded path without the scheme, or null for anything else.
+	var FILE_SCHEME = /^file:(?:\/\/[^/\\]*)?(?=[/\\])/i;
+	const pathFromFileUri = (href) => {
+		var text = String(href == null ? '' : href).trim();
+		if (!FILE_SCHEME.test(text)) return null;
+		var path = decodePercent(text.replace(FILE_SCHEME, '')).replace(/\\/g, '/');
+		return /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path;
+	};
+	const decodeParam = (part) => {
+		try {
+			return decodeURIComponent(String(part || '').replace(/\+/g, ' '));
+		} catch {
+			return '';
+		}
+	};
+	// Markdown link targets arrive percent-encoded ("07%20-%20Wiki/x.md") while the file on disk
+	// has real spaces. Decode only when a %hh is present, keep "+" as is (it is legal in file
+	// names) and keep the text unchanged when it does not decode ("100%.md").
+	const decodePercent = (path) => {
+		var text = String(path == null ? '' : path);
+		if (!/%[0-9a-f]{2}/i.test(text)) return text;
+		try {
+			return decodeURIComponent(text);
+		} catch {
+			return text;
+		}
+	};
+	const brainFolderName = () => {
+		var folder = String(activeBrain() || '')
+			.replace(/\\/g, '/')
+			.replace(/\/+$/, '');
+		if (folder === 'brain') return defaultBrainName();
+		return folder.split('/').pop() || '';
+	};
+	// The owner may make any brain the default, so "brain" does not always mean "Brain Default".
+	// The brain picker carries the real folder on its default option.
+	const defaultBrainName = () => {
+		try {
+			var option = document.querySelector('#graphSource option[value="brain"]');
+			var name = option && option.dataset && option.dataset.brainName;
+			if (name) return name;
+		} catch {}
+		return 'Brain Default';
+	};
+	const isActiveBrain = (name) =>
+		String(brainFolderName() || '').toLowerCase() === String(name || '').toLowerCase();
+	const trimSlashes = (text) => text.replace(/\\/g, '/').replace(/^\/+/, '');
 
-  // ---------------------------------------------------------------- artifact registry + phat hien
-  var registry = {};   // id -> { type, lang, code }
-  var _choTrinhSua = false;   // dang render cho trinh sua .md (xem mdToHtml)
-  var _thuMucForRender = "";  // thu muc chua file .md dang render (xem mdToHtml / ungVienAnh)
-  var _anhVForRender = "";    // phien ban anh cua bong bong dang render (xem phienBanAnh)
-  function fenceType(lang, code) {
-    lang = (lang || "").trim().toLowerCase();
-    var head = code.slice(0, 400).replace(/^\s+/, "").toLowerCase();
-    if (lang === "mermaid") return "mermaid";
-    if (lang === "svg" || /^<svg[\s>]/.test(head)) return "svg";
-    if (lang === "html" || lang === "xml" || /^<!doctype html|^<html[\s>]/.test(head)) return "html";
-    var lines = code.split("\n").length;
-    if (lines >= 24 || code.length >= 800) return "code";   // file code dai -> artifact
-    return "";   // code ngan -> khoi code inline
-  }
-  function artTitle(type, lang) {
-    if (type === "html") return tw("crender.art_html");
-    if (type === "svg") return tw("crender.art_svg");
-    if (type === "mermaid") return tw("crender.art_mermaid");
-    return tw("crender.art_code", { lang: (lang || "text").toUpperCase() });
-  }
-  function artIcon(type) {
-    return ic(type === "html" ? "globe" : type === "svg" ? "image" : type === "mermaid" ? "chart-column" : "file");
-  }
-  function artifactCard(type, lang, code) {
-    var id = hashId(type + "" + code);
-    registry[id] = { type: type, lang: lang, code: code };
-    var sub = tw("crender.art_lines", { count: code.split("\n").length });
-    return '<div class="nt-art" role="button" tabindex="0" data-art="' + id + '">' +
-      '<span class="nt-art-ic">' + artIcon(type) + "</span>" +
-      '<span class="nt-art-meta"><span class="nt-art-title">' + esc(artTitle(type, lang)) + "</span>" +
-      '<span class="nt-art-sub">' + esc(sub) + "</span></span>" +
-      '<span class="nt-art-open">' + esc(tw("crender.art_open")) + ' ▸</span></div>';
-  }
+	// ---- links that point at a file of the app ----
+	// A file: URI with a server path. What follows the chat's brain folder is the brain path; with
+	// no brain folder in it the whole path counts as brain relative, unless it names another brain.
+	const refFromFileUri = (fileRef) => {
+		var folder = brainFolderName();
+		var at = folder ? fileRef.toLowerCase().indexOf(`/${folder.toLowerCase()}/`) : -1;
+		if (at >= 0) {
+			var after = fileRef.slice(at + folder.length + 2).replace(/^\/+/, '');
+			return after ? { path: after, brain: activeBrain() } : null;
+		}
+		if (/^\/brains\/[^/]+\//i.test(fileRef)) return null;
+		var loose = fileRef.replace(/^[A-Za-z]:/, '').replace(/^\/+/, '');
+		return loose ? { path: loose, brain: activeBrain() } : null;
+	};
+	// /files/raw?brain=..&path=.. or /files/download?..: the brain is named in the query.
+	const refFromRawUrl = (href) => {
+		var query = href.indexOf('?') >= 0 ? href.slice(href.indexOf('?') + 1) : '';
+		var pathMatch = /(?:^|&)path=([^&]*)/i.exec(query);
+		if (!pathMatch) return null;
+		var brainMatch = /(?:^|&)brain=([^&]*)/i.exec(query);
+		var queryPath = decodeParam(pathMatch[1])
+			.replace(/\\/g, '/')
+			.replace(/^\.?\//, '');
+		if (!queryPath) return null;
+		return { path: queryPath, brain: brainMatch ? decodeParam(brainMatch[1]) : activeBrain() };
+	};
+	// In-app file link -> {brain, path}, or null. /brains/<name>/... only counts for the chat's own
+	// brain, so a file of the same name in another brain is never opened by mistake.
+	const fileRefFromHref = (href) => {
+		var text = String(href == null ? '' : href).trim();
+		var fileRef = pathFromFileUri(text);
+		if (fileRef != null) return refFromFileUri(fileRef);
+		if (/^https?:\/\//i.test(text) && typeof window !== 'undefined' && window.location) {
+			try {
+				var parsed = new URL(text, window.location.href);
+				if (parsed.origin !== window.location.origin) return null;
+				text = parsed.pathname + parsed.search;
+			} catch {
+				return null;
+			}
+		}
+		if (/^\/files\/(?:raw|download)(?:\?|$)/i.test(text)) return refFromRawUrl(text);
+		var brainUrl = /^\/brains\/([^/]+)\/(.+)$/i.exec(text);
+		if (brainUrl) {
+			var relPath = trimSlashes(decodeParam(brainUrl[2]));
+			if (relPath && isActiveBrain(decodeParam(brainUrl[1])))
+				return { path: relPath, brain: activeBrain() };
+		}
+		var oldUrl = /^\/brain\/(.+)$/i.exec(text);
+		if (oldUrl && activeBrain() === 'brain') {
+			var oldRel = trimSlashes(decodeParam(oldUrl[1]));
+			if (oldRel) return { path: oldRel, brain: 'brain' };
+		}
+		return null;
+	};
+	const filePathFromHref = (href) => {
+		var found = fileRefFromHref(href);
+		return found ? found.path : '';
+	};
 
-  function codeBlockHtml(lang, code, streaming) {
-    var live = streaming ? " code-live" : "";
-    return '<div class="code-wrap' + live + '">' +
-      '<div class="code-head"><span class="code-lang">' + esc(lang || "text") + "</span>" +
-      '<button class="code-copy" type="button">⧉ Copy</button></div>' +
-      '<pre class="code-block">' + highlight(code, lang) + "</pre></div>";
-  }
-  // Khoi ```dataview (cam hung obsidian-dataview): giu truy van trong data-dv-q (encode de an toan
-  // attribute), dataview.js tu phat hien va chay. contenteditable=false de trong WYSIWYG khong sua
-  // nham ket qua; turndown rule (console.js) tra lai dung fence goc khi luu.
-  function dataviewHtml(lang, code) {
-    var title = lang === "tasks" ? ic("list-todo") + " " + esc(tw("crender.dv_tasks")) : ic("table-2") + " Dataview";
-    return '<div class="nt-dataview" contenteditable="false" data-dv-lang="' + esc(lang) +
-      '" data-dv-q="' + esc(encodeURIComponent(code)) + '">' +
-      '<div class="nt-dv-head"><span class="nt-dv-title">' + title + "</span></div>" +
-      '<div class="nt-dv-body"><span class="nt-dv-wait">' + esc(tw("crender.dv_running")) + '</span></div></div>';
-  }
-  function renderFence(info, code, streaming) {
-    var lang = (info || "").trim().split(/\s+/)[0] || "";
-    code = code.replace(/\n$/, "");
-    if (streaming) return codeBlockHtml(lang, code, true);   // fence chua dong: khoi code song, chua thanh artifact
-    if (/^(dataview(js)?|tasks)$/i.test(lang)) return dataviewHtml(lang.toLowerCase(), code);
-    var type = fenceType(lang, code);
-    // Trong TRINH SUA: khoi code dai (type "code") giu nguyen hinh khoi code de con doc va
-    // sua duoc tai cho. Thu no thanh the artifact la noi dung "bien mat" giua file - dung
-    // canh nay (mot the "Ma TEXT · 30 dong" nam giua .md). Turndown da co
-    // luat jvcodewrap nen luu van tra ve dung fence ``` goc.
-    // mermaid/svg/html VAN la the: chung co ban xem truoc that su, va bam duoc
-    // ca trong trinh sua (xem chot .nt-art trong handler click).
-    if (type && !(_choTrinhSua && type === "code")) return artifactCard(type, lang, code);
-    return codeBlockHtml(lang, code, false);
-  }
+	// ---- absolute paths on the owner's computer ----
+	// A deck in ~/Documents or a report in ~/Downloads lives outside the brain, so the file server
+	// cannot serve it. Such a path becomes a link that asks the server to open it with the owner's
+	// own app (POST /files/open-local), which only makes sense in a browser on that machine.
+	//   "/Users/a/Documents/x.html"               -> { local: same path }
+	//   "/Users/a/brains/Brain Default/wiki/x.md" -> { vault: "wiki/x.md" }
+	//   "wiki/x.md", "/files/raw?..", "file:///wiki/x.md" -> null (handled elsewhere)
+	var ABSOLUTE_PATH = /^(?:~\/|\/(?:Users|home|Volumes|mnt|media|private\/tmp|tmp)\/|[A-Za-z]:\/)/;
+	const classifyAbsolute = (input) => {
+		var text = String(input == null ? '' : input).trim();
+		var path = pathFromFileUri(text);
+		if (path == null) path = decodePercent(text);
+		path = path.replace(/\\/g, '/');
+		var unusable =
+			!ABSOLUTE_PATH.test(path) ||
+			/[\n<>"|?*]/.test(path.replace(/^[A-Za-z]:/, '')) ||
+			/(^|\/)\.\.(\/|$)/.test(path);
+		if (unusable) return null;
+		var folder = brainFolderName();
+		var at = folder ? path.toLowerCase().indexOf(`/${folder.toLowerCase()}/`) : -1;
+		if (at < 0) return { local: path };
+		var inside = path.slice(at + folder.length + 2).replace(/^\/+/, '');
+		return inside ? { vault: inside } : null;
+	};
+	// Naota's own source inside its container (/app/server/x.py:12) is not in the brain: it shows
+	// as code with an explanation, never as a link.
+	const containerCodePath = (input) => {
+		var path = pathFromFileUri(input);
+		if (path == null) path = String(input == null ? '' : input).trim();
+		return /^\/app\/\S+$/.test(path) ? path : '';
+	};
+	const containerCodeHtml = (path, innerHtml) =>
+		`<code class="nt-appcode" title="${escapeHtml(tw('crender.app_code') + '\n' + path)}">${innerHtml}</code>`;
 
-  // ---------------------------------------------------------------- anh, link, bang
-  // Anh khong tai duoc (404 vi da het han trong vung cache, bi xoa tay, hay doi ten) -> thay
-  // bang o xam co chu, thay vi de icon vo tro. Phai xuat ra window (xem cuoi file) vi chuoi
-  // onerror noi tuyen chay o pham vi toan cuc, khong thay bien trong IIFE nay.
-  // Anh khong tai duoc thi CHUA chac la het han: rat hay gap la ghep sai brain (mo hoi thoai
-  // cu trong khi dang chon brain khac). Cau cu do het cho "het han" nen nguoi dung tuong file
-  // da bi xoa va di tim nham cho. Noi trung tinh + kem ten file de con lan ra.
-  function imgGone(el) {
-    // Con cho khac de thu thi THU, dung bo cuoc ngay: mot duong dan tuong doi co the nam o thu
-    // muc cua note, o goc brain, hay trong attachments (xem ungVienAnh). Doi src la trinh duyet
-    // tai lai, va tai hong lan nua thi chinh ham nay chay tiep voi danh sach da ngan di.
-    try {
-      var con = String(el.getAttribute("data-nt-thu") || "").split("|").filter(Boolean);
-      if (con.length) {
-        var ke = con.shift();
-        if (con.length) el.setAttribute("data-nt-thu", con.join("|"));
-        else el.removeAttribute("data-nt-thu");
-        // The <a> boc ngoai phai di theo, khong thi bam vao anh lai mo dung cai URL vua hong.
-        var a = el.parentNode;
-        if (a && a.tagName === "A" && a.className === "nt-img-link") a.setAttribute("href", ke);
-        el.setAttribute("src", ke);
-        return;
-      }
-    } catch (e) {}
-    var box = document.createElement("span");
-    box.className = "chat-img-gone";
-    var ten = "";
-    try {
-      var src = String(el.getAttribute("src") || "");
-      var m = src.match(/[?&]path=([^&]*)/);
-      ten = m ? decodeQueryPart(m[1]).split("/").pop() : src.split("/").pop();
-    } catch (e) { ten = ""; }
-    box.textContent = ten ? tw("crender.img_gone_ten", { ten: ten }) : tw("crender.img_gone");
-    box.title = tw("crender.img_gone_hint");
-    el.replaceWith(box);
-  }
-  // duPhong (tuy chon): cac URL thu TIEP THEO neu URL dau tai hong. Xem ungVienAnh.
-  // Phien ban anh cua bong bong dang render (opts.anhV). Gan vao duong /files/raw de AI
-  // ghi de anh cu bang anh moi cung ten thi tin moi van hien anh MOI: cung mot URL thi trinh
-  // duyet dung lai anh da nap. Trinh sua .md khong truyen anhV nen duong dan trong no y nguyen.
-  function phienBanAnh(u) {
-    return (_anhVForRender && /^\/files\/raw\?/.test(u)) ? u + "&v=" + encodeURIComponent(_anhVForRender) : u;
-  }
-  // The part after | in an Obsidian-style ![[image|..]]: "300" / "300x200" is the image SIZE,
-  // text is alt text. Returns null when empty.
-  function imageSize(s) {
-    s = String(s == null ? "" : s).trim();
-    if (!s) return null;
-    var m = /^(\d{1,5})(?:x(\d{1,5}))?$/i.exec(s);
-    if (m) return { w: +m[1], h: m[2] ? +m[2] : 0 };
-    return { alias: s };
-  }
-  // attrs: extra attributes for the <img> tag (wiki, size, alias). data-vault-path sits ON the
-  // <img> so the editor's turndown rule "wikiimg" recognizes it and saves back exactly ![[..]] /
-  // ![](..); otherwise the image saves as ![x](/files/raw?brain=...) with the brain name baked in.
-  function imgHtml(u, alt, rawpath, duPhong, attrs) {
-    u = phienBanAnh(u);
-    attrs = attrs || {};
-    var con = (duPhong || []).map(phienBanAnh).filter(function (x) { return x && x !== u; });
-    var isVault = !!(rawpath && isVaultRel(rawpath));
-    var extra = "";
-    if (isVault) extra += ' data-vault-path="' + esc(String(rawpath).replace(/^\.?\//, "")) + '"';
-    if (attrs.wiki) extra += ' data-img-wiki="1"';
-    if (attrs.size && attrs.size.w) {
-      var sizeAttr = attrs.size.w + (attrs.size.h ? "x" + attrs.size.h : "");
-      extra += ' data-img-size="' + esc(sizeAttr) + '" style="width:' + attrs.size.w + "px" +
-        (attrs.size.h ? ";height:" + attrs.size.h + "px" : "") + '"';
-    } else if (attrs.size && attrs.size.alias) {
-      extra += ' data-img-alias="' + esc(attrs.size.alias) + '"';
-    }
-    var img = '<img class="chat-img" src="' + esc(u) + '" alt="' + esc(alt || "") + '"' + extra +
-      (con.length ? ' data-nt-thu="' + esc(con.join("|")) + '"' : "") +
-      ' loading="lazy" onerror="ntImgGone(this)">';
-    // Bam vao anh = XEM PHONG TO (lightbox), khong phai tai ve. Truoc day anh trong vault duoc
-    // boc trong <a download> nen bam mot cai la file rot xuong may - muon xem cho ro thi phai
-    // mo file vua tai, rat vong. Tai ve van con, nam trong lightbox.
-    //
-    // VAN giu the <a> tro thang toi anh (khong con dl=1): nho vay Ctrl/Cmd/giua chuot mo anh
-    // goc ra tab moi nhu moi link khac - handler o duoi chi chan cu bam THUONG.
-    var h = safeHref(rawpath && isVaultRel(rawpath) ? u : u);
-    if (!h) return img;
-    var vp = (rawpath && isVaultRel(rawpath))
-      ? ' data-vault-path="' + esc(String(rawpath).replace(/^\.?\//, "")) + '"' : "";
-    return '<a class="nt-img-link" href="' + esc(h) + '"' + vp +
-      ' target="_blank" rel="noopener" title="' + esc(tw("chat.att_zoom")) + '">' + img + "</a>";
-  }
-  // ---------------------------------------------------------------- frontmatter YAML
-  // Khoi `---\n...\n---` o DAU mot file .md la METADATA (type, status, created...), khong phai
-  // van ban de soan. Truoc ban nay no roi vao luat "--- = duong ke ngang", nen mo mot note trong
-  // trinh sua WYSIWYG roi bam Luu la frontmatter bien thanh "* * *" cong may dong chu roi: file
-  // hong that su, va moi thu doc metadata (Naota, dataview, Obsidian) doc truot tu do. Da gap
-  // dung canh nay ("mot so file .md dang khong doc duoc").
-  //
-  // Cach chua: cat ra thanh MOT khoi rieng, contenteditable=false, va giu NGUYEN VAN trong
-  // data-fm. Luat turndown "jvfrontmatter" (console.js) tra lai dung chuoi do khi luu - cung co
-  // che ma khoi dataview / code block da dung.
-  var FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
-  function frontmatterHtml(block) {
-    var than = String(block)
-      .replace(/^\uFEFF?---[ \t]*\r?\n/, "")
-      .replace(/\r?\n---[ \t]*\r?\n?$/, "");
-    return '<div class="nt-fm" contenteditable="false" data-fm="' + esc(encodeURIComponent(block)) + '">' +
-      '<div class="nt-fm-head">' + ic("tag") + " " + esc(tw("crender.fm_title")) + "</div>" +
-      '<pre class="nt-fm-body">' + esc(than) + "</pre></div>";
-  }
-  function tableHtml(tbl) {
-    var rows = tbl.trim().split("\n").filter(function (r) { return r.trim(); });
-    var cells = function (r) { return r.replace(/^\||\|$/g, "").split("|").map(function (c) { return c.trim(); }); };
-    var head = cells(rows[0]);
-    var aligns = rows[1] ? cells(rows[1]).map(function (c) {
-      if (/^:-+:$/.test(c)) return "center";
-      if (/^-+:$/.test(c)) return "right";
-      return "";
-    }) : [];
-    var alAttr = function (i) { return aligns[i] ? ' style="text-align:' + aligns[i] + '"' : ""; };
-    var body = rows.slice(2).map(cells);
-    var th = head.map(function (c, i) { return "<th" + alAttr(i) + ">" + inline(c) + "</th>"; }).join("");
-    var trs = body.map(function (r) {
-      return "<tr>" + r.map(function (c, i) { return "<td" + alAttr(i) + ">" + inline(c) + "</td>"; }).join("") + "</tr>";
-    }).join("");
-    // BOC trong mot khung cuon ngang. Bang de nguyen thi trinh duyet bop cot cho vua khung:
-    // tren dien thoai mot bang 3 cot ep vao 360px con moi o vai ky tu, chu vo doc thanh tung
-    // chu cai (da gap thuc te). Thay vao do giu be rong tu nhien cua cot roi cho VUOT
-    // NGANG de doc tiep, dung cach app Claude lam.
-    //
-    // Lop boc la mot <div> tron: turndown (ban WYSIWYG cua trinh sua .md) di xuyen qua no va
-    // van tra ve dung bang markdown cu - da thu that voi turndown 7.2 + plugin gfm, ket qua y
-    // het khi khong boc. Nen KHONG can them luat turndown nao.
-    return '<div class="md-tablewrap"><table class="md-table"><thead><tr>' + th +
-      "</tr></thead><tbody>" + trs + "</tbody></table></div>";
-  }
+	// Local links are drawn only where a click can work: a browser at a loopback address. The
+	// server is asked once per page (GET /files/open-local) and may say no (Docker, a desktop-less
+	// Linux box). A "no" is kept for later visits and turns links already drawn back into text.
+	var LOCAL_OFF_KEY = 'nt_local_open_off';
+	var localOpenAllowed = null; // null until checked, then true or false for this page
+	const isLoopbackHost = () => {
+		try {
+			return /^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
+		} catch {
+			return false;
+		}
+	};
+	const rememberLocalAnswer = (reply) => {
+		if (!reply || typeof reply.available !== 'boolean') return;
+		localOpenAllowed = reply.available;
+		try {
+			if (reply.available) localStorage.removeItem(LOCAL_OFF_KEY);
+			else localStorage.setItem(LOCAL_OFF_KEY, '1');
+		} catch {}
+		if (!reply.available) unlinkLocalPaths();
+	};
+	const localLinksAllowed = () => {
+		if (localOpenAllowed != null) return localOpenAllowed;
+		if (!isLoopbackHost()) return (localOpenAllowed = false);
+		var disabled = false;
+		try {
+			disabled = localStorage.getItem(LOCAL_OFF_KEY) === '1';
+		} catch {}
+		localOpenAllowed = !disabled;
+		try {
+			fetch('/files/open-local')
+				.then((res) => (res.ok ? res.json() : null))
+				.then(rememberLocalAnswer)
+				.catch(() => {});
+		} catch {}
+		return localOpenAllowed;
+	};
+	// The server refused after some links were drawn: show those paths as plain text again.
+	const unlinkLocalPaths = () => {
+		try {
+			document.querySelectorAll('a.nt-flocal').forEach((anchor) => {
+				var path = anchor.getAttribute('data-local-path') || '';
+				if (anchor.classList.contains('nt-fcode')) {
+					var codeEl = document.createElement('code');
+					codeEl.textContent = path;
+					anchor.parentNode.replaceChild(codeEl, anchor);
+					return;
+				}
+				['href', 'data-local-path', 'title'].forEach((attr) => anchor.removeAttribute(attr));
+				anchor.classList.remove('nt-flocal');
+			});
+		} catch {}
+	};
+	// Inline code is held to a stricter bar than a link: `/Users/a/bin/tool --x` is a command.
+	// It needs a file extension, or a closing "/" for a folder.
+	const absoluteFromCode = (codeText) => {
+		var text = String(codeText == null ? '' : codeText).trim();
+		var looksLikeFile = /\.[A-Za-z0-9]{1,8}\/?$/.test(text) || /\/$/.test(text);
+		return text.length > 400 || !looksLikeFile ? null : classifyAbsolute(text);
+	};
+	const baseNameOf = (path) => {
+		var segments = String(path || '')
+			.replace(/\/+$/, '')
+			.split('/');
+		return (segments.pop() || path) + (/\/$/.test(path) ? '/' : '');
+	};
+	const classWith = (base, extraClass) => base + (extraClass ? ' ' + extraClass : '');
+	const localAnchorAttrs = (path, extraClass) => {
+		var url = /^\//.test(path) ? 'file://' + encodeURI(path) : '#';
+		var tip = tw('crender.open_local') + '\n' + path;
+		return (
+			`href="${escapeHtml(url)}" data-local-path="${escapeHtml(path)}" ` +
+			`class="${classWith('nt-flocal', extraClass)}" title="${escapeHtml(tip)}"`
+		);
+	};
 
-  // ---------------------------------------------------------------- math (KaTeX)
-  // Owner 15/11/2026: formulas showed as raw "$\frac{a}{b}$" in chat. KaTeX is loaded from the CDN the first time
-  // a formula appears, like mermaid. Until it arrives (or when offline) the TeX shows as text in a .nt-math span;
-  // once loaded, those spans are drawn in place and later renders call katex.renderToString directly.
-  // KaTeX escapes its input and runs with trust:false, so \href / \htmlClass and friends cannot add markup.
-  // The CDN code runs with full rights in the owner's dashboard, so both files are pinned by hash (SRI): a changed
-  // file on the CDN is refused and the formula stays as plain text. Bumping KX_VER means new hashes, taken from the
-  // npm tarball: `npm pack katex@X`, then `openssl dgst -sha384 -binary dist/<file> | openssl base64 -A`.
-  var KX_VER = "0.16.11", kxState = 0;   // 0 not loaded, 1 loading, 2 ready, 3 failed
-  var KX_SRI = {
-    js: "sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg",
-    css: "sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+"
-  };
-  function katexOpts(display) {
-    return { displayMode: !!display, throwOnError: false, strict: "ignore", trust: false, output: "htmlAndMathml" };
-  }
-  function upgradeMath(root) {
-    var k = window.katex;
-    if (!k || !root || !root.querySelectorAll) return;
-    var els = root.querySelectorAll(".nt-math[data-tex]");
-    for (var i = 0; i < els.length; i++) {
-      var el = els[i], d = el.classList.contains("nt-math-d");
-      try { k.render(el.getAttribute("data-tex"), el, katexOpts(d)); el.removeAttribute("data-tex"); } catch (e) {}
-    }
-  }
-  function loadKatex() {
-    if (kxState || typeof document === "undefined" || !document.head) return;
-    kxState = 1;
-    var base = "https://cdn.jsdelivr.net/npm/katex@" + KX_VER + "/dist/";
-    var css = document.createElement("link");
-    css.rel = "stylesheet"; css.href = base + "katex.min.css";
-    css.integrity = KX_SRI.css; css.crossOrigin = "anonymous";
-    document.head.appendChild(css);
-    var s = document.createElement("script");
-    s.src = base + "katex.min.js";
-    s.integrity = KX_SRI.js; s.crossOrigin = "anonymous";
-    s.onload = function () { kxState = window.katex ? 2 : 3; upgradeMath(document); };
-    s.onerror = function () { kxState = 3; };
-    document.head.appendChild(s);
-  }
-  function mathHtml(tex, display) {
-    var k = (typeof window !== "undefined") ? window.katex : null;
-    if (k) {
-      try {
-        var out = k.renderToString(tex, katexOpts(display));
-        return display ? '<div class="nt-math-block">' + out + "</div>" : out;
-      } catch (e) {}
-    }
-    loadKatex();
-    var t = display ? "div" : "span";
-    return "<" + t + ' class="nt-math' + (display ? " nt-math-d nt-math-block" : "") + '" data-tex="' + esc(tex) + '">' +
-      esc(display ? "$$" + tex + "$$" : "$" + tex + "$") + "</" + t + ">";
-  }
-  // Finds $$..$$, \[..\], \(..\) and $..$ in text whose code is already in placeholders. A single $ only opens
-  // when a non-space follows and closes when a non-space precedes and no digit follows, so "$5 and $10" stays money.
-  function replaceMath(raw, put) {
-    function blk(_m, tex) { return tex.trim() ? "\n" + put(mathHtml(tex.trim(), true)) + "\n" : _m; }
-    raw = raw.replace(/\$\$([\s\S]+?)\$\$/g, blk);
-    raw = raw.replace(/\\\[([\s\S]+?)\\\]/g, blk);
-    raw = raw.replace(/\\\(([^\n]+?)\\\)/g, function (_m, tex) { return put(mathHtml(tex.trim(), false)); });
-    return raw.replace(/(^|[^\\$\w])\$(?=\S)([^$\n]*?\S)\$(?![\d$])/g, function (_m, pre, tex) {
-      return pre + put(mathHtml(tex, false));
-    });
-  }
+	// ---- links to files inside the brain ----
+	// Finished files and media download on click. Notes and text sources open in the editor, which
+	// has its own "new tab" and "download" buttons; that is why .html is not on this list.
+	var DOWNLOAD_TYPES =
+		/\.(?:svg|png|jpe?g|gif|webp|bmp|ico|mp4|webm|mov|avi|mkv|m4v|mp3|wav|m4a|ogg|flac|pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz)$/i;
+	var AUDIO_TYPES = /\.(?:mp3|wav|m4a|ogg|oga|opus)$/i,
+		VIDEO_TYPES = /\.(?:mp4|webm|mov|m4v)$/i;
+	const downloadsOnClick = (path) => {
+		var bare = String(path || '')
+			.split(/[?#]/)[0]
+			.replace(/\/+$/, '');
+		return DOWNLOAD_TYPES.test(bare);
+	};
+	const downloadAnchorAttrs = (path, extraClass, brain) => {
+		var relPath = String(path || '').replace(/^\.?\//, '');
+		var url = rawFileUrl(relPath, brain) + '&dl=1';
+		var tip = tw('crender.dl_file') + '\n' + relPath;
+		return (
+			`href="${escapeHtml(url)}" data-vault-path="${escapeHtml(relPath)}" ` +
+			`class="${classWith('nt-fdownload', extraClass)}" download title="${escapeHtml(tip)}"`
+		);
+	};
+	// Extensions the editor opens. Kept in step with the text types console.js knows; here they only
+	// choose the tooltip, console.js decides where the file really opens.
+	var EDITABLE_TYPES =
+		/\.(?:md|txt|json|ya?ml|csv|js|ts|py|html?|css|toml|ini|log|sh|bat|xml|svg|env)$/i;
+	// The #open= href lets ctrl-click open a new tab at the same place; a plain click stays in the
+	// app. The tooltip promises what the click does: edit a file, or show a folder in Files.
+	const openAnchorAttrs = (path, extraClass) => {
+		var relPath = String(path || '').replace(/^\.?\//, '');
+		var editable = EDITABLE_TYPES.test(relPath.split(/[?#]/)[0]);
+		var tip = tw(editable ? 'crender.open_edit' : 'crender.open_loc') + '\n' + relPath;
+		return (
+			`href="#open=${escapeHtml(encodeURIComponent(relPath))}" data-vault-path="${escapeHtml(relPath)}" ` +
+			`class="${classWith('nt-floc', extraClass)}" title="${escapeHtml(tip)}"`
+		);
+	};
+	// Editor-style line anchors (x.md#L66, #L66-L75, #L66C3-L70C1) name a place, not a file. The
+	// file is x.md; a heading anchor such as x.md#contact is left alone.
+	var LINE_ANCHOR = /#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
+	const splitLineAnchor = (path) => {
+		var text = String(path == null ? '' : path);
+		var match = LINE_ANCHOR.exec(text);
+		if (!match) return { path: text, suffix: '' };
+		return { path: text.slice(0, match.index), suffix: match[0] };
+	};
+	// The line anchor rides in its own attribute so the editor saves the link back whole.
+	const brainAnchorAttrs = (path, extraClass, brain) => {
+		var split = splitLineAnchor(path);
+		var attrs = downloadsOnClick(split.path)
+			? downloadAnchorAttrs(split.path, extraClass, brain)
+			: openAnchorAttrs(split.path, extraClass);
+		if (!split.suffix) return attrs;
+		return `${attrs} data-vault-line="${escapeHtml(split.suffix)}"`;
+	};
+	// Inline code that is a brain file path (`Naota/loops/x.md`) -> that path, else ''. It must
+	// look like a real path: an extension, a folder or a bare .md, nothing Windows forbids in a
+	// name (":" also rules out URLs and commands) and no "..".
+	const brainPathFromCode = (codeText) => {
+		var path = String(codeText == null ? '' : codeText)
+			.trim()
+			.replace(/\\/g, '/')
+			.replace(/^\.?\//, '');
+		if (pathFromFileUri(path) != null) {
+			var ref = fileRefFromHref(path);
+			if (!ref) return '';
+			path = ref.path;
+		}
+		var rejected = [
+			path.length < 4 || path.length > 240,
+			!isBrainRelative(path),
+			/[:<>"|?*\[\]]/.test(path),
+			!/\.[a-z0-9]{1,6}$/i.test(path),
+			!(path.indexOf('/') >= 0 || /\.md$/i.test(path)),
+			/(^|\/)\.\.(\/|$)/.test(path),
+		];
+		return rejected.some(Boolean) ? '' : path;
+	};
+	// [[target]] / [[target|alias]]. data-vault-path keeps the target as written so the editor
+	// saves [[..]] back; a click looks the real file up (findWikiTarget).
+	const wikiAnchorHtml = (target, alias) => {
+		var text = alias != null && alias.trim() ? alias.trim() : target;
+		var aliasAttr = text !== target ? ` data-wiki-alias="${escapeHtml(text)}"` : '';
+		var tip = tw('crender.open_note', { ten: text }) + '\n' + target;
+		return (
+			`<a href="#open=${escapeHtml(encodeURIComponent(target))}" data-vault-path="${escapeHtml(target)}"` +
+			`${aliasAttr} class="nt-wikilink" title="${escapeHtml(tip)}">${escapeHtml(text)}</a>`
+		);
+	};
+	// FNV-1a: the same content gives the same short id on every re-render while streaming.
+	const contentId = (text) => {
+		var hash = 0x811c9dc5;
+		for (var idx = 0; idx < text.length; idx++) {
+			hash ^= text.charCodeAt(idx);
+			hash = (hash * 0x01000193) >>> 0;
+		}
+		return 'a' + hash.toString(36);
+	};
 
-  // ---------------------------------------------------------------- inline (dam/nghieng/gach/xuong dong)
-  function inline(s) {
-    s = esc(s);
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
-      .replace(/~~([^~]+)~~/g, "<del>$1</del>")
-      .replace(/\b_([^_\n]+)_\b/g, "<em>$1</em>")
-      .replace(/\n/g, "<br>");
-    // Go dau \ thoat cua markdown (CUOI CUNG, sau khi da bat nhan manh - go truoc thi "\*" lai
-    // thanh in nghieng, dung y nghia nguoc lai). Hai cai duoc cung mot nhat:
-    //   - Dung chuan markdown: "\*" hien ra dau sao, khong hien ca dau gach cheo.
-    //   - CHONG DON BACKSLASH trong trinh sua. Turndown thoat "1." dau dong thanh "1\.", ma neu
-    //     o day khong go ra thi lan luu sau turndown lai thoat chinh dau gach do -> "1\\.", roi
-    //     "1\\\." - moi lan mo file ra sua la file ban them mot lop (da gap thuc te). Go ra thi vong lap dung yen: "1." -> "1\." -> "1." -> "1\.".
-    // Code (fence lan inline) da nam trong placeholder tu truoc nen KHONG dinh nhat nay.
-    return s.replace(/\\([\\`*_{}\[\]()#+\-.!>~|])/g, "$1");
-  }
+	// ---- syntax colours (small, language agnostic) ----
+	var KEYWORD_SET = {};
+	[
+		'await async break case catch class const continue debugger default delete do else',
+		'export extends finally for from function if implements import in instanceof interface let',
+		'new package private protected public return static super switch this throw try typeof var',
+		'void while with yield def elif except lambda nonlocal global pass raise as assert del print',
+		'self and or not is None True False func fn fun struct type enum trait impl match where use',
+		'mut pub end then local echo require include namespace foreach when unless begin module',
+	]
+		.join(' ')
+		.split(/\s+/)
+		.forEach((word) => (KEYWORD_SET[word] = 1));
+	// Groups: 1 comment, 2 string, 3 number, 4 word, 5 any other character.
+	var TOKEN_TAIL =
+		/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|([A-Za-z_$][A-Za-z0-9_$]*)|([\s\S])/
+			.source;
+	var TOKENS_HASH = new RegExp(
+		'(\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/|#[^\\n]*)|' + TOKEN_TAIL,
+		'g',
+	);
+	var TOKENS_SLASH = new RegExp('(\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/)|' + TOKEN_TAIL, 'g');
+	var HASH_LANGUAGES =
+		/^(py|python|sh|bash|zsh|shell|yaml|yml|ruby|rb|toml|ini|conf|r|perl|pl|make|makefile|dockerfile|nginx|env|properties|cmake)$/;
+	var TOKEN_CLASS = { 1: 'tok-c', 2: 'tok-s', 3: 'tok-n' };
+	const tokenHtml = (tok) => {
+		for (var group = 1; group <= 3; group++) {
+			if (tok[group] != null)
+				return `<span class="${TOKEN_CLASS[group]}">${escapeHtml(tok[group])}</span>`;
+		}
+		if (tok[4] == null) return escapeHtml(tok[5]);
+		return KEYWORD_SET[tok[4]]
+			? `<span class="tok-k">${escapeHtml(tok[4])}</span>`
+			: escapeHtml(tok[4]);
+	};
+	const colorize = (source, language) => {
+		var lang = (language || '').toLowerCase();
+		var tokens = HASH_LANGUAGES.test(lang) || /^#!/.test(source) ? TOKENS_HASH : TOKENS_SLASH;
+		tokens.lastIndex = 0;
+		var html = '';
+		for (var tok = tokens.exec(source); tok !== null; tok = tokens.exec(source)) {
+			html += tokenHtml(tok);
+			if (tokens.lastIndex === tok.index) tokens.lastIndex++; // never loop on an empty match
+		}
+		return html;
+	};
 
-  // ---------------------------------------------------------------- block parse (line-based, ben hon regex)
-  function isListLine(s) { return /^(\s*)([-*+]|\d+[.)])\s+/.test(s); }
-  function buildList(lines) {
-    var items = [];
-    for (var k = 0; k < lines.length; k++) {
-      var m = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[k]);
-      if (m) {
-        var indent = m[1].replace(/\t/g, "    ").length;
-        var ordered = /\d/.test(m[2]);
-        var content = m[3], chk = null;
-        var cm = /^\[([ xX])\]\s+(.*)$/.exec(content);
-        if (cm) { chk = /[xX]/.test(cm[1]); content = cm[2]; }
-        items.push({ indent: indent, ordered: ordered, checked: chk, lines: [content], children: [] });
-      } else if (items.length) {
-        items[items.length - 1].lines.push(lines[k].trim());   // dong noi tiep cua item tren
-      }
-    }
-    var root = { children: [], indent: -1 }, stack = [root];
-    items.forEach(function (it) {
-      while (stack.length > 1 && it.indent <= stack[stack.length - 1].indent) stack.pop();
-      stack[stack.length - 1].children.push(it);
-      stack.push(it);
-    });
-    return renderList(root.children);
-  }
-  function renderList(items) {
-    if (!items.length) return "";
-    var tag = items[0].ordered ? "ol" : "ul";
-    var html = "<" + tag + ">";
-    items.forEach(function (it) {
-      var box = it.checked == null ? "" :
-        '<input type="checkbox" class="md-cb" contenteditable="false"' + (it.checked ? " checked" : "") + "> ";
-      var cls = it.checked == null ? "" : ' class="task-item"';
-      html += "<li" + cls + ">" + box + inline(it.lines.join(" ")) +
-        (it.children.length ? renderList(it.children) : "") + "</li>";
-    });
-    return html + "</" + tag + ">";
-  }
-  function blockParse(text) {
-    var lines = text.split("\n"), out = [], i = 0, n = lines.length, para = [];
-    function flushPara() { if (para.length) { out.push("<p>" + inline(para.join("\n")) + "</p>"); para = []; } }
-    var BLOCK_ONLY = new RegExp("^\\s*" + OPEN + _phTag + "\\d+" + CLOSE + "\\s*$");
-    while (i < n) {
-      var line = lines[i];
-      if (/^\s*$/.test(line)) { flushPara(); i++; continue; }
-      if (BLOCK_ONLY.test(line)) { flushPara(); out.push(line.trim()); i++; continue; }
-      var h = /^(#{1,6})\s+(.*)$/.exec(line);
-      if (h) { flushPara(); var lv = h[1].length; out.push("<h" + lv + ">" + inline(h[2].trim()) + "</h" + lv + ">"); i++; continue; }
-      if (/^\s*([-*_])\s*(?:\1\s*){2,}$/.test(line)) { flushPara(); out.push("<hr>"); i++; continue; }
-      if (/^\s*>\s?/.test(line)) {
-        flushPara();
-        var q = [];
-        while (i < n && /^\s*>\s?/.test(lines[i])) { q.push(lines[i].replace(/^\s*>\s?/, "")); i++; }
-        out.push("<blockquote>" + blockParse(q.join("\n")) + "</blockquote>");
-        continue;
-      }
-      if (isListLine(line)) {
-        flushPara();
-        var block = [];
-        while (i < n) {
-          if (isListLine(lines[i]) || /^\s+\S/.test(lines[i])) { block.push(lines[i]); i++; continue; }
-          if (/^\s*$/.test(lines[i]) && i + 1 < n && (isListLine(lines[i + 1]) || /^\s+\S/.test(lines[i + 1]))) { i++; continue; }
-          break;
-        }
-        out.push(buildList(block));
-        continue;
-      }
-      para.push(line); i++;
-    }
-    flushPara();
-    return out.join("\n");
-  }
+	// ---- fenced blocks: artifact cards, code boxes, dataview ----
+	var artifacts = {}; // id -> { type, lang, code } for every card drawn so far
+	// Per-render switches, set by renderMarkdown for one synchronous pass.
+	var forEditor = false; // drawing the .md editor's view rather than a chat bubble
+	var renderFolder = ''; // folder of the .md being drawn, for relative pictures
+	var renderImageVersion = ''; // version stamp of the bubble's pictures (see withImageVersion)
+	var ARTIFACT_ICONS = { html: 'globe', svg: 'image', mermaid: 'chart-column' };
+	// What a finished fence becomes: a viewable artifact (html, svg, mermaid), a long code file
+	// ("code") or, when short, an ordinary code box ("").
+	const artifactKind = (language, source) => {
+		var lang = (language || '').trim().toLowerCase();
+		var start = source.slice(0, 400).replace(/^\s+/, '').toLowerCase();
+		if (lang === 'mermaid') return 'mermaid';
+		if (lang === 'svg' || /^<svg[\s>]/.test(start)) return 'svg';
+		var looksHtml = lang === 'html' || lang === 'xml' || /^<!doctype html|^<html[\s>]/.test(start);
+		if (looksHtml) return 'html';
+		var long = source.split('\n').length >= 24 || source.length >= 800;
+		return long ? 'code' : '';
+	};
+	var ARTIFACT_TITLES = {
+		html: () => tw('crender.art_html'),
+		svg: () => tw('crender.art_svg'),
+		mermaid: () => tw('crender.art_mermaid'),
+	};
+	const artifactTitle = (kind, language) => {
+		if (ARTIFACT_TITLES[kind]) return ARTIFACT_TITLES[kind]();
+		return tw('crender.art_code', { lang: (language || 'text').toUpperCase() });
+	};
+	const artifactIcon = (kind) => icon(ARTIFACT_ICONS[kind] || 'file');
+	const artifactCardHtml = (kind, language, source) => {
+		var id = contentId(kind + '' + source);
+		artifacts[id] = { type: kind, lang: language, code: source };
+		var lineLabel = tw('crender.art_lines', { count: source.split('\n').length });
+		var title = escapeHtml(artifactTitle(kind, language));
+		return [
+			`<div class="nt-art" role="button" tabindex="0" data-art="${id}">`,
+			`<span class="nt-art-ic">${artifactIcon(kind)}</span>`,
+			`<span class="nt-art-meta"><span class="nt-art-title">${title}</span>`,
+			`<span class="nt-art-sub">${escapeHtml(lineLabel)}</span></span>`,
+			`<span class="nt-art-open">${escapeHtml(tw('crender.art_open'))} ▸</span></div>`,
+		].join('');
+	};
+	// open: the fence is still streaming, so it is drawn as a live code box.
+	const codeBoxHtml = (language, source, open) =>
+		[
+			`<div class="code-wrap${open ? ' code-live' : ''}">`,
+			`<div class="code-head"><span class="code-lang">${escapeHtml(language || 'text')}</span>`,
+			'<button class="code-copy" type="button">⧉ Copy</button></div>',
+			`<pre class="code-block">${colorize(source, language)}</pre></div>`,
+		].join('');
+	// ```dataview / ```tasks: the query waits (URI-encoded) in data-dv-q for dataview.js to run.
+	// Not editable in the editor, and the editor's save rule writes the original fence back.
+	const queryBlockHtml = (language, query) => {
+		var heading =
+			language === 'tasks'
+				? `${icon('list-todo')} ${escapeHtml(tw('crender.dv_tasks'))}`
+				: `${icon('table-2')} Dataview`;
+		var waiting = escapeHtml(tw('crender.dv_running'));
+		return (
+			`<div class="nt-dataview" contenteditable="false" data-dv-lang="${escapeHtml(language)}" ` +
+			`data-dv-q="${escapeHtml(encodeURIComponent(query))}">` +
+			`<div class="nt-dv-head"><span class="nt-dv-title">${heading}</span></div>` +
+			`<div class="nt-dv-body"><span class="nt-dv-wait">${waiting}</span></div></div>`
+		);
+	};
+	// In the editor a long code fence stays a code box, readable and editable in place; turning it
+	// into a card would make text vanish from the middle of the file. Previewable kinds (mermaid,
+	// svg, html) stay cards there too, and a click on them still opens the viewer.
+	const fenceHtml = (info, source, open) => {
+		var language = (info || '').trim().split(/\s+/)[0] || '';
+		var body = source.replace(/\n$/, '');
+		if (open) return codeBoxHtml(language, body, true);
+		if (/^(dataview(js)?|tasks)$/i.test(language))
+			return queryBlockHtml(language.toLowerCase(), body);
+		var kind = artifactKind(language, body);
+		var asCard = kind && !(forEditor && kind === 'code');
+		return asCard ? artifactCardHtml(kind, language, body) : codeBoxHtml(language, body, false);
+	};
 
-  // ---------------------------------------------------------------- entry: markdown -> html
-  // brain (tuy chon): brain cua HOI THOAI chua tin nhan nay. Bo trong = brain dang chon.
-  // Dat quanh phan than de moi duong dan tuong doi trong tin nhan (anh, link file, wikilink)
-  // deu phan giai theo dung brain do. mdToHtml chay dong bo nen bien module nay khong dan xen.
-  // opts.trinhSua = true: dang render cho TRINH SUA .md chu khong phai bong bong chat.
-  // Khac biet duy nhat: khoi code dai giu nguyen hinh khoi code thay vi thu thanh the
-  // artifact (xem renderFence) - trong mot trinh sua thi noi dung phai NHIN THAY va sua
-  // duoc, khong phai nam sau mot cai the.
-  function mdToHtml(raw, brain, opts) {
-    var truoc = _brainForRender, truocTS = _choTrinhSua, truocTM = _thuMucForRender, truocAV = _anhVForRender;
-    _anhVForRender = String((opts && opts.anhV) || "");
-    _brainForRender = (brain == null || brain === "") ? null : String(brain);
-    _choTrinhSua = !!(opts && opts.trinhSua);
-    // opts.thuMuc: thu muc chua CHINH file .md nay, de duong dan tuong doi trong no phan giai
-    // dung nhu Obsidian/VS Code. Bo trong = giu hanh vi cu (phan giai theo goc brain).
-    _thuMucForRender = String((opts && opts.thuMuc) || "").replace(/^\.?\//, "").replace(/\/+$/, "");
-    try { return _mdToHtmlThan(raw); }
-    finally { _brainForRender = truoc; _choTrinhSua = truocTS; _thuMucForRender = truocTM; _anhVForRender = truocAV; }
-  }
-  // ---------------------------------------------------------------- streaming: how much is settled
-  // While an answer streams, app.js used to render the WHOLE text again on every flush and replace the bubble. For a
-  // 20,000 character answer that is over a hundred full parses, each followed by a layout of the whole bubble
-  // (measured on a throttled phone: 43 long tasks). Most of that text is finished: only the last block is still
-  // growing. streamCut says how much of the text can be rendered once and left alone.
-  //
-  // streamCut(text, from) -> an index >= from. text.slice(from, index) is a run of COMPLETE top-level blocks and
-  // text.slice(index) is what may still change. `from` must be an index returned earlier (or 0). The rule is
-  // conservative, because a wrong cut shows until the final full render replaces the bubble:
-  //   - never inside a code fence (counted the way the renderer finds them: every ``` toggles), an HTML comment
-  //     (NAOTA_CARD, NAOTA_ASK) or the frontmatter of the first block;
-  //   - only at a blank line, and only when the line before it and the line after it are plain text or headings.
-  //     Lists (numbering continues across blank lines), tables, quotes and indented text stay in the growing part
-  //     until something plain follows them;
-  //   - only before a line that is complete (ends in a newline), so a half-written "- " or "```" is never judged.
-  var _ST_STRUCT = /^(\s*([-*+]|\d+[.)])\s|\s{2,}\S|\t|\s*\||\s*>|\s*-{3,}\s*$|\s*<!--)/;
-  // Fence state after one line, the way the renderer's own pattern reads it: outside a fence the first ``` on a line
-  // opens one and the rest of that line is its info string; inside, the first ``` closes it wherever it stands, and
-  // what follows on the line is ordinary text again (so it may open the next one). Returns [inFence, touched].
-  function _fenceAfter(line, fence) {
-    var pos = 0, touched = false;
-    for (;;) {
-      var at = line.indexOf("```", pos);
-      if (at === -1) return [fence, touched || fence];
-      touched = true;
-      if (!fence) return [true, true];
-      fence = false;
-      pos = at + 3;
-    }
-  }
-  function streamCut(text, from) {
-    text = String(text == null ? "" : text);
-    var n = text.length, i = Math.max(0, from | 0), cut = i;
-    if (i === 0 && /^\uFEFF?---[ \t]*\r?\n/.test(text)) {
-      var fm = FRONTMATTER_RE.exec(text);
-      if (!fm || fm[0].charAt(fm[0].length - 1) !== "\n") return 0;   // frontmatter still open: nothing is settled
-      i = fm[0].length;
-    }
-    var fence = false, comment = false, blank = false, prevPlain = false, seen = false;
-    while (i < n) {
-      var nl = text.indexOf("\n", i);
-      if (nl === -1) break;                    // the last line is still being written
-      var line = text.slice(i, nl), start = i;
-      i = nl + 1;
-      var wasFence = fence;
-      var fa = _fenceAfter(line, fence);
-      fence = fa[0];
-      if (wasFence) {
-        prevPlain = false; blank = false; seen = true;
-        continue;
-      }
-      if (comment) {
-        fence = false;                          // a ``` inside a hidden comment is not a fence
-        if (line.indexOf("-->") !== -1) comment = false;
-        prevPlain = false; blank = false; seen = true;
-        continue;
-      }
-      if (!line.trim()) { blank = true; continue; }
-      var plain = !fa[1] && !_ST_STRUCT.test(line);
-      if (plain && blank && prevPlain && seen) cut = start;
-      if (!fence) {
-        var oc = line.lastIndexOf("<!--");
-        if (oc !== -1 && line.indexOf("-->", oc) === -1) { comment = true; plain = false; }
-      }
-      prevPlain = plain; blank = false; seen = true;
-    }
-    return cut;
-  }
+	// ---- pictures ----
+	// Called from the inline onerror of every chat picture (exported as window.ntImgGone, because
+	// inline handlers run in global scope). While other candidate URLs remain, try the next one,
+	// and move the wrapping link along with it. When none is left, show a grey note naming the
+	// file: a missing picture often means a wrong brain, not a deleted file.
+	const tryNextCandidate = (img) => {
+		var rest = String(img.getAttribute('data-nt-thu') || '')
+			.split('|')
+			.filter(Boolean);
+		if (!rest.length) return false;
+		var nextSrc = rest.shift();
+		if (rest.length) img.setAttribute('data-nt-thu', rest.join('|'));
+		else img.removeAttribute('data-nt-thu');
+		var wrapper = img.parentNode;
+		if (wrapper && wrapper.tagName === 'A' && wrapper.className === 'nt-img-link')
+			wrapper.setAttribute('href', nextSrc);
+		img.setAttribute('src', nextSrc);
+		return true;
+	};
+	const missingFileName = (img) => {
+		var src = String(img.getAttribute('src') || '');
+		var match = src.match(/[?&]path=([^&]*)/);
+		return match ? decodeParam(match[1]).split('/').pop() : src.split('/').pop();
+	};
+	const onImageError = (img) => {
+		try {
+			if (tryNextCandidate(img)) return;
+		} catch {}
+		var note = document.createElement('span');
+		note.className = 'chat-img-gone';
+		var name = '';
+		try {
+			name = missingFileName(img);
+		} catch {
+			name = '';
+		}
+		note.textContent = name ? tw('crender.img_gone_ten', { ten: name }) : tw('crender.img_gone');
+		note.title = tw('crender.img_gone_hint');
+		img.replaceWith(note);
+	};
+	// When the AI overwrites a picture under the same name, a new message must show the new one;
+	// the bubble's version stamp on /files/raw makes the URL differ. The editor passes no stamp.
+	const withImageVersion = (url) => {
+		if (!renderImageVersion || !/^\/files\/raw\?/.test(url)) return url;
+		return `${url}&v=${encodeURIComponent(renderImageVersion)}`;
+	};
+	// The part after "|" in ![[image|..]]: "300" or "300x200" is a size, other text is alt text.
+	const parseImageSize = (spec) => {
+		var text = String(spec == null ? '' : spec).trim();
+		if (!text) return null;
+		var match = /^(\d{1,5})(?:x(\d{1,5}))?$/i.exec(text);
+		return match ? { w: +match[1], h: match[2] ? +match[2] : 0 } : { alias: text };
+	};
+	const sizeAttrs = (size) => {
+		if (size && size.w) {
+			var label = size.w + (size.h ? 'x' + size.h : '');
+			var style = `width:${size.w}px` + (size.h ? `;height:${size.h}px` : '');
+			return ` data-img-size="${escapeHtml(label)}" style="${style}"`;
+		}
+		return size && size.alias ? ` data-img-alias="${escapeHtml(size.alias)}"` : '';
+	};
+	// options.wiki / options.size describe ![[..]]. data-vault-path sits on the <img> so the editor
+	// saves the original ![[..]] or ![](..) instead of a /files/raw URL with the brain baked in.
+	// The picture is wrapped in a link to itself: a plain click opens the lightbox, ctrl-click a
+	// new tab.
+	const imageHtml = (src, alt, path, fallbacks, options) => {
+		var url = withImageVersion(src);
+		var opts = options || {};
+		var rest = (fallbacks || [])
+			.map(withImageVersion)
+			.filter((candidate) => candidate && candidate !== url);
+		var inBrain = !!(path && isBrainRelative(path));
+		var pathAttr = inBrain
+			? ` data-vault-path="${escapeHtml(String(path).replace(/^\.?\//, ''))}"`
+			: '';
+		var extraAttrs = pathAttr + (opts.wiki ? ' data-img-wiki="1"' : '') + sizeAttrs(opts.size);
+		var retry = rest.length ? ` data-nt-thu="${escapeHtml(rest.join('|'))}"` : '';
+		var tag =
+			`<img class="chat-img" src="${escapeHtml(url)}" alt="${escapeHtml(alt || '')}"${extraAttrs}${retry}` +
+			' loading="lazy" onerror="ntImgGone(this)">';
+		var href = allowedHref(url);
+		if (!href) return tag;
+		var zoomTip = escapeHtml(tw('chat.att_zoom'));
+		return `<a class="nt-img-link" href="${escapeHtml(href)}"${pathAttr} target="_blank" rel="noopener" title="${zoomTip}">${tag}</a>`;
+	};
 
-  function visibleMarkdown(raw) {
-    raw = String(raw == null ? "" : raw);
-    // Bo HTML comment (khoi dieu khien NAOTA_* luon vo hinh), ke ca comment chua dong luc stream
-    return raw.replace(/<!--[\s\S]*?-->/g, "").replace(/<!--[\s\S]*$/, "");
-  }
+	// ---- YAML frontmatter ----
+	// A leading ---...--- block is metadata, not prose. Read as a horizontal rule it got mangled on
+	// the next save of the editor and broke every reader of that metadata. It is drawn as one locked
+	// block with the original text kept verbatim in data-fm, which the editor writes back on save.
+	var FRONTMATTER = /^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
+	const metadataHtml = (block) => {
+		var body = String(block)
+			.replace(/^\uFEFF?---[ \t]*\r?\n/, '')
+			.replace(/\r?\n---[ \t]*\r?\n?$/, '');
+		return (
+			`<div class="nt-fm" contenteditable="false" data-fm="${escapeHtml(encodeURIComponent(block))}">` +
+			`<div class="nt-fm-head">${icon('tag')} ${escapeHtml(tw('crender.fm_title'))}</div>` +
+			`<pre class="nt-fm-body">${escapeHtml(body)}</pre></div>`
+		);
+	};
 
-  function _mdToHtmlThan(raw) {
-    var ph = [];
-    var tag = _phTag = newPlaceholderTag();
-    function put(html) { ph.push(html); return OPEN + tag + (ph.length - 1) + CLOSE; }
-    raw = String(raw == null ? "" : raw).replace(SENTINEL_RE, "");
-    // NAOTA_CARD blocks (charts, number tiles, buttons) are drawn in place before hidden comments go (chat-card.js).
-    if (typeof window !== "undefined" && window.NaotaCard) raw = window.NaotaCard.replaceIn(raw, put);
-    raw = visibleMarkdown(raw);
+	// ---- tables ----
+	const splitCells = (line) =>
+		line
+			.replace(/^\||\|$/g, '')
+			.split('|')
+			.map((cell) => cell.trim());
+	const cellAlign = (cell) => {
+		if (/^:-+:$/.test(cell)) return 'center';
+		return /^-+:$/.test(cell) ? 'right' : '';
+	};
+	// The table sits in a horizontally scrolling box, so a narrow phone keeps natural column widths
+	// instead of squeezing words into one letter per line. The plain <div> wrapper is transparent to
+	// the editor's markdown conversion.
+	const gridHtml = (source) => {
+		var lines = source
+			.trim()
+			.split('\n')
+			.filter((line) => line.trim());
+		var align = lines[1] ? splitCells(lines[1]).map(cellAlign) : [];
+		var cellHtml = (tag) => (cell, col) => {
+			var style = align[col] ? ` style="text-align:${align[col]}"` : '';
+			return `<${tag}${style}>${inlineHtml(cell)}</${tag}>`;
+		};
+		var headHtml = splitCells(lines[0]).map(cellHtml('th')).join('');
+		var rowsHtml = lines
+			.slice(2)
+			.map((line) => `<tr>${splitCells(line).map(cellHtml('td')).join('')}</tr>`)
+			.join('');
+		return (
+			'<div class="md-tablewrap"><table class="md-table">' +
+			`<thead><tr>${headHtml}</tr></thead><tbody>${rowsHtml}</tbody></table></div>`
+		);
+	};
 
-    // 0) frontmatter YAML o DAU file .md -> khoi rieng, KHONG cho sua, giu nguyen van de luu lai
-    //    dung tung ky tu. Xem frontmatterHtml ben duoi de biet vi sao day la mot loi mat du lieu.
-    raw = raw.replace(FRONTMATTER_RE, function (m) { return put(frontmatterHtml(m)) + "\n"; });
-    // 1) code fence hoan chinh (phai xu ly truoc moi thu)
-    raw = raw.replace(/```([^\n]*)\n([\s\S]*?)```/g, function (_m, info, code) {
-      return "\n" + put(renderFence(info, code, false)) + "\n";
-    });
-    // 1b) dang stream: fence mo chua dong o cuoi -> khoi code song
-    raw = raw.replace(/```([^\n]*)\n([\s\S]*)$/, function (_m, info, code) {
-      return "\n" + put(renderFence(info, code, true)) + "\n";
-    });
-    // 2) inline code, before tables/images/links/emphasis. A vault path (`Naota/loops/x.md`) becomes a link to open it.
-    raw = raw.replace(/`([^`\n]+)`/g, function (_m, c) {
-      var code = "<code>" + esc(c) + "</code>";
-      var ap = appCodePath(c);
-      if (ap) return put(appCodeHtml(ap, esc(c)));
-      // Full path outside the brain: a link shows the name, the path in the tooltip; where it cannot open, plain code.
-      var lt = codeLocalTarget(c);
-      if (lt && lt.local) return put(canOpenLocal() ? "<a " + localLinkAttrs(lt.local, "nt-fcode") + "><code>" + esc(localName(lt.local)) + "</code></a>" : code);
-      if (lt && lt.vault) return put("<a " + vaultLink(lt.vault, "nt-fcode") + ">" + code + "</a>");
-      var p = codeFilePath(c);
-      if (p) return put("<a " + vaultLink(p, "nt-fcode") + ">" + code + "</a>");
-      return put(code);
-    });
-    // 2b) cong thuc toan (sau code de `$x$` trong code giu nguyen). Trinh sua bo qua: turndown khong doc nguoc duoc KaTeX.
-    if (!_choTrinhSua) raw = replaceMath(raw, put);
-    // 3) anh vault ![[..]] + anh markdown ![]() (giu URL qua placeholder de khong bi escape)
-    raw = raw.replace(/!\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]/g, function (_m, name, after) {
-      name = name.trim();
-      var uvW = ungVienAnh(name);
-      var size = imageSize(after);
-      return put(imgHtml(uvW[0] || resolveSrc(name), (size && size.alias) || name, name, uvW.slice(1),
-                         { wiki: true, size: size }));
-    });
-    // 3b) wikilink [[target]] / [[target|alias]] (anh ![[..]] da an o tren) -> link dieu huong nhu Wikipedia
-    raw = raw.replace(/\[\[([^\[\]\n|]+?)(?:\|([^\[\]\n]*))?\]\]/g, function (_m, target, alias) {
-      return put(wikiLinkHtml(target.trim(), alias));
-    });
-    // Duong dan trong () co the CO KHOANG TRANG + DAU NGOAC (vd "06 - Sources/Ten (Tu Duy Nguoc).md").
-    // Bat ca cap ngoac can bang 1 tang, roi cat title markdown tuy chon o duoi ( "tieu de" / 'tieu de').
-    raw = raw.replace(/!\[([^\]]*)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g, function (_m, alt, src) {
-      src = src.replace(/\s+(["']).*\1\s*$/, "").trim();
-      if (fileUriPath(src) != null) {
-        var iref = appFileRef(src);
-        if (iref) return put(imgHtml(fileUrl(iref.path, iref.brain), alt, iref.path));
-      }
-      if (isVaultRel(src)) {
-        src = decodeVaultPath(src);   // %20 -> khoang trang; xem decodeVaultPath
-        var uv = ungVienAnh(src);
-        if (uv.length) return put(imgHtml(uv[0], alt, src, uv.slice(1)));
-      }
-      return put(imgHtml(resolveSrc(src), alt, src));
-    });
-    // Chu cua link co the boc dam/nghieng: AI hay viet [**Tai file**](...). Link da cat vao
-    // placeholder nen buoc dam/nghieng sau nay khong cham toi, va nguoi doc thay nguyen "**" (video
-    // iPad). Chi dam va nghieng, sau khi da escape.
-    function mineCard(k, id, day, brain, t) {
-      var task = "m:" + id, name = chuLink(t);
-      var box = k === "a" ? '<span class="nt-mt-ic">' + ic("calendar") + "</span>"
-        : '<button type="button" class="nt-mt-ck" role="checkbox" aria-checked="false" title="' + esc(tw("crender.mine_check")) + '" aria-label="'
-          + esc(tw("crender.mine_check")) + '"><i class="nt-mt-ring"></i>' + (k === "h" ? MT_FLAME : ic("check")) + "</button>";
-      return '<span class="nt-mt k-' + k + '" data-id="' + esc(id) + '" data-date="' + day + '" data-brain="' + esc(brain) + '">' + box
-        + '<a class="nt-task nt-mt-ti" href="#task=' + esc(task) + '" data-task="' + esc(task) + '">' + name + "</a>"
-        + '<a class="nt-task nt-mt-open" href="#task=' + esc(task) + '" data-task="' + esc(task) + '" title="' + esc(tw("crender.mine_open"))
-        + '" aria-label="' + esc(tw("crender.mine_open")) + '">' + ic("external-link") + "</a></span>";
-    }
-    function chuLink(t) {
-      return esc(t).replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>").replace(/__([^_]+?)__/g, "<strong>$1</strong>")
-        .replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, "$1<em>$2</em>");
-    }
-    // 4) link [](): outside URL -> new tab; vault file/folder -> opens in the app
-    raw = raw.replace(/\[([^\]]+)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g, function (_m, t, href) {
-      href = href.replace(/\s+(["']).*\1\s*$/, "").trim();
-      if (/^<.*>$/.test(href)) href = href.slice(1, -1).trim();   // [x](</path with spaces/a.html>)
-      // Chat only: the note editor must save the link back as written.
-      var ap = !_choTrinhSua && appCodePath(href);
-      if (ap) return put((t === ap ? "" : chuLink(t) + " ") + appCodeHtml(ap, esc(ap)));
-      var lt = localTarget(href);
-      if (lt && lt.local && canOpenLocal()) return put('<a ' + localLinkAttrs(lt.local) + ">" + chuLink(t) + "</a>");
-      if (lt && lt.local && !_choTrinhSua) return put(chuLink(t) + " <code>" + esc(lt.local) + "</code>");
-      if (lt && lt.vault) return put('<a ' + vaultLink(lt.vault) + ">" + chuLink(t) + "</a>");
-      var appRef = appFileRef(href);
-      if (appRef) return put('<a ' + vaultLink(appRef.path, "", appRef.brain) + ">" + chuLink(t) + "</a>");
-      // file:// to another brain or unresolved: still a vault link, so a click shows "not found" with near names.
-      var fu = fileUriPath(href);
-      if (fu != null) return put('<a ' + vaultLink(fu.replace(/^\/+/, "")) + ">" + chuLink(t) + "</a>");
-      // "#cs=<agent|workflow>:<slug>[:<session>]": the server links the partner chat that did the work. Not a new tab.
-      if (/^#cs=/.test(href)) {
-        var spec = href.slice(4);
-        // A stray % throws inside .replace() and would break the whole message: keep the raw (ASCII) string.
-        try { spec = decodeURIComponent(spec); } catch (err) {}
-        return put('<a class="nt-cs" href="' + esc(href) + '" title="' + esc(href) + '" data-cs="' + esc(spec) + '">' + chuLink(t) + "</a>");
-      }
-      // Link to one Inbox conversation: "#ht=<id>". A report about a customer carries it so the owner opens that chat in one tap.
-      var ht = /^#ht=([1-9][0-9]{0,11})$/.exec(href);
-      if (ht) return put('<a class="nt-ht" href="#ht=' + ht[1] + '" data-ht="' + ht[1] + '">' + chuLink(t) + "</a>");
-      // Link to one item of the Tasks page: "#task=<k|m|r>:<id>" (console.js openTaskLink). A reminder of "Mine" carries it.
-      var tk = /^#task=([kmr]:[\w.-]{1,80})$/.exec(href);
-      if (tk) return put('<a class="nt-task" href="#task=' + esc(tk[1]) + '" data-task="' + esc(tk[1]) + '">' + chuLink(t) + "</a>");
-      // "#mt=<h|t|a>:<id>@<YYYY-MM-DD>@<brain, URL-encoded>": the card of one of the owner's own tasks under its reminder
-      // (server/my_tasks.py chat_card), drawn like its row on the Tasks page: tick box (a habit's ring turns into a
-      // flame), name, open button. The tick is the same call as the Tasks page's; the owner's click is what does it.
-      var mt = /^#mt=([hta]):([\w.-]{1,80})@(\d{4}-\d{2}-\d{2})@([\w%.~-]{1,400})$/.exec(href);
-      if (mt) return put(mineCard(mt[1], mt[2], mt[3], mt[4], t));
-      if (/^(https?:|mailto:)/i.test(href)) return put('<a href="' + esc(href) + '" title="' + esc(href) + '" target="_blank" rel="noopener">' + chuLink(t) + "</a>");
-      // Only vault paths are decoded (they name a file on disk); real URLs keep their encoding. See decodeVaultPath.
-      if (isVaultRel(href)) {
-        var vp = decodeVaultPath(href);
-        var lk = '<a ' + vaultLink(vp) + ">" + chuLink(t) + "</a>";
-        // An audio file in the brain (a voice note, server/voice_note.py) gets a player by its link; a video one too.
-        var vf = vp.split(/[?#]/)[0], url = esc(fileUrl(vp.replace(/^\.?\//, "")));
-        if (AUDIO_EXT_RE.test(vf)) lk = '<audio class="nt-audio" controls preload="none" src="' + url + '"></audio> ' + lk;
-        else if (VIDEO_EXT_RE.test(vf)) lk = '<video class="nt-video" controls playsinline preload="metadata" src="' + url + '"></video>' + lk;
-        return put(lk);
-      }
-      var resolved = resolveSrc(href);
-      return put('<a href="' + esc(resolved) + '" title="' + esc(resolved) + '" target="_blank" rel="noopener">' + chuLink(t) + "</a>");
-    });
-    // 4b) URL tran (AI go thang, khong boc markdown) -> tu thanh link mo tab moi. Chay SAU khi link/anh/
-    //     code da cat vao placeholder (sentinel) nen khong dung vao chung; loai dau cau/ngoac o duoi URL.
-    raw = raw.replace(new RegExp("(^|[^\\]\"'=/])(\\bhttps?:\\/\\/[^\\s<>()\\[\\]" + OPEN + CLOSE + "]+)", "g"), function (_m, pre, url) {
-      var trail = "", tm = /[.,;:!?)\]}'"]+$/.exec(url);
-      if (tm) { trail = tm[0]; url = url.slice(0, url.length - trail.length); }
-      return pre + put('<a href="' + esc(url) + '" title="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url) + "</a>") + trail;
-    });
-    // 5) bang markdown
-    raw = raw.replace(/(^\|.+\|[ \t]*\n\|[ \t:|-]+\|[ \t]*\n(?:\|.*\|[ \t]*\n?)*)/gm, function (tbl) {
-      return "\n" + put(tableHtml(tbl)) + "\n";
-    });
+	// ---- formulas (KaTeX) ----
+	// KaTeX comes from the CDN the first time a formula shows up. Until it arrives, or offline, the
+	// TeX stays visible as text in a .nt-math element, and those are drawn in place once it loads.
+	// KaTeX escapes its input and runs with trust off, so \href and friends add no markup. Both
+	// files are pinned by SRI hash; a changed CDN file is refused and the formula stays text. New
+	// version: `npm pack katex@X`, then `openssl dgst -sha384 -binary dist/<file> | openssl base64 -A`.
+	var KATEX_VERSION = '0.16.11',
+		katexStage = 0; // 0 idle, 1 loading, 2 ready, 3 failed
+	var KATEX_HASHES = {
+		js: 'sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg',
+		css: 'sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+',
+	};
+	const katexOptions = (block) => ({
+		displayMode: !!block,
+		throwOnError: false,
+		strict: 'ignore',
+		trust: false,
+		output: 'htmlAndMathml',
+	});
+	const renderPendingMath = (scope) => {
+		var katexLib = window.katex;
+		if (!katexLib || !scope || !scope.querySelectorAll) return;
+		Array.prototype.forEach.call(scope.querySelectorAll('.nt-math[data-tex]'), (node) => {
+			var isBlock = node.classList.contains('nt-math-d');
+			try {
+				katexLib.render(node.getAttribute('data-tex'), node, katexOptions(isBlock));
+				node.removeAttribute('data-tex');
+			} catch {}
+		});
+	};
+	const pinnedElement = (tag, props) => {
+		var el = document.createElement(tag);
+		Object.assign(el, props, { crossOrigin: 'anonymous' });
+		return el;
+	};
+	const requestKatex = () => {
+		if (katexStage || typeof document === 'undefined' || !document.head) return;
+		katexStage = 1;
+		var cdn = `https://cdn.jsdelivr.net/npm/katex@${KATEX_VERSION}/dist/`;
+		document.head.appendChild(
+			pinnedElement('link', {
+				rel: 'stylesheet',
+				href: cdn + 'katex.min.css',
+				integrity: KATEX_HASHES.css,
+			}),
+		);
+		var script = pinnedElement('script', { src: cdn + 'katex.min.js', integrity: KATEX_HASHES.js });
+		script.onload = () => {
+			katexStage = window.katex ? 2 : 3;
+			renderPendingMath(document);
+		};
+		script.onerror = () => {
+			katexStage = 3;
+		};
+		document.head.appendChild(script);
+	};
+	const formulaHtml = (tex, block) => {
+		var katexLib = typeof window !== 'undefined' ? window.katex : null;
+		if (katexLib) {
+			try {
+				var markup = katexLib.renderToString(tex, katexOptions(block));
+				return block ? `<div class="nt-math-block">${markup}</div>` : markup;
+			} catch {}
+		}
+		requestKatex();
+		var tagName = block ? 'div' : 'span';
+		var classes = block ? 'nt-math nt-math-d nt-math-block' : 'nt-math';
+		var shown = block ? `$$${tex}$$` : `$${tex}$`;
+		return `<${tagName} class="${classes}" data-tex="${escapeHtml(tex)}">${escapeHtml(shown)}</${tagName}>`;
+	};
+	// $$..$$, \[..\], \(..\) and $..$ in text whose code is already stashed. A single $ opens only
+	// before a non-space and closes only after one with no digit next, so "$5 and $10" stays money.
+	const extractFormulas = (text, stash) => {
+		const blockFormula = (whole, tex) =>
+			tex.trim() ? `\n${stash(formulaHtml(tex.trim(), true))}\n` : whole;
+		return text
+			.replace(/\$\$([\s\S]+?)\$\$/g, blockFormula)
+			.replace(/\\\[([\s\S]+?)\\\]/g, blockFormula)
+			.replace(/\\\(([^\n]+?)\\\)/g, (whole, tex) => stash(formulaHtml(tex.trim(), false)))
+			.replace(
+				/(^|[^\\$\w])\$(?=\S)([^$\n]*?\S)\$(?![\d$])/g,
+				(whole, lead, tex) => lead + stash(formulaHtml(tex, false)),
+			);
+	};
 
-    // 6) parse block phan con lai
-    var html = blockParse(raw);
+	// ---- inline marks ----
+	// Bold, italic, strike and line breaks, then markdown backslash escapes are removed last. Doing
+	// that last matters twice: "\*" stays a literal star, and the editor stops piling up backslashes
+	// (its converter writes "1\." which would otherwise come back as "1\\." on the next save).
+	// Code is already in placeholders, so none of this touches it.
+	var INLINE_RULES = [
+		[/\*\*([^*]+)\*\*/g, '<strong>$1</strong>'],
+		[/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>'],
+		[/~~([^~]+)~~/g, '<del>$1</del>'],
+		[/\b_([^_\n]+)_\b/g, '<em>$1</em>'],
+		[/\n/g, '<br>'],
+		[/\\([\\`*_{}\[\]()#+\-.!>~|])/g, '$1'],
+	];
+	const inlineHtml = (text) =>
+		INLINE_RULES.reduce((html, rule) => html.replace(rule[0], rule[1]), escapeHtml(text));
 
-    // 7) tra lai placeholder (lap vai lan vi co the long: link trong bang, ...)
-    var reIns = new RegExp(OPEN + tag + "(\\d+)" + CLOSE, "g");
-    var reHas = new RegExp(OPEN + tag + "\\d+" + CLOSE);
-    for (var pass = 0; pass < 6 && reHas.test(html); pass++) {
-      html = html.replace(reIns, function (_m, idx) { return ph[+idx] != null ? ph[+idx] : ""; });
-    }
-    return html;
-  }
+	// ---- block structure (line based) ----
+	var LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+	const startsListItem = (line) => /^(\s*)([-*+]|\d+[.)])\s+/.test(line);
+	const listEntry = (match) => {
+		var body = match[3];
+		var tickMatch = /^\[([ xX])\]\s+(.*)$/.exec(body);
+		return {
+			indent: match[1].replace(/\t/g, '    ').length,
+			ordered: /\d/.test(match[2]),
+			checked: tickMatch ? /[xX]/.test(tickMatch[1]) : null,
+			lines: [tickMatch ? tickMatch[2] : body],
+			children: [],
+		};
+	};
+	// Lines of one list -> nested <ul>/<ol>. A line that is not an item continues the previous one;
+	// nesting follows indentation.
+	const listHtml = (source) => {
+		var entries = [];
+		source.forEach((line) => {
+			var match = LIST_ITEM.exec(line);
+			if (match) entries.push(listEntry(match));
+			else if (entries.length) entries[entries.length - 1].lines.push(line.trim());
+		});
+		var top = { children: [], indent: -1 };
+		var chain = [top];
+		entries.forEach((entry) => {
+			while (chain.length > 1 && entry.indent <= chain[chain.length - 1].indent) chain.pop();
+			chain[chain.length - 1].children.push(entry);
+			chain.push(entry);
+		});
+		return nestedListHtml(top.children);
+	};
+	const nestedListHtml = (entries) => {
+		if (!entries.length) return '';
+		var listTag = entries[0].ordered ? 'ol' : 'ul';
+		var items = entries.map((entry) => {
+			var isTask = entry.checked != null;
+			var tick = isTask
+				? `<input type="checkbox" class="md-cb" contenteditable="false"${entry.checked ? ' checked' : ''}> `
+				: '';
+			var nested = entry.children.length ? nestedListHtml(entry.children) : '';
+			return `<li${isTask ? ' class="task-item"' : ''}>${tick}${inlineHtml(entry.lines.join(' '))}${nested}</li>`;
+		});
+		return `<${listTag}>${items.join('')}</${listTag}>`;
+	};
+	const isIndented = (line) => /^\s+\S/.test(line);
+	const isBlank = (line) => /^\s*$/.test(line);
+	// Collects the rows of a list starting at `pos`: items, indented continuations, and blank lines
+	// that are followed by more of the list. Returns the index after the list.
+	const takeList = (rows, pos, into) => {
+		var total = rows.length;
+		while (pos < total) {
+			if (startsListItem(rows[pos]) || isIndented(rows[pos])) {
+				into.push(rows[pos++]);
+				continue;
+			}
+			var next = rows[pos + 1];
+			var continues = pos + 1 < total && (startsListItem(next) || isIndented(next));
+			if (!isBlank(rows[pos]) || !continues) break;
+			pos++;
+		}
+		return pos;
+	};
+	const blocksHtml = (source) => {
+		var rows = source.split('\n');
+		var parts = [];
+		var paragraph = [];
+		var pos = 0;
+		const closeParagraph = () => {
+			if (!paragraph.length) return;
+			parts.push(`<p>${inlineHtml(paragraph.join('\n'))}</p>`);
+			paragraph = [];
+		};
+		// A line holding only a stashed block (code, table, picture...) is emitted as it is.
+		var SLOT_LINE = new RegExp(`^\\s*${PH_START}${slotTag}\\d+${PH_END}\\s*$`);
+		while (pos < rows.length) {
+			var row = rows[pos];
+			var heading = /^(#{1,6})\s+(.*)$/.exec(row);
+			if (
+				isBlank(row) ||
+				SLOT_LINE.test(row) ||
+				heading ||
+				/^\s*([-*_])\s*(?:\1\s*){2,}$/.test(row)
+			)
+				closeParagraph();
+			if (isBlank(row)) {
+				pos++;
+			} else if (SLOT_LINE.test(row)) {
+				parts.push(row.trim());
+				pos++;
+			} else if (heading) {
+				var level = heading[1].length;
+				parts.push(`<h${level}>${inlineHtml(heading[2].trim())}</h${level}>`);
+				pos++;
+			} else if (/^\s*([-*_])\s*(?:\1\s*){2,}$/.test(row)) {
+				parts.push('<hr>');
+				pos++;
+			} else if (/^\s*>\s?/.test(row)) {
+				closeParagraph();
+				var quoted = [];
+				for (; pos < rows.length && /^\s*>\s?/.test(rows[pos]); pos++)
+					quoted.push(rows[pos].replace(/^\s*>\s?/, ''));
+				parts.push(`<blockquote>${blocksHtml(quoted.join('\n'))}</blockquote>`);
+			} else if (startsListItem(row)) {
+				closeParagraph();
+				var listRows = [];
+				pos = takeList(rows, pos, listRows);
+				parts.push(listHtml(listRows));
+			} else {
+				paragraph.push(row);
+				pos++;
+			}
+		}
+		closeParagraph();
+		return parts.join('\n');
+	};
 
-  // ================================================================ ARTIFACT PANEL (chi trong trinh duyet)
-  // Day la HOP THOAI GIUA MAN HINH chu khong con la ngan keo ep sat le phai.
-  // Loi da gap: mo mot khoi ma trong file .md thi khung nam dinh mep phai, chu chay
-  // thang sang phai vo han va phai keo ngang tung dong de doc. Ba thu doi cung luc:
-  //   - .nt-artpanel thanh LOP PHU (overlay) toan man, hop that la .nt-ap-box o giua.
-  //   - Ma XUONG DONG theo be ngang hop (luon xuong dong; nut bat/tat da bo).
-  //   - Bam ra ngoai hop la dong, dung thoi quen cua moi hop thoai khac trong app.
-  var panel = null, elTitle = null, elBody = null, elSub = null, curArt = null, curTab = "preview";
-  function buildPanel() {
-    if (panel) return panel;
-    panel = document.createElement("div");
-    panel.className = "nt-artpanel";
-    panel.innerHTML =
-      '<div class="nt-ap-box" role="dialog" aria-modal="true">' +
-        '<div class="nt-ap-head">' +
-          '<span class="nt-ap-meta">' +
-            '<span class="nt-ap-title">Artifact</span>' +
-            '<span class="nt-ap-sub"></span>' +
-          "</span>" +
-          '<span class="nt-ap-tabs">' +
-            '<button class="nt-ap-tab active" data-tab="preview">' + esc(tw("crender.ap_preview")) + "</button>" +
-            '<button class="nt-ap-tab" data-tab="code">' + esc(tw("crender.ap_source")) + "</button>" +
-          "</span>" +
-          '<span class="nt-ap-actions">' +
-            '<button class="nt-ap-btn" data-act="copy" title="' + esc(tw("crender.ap_copy")) + '">' + ic("copy") + "</button>" +
-            '<button class="nt-ap-btn" data-act="download" title="' + esc(tw("common.download")) + '">' + ic("download") + "</button>" +
-            '<button class="nt-ap-btn nt-ap-close" data-act="close" title="' + esc(tw("crender.close_esc")) + '">' + ic("x") + '</button>' +
-          "</span>" +
-        "</div>" +
-        '<div class="nt-ap-body"></div>' +
-        // Dong nhac chi hien khi dang nhin MA (xem .nt-ap-oncode): noi ro cho sua o dau va sua
-        // xong dung vao dau, de nguoi dung khong tuong sua la luu duoc vao tin nhan.
-        '<div class="nt-ap-foot">' + esc(tw("crender.ap_edit_hint")) + "</div>" +
-      "</div>";
-    document.body.appendChild(panel);
-    elTitle = panel.querySelector(".nt-ap-title");
-    elSub = panel.querySelector(".nt-ap-sub");
-    elBody = panel.querySelector(".nt-ap-body");
-    panel.addEventListener("click", onPanelClick);
-    return panel;
-  }
-  function syncTabs() {
-    if (!panel) return;
-    panel.querySelectorAll(".nt-ap-tab").forEach(function (b) {
-      b.classList.toggle("active", b.dataset.tab === curTab);
-    });
-    // Lop nay chi dung de hien dong nhac "bam vao ma de sua" va cho hop om lay noi dung: chi
-    // co nghia khi dang nhin MA (the loai "code" khong co tab nao khac).
-    panel.classList.toggle("nt-ap-oncode",
-                           curTab === "code" || (curArt && curArt.type === "code"));
-  }
-  function openArtifact(id) {
-    var art = registry[id];
-    if (!art) return;
-    buildPanel();
-    // Ban SAO: nguoi dung sua ma ngay trong khung, ma registry giu ban goc de tin nhan va lan
-    // mo sau khong bi lech. Dong khung la bo phan sua (Sao chep/Tai xuong da lay roi).
-    curArt = { type: art.type, lang: art.lang, code: art.code };
-    elTitle.textContent = artTitle(art.type, art.lang);
-    // Dong phu nhac lai dung so dong ghi tren the vua bam, de nguoi mo biet minh mo trung
-    // cai minh dinh mo - mot note co the co nam sau khoi ma giong het nhau ve tieu de.
-    if (elSub) elSub.textContent = tw("crender.art_lines_n", { count: art.code.split("\n").length });
-    var hasPreview = art.type !== "code";
-    panel.classList.toggle("no-preview", !hasPreview);
-    curTab = hasPreview ? "preview" : "code";
-    syncTabs();
-    renderTab();
-    panel.classList.add("open");
-    document.body.classList.add("nt-artpanel-open");
-    var x = panel.querySelector(".nt-ap-close");
-    if (x) x.focus();   // tieu diem vao trong hop: Esc va Tab khong con lac ra trang dang bi che
-  }
-  function closePanel() {
-    if (!panel) return;
-    panel.classList.remove("open");
-    document.body.classList.remove("nt-artpanel-open");
-    dropZoom();
-    if (elBody) elBody.innerHTML = "";   // don iframe/srcdoc
-    curArt = null;
-  }
-  function frame(sandbox, srcdoc) {
-    var f = document.createElement("iframe");
-    f.className = "nt-ap-frame";
-    f.setAttribute("sandbox", sandbox);
-    f.setAttribute("referrerpolicy", "no-referrer");
-    f.srcdoc = srcdoc;
-    return f;
-  }
-  function renderTab() {
-    var art = curArt; if (!art || !elBody) return;
-    dropZoom();
-    if (curTab === "code" || art.type === "code") {
-      // SUA DUOC ("mo file khong co cho edit"). Van to mau nhu cu; sua
-      // xong thi doc lai bang textContent, nen cac <span> to mau bi xe le khong anh huong gi.
-      // plaintext-only de dan tu noi khac vao khong keo theo dinh dang; trinh duyet cu khong
-      // biet gia tri nay thi rot ve "true" (van doc bang textContent nen van dung).
-      elBody.innerHTML = '<pre class="nt-ap-code code-block" spellcheck="false">' +
-        highlight(art.code, art.lang) + "</pre>";
-      var pre = elBody.firstChild;
-      pre.setAttribute("contenteditable", "plaintext-only");
-      if (pre.contentEditable !== "plaintext-only") pre.setAttribute("contenteditable", "true");
-      pre.addEventListener("input", function () {
-        if (curArt === art) {
-          art.code = pre.textContent;
-          if (elSub) elSub.textContent = tw("crender.art_lines_n", { count: art.code.split("\n").length });
-        }
-      });
-      return;
-    }
-    if (art.type === "html") {
-      elBody.innerHTML = "";
-      elBody.appendChild(frame("allow-scripts allow-forms allow-popups allow-modals", art.code));
-      return;
-    }
-    if (art.type === "svg") {
-      // an <img> of the svg instead of a sandboxed iframe, so it zooms and pans ("cannot
-      // zoom"). An <img> never runs scripts inside the svg, the same guarantee the empty sandbox gave.
-      elBody.innerHTML = '<div class="nt-ap-svg"></div>';
-      var box = elBody.firstChild;
-      var img = document.createElement("img");
-      img.alt = "";
-      img.draggable = false;
-      var nat = svgCodeSize(art.code);
-      try { img.src = URL.createObjectURL(new Blob([art.code], { type: "image/svg+xml" })); } catch (e) { return; }
-      box.appendChild(img);
-      img.onload = function () {
-        try { URL.revokeObjectURL(img.src); } catch (e) {}
-        if (curArt !== art) return;
-        if (!nat) nat = { w: img.naturalWidth || 800, h: img.naturalHeight || 600 };
-        zoomOn(box, img, nat);
-      };
-      return;
-    }
-    if (art.type === "mermaid") {
-      elBody.innerHTML = '<div class="nt-ap-mermaid">' + esc(tw("crender.mm_drawing")) + "</div>";
-      renderMermaid(art.code, elBody.querySelector(".nt-ap-mermaid"), function (host) {
-        var svg = host.querySelector("svg");
-        if (svg && curArt === art && window.NaotaPanZoom) zoomOn(host, svg, window.NaotaPanZoom.svgSize(svg));
-      });
-      return;
-    }
-  }
-  // Zoom and pan on what the viewer shows (pan-zoom.js). One at a time: a new tab or a closed panel drops the old one.
-  var curPz = null;
-  function zoomOn(box, content, nat) {
-    dropZoom();
-    if (window.NaotaPanZoom) curPz = window.NaotaPanZoom.attach(box, content, nat);
-  }
-  function dropZoom() { if (curPz) { try { curPz.destroy(); } catch (e) {} curPz = null; } }
-  // Natural size from the svg text (viewBox, else width/height), or null to read it off the loaded <img>.
-  function svgCodeSize(code) {
-    try {
-      var svg = new DOMParser().parseFromString(code, "image/svg+xml").documentElement;
-      var vb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
-      if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) return { w: vb[2], h: vb[3] };
-      var w = parseFloat(svg.getAttribute("width")), h = parseFloat(svg.getAttribute("height"));
-      if (w > 0 && h > 0) return { w: w, h: h };
-    } catch (e) {}
-    return null;
-  }
-  function onPanelClick(e) {
-    // Bam vao chinh LOP PHU (ngoai hop) la dong. An toan tuyet doi o day: khung nay chi de
-    // XEM, khong co nhanh nao "dong tuc la dong y" nhu mot hop thoai xac nhan.
-    if (e.target === panel) { closePanel(); return; }
-    var t = e.target.closest ? e.target.closest("[data-tab],[data-act]") : null;
-    if (!t) return;
-    if (t.dataset.tab) { curTab = t.dataset.tab; syncTabs(); renderTab(); return; }
-    var act = t.dataset.act;
-    if (act === "close") closePanel();
-    else if (act === "copy" && curArt) copyText(curArt.code, t);
-    else if (act === "download" && curArt) downloadArt(curArt);
-  }
-  function copyText(text, btn) {
-    copyPlain(text).then(function () {
-      // Nho lai innerHTML chu KHONG phai textContent: nut Copy la mot icon SVG, ma
-      // textContent cua no la chuoi rong - tra lai bang textContent thi sau mot giay nut
-      // trong khong, khong con gi de bam.
-      if (btn) { var o = btn.innerHTML; btn.innerHTML = ic("check", { cls: "ic-ok" }); setTimeout(function () { btn.innerHTML = o; }, 1000); }
-    });
-  }
-  // Copy plain text through the shared helper (chat-acts.js, clipboard API with a textarea fallback on plain HTTP).
-  // chat-acts.js loads after this file but before any click can happen; the inline copy is for pages without it.
-  function copyPlain(text) {
-    if (typeof window !== "undefined" && window.NaotaActs && window.NaotaActs.copy) return window.NaotaActs.copy(text);
-    var ta = document.createElement("textarea");
-    ta.value = text; ta.style.cssText = "position:fixed;opacity:0";
-    document.body.appendChild(ta); ta.select();
-    try { document.execCommand("copy"); } catch (e) {}
-    ta.remove();
-    return Promise.resolve(true);
-  }
-  function flashCodeCopied(btn, label) {
-    var old = btn.textContent;
-    btn.innerHTML = ic("check", { cls: "ic-ok" }) + " " + tw("app.copied");
-    setTimeout(function () { btn.textContent = label || old; }, 1200);
-  }
-  function extFor(art) {
-    if (art.type === "html") return "html";
-    if (art.type === "svg") return "svg";
-    if (art.type === "mermaid") return "mmd";
-    var map = { javascript: "js", js: "js", typescript: "ts", ts: "ts", python: "py", py: "py",
-      json: "json", css: "css", bash: "sh", sh: "sh", java: "java", go: "go", rust: "rs",
-      c: "c", cpp: "cpp", html: "html", sql: "sql", yaml: "yml", yml: "yml", md: "md" };
-    return map[(art.lang || "").toLowerCase()] || "txt";
-  }
-  function downloadArt(art) {
-    var blob = new Blob([art.code], { type: "text/plain;charset=utf-8" });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement("a");
-    a.href = url; a.download = "artifact-" + hashId(art.code).slice(1, 7) + "." + extFor(art);
-    document.body.appendChild(a); a.click();
-    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 400);
-  }
+	// ---- entry point: markdown -> html ----
+	// brain: the brain of the conversation the text belongs to ('' or null for the selected one),
+	// so every relative path in it resolves there. options.trinhSua: drawing the .md editor, where
+	// long code stays visible as code (see fenceHtml). options.thuMuc: folder of that .md, so its
+	// relative paths resolve like in Obsidian. options.anhV: the bubble's picture version. The
+	// conversion is synchronous, so these module-level switches never interleave.
+	const renderMarkdown = (source, brain, options) => {
+		var opts = options || {};
+		var saved = [renderBrain, forEditor, renderFolder, renderImageVersion];
+		renderImageVersion = String(opts.anhV || '');
+		renderBrain = brain == null || brain === '' ? null : String(brain);
+		forEditor = !!opts.trinhSua;
+		renderFolder = String(opts.thuMuc || '')
+			.replace(/^\.?\//, '')
+			.replace(/\/+$/, '');
+		try {
+			return convertMarkdown(source);
+		} finally {
+			[renderBrain, forEditor, renderFolder, renderImageVersion] = saved;
+		}
+	};
 
-  // ---- mermaid: lazy-load, offline thi suy giam thanh ma nguon ----
-  var mmState = 0, mmQueue = [], mmSeq = 0;   // 0 chua nap, 1 dang nap, 2 san sang, 3 hong
-  function loadMermaid(cb) {
-    if (mmState === 2) return cb(true);
-    if (mmState === 3) return cb(false);
-    mmQueue.push(cb);
-    if (mmState === 1) return;
-    mmState = 1;
-    var s = document.createElement("script");
-    s.src = "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js";
-    s.onload = function () {
-      try { window.mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" }); } catch (e) {}
-      mmState = 2; var q = mmQueue; mmQueue = []; q.forEach(function (c) { c(true); });
-    };
-    s.onerror = function () { mmState = 3; var q = mmQueue; mmQueue = []; q.forEach(function (c) { c(false); }); };
-    document.head.appendChild(s);
-  }
-  function renderMermaid(code, host, done) {
-    if (!host) return;
-    loadMermaid(function (ok) {
-      if (!ok || !window.mermaid) {
-        host.innerHTML = '<div class="nt-ap-note">' + esc(tw("crender.mm_offline")) + "</div>" +
-          '<pre class="code-block">' + esc(code) + "</pre>";
-        return;
-      }
-      var id = "jvmm" + (++mmSeq);
-      try {
-        window.mermaid.render(id, code).then(function (res) { host.innerHTML = res.svg; if (done) done(host); })
-          .catch(function () { host.innerHTML = '<div class="nt-ap-note">' + esc(tw("crender.mm_bad")) + '</div><pre class="code-block">' + esc(code) + "</pre>"; });
-      } catch (e) {
-        host.innerHTML = '<div class="nt-ap-note">' + esc(tw("crender.mm_bad")) + '</div><pre class="code-block">' + esc(code) + "</pre>";
-      }
-    });
-  }
+	// ---- streaming: how much of a growing answer is final ----
+	// Rendering the whole answer again on every streamed chunk cost a full parse and layout each
+	// time. settledLength(text, from) returns an index >= from such that text.slice(from, index) is
+	// made of complete top-level blocks; only text.slice(index) can still change. `from` is 0 or an
+	// earlier result. A wrong cut would show until the final render, so the rule is cautious:
+	//   - never inside a code fence (each ``` toggles, as the renderer reads them), an HTML comment
+	//     or the leading frontmatter;
+	//   - only at a blank line between two plain lines (text or headings); lists, tables, quotes
+	//     and indented text stay in the growing tail until plain text follows them;
+	//   - only before a complete line, so a half-written "- " or "```" is never judged.
+	var STRUCTURE_LINE = /^(\s*([-*+]|\d+[.)])\s|\s{2,}\S|\t|\s*\||\s*>|\s*-{3,}\s*$|\s*<!--)/;
+	// Fence state after one line: outside a fence the first ``` opens one (the rest of the line is
+	// its info string); inside, every ``` closes it and the remainder is text again. Returns
+	// [inFence, sawFence].
+	const fenceStateAfter = (row, open) => {
+		var inFence = open;
+		var sawFence = false;
+		for (var hit = row.indexOf('```'); hit !== -1; hit = row.indexOf('```', hit + 3)) {
+			sawFence = true;
+			if (!inFence) return [true, true];
+			inFence = false;
+		}
+		return [inFence, sawFence || inFence];
+	};
+	const settledLength = (source, from) => {
+		var text = String(source == null ? '' : source);
+		var pos = Math.max(0, from | 0);
+		var settled = pos;
+		if (pos === 0 && /^\uFEFF?---[ \t]*\r?\n/.test(text)) {
+			var meta = FRONTMATTER.exec(text);
+			if (!meta || meta[0].charAt(meta[0].length - 1) !== '\n') return 0; // still open
+			pos = meta[0].length;
+		}
+		var scan = {
+			inFence: false,
+			inComment: false,
+			afterBlank: false,
+			lastPlain: false,
+			started: false,
+		};
+		for (var eol = text.indexOf('\n', pos); eol !== -1; eol = text.indexOf('\n', pos)) {
+			var row = text.slice(pos, eol);
+			var rowStart = pos;
+			pos = eol + 1;
+			var plainRow = scanRow(scan, row);
+			if (plainRow === null) continue;
+			if (plainRow && scan.afterBlank && scan.lastPlain && scan.started) settled = rowStart;
+			if (!scan.inFence && opensComment(row)) {
+				scan.inComment = true;
+				plainRow = false;
+			}
+			scan.lastPlain = plainRow;
+			scan.afterBlank = false;
+			scan.started = true;
+		}
+		return settled;
+	};
+	const opensComment = (row) => {
+		var opener = row.lastIndexOf('<!--');
+		return opener !== -1 && row.indexOf('-->', opener) === -1;
+	};
+	// Advances the fence/comment state over one row. Returns null when the row is fully handled
+	// (inside a fence or a hidden comment, or blank), else whether it is plain text.
+	const scanRow = (scan, row) => {
+		var wasOpen = scan.inFence;
+		var state = fenceStateAfter(row, scan.inFence);
+		scan.inFence = state[0];
+		if (wasOpen || scan.inComment) {
+			if (!wasOpen) {
+				scan.inFence = false; // ``` inside a hidden comment is not a fence
+				if (row.indexOf('-->') !== -1) scan.inComment = false;
+			}
+			scan.lastPlain = false;
+			scan.afterBlank = false;
+			scan.started = true;
+			return null;
+		}
+		if (!row.trim()) {
+			scan.afterBlank = true;
+			return null;
+		}
+		return !state[1] && !STRUCTURE_LINE.test(row);
+	};
 
-  // ---------------------------------------------------------------- wikilink resolver (tim file dich trong vault)
-  // [[target]] thuong KHONG co duoi .md va co the chi la TEN note (kieu Obsidian) -> phai tim file that:
-  // 1) trung ca duong dan (path ket thuc bang "/<target>.md"), 2) trung TEN note o bat ky thu muc nao.
-  // Dung /files/search (server quet goc brain); uu tien .md, nhieu ket qua thi lay path ngan nhat.
-  var wkHome = null;      // { b: brain, v: home } - tien to 'nha' cua brain theo tran duyet
-  var wkCache = {};       // "brain|target" -> hit (chi cache khi TIM THAY)
-  function wkNoAccent(s) {
-    s = String(s == null ? "" : s);
-    try { s = s.normalize("NFD").replace(/[̀-ͯ]/g, ""); } catch (e) {}
-    return s.replace(/[\u0111\u0110]/g, "d").toLowerCase();
-  }
-  function wkGetHome(b) {
-    if (wkHome && wkHome.b === b) return Promise.resolve(wkHome.v);
-    return fetch("/files/list?brain=" + encodeURIComponent(b))
-      .then(function (r) { return r.ok ? r.json() : {}; })
-      .then(function (d) { var h = (d && d.home) || ""; wkHome = { b: b, v: h }; return h; })
-      .catch(function () { return ""; });
-  }
-  // Chi coi la "co duoi file" voi duoi THAT (ten note co dau cham kieu "Job ads N.bk" van la note .md)
-  var WK_EXT = /\.(md|markdown|txt|json|ya?ml|csv|pdf|png|jpe?g|gif|webp|bmp|svg|html?|css|js|ts|py|xlsx?|docx?|pptx?|mp[34]|wav|zip)$/i;
-  function wkResolve(target) {
-    var b = brainPath();
-    var t = String(target || "").split("#")[0].trim().replace(/\\/g, "/").replace(/^\.?\//, "").replace(/\/+$/, "");
-    if (!t) return Promise.resolve(null);
-    var key = b + "|" + wkNoAccent(t);
-    if (wkCache[key]) return Promise.resolve(wkCache[key]);
-    var hasExt = WK_EXT.test(t);
-    var want = wkNoAccent(t + (hasExt ? "" : ".md"));
-    var base = t.split("/").pop();
-    var q = hasExt ? base.replace(WK_EXT, "") : base;
-    return Promise.all([
-      wkGetHome(b),
-      // mode=name: the default mode=all also counts files that only mention q in their text, and with a
-      // short name like [[log]] those fill the 200 results before the walk reaches wiki/log.md, so the link missed.
-      fetch("/files/search?brain=" + encodeURIComponent(b) + "&q=" + encodeURIComponent(q) + "&limit=200&mode=name")
-        .then(function (r) { return r.ok ? r.json() : {}; }).catch(function () { return {}; }),
-    ]).then(function (rs) {
-      var home = rs[0] || "";
-      var items = (rs[1] && rs[1].items) || [];
-      var wantBase = wkNoAccent(q);
-      var best = null, bestScore = -1;
-      items.forEach(function (it) {
-        if (!it || !it.path) return;
-        var ceil = String(it.path).replace(/\\/g, "/");
-        var rel = (home && ceil.indexOf(home + "/") === 0) ? ceil.slice(home.length + 1) : ceil;
-        var n = wkNoAccent(rel);
-        var stem = wkNoAccent(String(it.name || "").replace(/\.[a-z0-9]+$/i, ""));
-        var score = -1;
-        if (n === want || n.slice(-(want.length + 1)) === "/" + want) score = 3;   // trung ca duong dan
-        else if (stem === wantBase) score = 2;                                     // trung ten note (khac thu muc)
-        if (score < 0) return;
-        if ((it.ext || "").toLowerCase() === ".md") score += 0.5;                  // uu tien note .md
-        if (score > bestScore || (score === bestScore && best && rel.length < best.rel.length)) {
-          best = { ceil: ceil, rel: rel, name: it.name, ext: it.ext }; bestScore = score;
-        }
-      });
-      if (best) wkCache[key] = best;   // miss KHONG cache: note co the duoc tao sau
-      return best;
-    });
-  }
-  function openWikilink(wl) {
-    if (wl.classList.contains("nt-wl-busy")) return;
-    var tgt = wl.getAttribute("data-vault-path") || "";
-    if (!tgt) return;
-    wl.classList.add("nt-wl-busy");
-    // Nhanh .catch KHONG phai trang tri: lop 'nt-wl-busy' chan moi cu bam sau do, nen mot loi
-    // duy nhat khong ai bat la link do CHET HAN cho toi khi ve lai ca bai - dung trieu chung
-    // "thi thoang bam khong mo duoc file tiep theo". Go lop bận ra roi bao truot nhu khi khong
-    // tim thay: bam lai duoc, va thay ro la vua that bai.
-    wkResolve(tgt).then(function (hit) {
-      wl.classList.remove("nt-wl-busy");
-      if (!hit) {
-        wl.classList.add("nt-wl-miss");
-        wl.title = tw("crender.wl_miss");
-        setTimeout(function () { wl.classList.remove("nt-wl-miss"); }, 1500);
-        return;
-      }
-      moFileVault(hit.rel);
-    }).catch(function () {
-      wl.classList.remove("nt-wl-busy");
-      wl.classList.add("nt-wl-miss");
-      wl.title = tw("crender.wl_err");
-      setTimeout(function () { wl.classList.remove("nt-wl-miss"); }, 1500);
-    });
-  }
+	// Hidden HTML comments (the NAOTA_* control blocks) never show, even one still being streamed.
+	const stripHidden = (source) =>
+		String(source == null ? '' : source)
+			.replace(/<!--[\s\S]*?-->/g, '')
+			.replace(/<!--[\s\S]*$/, '');
 
-  // Mo mot FILE cua vault tu link (trong chat hoac trong ban render cua trinh sua).
-  //
-  // Uu tien TRINH SUA DINH - window.NaotaOpenNote, wrapper SAN CO cua console.js (cung cai
-  // click node do thi dung): nhan MOT chuoi path tuong doi GOC BRAIN, tu ghep tien to tran +
-  // suy ten/duoi, tu so cay toi dung nhanh. O trang Tro chuyen no CHIEM CHO khung chat
-  // (#chatPageEdit), o man chinh no noi len tren visual nao - cho do rong nen de la
-  // hop ly. KHONG duoc goi khac chu ky nay.
-  //
-  // Popup .jvfe-modal chi con la duong lui, dung hai truong hop: man HEP (duoi 860px thi
-  // khong con cho cho khung dinh, ma popup von co @media rieng cho man hep), va luc console.js
-  // chua kip nap. Loai file khong sua duoc (pdf, docx, zip...) khong can nhanh rieng: openNote
-  // da co san _neRenderDownload hien the file kem nut Mo tab moi / Tai ve.
-  // Node dang nam trong BAN RENDER cua mot trinh sua (editor cay, khung sua file bung giua
-  // man hinh, hay o ghi chu)? Dung de phan biet "chat chi doc" voi "dang mo file ra sua".
-  function trongTrinhSua(node) {
-    return !!(node && node.closest &&
-              node.closest('[contenteditable="true"], .jvfe-modal, .note-editor'));
-  }
+	// ---- inline code ----
+	// Naota's container code gets a note, an absolute path outside the brain becomes a local link
+	// (name shown, path in the tooltip) where that can work, and a brain path opens the file.
+	const inlineCodeHtml = (text) => {
+		var plainCode = `<code>${escapeHtml(text)}</code>`;
+		var containerPath = containerCodePath(text);
+		if (containerPath) return containerCodeHtml(containerPath, escapeHtml(text));
+		var absolute = absoluteFromCode(text);
+		if (absolute && absolute.local) {
+			if (!localLinksAllowed()) return plainCode;
+			var name = escapeHtml(baseNameOf(absolute.local));
+			return `<a ${localAnchorAttrs(absolute.local, 'nt-fcode')}><code>${name}</code></a>`;
+		}
+		var brainPath = absolute && absolute.vault ? absolute.vault : brainPathFromCode(text);
+		return brainPath ? `<a ${brainAnchorAttrs(brainPath, 'nt-fcode')}>${plainCode}</a>` : plainCode;
+	};
 
-  function moFileVault(rel) {
-    // Duong CHINH: console.js quyet dinh (file sua duoc -> trinh sua, con lai -> trang Tep tin).
-    // Gom ve mot cho vi deep-link `#open=` cung goi dung ham do; hai ban sao luat se lech nhau,
-    // ma trieu chung cua lech la "cung mot file luc thi sua duoc luc thi ve thu muc".
-    if (typeof window.NaotaOpenVaultPath === "function") { window.NaotaOpenVaultPath(rel); return; }
-    // Duoi day la duong lui cho ban console.js cu chua co ham do.
-    var hep = false;
-    try { hep = window.matchMedia("(max-width: 860px)").matches; } catch (e) {}
-    if (!hep && typeof window.NaotaOpenNote === "function") { window.NaotaOpenNote(rel); return; }
-    if (typeof window.NaotaEditFile === "function") { window.NaotaEditFile(rel); return; }
-    if (typeof window.NaotaOpenFiles === "function") window.NaotaOpenFiles(rel);
-  }
+	// ---- pictures in markdown ----
+	const wikiImageHtml = (target, extra) => {
+		var name = target.trim();
+		var candidates = imageCandidates(name);
+		var sizing = parseImageSize(extra);
+		var alt = (sizing && sizing.alias) || name;
+		return imageHtml(candidates[0] || imageSrc(name), alt, name, candidates.slice(1), {
+			wiki: true,
+			size: sizing,
+		});
+	};
+	const dropLinkTitle = (target) => target.replace(/\s+(["']).*\1\s*$/, '').trim();
+	const markdownImageHtml = (alt, target) => {
+		var src = dropLinkTitle(target);
+		if (pathFromFileUri(src) != null) {
+			var imgRef = fileRefFromHref(src);
+			if (imgRef) return imageHtml(rawFileUrl(imgRef.path, imgRef.brain), alt, imgRef.path);
+		}
+		if (isBrainRelative(src)) {
+			src = decodePercent(src);
+			var candidates = imageCandidates(src);
+			if (candidates.length) return imageHtml(candidates[0], alt, src, candidates.slice(1));
+		}
+		return imageHtml(imageSrc(src), alt, src);
+	};
 
-  // ---------------------------------------------------------------- tai file tren iPhone
-  // iPadOS 13+ khai minh la Mac, chi lo ra qua maxTouchPoints (cung luat voi install-nudge.js).
-  function laIOS() {
-    try {
-      var ua = navigator.userAgent || "";
-      return /iP(hone|ad|od)/.test(ua) || (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1);
-    } catch (e) { return false; }
-  }
-  var DUOI_ANH_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|heic)$/i;
-  var DUOI_PDF_RE = /\.pdf$/i;
-  var DUOI_XEM_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|heic|pdf|mp4|mov|m4v|webm|mp3|m4a|wav|aac|txt)$/i;
-  // Short notice at the bottom of the screen, same look as the Settings toast (.mp-toast).
-  var _localToastTimer = 0;
-  function localToast(text, isError) {
-    if (typeof document === "undefined") return;
-    var old = document.getElementById("jvLocalToast");
-    if (old) old.remove();
-    clearTimeout(_localToastTimer);
-    var n = document.createElement("div");
-    n.id = "jvLocalToast";
-    n.className = "mp-toast";
-    n.setAttribute("role", isError ? "alert" : "status");
-    if (isError) n.style.background = "var(--danger, #b42318)";
-    n.textContent = String(text || "");
-    document.body.appendChild(n);
-    _localToastTimer = setTimeout(function () { n.remove(); }, isError ? 5000 : 2500);
-  }
-  // Ask the server to open a file outside the brain with the owner's own app (see localTarget).
-  function openLocalFile(p) {
-    var fd = new FormData();
-    fd.append("path", p);
-    fd.append("brain", brainPath() || "brain");
-    fetch("/files/open-local", { method: "POST", body: fd }).then(function (r) {
-      return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, j: j }; });
-    }).then(function (res) {
-      if (!res.ok) { localToast((res.j && res.j.error) || tw("crender.open_local_fail"), true); return; }
-      localToast(tw(res.j.action === "reveal" ? "crender.revealed_local" : "crender.opened_local", { name: localName(p) }));
-    }).catch(function () { localToast(tw("crender.open_local_fail"), true); });
-  }
-  // Link nao la TAI FILE: co thuoc tinh download, hoac tro toi duong phuc vu file cua may chu
-  // (cung origin). Link #open= (mo trinh sua trong app) va link ngoai http khong dinh o day.
-  function laLinkTaiFile(a) {
-    if (a.hasAttribute("download")) return true;
-    var href = a.getAttribute("href") || "";
-    if (/^(blob|data):/i.test(href)) return false;       // khong co download thi khong phai tai
-    try {
-      var u = new URL(href, window.location.href);
-      if (u.origin !== window.location.origin) return false;
-      return /^\/(?:files\/(?:raw|zip|download)|upload\/raw)(?:\/|$)/i.test(u.pathname);
-    } catch (e) { return false; }
-  }
-  // blob:/data: (tai khoi code, file chan doan giong noi): cua so moi tren iOS khong doc duoc
-  // blob cua trang nay, nen dua qua bang chia se cua he dieu hanh ("Luu vao Tep").
-  function chiaSeBlob(href, ten) {
-    try {
-      fetch(href).then(function (r) { return r.blob(); }).then(function (b) {
-        var f = new File([b], ten || "file", { type: b.type || "application/octet-stream" });
-        if (navigator.canShare && navigator.canShare({ files: [f] })) return navigator.share({ files: [f] });
-        throw new Error("no-share");
-      }).catch(function (err) {
-        if (err && err.name === "AbortError") return;   // nguoi dung tu dong bang chia se
-        try { alert(tw("crender.ios_dl_fail")); } catch (e2) {}
-      });
-    } catch (e) {}
-  }
+	// ---- links in markdown ----
+	// Link text keeps bold and italic: the AI often writes [**Download**](...), and the link is
+	// stashed before emphasis runs, so it is applied here on the escaped text.
+	const labelHtml = (text) =>
+		escapeHtml(text)
+			.replace(/\*\*([^*]+?)\*\*/g, '<strong>$1</strong>')
+			.replace(/__([^_]+?)__/g, '<strong>$1</strong>')
+			.replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
+	const newTabAnchor = (url, inner) =>
+		`<a href="${escapeHtml(url)}" title="${escapeHtml(url)}" target="_blank" rel="noopener">${inner}</a>`;
+	// "#mt=<h|t|a>:<id>@<day>@<brain>": one of the owner's own tasks under its reminder, drawn like
+	// its row on the Tasks page: tick box (a habit's ring becomes a flame), name, open button.
+	const taskCardHtml = (kind, taskId, day, brainEnc, label) => {
+		var ref = escapeHtml('m:' + taskId);
+		var tickTip = escapeHtml(tw('crender.mine_check'));
+		var openTip = escapeHtml(tw('crender.mine_open'));
+		var lead =
+			kind === 'a'
+				? `<span class="nt-mt-ic">${icon('calendar')}</span>`
+				: `<button type="button" class="nt-mt-ck" role="checkbox" aria-checked="false" title="${tickTip}" ` +
+					`aria-label="${tickTip}"><i class="nt-mt-ring"></i>${kind === 'h' ? FLAME_SVG : icon('check')}</button>`;
+		return (
+			`<span class="nt-mt k-${kind}" data-id="${escapeHtml(taskId)}" data-date="${day}" data-brain="${escapeHtml(brainEnc)}">` +
+			lead +
+			`<a class="nt-task nt-mt-ti" href="#task=${ref}" data-task="${ref}">${labelHtml(label)}</a>` +
+			`<a class="nt-task nt-mt-open" href="#task=${ref}" data-task="${ref}" title="${openTip}" ` +
+			`aria-label="${openTip}">${icon('external-link')}</a></span>`
+		);
+	};
+	// A brain file link; an audio or video file also gets a player in front of it.
+	const brainLinkWithMedia = (href, inner) => {
+		var vaultPath = decodePercent(href);
+		var anchor = `<a ${brainAnchorAttrs(vaultPath)}>${inner}</a>`;
+		var barePath = vaultPath.split(/[?#]/)[0];
+		var src = escapeHtml(rawFileUrl(vaultPath.replace(/^\.?\//, '')));
+		if (AUDIO_TYPES.test(barePath))
+			return `<audio class="nt-audio" controls preload="none" src="${src}"></audio> ${anchor}`;
+		if (VIDEO_TYPES.test(barePath))
+			return `<video class="nt-video" controls playsinline preload="metadata" src="${src}"></video>${anchor}`;
+		return anchor;
+	};
+	// App-internal hash links. #cs=<agent|workflow>:<slug>[:<session>] opens the partner chat that
+	// did a job, #ht=<id> one inbox conversation, #task=<k|m|r>:<id> one item of the Tasks page.
+	const hashLinkHtml = (label, href) => {
+		if (/^#cs=/.test(href)) {
+			var target = href.slice(4);
+			try {
+				target = decodeURIComponent(target); // a stray % must not break the whole message
+			} catch {}
+			return `<a class="nt-cs" href="${escapeHtml(href)}" title="${escapeHtml(href)}" data-cs="${escapeHtml(target)}">${labelHtml(label)}</a>`;
+		}
+		var inboxMatch = /^#ht=([1-9][0-9]{0,11})$/.exec(href);
+		if (inboxMatch)
+			return `<a class="nt-ht" href="#ht=${inboxMatch[1]}" data-ht="${inboxMatch[1]}">${labelHtml(label)}</a>`;
+		var taskMatch = /^#task=([kmr]:[\w.-]{1,80})$/.exec(href);
+		if (taskMatch) {
+			var ref = escapeHtml(taskMatch[1]);
+			return `<a class="nt-task" href="#task=${ref}" data-task="${ref}">${labelHtml(label)}</a>`;
+		}
+		var cardMatch = /^#mt=([hta]):([\w.-]{1,80})@(\d{4}-\d{2}-\d{2})@([\w%.~-]{1,400})$/.exec(href);
+		if (cardMatch)
+			return taskCardHtml(cardMatch[1], cardMatch[2], cardMatch[3], cardMatch[4], label);
+		return null;
+	};
+	// Paths on the owner's computer, app file URLs and file: URIs. Returns null when none applies.
+	const fileLinkHtml = (label, href) => {
+		var absolute = classifyAbsolute(href);
+		var local = absolute && absolute.local;
+		if (local && localLinksAllowed())
+			return `<a ${localAnchorAttrs(local)}>${labelHtml(label)}</a>`;
+		if (local && !forEditor) return `${labelHtml(label)} <code>${escapeHtml(local)}</code>`;
+		if (absolute && absolute.vault)
+			return `<a ${brainAnchorAttrs(absolute.vault)}>${labelHtml(label)}</a>`;
+		var inAppRef = fileRefFromHref(href);
+		if (inAppRef)
+			return `<a ${brainAnchorAttrs(inAppRef.path, '', inAppRef.brain)}>${labelHtml(label)}</a>`;
+		// A file: URI into another brain, or one that did not resolve, still becomes a brain link,
+		// so a click reports "not found" with similar names.
+		var fileRef = pathFromFileUri(href);
+		if (fileRef != null)
+			return `<a ${brainAnchorAttrs(fileRef.replace(/^\/+/, ''))}>${labelHtml(label)}</a>`;
+		return null;
+	};
+	// [label](href): web links open a new tab, brain files open in the app. Only brain paths are
+	// percent-decoded; real URLs keep their encoding.
+	const linkHtml = (label, rawHref) => {
+		var href = dropLinkTitle(rawHref);
+		if (/^<.*>$/.test(href)) href = href.slice(1, -1).trim(); // [x](</path with spaces/a.html>)
+		// Chat only: the editor must save the link exactly as written.
+		var containerPath = !forEditor && containerCodePath(href);
+		if (containerPath) {
+			var prefix = label === containerPath ? '' : labelHtml(label) + ' ';
+			return prefix + containerCodeHtml(containerPath, escapeHtml(containerPath));
+		}
+		var markup = fileLinkHtml(label, href);
+		if (markup == null) markup = hashLinkHtml(label, href);
+		if (markup != null) return markup;
+		if (/^(https?:|mailto:)/i.test(href)) return newTabAnchor(href, labelHtml(label));
+		if (isBrainRelative(href)) return brainLinkWithMedia(href, labelHtml(label));
+		return newTabAnchor(imageSrc(href), labelHtml(label));
+	};
+	// A bare URL typed by the AI becomes a link too. Trailing punctuation stays outside it.
+	const bareUrlHtml = (url) => {
+		var trailMatch = /[.,;:!?)\]}'"]+$/.exec(url);
+		var tail = trailMatch ? trailMatch[0] : '';
+		var clean = url.slice(0, url.length - tail.length);
+		return { markup: newTabAnchor(clean, escapeHtml(clean)), tail: tail };
+	};
 
-  // ---------------------------------------------------------------- lightbox xem anh
-  // Bam anh trong chat -> mo lop xem phong to (kieu ChatGPT): anh vua man, co nut Tai ve,
-  // Mo tab moi, Dong; bam nen den hoac Esc de dong; bam vao anh de doi qua lai giua "vua man"
-  // va "co that" (1:1) roi keo xem chi tiet. Tren dien thoai co them pinch va keo mot ngon.
-  var _lb = null, _lbUrl = "", _lbTen = "", _lbDayLichSu = false;
-  // ("xem anh trong doan chat thi khong co slide de vuot trai vuot phai xem luon cac anh
-  // khac"): the lightbox is a gallery of every picture in the same chat. `_lbDs` = [{url, ten}], `_lbI` = the one shown,
-  // `_lbChuyen(buoc)` = go one picture back (-1) or on (+1), set while a lightbox is open (arrow keys use it).
-  var _lbDs = [], _lbI = 0, _lbChuyen = null;
+	// Pipeline. Each step stashes what it builds, so later steps (escaping, emphasis, blocks)
+	// never see it; the slots are put back at the end.
+	var BALANCED_TARGET = '([^()]*(?:\\([^()]*\\)[^()]*)*)'; // one level of (...) inside a target
+	var IMAGE_MD = new RegExp('!\\[([^\\]]*)\\]\\(' + BALANCED_TARGET + '\\)', 'g');
+	var LINK_MD = new RegExp('\\[([^\\]]+)\\]\\(' + BALANCED_TARGET + '\\)', 'g');
+	var TABLE_MD = /(^\|.+\|[ \t]*\n\|[ \t:|-]+\|[ \t]*\n(?:\|.*\|[ \t]*\n?)*)/gm;
+	const convertMarkdown = (source) => {
+		var slots = [];
+		var slot = (slotTag = drawSlotTag());
+		const stash = (fragment) => {
+			slots.push(fragment);
+			return PH_START + slot + (slots.length - 1) + PH_END;
+		};
+		const ownLine = (fragment) => `\n${stash(fragment)}\n`;
+		var text = String(source == null ? '' : source).replace(SENTINELS, '');
+		// NAOTA_CARD blocks (charts, tiles, buttons) are drawn before hidden comments are dropped.
+		if (typeof window !== 'undefined' && window.NaotaCard)
+			text = window.NaotaCard.replaceIn(text, stash);
+		text = stripHidden(text)
+			.replace(FRONTMATTER, (block) => stash(metadataHtml(block)) + '\n')
+			.replace(/```([^\n]*)\n([\s\S]*?)```/g, (whole, info, body) =>
+				ownLine(fenceHtml(info, body, false)),
+			)
+			// a fence still open at the end of a streaming answer
+			.replace(/```([^\n]*)\n([\s\S]*)$/, (whole, info, body) =>
+				ownLine(fenceHtml(info, body, true)),
+			)
+			.replace(/`([^`\n]+)`/g, (whole, code) => stash(inlineCodeHtml(code)));
+		// The editor skips formulas: its markdown converter cannot turn KaTeX back into TeX.
+		if (!forEditor) text = extractFormulas(text, stash);
+		var bareUrl = new RegExp(
+			`(^|[^\\]"'=/])(\\bhttps?:\\/\\/[^\\s<>()\\[\\]${PH_START}${PH_END}]+)`,
+			'g',
+		);
+		text = text
+			.replace(/!\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]/g, (whole, target, extra) =>
+				stash(wikiImageHtml(target, extra)),
+			)
+			.replace(/\[\[([^\[\]\n|]+?)(?:\|([^\[\]\n]*))?\]\]/g, (whole, target, alias) =>
+				stash(wikiAnchorHtml(target.trim(), alias)),
+			)
+			.replace(IMAGE_MD, (whole, alt, target) => stash(markdownImageHtml(alt, target)))
+			.replace(LINK_MD, (whole, label, href) => stash(linkHtml(label, href)))
+			.replace(bareUrl, (whole, lead, url) => {
+				var found = bareUrlHtml(url);
+				return lead + stash(found.markup) + found.tail;
+			})
+			.replace(TABLE_MD, (block) => ownLine(gridHtml(block)));
+		var markup = blocksHtml(text);
+		// Slots can nest (a link inside a table), so put them back in a few rounds.
+		var slotRe = new RegExp(`${PH_START}${slot}(\\d+)${PH_END}`, 'g');
+		var anySlotRe = new RegExp(`${PH_START}${slot}\\d+${PH_END}`);
+		for (var round = 0; round < 6 && anySlotRe.test(markup); round++) {
+			markup = markup.replace(slotRe, (whole, n) => (slots[+n] != null ? slots[+n] : ''));
+		}
+		return markup;
+	};
 
-  function lightboxPinchStep(state, from, to) {
-    var scale = Math.max(1, Math.min(4, state.scale * to.distance / from.distance));
-    var ratio = scale / state.scale;
-    return { scale: scale,
-      x: to.x - (from.x - state.x) * ratio,
-      y: to.y - (from.y - state.y) * ratio };
-  }
+	// ---- artifact viewer (browser only) ----
+	// A centred dialog over a full-screen overlay. Code wraps to the box width, and a click on the
+	// overlay outside the box closes it; nothing here commits anything, it only shows.
+	var viewer = null,
+		viewerTitle = null,
+		viewerBody = null,
+		viewerSub = null,
+		shownArtifact = null, // an editable copy of the artifact on screen
+		shownTab = 'preview';
+	const viewerButton = (action, tipKey, iconName, extraClass) =>
+		`<button class="${classWith('nt-ap-btn', extraClass)}" data-act="${action}" ` +
+		`title="${escapeHtml(tw(tipKey))}">${icon(iconName)}</button>`;
+	const viewerMarkup = () =>
+		[
+			'<div class="nt-ap-box" role="dialog" aria-modal="true">',
+			'<div class="nt-ap-head">',
+			'<span class="nt-ap-meta"><span class="nt-ap-title">Artifact</span><span class="nt-ap-sub"></span></span>',
+			'<span class="nt-ap-tabs">',
+			`<button class="nt-ap-tab active" data-tab="preview">${escapeHtml(tw('crender.ap_preview'))}</button>`,
+			`<button class="nt-ap-tab" data-tab="code">${escapeHtml(tw('crender.ap_source'))}</button>`,
+			'</span>',
+			'<span class="nt-ap-actions">',
+			viewerButton('copy', 'crender.ap_copy', 'copy'),
+			viewerButton('download', 'common.download', 'download'),
+			viewerButton('close', 'crender.close_esc', 'x', 'nt-ap-close'),
+			'</span>',
+			'</div>',
+			'<div class="nt-ap-body"></div>',
+			// Shown only on the code view: where edits happen and that they are not saved anywhere.
+			`<div class="nt-ap-foot">${escapeHtml(tw('crender.ap_edit_hint'))}</div>`,
+			'</div>',
+		].join('');
+	const ensureViewer = () => {
+		if (viewer) return viewer;
+		viewer = document.createElement('div');
+		viewer.className = 'nt-artpanel';
+		viewer.innerHTML = viewerMarkup();
+		document.body.appendChild(viewer);
+		viewerTitle = viewer.querySelector('.nt-ap-title');
+		viewerSub = viewer.querySelector('.nt-ap-sub');
+		viewerBody = viewer.querySelector('.nt-ap-body');
+		viewer.addEventListener('click', viewerClicked);
+		return viewer;
+	};
+	const markActiveTab = () => {
+		if (!viewer) return;
+		viewer.querySelectorAll('.nt-ap-tab').forEach((tab) => {
+			tab.classList.toggle('active', tab.dataset.tab === shownTab);
+		});
+		// The code view hint and the hugging box only apply while code is shown.
+		var onCode = shownTab === 'code' || (shownArtifact && shownArtifact.type === 'code');
+		viewer.classList.toggle('nt-ap-oncode', onCode);
+	};
+	const showLineCount = (code) => {
+		if (viewerSub)
+			viewerSub.textContent = tw('crender.art_lines_n', { count: code.split('\n').length });
+	};
+	// The viewer edits a copy, so the message and the next opening still see the original.
+	const showArtifact = (id) => {
+		var item = artifacts[id];
+		if (!item) return;
+		ensureViewer();
+		shownArtifact = { type: item.type, lang: item.lang, code: item.code };
+		viewerTitle.textContent = artifactTitle(item.type, item.lang);
+		// The line count repeats the card's, so the reader knows it is the card they meant.
+		showLineCount(item.code);
+		var previewable = item.type !== 'code';
+		viewer.classList.toggle('no-preview', !previewable);
+		shownTab = previewable ? 'preview' : 'code';
+		markActiveTab();
+		fillViewer();
+		viewer.classList.add('open');
+		document.body.classList.add('nt-artpanel-open');
+		// Focus inside the dialog, so Esc and Tab stay with it.
+		var closer = viewer.querySelector('.nt-ap-close');
+		if (closer) closer.focus();
+	};
+	const hideViewer = () => {
+		if (!viewer) return;
+		viewer.classList.remove('open');
+		document.body.classList.remove('nt-artpanel-open');
+		disposePanZoom();
+		if (viewerBody) viewerBody.innerHTML = ''; // drop the iframe and its document
+		shownArtifact = null;
+	};
+	const sandboxFrame = (permissions, markup) => {
+		var iframe = document.createElement('iframe');
+		iframe.className = 'nt-ap-frame';
+		iframe.setAttribute('sandbox', permissions);
+		iframe.setAttribute('referrerpolicy', 'no-referrer');
+		iframe.srcdoc = markup;
+		return iframe;
+	};
+	// Editable code: plaintext-only keeps pasted formatting out (older browsers fall back to true);
+	// the text is read back with textContent, so broken colour spans do not matter.
+	const fillCode = (item) => {
+		viewerBody.innerHTML = `<pre class="nt-ap-code code-block" spellcheck="false">${colorize(item.code, item.lang)}</pre>`;
+		var codeEl = viewerBody.firstChild;
+		codeEl.setAttribute('contenteditable', 'plaintext-only');
+		if (codeEl.contentEditable !== 'plaintext-only') codeEl.setAttribute('contenteditable', 'true');
+		codeEl.addEventListener('input', () => {
+			if (shownArtifact !== item) return;
+			item.code = codeEl.textContent;
+			showLineCount(item.code);
+		});
+	};
+	// SVG is shown as an <img> (zoomable, and an <img> never runs scripts inside the svg).
+	const fillSvg = (item) => {
+		viewerBody.innerHTML = '<div class="nt-ap-svg"></div>';
+		var holder = viewerBody.firstChild;
+		var pic = document.createElement('img');
+		pic.alt = '';
+		pic.draggable = false;
+		var natural = svgNaturalSize(item.code);
+		try {
+			pic.src = URL.createObjectURL(new Blob([item.code], { type: 'image/svg+xml' }));
+		} catch {
+			return;
+		}
+		holder.appendChild(pic);
+		pic.onload = () => {
+			try {
+				URL.revokeObjectURL(pic.src);
+			} catch {}
+			if (shownArtifact !== item) return;
+			if (!natural) natural = { w: pic.naturalWidth || 800, h: pic.naturalHeight || 600 };
+			enablePanZoom(holder, pic, natural);
+		};
+	};
+	const fillMermaid = (item) => {
+		viewerBody.innerHTML = `<div class="nt-ap-mermaid">${escapeHtml(tw('crender.mm_drawing'))}</div>`;
+		drawMermaid(item.code, viewerBody.querySelector('.nt-ap-mermaid'), (holder) => {
+			var svgEl = holder.querySelector('svg');
+			if (svgEl && shownArtifact === item && window.NaotaPanZoom)
+				enablePanZoom(holder, svgEl, window.NaotaPanZoom.svgSize(svgEl));
+		});
+	};
+	const fillViewer = () => {
+		var item = shownArtifact;
+		if (!item || !viewerBody) return;
+		disposePanZoom();
+		if (shownTab === 'code' || item.type === 'code') return fillCode(item);
+		if (item.type === 'html') {
+			viewerBody.innerHTML = '';
+			viewerBody.appendChild(
+				sandboxFrame('allow-scripts allow-forms allow-popups allow-modals', item.code),
+			);
+			return;
+		}
+		if (item.type === 'svg') return fillSvg(item);
+		if (item.type === 'mermaid') fillMermaid(item);
+	};
+	// Zoom and pan (pan-zoom.js) on what the viewer shows, one at a time.
+	var activePanZoom = null;
+	const enablePanZoom = (holder, target, size) => {
+		disposePanZoom();
+		if (window.NaotaPanZoom) activePanZoom = window.NaotaPanZoom.attach(holder, target, size);
+	};
+	const disposePanZoom = () => {
+		if (!activePanZoom) return;
+		try {
+			activePanZoom.destroy();
+		} catch {}
+		activePanZoom = null;
+	};
+	// Natural size from the svg source (viewBox, else width/height), or null to measure the <img>.
+	const svgNaturalSize = (source) => {
+		try {
+			var root = new DOMParser().parseFromString(source, 'image/svg+xml').documentElement;
+			var box = (root.getAttribute('viewBox') || '')
+				.trim()
+				.split(/[\s,]+/)
+				.map(Number);
+			if (box.length === 4 && box[2] > 0 && box[3] > 0) return { w: box[2], h: box[3] };
+			var width = parseFloat(root.getAttribute('width')),
+				height = parseFloat(root.getAttribute('height'));
+			if (width > 0 && height > 0) return { w: width, h: height };
+		} catch {}
+		return null;
+	};
+	const viewerClicked = (event) => {
+		if (event.target === viewer) return hideViewer(); // the overlay outside the box
+		var control = event.target.closest ? event.target.closest('[data-tab],[data-act]') : null;
+		if (!control) return;
+		if (control.dataset.tab) {
+			shownTab = control.dataset.tab;
+			markActiveTab();
+			fillViewer();
+			return;
+		}
+		var action = control.dataset.act;
+		if (action === 'close') hideViewer();
+		else if (action === 'copy' && shownArtifact) copyWithTick(shownArtifact.code, control);
+		else if (action === 'download' && shownArtifact) saveArtifact(shownArtifact);
+	};
+	// The button holds an SVG icon, so its markup (not its empty text) is saved and put back.
+	const copyWithTick = (text, button) => {
+		copyToClipboard(text).then(() => {
+			if (!button) return;
+			var before = button.innerHTML;
+			button.innerHTML = icon('check', { cls: 'ic-ok' });
+			setTimeout(() => {
+				button.innerHTML = before;
+			}, 1000);
+		});
+	};
+	// Plain-text copy through the shared helper in chat-acts.js (clipboard API with a textarea
+	// fallback on plain HTTP). It loads after this file but before any click; the local copy below
+	// only serves pages without it.
+	const copyToClipboard = (text) => {
+		if (typeof window !== 'undefined' && window.NaotaActs && window.NaotaActs.copy)
+			return window.NaotaActs.copy(text);
+		var area = document.createElement('textarea');
+		area.value = text;
+		area.style.cssText = 'position:fixed;opacity:0';
+		document.body.appendChild(area);
+		area.select();
+		try {
+			document.execCommand('copy');
+		} catch {}
+		area.remove();
+		return Promise.resolve(true);
+	};
+	const showCopied = (button, label) => {
+		var before = button.textContent;
+		button.innerHTML = `${icon('check', { cls: 'ic-ok' })} ${tw('app.copied')}`;
+		setTimeout(() => {
+			button.textContent = label || before;
+		}, 1200);
+	};
+	var KIND_EXT = { html: 'html', svg: 'svg', mermaid: 'mmd' };
+	var LANG_EXT = {
+		javascript: 'js',
+		js: 'js',
+		typescript: 'ts',
+		ts: 'ts',
+		python: 'py',
+		py: 'py',
+		json: 'json',
+		css: 'css',
+		bash: 'sh',
+		sh: 'sh',
+		java: 'java',
+		go: 'go',
+		rust: 'rs',
+		c: 'c',
+		cpp: 'cpp',
+		html: 'html',
+		sql: 'sql',
+		yaml: 'yml',
+		yml: 'yml',
+		md: 'md',
+	};
+	const fileExtension = (item) =>
+		KIND_EXT[item.type] || LANG_EXT[(item.lang || '').toLowerCase()] || 'txt';
+	const saveArtifact = (item) => {
+		var href = URL.createObjectURL(new Blob([item.code], { type: 'text/plain;charset=utf-8' }));
+		var link = document.createElement('a');
+		link.href = href;
+		link.download = `artifact-${contentId(item.code).slice(1, 7)}.${fileExtension(item)}`;
+		document.body.appendChild(link);
+		link.click();
+		setTimeout(() => {
+			URL.revokeObjectURL(href);
+			link.remove();
+		}, 400);
+	};
 
-  // Picture links that open the lightbox: a picture in any chat, and a customer's photo in the inbox (ht-media.js).
-  var LB_LINKS = "a.nt-img-link, a.ht-anh";
-  // Next index of a gallery of `n` pictures from `i` by `buoc` (-1, +1). No wrap: the first and last stay put.
-  function lightboxGalleryStep(n, i, buoc) {
-    if (!(n > 1)) return 0;
-    return Math.max(0, Math.min(n - 1, (Number(i) || 0) + (buoc < 0 ? -1 : buoc > 0 ? 1 : 0)));
-  }
-  // A finished one-finger move -> -1 (swiped right: previous), +1 (swiped left: next) or 0. Needs 50px and a mostly
-  // sideways move, so a tap or a vertical move never changes the picture.
-  function lightboxSwipe(dx, dy) {
-    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return 0;
-    return dx < 0 ? 1 : -1;
-  }
+	// ---- mermaid: loaded on demand; offline it falls back to the source ----
+	var mermaidStage = 0, // 0 idle, 1 loading, 2 ready, 3 failed
+		mermaidWaiters = [],
+		mermaidCounter = 0;
+	const settleMermaid = (ready) => {
+		mermaidStage = ready ? 2 : 3;
+		var waiting = mermaidWaiters;
+		mermaidWaiters = [];
+		waiting.forEach((fn) => fn(ready));
+	};
+	const requestMermaid = (callback) => {
+		if (mermaidStage === 2) return callback(true);
+		if (mermaidStage === 3) return callback(false);
+		mermaidWaiters.push(callback);
+		if (mermaidStage === 1) return;
+		mermaidStage = 1;
+		var script = document.createElement('script');
+		script.src = 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js';
+		script.onload = () => {
+			try {
+				window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' });
+			} catch {}
+			settleMermaid(true);
+		};
+		script.onerror = () => settleMermaid(false);
+		document.head.appendChild(script);
+	};
+	const mermaidFallback = (noteKey, source) =>
+		`<div class="nt-ap-note">${escapeHtml(tw(noteKey))}</div><pre class="code-block">${escapeHtml(source)}</pre>`;
+	const drawMermaid = (source, holder, after) => {
+		if (!holder) return;
+		requestMermaid((ready) => {
+			if (!ready || !window.mermaid) {
+				holder.innerHTML = mermaidFallback('crender.mm_offline', source);
+				return;
+			}
+			var renderId = 'jvmm' + ++mermaidCounter;
+			try {
+				window.mermaid
+					.render(renderId, source)
+					.then((result) => {
+						holder.innerHTML = result.svg;
+						if (after) after(holder);
+					})
+					.catch(() => {
+						holder.innerHTML = mermaidFallback('crender.mm_bad', source);
+					});
+			} catch {
+				holder.innerHTML = mermaidFallback('crender.mm_bad', source);
+			}
+		});
+	};
 
-  function lightboxClampPan(state, size) {
-    var maxX = Math.max(0, (size.imageWidth * state.scale - size.viewportWidth) / 2);
-    var maxY = Math.max(0, (size.imageHeight * state.scale - size.viewportHeight) / 2);
-    return { scale: state.scale,
-      x: Math.max(-maxX, Math.min(maxX, state.x)),
-      y: Math.max(-maxY, Math.min(maxY, state.y)) };
-  }
+	// ---- wikilinks: find the note a [[target]] means ----
+	// A target is often a bare note name with no extension (Obsidian style), so the real file is
+	// searched for: a full path match ("/<target>.md" at the end) ranks above a name match in any
+	// folder, a .md file above others, and a shorter path wins a tie. Uses /files/search.
+	var homeCache = null; // { b: brain, v: its home prefix }
+	var wikiHits = {}; // "brain|target" -> found file (only hits are kept)
+	const plainKey = (text) => {
+		var value = String(text == null ? '' : text);
+		try {
+			value = value.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+		} catch {}
+		return value.replace(/[\u0111\u0110]/g, 'd').toLowerCase();
+	};
+	const brainHome = (brain) => {
+		if (homeCache && homeCache.b === brain) return Promise.resolve(homeCache.v);
+		return fetch('/files/list?brain=' + encodeURIComponent(brain))
+			.then((res) => (res.ok ? res.json() : {}))
+			.then((data) => {
+				var home = (data && data.home) || '';
+				homeCache = { b: brain, v: home };
+				return home;
+			})
+			.catch(() => '');
+	};
+	// Only real extensions count, so a note named "Job ads N.bk" is still a note.
+	var KNOWN_EXT =
+		/\.(md|markdown|txt|json|ya?ml|csv|pdf|png|jpe?g|gif|webp|bmp|svg|html?|css|js|ts|py|xlsx?|docx?|pptx?|mp[34]|wav|zip)$/i;
+	const rankHit = (item, home, wantPath, wantName) => {
+		var fullPath = String(item.path).replace(/\\/g, '/');
+		var relPath =
+			home && fullPath.indexOf(home + '/') === 0 ? fullPath.slice(home.length + 1) : fullPath;
+		var pathKey = plainKey(relPath);
+		var stemKey = plainKey(String(item.name || '').replace(/\.[a-z0-9]+$/i, ''));
+		var rank = -1;
+		if (pathKey === wantPath || pathKey.slice(-(wantPath.length + 1)) === '/' + wantPath) rank = 3;
+		else if (stemKey === wantName) rank = 2;
+		if (rank >= 0 && (item.ext || '').toLowerCase() === '.md') rank += 0.5;
+		return { rank: rank, hit: { ceil: fullPath, rel: relPath, name: item.name, ext: item.ext } };
+	};
+	const findWikiTarget = (target) => {
+		var brain = activeBrain();
+		var clean = String(target || '')
+			.split('#')[0]
+			.trim()
+			.replace(/\\/g, '/')
+			.replace(/^\.?\//, '')
+			.replace(/\/+$/, '');
+		if (!clean) return Promise.resolve(null);
+		var cacheKey = brain + '|' + plainKey(clean);
+		if (wikiHits[cacheKey]) return Promise.resolve(wikiHits[cacheKey]);
+		var withExt = KNOWN_EXT.test(clean);
+		var wantPath = plainKey(clean + (withExt ? '' : '.md'));
+		var leaf = clean.split('/').pop();
+		var query = withExt ? leaf.replace(KNOWN_EXT, '') : leaf;
+		// mode=name: the default also matches files that merely mention the word, and for a short
+		// name like [[log]] those used to fill all 200 results before wiki/log.md was reached.
+		var searchUrl = `/files/search?brain=${encodeURIComponent(brain)}&q=${encodeURIComponent(query)}&limit=200&mode=name`;
+		var home = brainHome(brain);
+		var search = fetch(searchUrl)
+			.then((res) => (res.ok ? res.json() : {}))
+			.catch(() => ({}));
+		return Promise.all([home, search]).then((replies) => {
+			var root = replies[0] || '';
+			var found = (replies[1] && replies[1].items) || [];
+			var wantName = plainKey(query);
+			var pick = null,
+				bestRank = -1;
+			found.forEach((item) => {
+				if (!item || !item.path) return;
+				var scored = rankHit(item, root, wantPath, wantName);
+				if (scored.rank < 0) return;
+				var better =
+					scored.rank > bestRank ||
+					(scored.rank === bestRank && pick && scored.hit.rel.length < pick.rel.length);
+				if (!better) return;
+				pick = scored.hit;
+				bestRank = scored.rank;
+			});
+			if (pick) wikiHits[cacheKey] = pick; // a miss is not cached: the note may appear later
+			return pick;
+		});
+	};
+	// The busy class blocks further clicks, so every outcome, failures included, must clear it;
+	// a miss flashes briefly so the link stays clickable and the failure is visible.
+	const flashMiss = (wikiLink, tipKey) => {
+		wikiLink.classList.add('nt-wl-miss');
+		wikiLink.title = tw(tipKey);
+		setTimeout(() => {
+			wikiLink.classList.remove('nt-wl-miss');
+		}, 1500);
+	};
+	const followWikilink = (wikiLink) => {
+		if (wikiLink.classList.contains('nt-wl-busy')) return;
+		var target = wikiLink.getAttribute('data-vault-path') || '';
+		if (!target) return;
+		wikiLink.classList.add('nt-wl-busy');
+		findWikiTarget(target)
+			.then((match) => {
+				wikiLink.classList.remove('nt-wl-busy');
+				if (match) openBrainFile(match.rel);
+				else flashMiss(wikiLink, 'crender.wl_miss');
+			})
+			.catch(() => {
+				wikiLink.classList.remove('nt-wl-busy');
+				flashMiss(wikiLink, 'crender.wl_err');
+			});
+	};
 
-  // iPhone ("ấn nút tải về trên điện thoại thì nó đang mở 1 trang mới chứ không tải được
-  // ảnh"). iOS không cho trang web tải ảnh thẳng vào máy; đường lưu ảnh của iOS là bảng chia sẻ, có nút "Lưu hình ảnh".
-  // Bảng đó chỉ mở được NGAY trong cú bấm (đợi mạng xong mới gọi là iOS từ chối), nên ảnh đang xem được tải sẵn thành
-  // File từ lúc hiện lên; bấm Tải về là mở bảng chia sẻ liền. Chưa tải xong hay máy không chia sẻ được thì như cũ: mở ảnh
-  // ở cửa sổ mới để bấm giữ, "Lưu vào Ảnh".
-  var _lbTep = null;   // {url, file} của ảnh đang xem, chỉ trên iOS
-  function _lbDuoi(mime) {
-    var m = /^image\/(png|jpe?g|gif|webp|heic|bmp)/i.exec(mime || "");
-    return m ? "." + m[1].toLowerCase().replace("jpeg", "jpg") : "";
-  }
-  function _lbTenTep(ten, mime) {
-    ten = String(ten || "").split("?")[0] || "anh";
-    return /\.[a-z0-9]{2,5}$/i.test(ten) ? ten : ten + (_lbDuoi(mime) || ".jpg");
-  }
-  function _lbChuanBiTep(url, ten) {
-    _lbTep = null;
-    if (!url || !laIOS() || typeof fetch !== "function" || typeof File !== "function" || !navigator.canShare) return;
-    try {
-      fetch(url, { credentials: "same-origin" }).then(function (r) {
-        if (!r.ok) throw new Error("http " + r.status);
-        return r.blob();
-      }).then(function (b) {
-        if (_lbUrl !== url || !b || !b.size) return;          // đã sang ảnh khác
-        var f = new File([b], _lbTenTep(ten, b.type), { type: b.type || "image/jpeg" });
-        if (navigator.canShare({ files: [f] })) _lbTep = { url: url, file: f };
-      }).catch(function () {});
-    } catch (e) {}
-  }
-  function _lbTaiVe() {
-    if (!_lbUrl) return;
-    if (laIOS() && _lbTep && _lbTep.url === _lbUrl && navigator.share) {
-      var tep = _lbTep.file, xem = _lbUrl;
-      navigator.share({ files: [tep] }).catch(function (err) {
-        if (err && err.name === "AbortError") return;        // người dùng tự đóng bảng chia sẻ
-        window.open(xem, "_blank");
-      });
-      return;
-    }
-    var a = document.createElement("a");
-    // /files/raw?...&dl=1 la duong SERVER ep tai kem dung ten file (ke ca ten tieng Viet).
-    // Anh ngoai vault khong co duong do -> dua thuoc tinh download, cung lam gi hon duoc.
-    a.href = /\/(files|upload)\/raw\?/.test(_lbUrl) ? _lbUrl + "&dl=1" : _lbUrl;
-    a.download = _lbTen || "";
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-  // Go lop phu khoi DOM. KHONG dung vao lich su - dung cho luc THAY anh nay bang anh khac,
-  // noi buoc lich su da chen phai duoc GIU lai cho lan dong that. Bo qua cho nay la mo anh thu
-  // hai se history.back() roi pushState lai, va popstate cham chan sinh ra sau do dong nham
-  // dung cai vua mo.
-  function _goLopPhu() {
-    if (!_lb) return;
-    _lb.remove(); _lb = null; _lbUrl = ""; _lbTen = ""; _lbDs = []; _lbI = 0; _lbChuyen = null; _lbTep = null;
-    document.body.classList.remove("nt-lb-open");
-  }
-  function dongLightbox() {
-    if (!_lb) return;
-    _goLopPhu();
-    // Dong bang nut X / Esc / bam nen: nha luon buoc lich su da chen, khong thi nguoi dung phai
-    // bam Back mot cai "khong lam gi" truoc khi thuc su roi trang. (Cung thanh ngu voi
-    // file-editor.js - xem chu thich ben do.)
-    if (_lbDayLichSu) {
-      _lbDayLichSu = false;
-      try { history.back(); } catch (e) {}
-    }
-  }
-  // One picture link of a chat as {url, ten}.
-  function lbMuc(a) {
-    var img = a.querySelector ? a.querySelector("img") : null;
-    var href = a.getAttribute("href") || (img && img.src) || "";
-    if (a.classList && a.classList.contains("ht-anh")) {
-      return { url: href, ten: window.NaotaHtMedia && window.NaotaHtMedia.tenAnh ? window.NaotaHtMedia.tenAnh(href) : "" };
-    }
-    var vp = a.getAttribute("data-vault-path") || "";
-    // `data-img-ten` la ten do NGUOI GUI dat, dung cho anh khong nam trong vault (vd file vua
-    // dan vao khung chat, phuc vu qua /upload/raw?name=...). Suy ten tu href o day ra chu
-    // "raw" - dung ten endpoint lam ten anh, vua sai vua kho hieu.
-    var ten = a.getAttribute("data-img-ten") || "";
-    if (!ten) ten = vp ? vp.split("/").pop() : href.split("/").pop().split("?")[0];
-    return { url: href, ten: ten };
-  }
-  // The chat a picture belongs to: the nearest list that scrolls (main chat, Team chat, customer inbox, a bot test
-  // chat...), so the gallery holds that chat's pictures and nothing from another panel.
-  function lbVung(a) {
-    for (var el = a.parentElement; el && el !== document.body; el = el.parentElement) {
-      if (el.matches && el.matches("[data-lb-scope], .transcript, .tm-msgs, .tm-info-imgs")) return el;
-      var oy = getComputedStyle(el).overflowY;
-      if ((oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight) return el;
-    }
-    return document.body;
-  }
-  // Open the picture `a` with every picture of its chat, in the order they appear (same picture twice counts once).
-  function moTuLink(a) {
-    var links = Array.prototype.slice.call(lbVung(a).querySelectorAll(LB_LINKS));
-    if (links.indexOf(a) < 0) links = [a];
-    var ds = [], thay = {}, viTri = 0;
-    links.forEach(function (l) {
-      if (l.classList.contains("hong")) return;
-      var m = lbMuc(l);
-      if (!m.url) return;
-      if (l === a) viTri = thay[m.url] !== undefined ? thay[m.url] : ds.length;
-      if (thay[m.url] !== undefined) return;
-      thay[m.url] = ds.length;
-      ds.push(m);
-    });
-    var muc = ds[viTri] || lbMuc(a);
-    moLightbox(muc.url, muc.ten, ds, viTri);
-  }
+	// ---- opening brain files ----
+	// True inside a rendered editor (tree editor, the file popup, a note box): there links are for
+	// travelling and pictures are for editing, unlike the read-only chat.
+	const insideEditor = (node) =>
+		!!(node && node.closest && node.closest('[contenteditable="true"], .jvfe-modal, .note-editor'));
+	// console.js decides where a brain file opens (editor for text, Files page otherwise); the same
+	// rule serves #open= deep links. The fallbacks below are for an older console.js without it:
+	// the docked editor on wide screens, else the popup editor, else the Files page.
+	const openBrainFile = (relPath) => {
+		if (typeof window.NaotaOpenVaultPath === 'function')
+			return void window.NaotaOpenVaultPath(relPath);
+		var narrow = false;
+		try {
+			narrow = window.matchMedia('(max-width: 860px)').matches;
+		} catch {}
+		if (!narrow && typeof window.NaotaOpenNote === 'function')
+			return void window.NaotaOpenNote(relPath);
+		if (typeof window.NaotaEditFile === 'function') return void window.NaotaEditFile(relPath);
+		if (typeof window.NaotaOpenFiles === 'function') window.NaotaOpenFiles(relPath);
+	};
 
-  // `ds` (optional): every picture of the chat as [{url, ten}], `viTri` the index of this one. Without it the lightbox
-  // shows the one picture, as before (a file opened from the vault tree). `opts.note`: a plain text line under the bar.
-  function moLightbox(url, ten, ds, viTri, opts) {
-    _goLopPhu();
-    _lbUrl = url; _lbTen = ten || "";
-    _lbDs = Array.isArray(ds) && ds.length ? ds : [{ url: url, ten: ten || "" }];
-    _lbI = Math.max(0, Math.min(_lbDs.length - 1, Number(viTri) || 0));
-    var nhieu = _lbDs.length > 1;
-    _lb = document.createElement("div");
-    _lb.className = "nt-lb" + (nhieu ? " co-ds" : "");
-    _lb.innerHTML =
-      '<div class="nt-lb-bar">' +
-        '<span class="nt-lb-ten"></span>' +
-        (nhieu ? '<span class="nt-lb-dem" aria-live="polite"></span>' : "") +
-        '<span class="nt-lb-nut">' +
-          '<button type="button" data-lb="tai" title="' + esc(tw("crender.lb_dl_title")) + '">' + ic("download") + " " + esc(tw("common.download")) + "</button>" +
-          '<button type="button" data-lb="tab" title="' + esc(tw("crender.lb_tab")) + '">' + ic("external-link") + "</button>" +
-          '<button type="button" data-lb="dong" title="' + esc(tw("crender.close_esc")) + '">' + ic("x") + "</button>" +
-        "</span>" +
-      "</div>" +
-      (opts && opts.note ? '<div class="nt-lb-note" role="note"></div>' : "") +
-      '<div class="nt-lb-khung"><img class="nt-lb-img" alt="" draggable="false"></div>' +
-      (nhieu ? '<button type="button" class="nt-lb-di nt-lb-truoc" data-lb="truoc" aria-label="' + esc(tw("crender.lb_prev")) +
-        '" title="' + esc(tw("crender.lb_prev")) + '">' + ic("chevron-left") + "</button>" +
-        '<button type="button" class="nt-lb-di nt-lb-sau" data-lb="sau" aria-label="' + esc(tw("crender.lb_next")) +
-        '" title="' + esc(tw("crender.lb_next")) + '">' + ic("chevron-right") + "</button>" : "");
-    var img = _lb.querySelector(".nt-lb-img");
-    var khung = _lb.querySelector(".nt-lb-khung");
-    var note = _lb.querySelector(".nt-lb-note");
-    if (note) note.textContent = String(opts.note);
-    var zoom = { scale: 1, x: 0, y: 0 };
-    var lanTruoc = null, keoTruoc = null, vuaKeoLuc = 0, vuot = null;
+	// ---- downloads on iPhone and iPad ----
+	// iPadOS reports itself as a Mac; only the touch points give it away.
+	const isAppleMobile = () => {
+		try {
+			var agent = navigator.userAgent || '';
+			if (/iP(hone|ad|od)/.test(agent)) return true;
+			return navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
+		} catch {
+			return false;
+		}
+	};
+	var IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|svg|heic)$/i;
+	var PDF_EXT = /\.pdf$/i;
+	var VIEWABLE_EXT =
+		/\.(?:png|jpe?g|gif|webp|bmp|svg|heic|pdf|mp4|mov|m4v|webm|mp3|m4a|wav|aac|txt)$/i;
+	// A short notice at the bottom, styled like the Settings toast.
+	var toastTimer = 0;
+	const toast = (message, failed) => {
+		if (typeof document === 'undefined') return;
+		var previous = document.getElementById('jvLocalToast');
+		if (previous) previous.remove();
+		clearTimeout(toastTimer);
+		var note = document.createElement('div');
+		note.id = 'jvLocalToast';
+		note.className = 'mp-toast';
+		note.setAttribute('role', failed ? 'alert' : 'status');
+		if (failed) note.style.background = 'var(--danger, #b42318)';
+		note.textContent = String(message || '');
+		document.body.appendChild(note);
+		toastTimer = setTimeout(() => note.remove(), failed ? 5000 : 2500);
+	};
+	// Ask the server to open a file outside the brain with the owner's own app.
+	const openOnComputer = (path) => {
+		var form = new FormData();
+		form.append('path', path);
+		form.append('brain', activeBrain() || 'brain');
+		fetch('/files/open-local', { method: 'POST', body: form })
+			.then((res) =>
+				res
+					.json()
+					.catch(() => ({}))
+					.then((data) => ({ ok: res.ok, j: data })),
+			)
+			.then((reply) => {
+				if (!reply.ok)
+					return toast((reply.j && reply.j.error) || tw('crender.open_local_fail'), true);
+				var key = reply.j.action === 'reveal' ? 'crender.revealed_local' : 'crender.opened_local';
+				toast(tw(key, { name: baseNameOf(path) }));
+			})
+			.catch(() => toast(tw('crender.open_local_fail'), true));
+	};
+	// A download link: it has the download attribute, or points at a file route of this server.
+	// #open= editor links and outside http links do not count.
+	const isDownloadLink = (anchor) => {
+		if (anchor.hasAttribute('download')) return true;
+		var href = anchor.getAttribute('href') || '';
+		if (/^(blob|data):/i.test(href)) return false;
+		try {
+			var parsed = new URL(href, window.location.href);
+			if (parsed.origin !== window.location.origin) return false;
+			return /^\/(?:files\/(?:raw|zip|download)|upload\/raw)(?:\/|$)/i.test(parsed.pathname);
+		} catch {
+			return false;
+		}
+	};
+	// blob: and data: files: a new window on iOS cannot read this page's blobs, so they go through
+	// the system share sheet ("Save to Files").
+	const shareBlob = (url, fileName) => {
+		try {
+			fetch(url)
+				.then((res) => res.blob())
+				.then((data) => {
+					var file = new File([data], fileName || 'file', {
+						type: data.type || 'application/octet-stream',
+					});
+					if (navigator.canShare && navigator.canShare({ files: [file] }))
+						return navigator.share({ files: [file] });
+					throw new Error('no-share');
+				})
+				.catch((problem) => {
+					if (problem && problem.name === 'AbortError') return; // the owner closed the sheet
+					try {
+						alert(tw('crender.ios_dl_fail'));
+					} catch {}
+				});
+		} catch {}
+	};
 
-    // Show picture `i` of the gallery: name, counter, arrows, back to fit-the-screen.
-    function hienAnh(i) {
-      _lbI = i;
-      var muc = _lbDs[i] || { url: url, ten: ten };
-      _lbUrl = muc.url; _lbTen = muc.ten || "";
-      // Ten file dat bang textContent, KHONG noi vao innerHTML: ten do nguoi dung dat, noi thang
-      // la mo duong cho HTML la lot vao trang.
-      _lb.querySelector(".nt-lb-ten").textContent = _lbTen;
-      var dem = _lb.querySelector(".nt-lb-dem");
-      if (dem) dem.textContent = tw("crender.lb_count").replace("{i}", String(i + 1)).replace("{n}", String(_lbDs.length));
-      var truoc = _lb.querySelector(".nt-lb-truoc"), sau = _lb.querySelector(".nt-lb-sau");
-      if (truoc) truoc.disabled = i <= 0;
-      if (sau) sau.disabled = i >= _lbDs.length - 1;
-      zoom = { scale: 1, x: 0, y: 0 };
-      _lb.classList.remove("that", "pinch");
-      img.style.transform = "";
-      // An image from another site (a customer's Zalo photo on zdn.vn) is shown with no referrer, the same way the
-      // inbox thumbnail is, or the CDN refuses it.
-      img.referrerPolicy = "";
-      try {
-        if (/^https?:/i.test(_lbUrl) && new URL(_lbUrl).origin !== location.origin) img.referrerPolicy = "no-referrer";
-      } catch (e) {}
-      img.src = _lbUrl;
-      img.alt = _lbTen;
-      _lbChuanBiTep(_lbUrl, _lbTen);
-      // The next and previous pictures load now, so a swipe shows them at once.
-      [i - 1, i + 1].forEach(function (k) {
-        if (k < 0 || k >= _lbDs.length) return;
-        var pre = new Image();
-        if (/^https?:/i.test(_lbDs[k].url)) pre.referrerPolicy = "no-referrer";
-        pre.src = _lbDs[k].url;
-      });
-    }
-    function chuyen(buoc) {
-      var k = lightboxGalleryStep(_lbDs.length, _lbI, buoc);
-      if (k !== _lbI) hienAnh(k);
-    }
-    _lbChuyen = chuyen;
-    hienAnh(_lbI);
+	// ---- picture lightbox ----
+	// A click on a chat picture opens it large: fit to screen, with Download, New tab and Close; a
+	// click on the backdrop or Esc closes, a click on the picture toggles fit and real size. It is
+	// a gallery of every picture in the same chat (arrows, keys, one-finger swipe), and phones get
+	// pinch zoom and drag.
+	var overlay = null,
+		shownUrl = '',
+		shownName = '',
+		pushedHistory = false;
+	var gallery = [], // [{url, ten}] of the chat
+		galleryIndex = 0,
+		stepGallery = null; // moves the open lightbox by -1/+1 (used by the arrow keys)
 
-    function tam(touch) {
-      var rect = khung.getBoundingClientRect();
-      var style = getComputedStyle(khung);
-      return {
-        x: touch.clientX - rect.left - parseFloat(style.paddingLeft) -
-          (khung.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)) / 2,
-        y: touch.clientY - rect.top - parseFloat(style.paddingTop) -
-          (khung.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)) / 2,
-      };
-    }
-    function haiNgon(touches) {
-      var a = tam(touches[0]), b = tam(touches[1]);
-      return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
-        distance: Math.hypot(a.x - b.x, a.y - b.y) };
-    }
-    function veZoom() {
-      if (!_lb || !_lb.contains(img)) return;  // ảnh cũ tải xong sau khi đã mở ảnh khác
-      var style = getComputedStyle(khung);
-      zoom = lightboxClampPan(zoom, {
-        imageWidth: img.offsetWidth, imageHeight: img.offsetHeight,
-        viewportWidth: khung.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
-        viewportHeight: khung.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom),
-      });
-      if (zoom.scale <= 1.001) zoom = { scale: 1, x: 0, y: 0 };
-      _lb.classList.toggle("pinch", zoom.scale > 1);
-      img.style.transform = zoom.scale > 1
-        ? "translate(" + zoom.x + "px, " + zoom.y + "px) scale(" + zoom.scale + ")" : "";
-    }
-    khung.addEventListener("touchstart", function (ev) {
-      if (ev.touches.length >= 2) {
-        // Chế độ cỡ thật làm thay đổi kích thước bố cục; pinch luôn bắt đầu từ ảnh vừa khung.
-        if (_lb.classList.contains("that")) {
-          _lb.classList.remove("that");
-          zoom = { scale: 1, x: 0, y: 0 };
-          veZoom();
-        }
-        lanTruoc = haiNgon(ev.touches);
-        keoTruoc = null;
-        ev.preventDefault();
-      } else if (ev.touches.length === 1) {
-        keoTruoc = tam(ev.touches[0]);
-        lanTruoc = null;
-        // A one-finger swipe on a picture at screen size goes to the previous or next picture (touchend decides).
-        vuot = { x: ev.touches[0].clientX, y: ev.touches[0].clientY };
-      }
-    }, { passive: false });
-    khung.addEventListener("touchmove", function (ev) {
-      if (ev.touches.length >= 2) {
-        var hienTai = haiNgon(ev.touches);
-        if (lanTruoc && lanTruoc.distance > 0 && hienTai.distance > 0) {
-          zoom = lightboxPinchStep(zoom, lanTruoc, hienTai);
-          veZoom();
-          vuaKeoLuc = Date.now();
-        }
-        lanTruoc = hienTai;
-        keoTruoc = null;
-        ev.preventDefault();
-      } else if (ev.touches.length === 1 && zoom.scale > 1) {
-        var diem = tam(ev.touches[0]);
-        if (keoTruoc) {
-          zoom.x += diem.x - keoTruoc.x;
-          zoom.y += diem.y - keoTruoc.y;
-          veZoom();
-          vuaKeoLuc = Date.now();
-        }
-        keoTruoc = diem;
-        lanTruoc = null;
-        ev.preventDefault();
-      } else if (ev.touches.length === 1 && _lb.classList.contains("that")) {
-        // touch-action:none chặn cuộn native; giữ khả năng kéo ảnh cỡ thật như trước.
-        var diemThat = tam(ev.touches[0]);
-        if (keoTruoc) {
-          khung.scrollLeft -= diemThat.x - keoTruoc.x;
-          khung.scrollTop -= diemThat.y - keoTruoc.y;
-          vuaKeoLuc = Date.now();
-        }
-        keoTruoc = diemThat;
-        lanTruoc = null;
-        ev.preventDefault();
-      }
-    }, { passive: false });
-    function ketThucCham(ev) {
-      if (vuot && ev.type === "touchend" && !ev.touches.length && ev.changedTouches && ev.changedTouches[0] &&
-          zoom.scale <= 1 && !_lb.classList.contains("that")) {
-        var buoc = lightboxSwipe(ev.changedTouches[0].clientX - vuot.x, ev.changedTouches[0].clientY - vuot.y);
-        if (buoc) { vuaKeoLuc = Date.now(); chuyen(buoc); }
-      }
-      if (ev.touches.length !== 1) vuot = null;
-      lanTruoc = ev.touches.length >= 2 ? haiNgon(ev.touches) : null;
-      keoTruoc = ev.touches.length === 1 ? tam(ev.touches[0]) : null;
-    }
-    khung.addEventListener("touchend", ketThucCham);
-    khung.addEventListener("touchcancel", ketThucCham);
-    img.addEventListener("load", veZoom);
-    img.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      if (Date.now() - vuaKeoLuc < 400) { ev.preventDefault(); return; }
-      if (zoom.scale > 1) {
-        zoom = { scale: 1, x: 0, y: 0 };
-        veZoom();
-        return;
-      }
-      // vua man <-> co that (1:1), keo xem chi tiet. Vao co that thi giu diem vua bam nam ngay duoi con tro,
-      // de anh lon hon man hinh khong mo ra o goc trai tren ma dung cho nguoi xem muon soi.
-      var doDuoc = typeof img.getBoundingClientRect === "function" && typeof ev.clientX === "number";
-      var r0 = doDuoc ? img.getBoundingClientRect() : null;
-      var rx = r0 && r0.width ? (ev.clientX - r0.left) / r0.width : 0.5;
-      var ry = r0 && r0.height ? (ev.clientY - r0.top) / r0.height : 0.5;
-      if (_lb.classList.toggle("that") && r0) {
-        var r1 = img.getBoundingClientRect();
-        khung.scrollLeft += r1.left + rx * r1.width - ev.clientX;
-        khung.scrollTop += r1.top + ry * r1.height - ev.clientY;
-      }
-    });
-    _lb.addEventListener("click", function (ev) {
-      var b = ev.target.closest ? ev.target.closest("[data-lb]") : null;
-      if (b) {
-        ev.stopPropagation();
-        var act = b.getAttribute("data-lb");
-        if (act === "tai") return _lbTaiVe();
-        if (act === "tab") return window.open(_lbUrl, "_blank", "noopener");
-        if (act === "truoc") return chuyen(-1);
-        if (act === "sau") return chuyen(1);
-        return dongLightbox();
-      }
-      if (Date.now() - vuaKeoLuc < 400 && ev.target.closest(".nt-lb-khung")) return;
-      if (!ev.target.closest(".nt-lb-bar, .nt-lb-note")) dongLightbox();   // bam nen den -> dong
-    });
-    document.body.appendChild(_lb);
-    document.body.classList.add("nt-lb-open");
-    // Nut Back cua dien thoai (va cu vuot canh man hinh) phai DONG anh, khong phai roi khoi
-    // Naota. Loi da gap: dang xem anh thi vuot canh trai khong an gi, ma nut X thi
-    // bi thanh trang thai che - khong con duong nao ra. Chen mot buoc lich su o day de cu Back
-    // co cho ma lui ve.
-    if (!_lbDayLichSu) {
-      try { history.pushState({ jvlb: 1 }, ""); _lbDayLichSu = true; } catch (e) {}
-    }
-  }
-  // ---------------------------------------------------------------- wiring (chi khi co DOM)
-  if (typeof document !== "undefined") {
-    // Gan o TRONG khoi nay: file con duoc require duoi node de test ham thuan, ma duoi node
-    // khong co `window` - gan o ngoai la module nem ngay luc nap.
-    window.NaotaLightbox = { open: moLightbox, close: dongLightbox, openFrom: moTuLink };
-    document.addEventListener("keydown", function (e) {
-      if (_lb && e.key === "Escape") { e.preventDefault(); dongLightbox(); }
-      else if (_lb && _lbChuyen && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
-        e.preventDefault();
-        _lbChuyen(e.key === "ArrowLeft" ? -1 : 1);
-      }
-    });
-    window.addEventListener("popstate", function () {
-      if (!_lb) return;
-      _lbDayLichSu = false;     // buoc vua bi go chinh la buoc minh chen -> dung back() them lan nua
-      dongLightbox();
-    });
-    // Bam anh trong chat -> lightbox. Dang ky o pha CAPTURE va dat TRUOC cac handler khac de
-    // an chac khong bi handler link vault (nt-floc/nt-fdownload) cuop mat.
-    document.addEventListener("click", function (e) {
-      var a = e.target.closest ? e.target.closest("a.nt-img-link") : null;
-      if (!a) return;
-      // Chua/Ctrl/giua chuot -> de trinh duyet mo tab moi nhu moi link binh thuong.
-      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-      // Dang soan trong editor thi de nguoi dung bam vao anh ma sua, dung bung lightbox.
-      if (e.target.closest('[contenteditable="true"], .jvfe-modal, .note-editor')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      moTuLink(a);
-    }, true);
-    // TAI FILE TREN IPHONE. App cai ra man hinh chinh (standalone) KHONG co nut Back.
-    // Mot link tai file (<a download>, hay link toi /files/raw, /files/zip, /upload/raw) ma di
-    // trong CUNG cua so thi iOS khong tai gi ca: no THAY ca app bang trang xem file ("Open in
-    // Preview / More..."), va khong con duong nao quay lai Naota ngoai tat app (loi da gap).
-    // Moi cho tai file deu roi vao day: link trong chat, nut Tai ve cua lightbox, trang
-    // Tep tin (_dlGo, tai ca thu muc zip), trinh sua file, tai khoi code.
-    //   - anh trong chat  -> mo lightbox ngay trong app (co nut Dong, nut Back cung dong duoc)
-    //   - file con lai    -> mo o CUA SO MOI: tren iOS do la lop Safari noi len co nut "Xong",
-    //                        xem truoc/luu/chia se o day roi bam Xong la ve dung cho cu
-    //   - blob:/data:     -> bang chia se cua iOS (Luu vao Tep), vi cua so moi khong doc duoc blob
-    // May tinh va Android giu nguyen: o do <a download> tai file binh thuong, khong roi trang.
-    document.addEventListener("click", function (e) {
-      if (!laIOS()) return;
-      if (e.defaultPrevented) return;
-      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-      var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
-      if (!a || !laLinkTaiFile(a)) return;
-      if (e.target.closest('[contenteditable="true"]')) return;
-      var href = a.href || a.getAttribute("href") || "";
-      var xem = href.replace(/([?&])dl=1(&|$)/, function (m, dau, sau) { return sau ? dau : ""; });
-      var ten = a.getAttribute("data-vault-path") || a.getAttribute("download") || "";
-      ten = (ten || decodeURIComponent((/[?&](?:path|name)=([^&]*)/.exec(href) || [0, ""])[1] || "")).split("/").pop();
-      // PDF (video iPad cua chu repo): link PDF trong chat co target="_blank", truoc day cho
-      // iOS tu mo. Tren iPad cai ra man hinh chinh, iOS KHONG mo lop Safari co nut Xong ma THAY
-      // ca app bang trang PDF: khong nut quay lai, khong nut tai, phai tat app. Nen PDF (bam xem
-      // hay bam tai deu vay) mo trong khung xem NGAY TRONG APP: nut Dong, nut Back, nut Tai ve
-      // qua bang chia se cua iOS. Khung xem do khong co link nao nen khong quay lai day.
-      var moPdf = window.NaotaFileEditor && window.NaotaFileEditor.openPdf;
-      if (DUOI_PDF_RE.test(ten || xem.split("?")[0]) && typeof moPdf === "function" && !/^(blob|data):/i.test(href)) {
-        e.preventDefault();
-        e.stopPropagation();
-        moPdf(xem, ten);
-        return;
-      }
-      if (a.target === "_blank") return;                 // da mo cua so moi san, iOS co nut Xong
-      e.preventDefault();
-      e.stopPropagation();
-      if (/^(blob|data):/i.test(href)) { chiaSeBlob(href, a.getAttribute("download") || "file"); return; }
-      // Anh: xem ngay trong app. Dang o trong lightbox (nut Tai ve) thi KHONG mo lightbox chong
-      // len nua, ma mo cua so moi de nguoi dung bam giu anh -> "Luu vao Anh".
-      if (DUOI_ANH_RE.test(ten || xem.split("?")[0]) && !_lb) { moLightbox(xem, ten); return; }
-      // Anh, PDF, video, am thanh: Safari tu hien duoc -> mo ban XEM (bo dl=1) cho de luu/chia se.
-      // Con lai (docx, zip...) giu dl=1: Safari hien trang Quick Look co nut chia se, trong lop co nut Xong.
-      window.open(DUOI_XEM_RE.test(ten || xem.split("?")[0]) ? xem : href, "_blank");
-    }, true);
-    // Checkbox task "- [ ]" (cam hung obsidian-tasks): trong editor (.ne-wys) tick duoc va tu luu
-    // (editor nghe event nt-task-toggle); trong chat/khung chi-doc thi khoa lai (khong co file de ghi).
-    // Task trong ket qua dataview co handler rieng (dataview.js) ghi thang vao file goc.
-    document.addEventListener("click", function (e) {
-      var cb = e.target;
-      if (!cb || cb.tagName !== "INPUT" || cb.type !== "checkbox" ||
-          !(cb.classList && cb.classList.contains("md-cb"))) return;
-      if (cb.closest(".nt-dataview")) return;                     // dataview.js lo
-      var wys = cb.closest(".ne-wys");
-      if (!wys) { e.preventDefault(); return; }                   // chat / preview: chi doc
-      var lo = e.target.closest ? e.target.closest("a.nt-flocal") : null;
-      if (lo && lo.getAttribute("data-local-path")) {
-        e.preventDefault();
-        openLocalFile(lo.getAttribute("data-local-path"));
-        return;
-      }
-      // dong bo ATTRIBUTE theo property de innerHTML -> turndown ra dung [x]/[ ]
-      if (cb.checked) cb.setAttribute("checked", ""); else cb.removeAttribute("checked");
-      var li = cb.closest("li"); if (li) li.classList.toggle("task-done", cb.checked);
-      try { wys.dispatchEvent(new CustomEvent("nt-task-toggle", { bubbles: true })); } catch (err) {}
-    });
-    // What a card's tick box does, and its real state, live in mine-cards.js (lazy group "theviec").
-    function mineDo(f, x) { if (window.NaotaNapCham) window.NaotaNapCham.goi("theviec", function () { window.NaotaMineCards[f](x); }); }
-    // A card drawn again (another page and back, a reload) must show the tick the store holds, not an empty box.
-    var mtWait = 0;
-    if (typeof MutationObserver !== "undefined") new MutationObserver(function () {
-      if (!mtWait && document.querySelector(".nt-mt:not([data-st])")) mtWait = setTimeout(function () { mtWait = 0; mineDo("hydrate"); }, 120);
-    }).observe(document.documentElement, { childList: true, subtree: true });
-    document.addEventListener("click", function (e) {
-      // Link toi mot cong su (#cs=...): mo trang Cong su dung tro ly / quy trinh, va dung cuoc
-      // hoi thoai da chay viec do. Bat TRUOC cac nhanh khac vi no khong phai link vault.
-      var cs = e.target.closest ? e.target.closest("a.nt-cs") : null;
-      if (cs && cs.getAttribute("data-cs")) {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-        e.preventDefault();
-        if (typeof window.NaotaOpenCongSu === "function") window.NaotaOpenCongSu(cs.getAttribute("data-cs"));
-        return;
-      }
-      // Link toi mot hoi thoai Hop thu (#ht=<id>): mo dung hoi thoai, ke ca khi bam lai cung link (hash khong doi thi
-      // khong co hashchange, nen khong dua vao do).
-      var hl = e.target.closest ? e.target.closest("a.nt-ht") : null;
-      if (hl && hl.getAttribute("data-ht")) {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-        e.preventDefault();
-        if (typeof window.NaotaOpenConv === "function") window.NaotaOpenConv(parseInt(hl.getAttribute("data-ht"), 10));
-        return;
-      }
-      // Link to one item of the Tasks page (#task=...): open it there, also when the same link is pressed again.
-      var tl = e.target.closest ? e.target.closest("a.nt-task") : null;
-      if (tl && tl.getAttribute("data-task")) {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-        e.preventDefault();
-        if (typeof window.NaotaOpenTask === "function") window.NaotaOpenTask(tl.getAttribute("data-task"));
-        return;
-      }
-      // The tick box of a task card under a reminder of "Mine" (#mt=...): tick it without leaving the chat.
-      var mk = e.target.closest ? e.target.closest(".nt-mt-ck") : null;
-      if (mk) {
-        e.preventDefault();
-        mineDo("toggle", mk);
-        return;
-      }
-      // Wikilink [[..]]: bam la DI CHUYEN toi note dich - chay CA trong ban render dang sua (ne-wys/.jvfe-modal),
-      // vi y nghia cua wikilink la dieu huong; muon sua chu cua link thi dung che do Nguon.
-      var wl = e.target.closest ? e.target.closest("a.nt-wikilink") : null;
-      if (wl) {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;   // de deep-link #open=.. mo tab moi
-        e.preventDefault();
-        openWikilink(wl);
-        return;
-      }
-      // Link file/thu muc vault: bam thuong -> mo file. Ctrl/Cmd/Shift/giua chuot -> de trinh
-      // duyet dung deep-link href (#open=..) mo tab moi (chat van con o tab cu).
-      //
-      // Nhanh nay nam TRUOC hang rao contenteditable ben duoi, dung cho voi wikilink. Vi sao:
-      // ban render cua trinh sua LA contenteditable, nen truoc day MOI link markdown trong
-      // mot file .md deu roi vao hang rao do va bam khong di dau ca - trong khi [[wikilink]]
-      // ngay canh no thi di duoc, du hai cai nhin y het nhau. Luat da chon tu truoc cho
-      // wikilink: trong ban render, link la de DI, muon sua chu cua link thi bat che do Nguon.
-      var loc = e.target.closest ? e.target.closest("a.nt-floc") : null;
-      if (loc && loc.getAttribute("data-vault-path") != null) {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-        var vp = loc.getAttribute("data-vault-path") || "";
-        var isImg = !!(loc.querySelector && loc.querySelector("img"));   // anh inline -> giu hanh vi cu
-        // Anh trong ban render phai keo tha va xoa duoc nhu mot ky tu -> khong cuop cu bam.
-        if (!(isImg && trongTrinhSua(e.target))) {
-          e.preventDefault();
-          var trimmed = vp.replace(/\/+$/, "");
-          var base = trimmed.split("/").pop();
-          var isDir = /\/$/.test(vp) || base === "" || base.indexOf(".") < 0;   // co duoi -> FILE (nhu openFilesAt)
-          // FILE co duoi -> mo trong trinh sua; THU MUC / anh inline -> mo trang Tep tin dung vi tri.
-          if (!isImg && !isDir) { moFileVault(trimmed); return; }
-          if (typeof window.NaotaOpenFiles === "function") window.NaotaOpenFiles(vp);
-          else window.open(loc.href, "_blank");   // du phong: mo tab moi neu console.js chua san sang
-          return;
-        }
-      }
-      // Link NGOAI trong ban render: trong contenteditable trinh duyet khong tu mo tab moi,
-      // no chi dat con tro - nen bam vao mot link http trong file .md xem nhu khong co gi xay
-      // ra. Tu mo ho. (Ngoai ban render thi the <a target="_blank"> lo roi, khong dung vao.)
-      var ext = e.target.closest ? e.target.closest("a[href]") : null;
-      if (ext && trongTrinhSua(e.target) && /^(https?:|mailto:)/i.test(ext.getAttribute("href") || "")) {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-        e.preventDefault();
-        window.open(ext.getAttribute("href"), "_blank", "noopener");
-        return;
-      }
-      // The artifact (mermaid/svg/html, hay khoi code dai): bam = MO PANEL XEM. Panel chi
-      // de XEM (preview + code + copy), khong phai mot editor long nhau, nen nhanh nay phai
-      // dung TRUOC chot trongTrinhSua ben duoi. Truoc day no dung SAU, nen trong trinh
-      // sua .md the nay chet han: bam khong ra gi ma noi dung thi da bi thu vao the -
-      // "khong mo duoc cung khong xem duoc".
-      var card = e.target.closest ? e.target.closest(".nt-art") : null;
-      if (card && card.dataset.art) { e.preventDefault(); openArtifact(card.dataset.art); return; }
-      // Dang SOAN trong editor (contenteditable/.ne-wys) hoac trong khung sua file -> khong mo gi ca,
-      // de nguoi dung bam anh ma sua binh thuong (tranh bung editor long nhau).
-      if (trongTrinhSua(e.target)) return;
-    });
-    // Copy button of a code block (codeBlockHtml). Delegated on the document so it works in every container that
-    // renders markdown: the main chat, the Team chat, the file viewer. Before this the only handler sat on the main
-    // chat's #chatArea, so the button was dead everywhere else.
-    document.addEventListener("click", function (e) {
-      var t = e.target;
-      if (!t || !t.classList || !t.classList.contains("code-copy")) return;
-      var wrap = t.closest(".code-wrap");
-      var pre = wrap && wrap.querySelector("pre");
-      if (!pre) return;
-      copyPlain(pre.innerText).then(function () { flashCodeCopied(t, "\u29c9 Copy"); });
-    });
-    document.addEventListener("keydown", function (e) {
-      if ((e.key === "Enter" || e.key === " ") && document.activeElement &&
-          document.activeElement.classList && document.activeElement.classList.contains("nt-art")) {
-        e.preventDefault(); openArtifact(document.activeElement.dataset.art);
-      }
-    });
-    // Esc dong panel TRUOC (capture) de khong thu nho luon khung chat phong to
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && panel && panel.classList.contains("open")) {
-        e.stopPropagation(); closePanel();
-      }
-    }, true);
-  }
+	// Pure geometry, exported for the tests.
+	const pinchStep = (view, start, now) => {
+		var zoomed = Math.max(1, Math.min(4, (view.scale * now.distance) / start.distance));
+		var factor = zoomed / view.scale;
+		return {
+			scale: zoomed,
+			x: now.x - (start.x - view.x) * factor,
+			y: now.y - (start.y - view.y) * factor,
+		};
+	};
+	// Picture links that open the lightbox: chat pictures and customer photos in the inbox.
+	var PICTURE_LINKS = 'a.nt-img-link, a.ht-anh';
+	// Next index in a gallery of `count`, one step back or on; the ends do not wrap.
+	const galleryStep = (count, current, step) => {
+		if (!(count > 1)) return 0;
+		var delta = step < 0 ? -1 : step > 0 ? 1 : 0;
+		return Math.max(0, Math.min(count - 1, (Number(current) || 0) + delta));
+	};
+	// A finished one-finger move: +1 for a swipe left (next), -1 right (previous), 0 when it was
+	// shorter than 50px or mostly vertical.
+	const swipeDirection = (dx, dy) => {
+		var tooShort = Math.abs(dx) < 50;
+		var tooSteep = Math.abs(dx) < Math.abs(dy) * 1.5;
+		if (tooShort || tooSteep) return 0;
+		return dx < 0 ? 1 : -1;
+	};
+	const clampPan = (view, dims) => {
+		var limitX = Math.max(0, (dims.imageWidth * view.scale - dims.viewportWidth) / 2);
+		var limitY = Math.max(0, (dims.imageHeight * view.scale - dims.viewportHeight) / 2);
+		var clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
+		return { scale: view.scale, x: clamp(view.x, limitX), y: clamp(view.y, limitY) };
+	};
 
-  if (typeof window !== "undefined") {
-    window.mdToHtml = mdToHtml;
-    window.NaotaMath = { upgrade: upgradeMath, load: loadKatex };
-    window.NaotaVisibleMarkdown = visibleMarkdown;
-    window.NaotaStreamCut = streamCut;
-    // Bo to mau chung: code-hl.js goi lai cho cac ngon ngu kieu C (js/py/sh...) de mot luat
-    // chi nam o mot cho. Markup/CSS/JSON thi code-hl tu doc lay (xem chu thich ben do).
-    window.NaotaHighlight = highlight;
-    window.ntImgGone = imgGone;   // goi tu thuoc tinh onerror noi tuyen cua the <img>
-    // get(id): cho turndown (console.js) tra artifact card ve lai dung fence ``` khi luu note WYSIWYG
-    window.NaotaArtifacts = { open: openArtifact, close: closePanel,
-      get: function (id) { return registry[id] || null; } };
-    // console.js goi lai khi mot duong dan file:// lot toi openVaultPath/NaotaOpenNote (deep-link,
-    // chip file dang mo...) - mot luat go giao thuc, nam o mot cho.
-    window.NaotaFileRef = appFileRef;
-  }
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { mdToHtml: mdToHtml, visibleMarkdown: visibleMarkdown, streamCut: streamCut,
-      highlight: highlight, wkResolve: wkResolve,
-      appFilePath: appFilePath, appFileRef: appFileRef, fileUriPath: fileUriPath,
-      localTarget: localTarget, codeLocalTarget: codeLocalTarget, splitLineSuffix: splitLineSuffix,
-      // Tests: set what the page knows about opening local files (true, false, or null to look again).
-      setLocalOpen: function (v) { _localOpen = v; },
-      isDownloadFile: isDownloadFile, imageSize: imageSize,
-      laLinkTaiFile: laLinkTaiFile, laIOS: laIOS,
-      // Xuat them de test chay THAT chuoi du phong cua anh (xem ungVienAnh / imgGone).
-      ungVienAnh: ungVienAnh, ghepDuong: ghepDuong, imgGone: imgGone,
-      lightboxPinchStep: lightboxPinchStep, lightboxClampPan: lightboxClampPan,
-      lightboxGalleryStep: lightboxGalleryStep, lightboxSwipe: lightboxSwipe, lightboxFileName: _lbTenTep };
-  }
+	// iOS saves pictures only through the share sheet, and the sheet only opens inside the tap
+	// itself. So on iOS the shown picture is fetched into a File as soon as it appears, and
+	// Download opens the sheet at once. Not ready, or no sharing: open the picture in a new window
+	// where it can be long-pressed and saved.
+	var preparedFile = null; // {url, file} of the shown picture, iOS only
+	const extForMime = (type) => {
+		var match = /^image\/(png|jpe?g|gif|webp|heic|bmp)/i.exec(type || '');
+		return match ? '.' + match[1].toLowerCase().replace('jpeg', 'jpg') : '';
+	};
+	const downloadName = (fileName, type) => {
+		var name = String(fileName || '').split('?')[0] || 'anh';
+		return /\.[a-z0-9]{2,5}$/i.test(name) ? name : name + (extForMime(type) || '.jpg');
+	};
+	const prepareShareFile = (url, fileName) => {
+		preparedFile = null;
+		var supported =
+			url &&
+			isAppleMobile() &&
+			typeof fetch === 'function' &&
+			typeof File === 'function' &&
+			navigator.canShare;
+		if (!supported) return;
+		try {
+			fetch(url, { credentials: 'same-origin' })
+				.then((res) => {
+					if (!res.ok) throw new Error('http ' + res.status);
+					return res.blob();
+				})
+				.then((data) => {
+					if (shownUrl !== url || !data || !data.size) return; // moved on to another picture
+					var file = new File([data], downloadName(fileName, data.type), {
+						type: data.type || 'image/jpeg',
+					});
+					if (navigator.canShare({ files: [file] })) preparedFile = { url: url, file: file };
+				})
+				.catch(() => {});
+		} catch {}
+	};
+	const downloadShown = () => {
+		if (!shownUrl) return;
+		if (isAppleMobile() && preparedFile && preparedFile.url === shownUrl && navigator.share) {
+			var file = preparedFile.file,
+				viewUrl = shownUrl;
+			navigator.share({ files: [file] }).catch((problem) => {
+				if (problem && problem.name === 'AbortError') return;
+				window.open(viewUrl, '_blank');
+			});
+			return;
+		}
+		// The server's &dl=1 forces a download with the real (even Vietnamese) file name; pictures
+		// from elsewhere only get the download attribute.
+		var link = document.createElement('a');
+		link.href = /\/(files|upload)\/raw\?/.test(shownUrl) ? shownUrl + '&dl=1' : shownUrl;
+		link.download = shownName || '';
+		link.rel = 'noopener';
+		document.body.appendChild(link);
+		link.click();
+		link.remove();
+	};
+	// Takes the overlay out of the page without touching history: used when one picture replaces
+	// another, so the history entry pushed earlier survives for the real close.
+	const removeOverlay = () => {
+		if (!overlay) return;
+		overlay.remove();
+		overlay = null;
+		shownUrl = '';
+		shownName = '';
+		gallery = [];
+		galleryIndex = 0;
+		stepGallery = null;
+		preparedFile = null;
+		document.body.classList.remove('nt-lb-open');
+	};
+	// A real close also pops the history entry, or Back would first do nothing visible.
+	const closeOverlay = () => {
+		if (!overlay) return;
+		removeOverlay();
+		if (!pushedHistory) return;
+		pushedHistory = false;
+		try {
+			history.back();
+		} catch {}
+	};
+	// One picture link as {url, ten}. data-img-ten is the sender's own name for a picture outside
+	// the brain (a pasted file served from /upload/raw), better than the endpoint name.
+	const pictureEntry = (link) => {
+		var pic = link.querySelector ? link.querySelector('img') : null;
+		var url = link.getAttribute('href') || (pic && pic.src) || '';
+		if (link.classList && link.classList.contains('ht-anh')) {
+			var media = window.NaotaHtMedia;
+			return { url: url, ten: media && media.tenAnh ? media.tenAnh(url) : '' };
+		}
+		var brainPath = link.getAttribute('data-vault-path') || '';
+		var label = link.getAttribute('data-img-ten') || '';
+		if (!label) label = brainPath ? brainPath.split('/').pop() : url.split('/').pop().split('?')[0];
+		return { url: url, ten: label };
+	};
+	// The chat a picture belongs to: the nearest scrolling list (main chat, Team chat, inbox, a bot
+	// test chat), so the gallery never mixes panels.
+	const galleryScope = (link) => {
+		for (var node = link.parentElement; node && node !== document.body; node = node.parentElement) {
+			if (node.matches && node.matches('[data-lb-scope], .transcript, .tm-msgs, .tm-info-imgs'))
+				return node;
+			var overflow = getComputedStyle(node).overflowY;
+			if ((overflow === 'auto' || overflow === 'scroll') && node.scrollHeight > node.clientHeight)
+				return node;
+		}
+		return document.body;
+	};
+	// Opens `link` with every picture of its chat, in page order, each URL once.
+	const openFromLink = (link) => {
+		var pictureLinks = Array.prototype.slice.call(
+			galleryScope(link).querySelectorAll(PICTURE_LINKS),
+		);
+		if (pictureLinks.indexOf(link) < 0) pictureLinks = [link];
+		var list = [],
+			seen = {},
+			position = 0;
+		pictureLinks.forEach((other) => {
+			if (other.classList.contains('hong')) return;
+			var item = pictureEntry(other);
+			if (!item.url) return;
+			if (other === link) position = seen[item.url] !== undefined ? seen[item.url] : list.length;
+			if (seen[item.url] !== undefined) return;
+			seen[item.url] = list.length;
+			list.push(item);
+		});
+		var entry = list[position] || pictureEntry(link);
+		openOverlay(entry.url, entry.ten, list, position);
+	};
+	// Opening tag and icon of a bar button; the caller closes it.
+	const lightboxButton = (action, tipKey, iconName) =>
+		`<button type="button" data-lb="${action}" title="${escapeHtml(tw(tipKey))}">${icon(iconName)}`;
+	const overlayMarkup = (multiple, withNote) => {
+		var arrows = multiple
+			? `<button type="button" class="nt-lb-di nt-lb-truoc" data-lb="truoc" aria-label="${escapeHtml(tw('crender.lb_prev'))}" ` +
+				`title="${escapeHtml(tw('crender.lb_prev'))}">${icon('chevron-left')}</button>` +
+				`<button type="button" class="nt-lb-di nt-lb-sau" data-lb="sau" aria-label="${escapeHtml(tw('crender.lb_next'))}" ` +
+				`title="${escapeHtml(tw('crender.lb_next'))}">${icon('chevron-right')}</button>`
+			: '';
+		return [
+			'<div class="nt-lb-bar">',
+			'<span class="nt-lb-ten"></span>',
+			multiple ? '<span class="nt-lb-dem" aria-live="polite"></span>' : '',
+			'<span class="nt-lb-nut">',
+			`${lightboxButton('tai', 'crender.lb_dl_title', 'download')} ${escapeHtml(tw('common.download'))}</button>`,
+			`${lightboxButton('tab', 'crender.lb_tab', 'external-link')}</button>`,
+			`${lightboxButton('dong', 'crender.close_esc', 'x')}</button>`,
+			'</span>',
+			'</div>',
+			withNote ? '<div class="nt-lb-note" role="note"></div>' : '',
+			'<div class="nt-lb-khung"><img class="nt-lb-img" alt="" draggable="false"></div>',
+			arrows,
+		].join('');
+	};
+	// Loads the neighbours of picture `idx` so a swipe shows them at once.
+	const preloadNeighbours = (idx) => {
+		[idx - 1, idx + 1].forEach((near) => {
+			if (near < 0 || near >= gallery.length) return;
+			var preload = new Image();
+			if (/^https?:/i.test(gallery[near].url)) preload.referrerPolicy = 'no-referrer';
+			preload.src = gallery[near].url;
+		});
+	};
+
+	// `list` (optional): every picture of the chat as [{url, ten}], `position` this one's index;
+	// without it only this picture shows. options.note: a line of plain text under the bar.
+	const openOverlay = (url, label, list, position, options) => {
+		removeOverlay();
+		shownUrl = url;
+		shownName = label || '';
+		gallery = Array.isArray(list) && list.length ? list : [{ url: url, ten: label || '' }];
+		galleryIndex = Math.max(0, Math.min(gallery.length - 1, Number(position) || 0));
+		var multiple = gallery.length > 1;
+		overlay = document.createElement('div');
+		overlay.className = 'nt-lb' + (multiple ? ' co-ds' : '');
+		overlay.innerHTML = overlayMarkup(multiple, options && options.note);
+		var pic = overlay.querySelector('.nt-lb-img');
+		var stage = overlay.querySelector('.nt-lb-khung');
+		var noteEl = overlay.querySelector('.nt-lb-note');
+		if (noteEl) noteEl.textContent = String(options.note);
+		var view = { scale: 1, x: 0, y: 0 };
+		var lastPinch = null,
+			lastDrag = null,
+			draggedAt = 0,
+			swipeStart = null;
+		const resetZoom = () => {
+			view = { scale: 1, x: 0, y: 0 };
+		};
+
+		// Shows picture `idx`: name, counter, arrows, back to fit-to-screen.
+		const showPicture = (idx) => {
+			galleryIndex = idx;
+			var item = gallery[idx] || { url: url, ten: label };
+			shownUrl = item.url;
+			shownName = item.ten || '';
+			// textContent, never markup: the name comes from the user.
+			overlay.querySelector('.nt-lb-ten').textContent = shownName;
+			var counter = overlay.querySelector('.nt-lb-dem');
+			if (counter)
+				counter.textContent = tw('crender.lb_count')
+					.replace('{i}', String(idx + 1))
+					.replace('{n}', String(gallery.length));
+			var prevBtn = overlay.querySelector('.nt-lb-truoc'),
+				nextBtn = overlay.querySelector('.nt-lb-sau');
+			if (prevBtn) prevBtn.disabled = idx <= 0;
+			if (nextBtn) nextBtn.disabled = idx >= gallery.length - 1;
+			resetZoom();
+			overlay.classList.remove('that', 'pinch');
+			pic.style.transform = '';
+			// Another site's picture (a customer's Zalo photo) goes without a referrer, as in the
+			// inbox, or its CDN refuses it.
+			pic.referrerPolicy = '';
+			try {
+				if (/^https?:/i.test(shownUrl) && new URL(shownUrl).origin !== location.origin)
+					pic.referrerPolicy = 'no-referrer';
+			} catch {}
+			pic.src = shownUrl;
+			pic.alt = shownName;
+			prepareShareFile(shownUrl, shownName);
+			preloadNeighbours(idx);
+		};
+		const moveBy = (step) => {
+			var target = galleryStep(gallery.length, galleryIndex, step);
+			if (target !== galleryIndex) showPicture(target);
+		};
+		stepGallery = moveBy;
+		showPicture(galleryIndex);
+
+		const stagePadding = () => {
+			var css = getComputedStyle(stage);
+			return {
+				left: parseFloat(css.paddingLeft),
+				right: parseFloat(css.paddingRight),
+				top: parseFloat(css.paddingTop),
+				bottom: parseFloat(css.paddingBottom),
+			};
+		};
+		// A touch point relative to the centre of the stage's content box.
+		const centerOf = (point) => {
+			var bounds = stage.getBoundingClientRect();
+			var pad = stagePadding();
+			return {
+				x: point.clientX - bounds.left - pad.left - (stage.clientWidth - pad.left - pad.right) / 2,
+				y: point.clientY - bounds.top - pad.top - (stage.clientHeight - pad.top - pad.bottom) / 2,
+			};
+		};
+		const pinchOf = (points) => {
+			var first = centerOf(points[0]),
+				second = centerOf(points[1]);
+			return {
+				x: (first.x + second.x) / 2,
+				y: (first.y + second.y) / 2,
+				distance: Math.hypot(first.x - second.x, first.y - second.y),
+			};
+		};
+		const applyZoom = () => {
+			if (!overlay || !overlay.contains(pic)) return; // an old picture finished loading late
+			var pad = stagePadding();
+			view = clampPan(view, {
+				imageWidth: pic.offsetWidth,
+				imageHeight: pic.offsetHeight,
+				viewportWidth: stage.clientWidth - pad.left - pad.right,
+				viewportHeight: stage.clientHeight - pad.top - pad.bottom,
+			});
+			if (view.scale <= 1.001) resetZoom();
+			overlay.classList.toggle('pinch', view.scale > 1);
+			pic.style.transform =
+				view.scale > 1 ? `translate(${view.x}px, ${view.y}px) scale(${view.scale})` : '';
+		};
+		const touchStarted = (event) => {
+			if (event.touches.length >= 2) {
+				// Real-size mode changes the layout; a pinch always starts from fit-to-screen.
+				if (overlay.classList.contains('that')) {
+					overlay.classList.remove('that');
+					resetZoom();
+					applyZoom();
+				}
+				lastPinch = pinchOf(event.touches);
+				lastDrag = null;
+				event.preventDefault();
+			} else if (event.touches.length === 1) {
+				lastDrag = centerOf(event.touches[0]);
+				lastPinch = null;
+				// One finger on a fitted picture may be a swipe; touchend decides.
+				swipeStart = { x: event.touches[0].clientX, y: event.touches[0].clientY };
+			}
+		};
+		const pinchMoved = (event) => {
+			var pinchNow = pinchOf(event.touches);
+			if (lastPinch && lastPinch.distance > 0 && pinchNow.distance > 0) {
+				view = pinchStep(view, lastPinch, pinchNow);
+				applyZoom();
+				draggedAt = Date.now();
+			}
+			lastPinch = pinchNow;
+		};
+		// Drag a zoomed picture; at real size, scroll the stage instead (touch-action:none blocks
+		// native scrolling there).
+		const dragMoved = (event, zoomed) => {
+			var point = centerOf(event.touches[0]);
+			if (lastDrag) {
+				if (zoomed) {
+					view.x += point.x - lastDrag.x;
+					view.y += point.y - lastDrag.y;
+					applyZoom();
+				} else {
+					stage.scrollLeft -= point.x - lastDrag.x;
+					stage.scrollTop -= point.y - lastDrag.y;
+				}
+				draggedAt = Date.now();
+			}
+			lastDrag = point;
+			lastPinch = null;
+		};
+		const touchMoved = (event) => {
+			var fingers = event.touches.length;
+			if (fingers >= 2) {
+				pinchMoved(event);
+				lastDrag = null;
+			} else if (fingers === 1 && view.scale > 1) dragMoved(event, true);
+			else if (fingers === 1 && overlay.classList.contains('that')) dragMoved(event, false);
+			else return;
+			event.preventDefault();
+		};
+		const touchEnded = (event) => {
+			var lifted = event.changedTouches && event.changedTouches[0];
+			var fitted = view.scale <= 1 && !overlay.classList.contains('that');
+			if (swipeStart && event.type === 'touchend' && !event.touches.length && lifted && fitted) {
+				var step = swipeDirection(lifted.clientX - swipeStart.x, lifted.clientY - swipeStart.y);
+				if (step) {
+					draggedAt = Date.now();
+					moveBy(step);
+				}
+			}
+			if (event.touches.length !== 1) swipeStart = null;
+			lastPinch = event.touches.length >= 2 ? pinchOf(event.touches) : null;
+			lastDrag = event.touches.length === 1 ? centerOf(event.touches[0]) : null;
+		};
+		stage.addEventListener('touchstart', touchStarted, { passive: false });
+		stage.addEventListener('touchmove', touchMoved, { passive: false });
+		stage.addEventListener('touchend', touchEnded);
+		stage.addEventListener('touchcancel', touchEnded);
+		pic.addEventListener('load', applyZoom);
+		// A tap leaves zoom, else toggles fit and real size. Going to real size keeps the tapped
+		// spot under the finger, so a large picture opens where the reader was looking.
+		pic.addEventListener('click', (event) => {
+			event.stopPropagation();
+			if (Date.now() - draggedAt < 400) return void event.preventDefault();
+			if (view.scale > 1) {
+				resetZoom();
+				applyZoom();
+				return;
+			}
+			var measurable =
+				typeof pic.getBoundingClientRect === 'function' && typeof event.clientX === 'number';
+			var before = measurable ? pic.getBoundingClientRect() : null;
+			var fracX = before && before.width ? (event.clientX - before.left) / before.width : 0.5;
+			var fracY = before && before.height ? (event.clientY - before.top) / before.height : 0.5;
+			if (overlay.classList.toggle('that') && before) {
+				var after = pic.getBoundingClientRect();
+				stage.scrollLeft += after.left + fracX * after.width - event.clientX;
+				stage.scrollTop += after.top + fracY * after.height - event.clientY;
+			}
+		});
+		var BAR_ACTIONS = Object.assign(Object.create(null), {
+			tai: downloadShown,
+			tab: () => window.open(shownUrl, '_blank', 'noopener'),
+			truoc: () => moveBy(-1),
+			sau: () => moveBy(1),
+		});
+		overlay.addEventListener('click', (event) => {
+			var control = event.target.closest ? event.target.closest('[data-lb]') : null;
+			if (control) {
+				event.stopPropagation();
+				var action = BAR_ACTIONS[control.getAttribute('data-lb')] || closeOverlay;
+				return action();
+			}
+			if (Date.now() - draggedAt < 400 && event.target.closest('.nt-lb-khung')) return;
+			if (!event.target.closest('.nt-lb-bar, .nt-lb-note')) closeOverlay(); // the dark backdrop
+		});
+		document.body.appendChild(overlay);
+		document.body.classList.add('nt-lb-open');
+		// The phone's Back button and edge swipe must close the picture, not leave Naota, so a
+		// history entry is pushed for them to pop.
+		if (!pushedHistory) {
+			try {
+				history.pushState({ jvlb: 1 }, '');
+				pushedHistory = true;
+			} catch {}
+		}
+	};
+
+	// ---- page wiring (only where a DOM exists) ----
+	// A click with a modifier key or a non-primary button is left to the browser (new tab etc.).
+	const isPlainClick = (event) =>
+		!(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button > 0);
+	const closestTo = (event, selector) =>
+		event.target.closest ? event.target.closest(selector) : null;
+
+	// In-app hash links: each opens its page through a hook another script provides. Pressed again,
+	// the same link opens again, which a hashchange listener would miss.
+	var HASH_LINKS = [
+		['a.nt-cs', 'data-cs', () => window.NaotaOpenCongSu, (value) => value],
+		['a.nt-ht', 'data-ht', () => window.NaotaOpenConv, (value) => parseInt(value, 10)],
+		['a.nt-task', 'data-task', () => window.NaotaOpenTask, (value) => value],
+	];
+	// Each route returns true when it has dealt with the click, which ends the search.
+	const followHashLink = (event) =>
+		HASH_LINKS.some((route) => {
+			var link = closestTo(event, route[0]);
+			var value = link && link.getAttribute(route[1]);
+			if (!value) return false;
+			if (!isPlainClick(event)) return true;
+			event.preventDefault();
+			var open = route[2]();
+			if (typeof open === 'function') open(route[3](value));
+			return true;
+		});
+	// The tick box of a task card under a reminder: ticked without leaving the chat.
+	const tickTaskCard = (event) => {
+		var tick = closestTo(event, '.nt-mt-ck');
+		if (!tick) return false;
+		event.preventDefault();
+		callMineCards('toggle', tick);
+		return true;
+	};
+	// A wikilink travels to its note, in the editor's rendered view too; its text is edited in
+	// source mode.
+	const openWikiTarget = (event) => {
+		var wikiLink = closestTo(event, 'a.nt-wikilink');
+		if (!wikiLink) return false;
+		if (!isPlainClick(event)) return true; // the #open= href opens a new tab
+		event.preventDefault();
+		followWikilink(wikiLink);
+		return true;
+	};
+	// A brain file or folder link opens in the app, in the editor's rendered view as well (that
+	// view is contenteditable, and links there used to go nowhere). A picture inside the editor is
+	// left alone so it can be dragged and deleted like a character.
+	const openBrainLink = (event) => {
+		var brainLink = closestTo(event, 'a.nt-floc');
+		if (!brainLink || brainLink.getAttribute('data-vault-path') == null) return false;
+		if (!isPlainClick(event)) return true;
+		var vaultPath = brainLink.getAttribute('data-vault-path') || '';
+		var hasImage = !!(brainLink.querySelector && brainLink.querySelector('img'));
+		if (hasImage && insideEditor(event.target)) return false;
+		event.preventDefault();
+		var cleanPath = vaultPath.replace(/\/+$/, '');
+		var leaf = cleanPath.split('/').pop();
+		// Something with an extension is a file (same rule as the Files page).
+		var folder = /\/$/.test(vaultPath) || leaf === '' || leaf.indexOf('.') < 0;
+		if (!hasImage && !folder) openBrainFile(cleanPath);
+		else if (typeof window.NaotaOpenFiles === 'function') window.NaotaOpenFiles(vaultPath);
+		else window.open(brainLink.href, '_blank'); // console.js not ready yet
+		return true;
+	};
+	// Inside an editor the browser only places the caret on a web link, so it is opened here.
+	const openOutsideLinkInEditor = (event) => {
+		var outside = closestTo(event, 'a[href]');
+		if (!outside || !insideEditor(event.target)) return false;
+		if (!/^(https?:|mailto:)/i.test(outside.getAttribute('href') || '')) return false;
+		if (!isPlainClick(event)) return true;
+		event.preventDefault();
+		window.open(outside.getAttribute('href'), '_blank', 'noopener');
+		return true;
+	};
+	// Artifact cards open the viewer, also inside the editor: the viewer only shows, so this must
+	// come before the editor guard, or a card in a note could never be opened.
+	const openArtifactCard = (event) => {
+		var cardEl = closestTo(event, '.nt-art');
+		if (!cardEl || !cardEl.dataset.art) return false;
+		event.preventDefault();
+		showArtifact(cardEl.dataset.art);
+		return true;
+	};
+	// The editor guard: anything else clicked while writing (a picture, plain text) is being edited,
+	// so nothing opens. Every route that must work inside the editor sits above it.
+	const stopInsideEditor = (event) => insideEditor(event.target);
+	var CLICK_ROUTES = [
+		followHashLink,
+		tickTaskCard,
+		openWikiTarget,
+		openBrainLink,
+		openOutsideLinkInEditor,
+		openArtifactCard,
+		stopInsideEditor,
+	];
+
+	// iPhone/iPad downloads. The home screen app has no Back button, and a download link opened in
+	// the same window replaces the whole app with a file preview, leaving no way back. Every
+	// download lands here (chat links, the lightbox, the Files page, the editor, code blocks):
+	//   - a picture opens in the lightbox inside the app;
+	//   - a PDF opens in the app's own viewer (file-editor.js), with Close, Back and share;
+	//   - other files open in a new window, which iOS shows as a sheet with a Done button;
+	//   - blob: and data: go through the share sheet, since a new window cannot read them.
+	// Desktop and Android are untouched: <a download> works there.
+	const appleDownload = (event) => {
+		if (!isAppleMobile() || event.defaultPrevented || !isPlainClick(event)) return;
+		var link = event.target && event.target.closest ? event.target.closest('a[href]') : null;
+		if (!link || !isDownloadLink(link)) return;
+		if (event.target.closest('[contenteditable="true"]')) return;
+		var url = link.href || link.getAttribute('href') || '';
+		var viewUrl = url.replace(/([?&])dl=1(&|$)/, (whole, lead, rest) => (rest ? lead : ''));
+		var fileName = link.getAttribute('data-vault-path') || link.getAttribute('download') || '';
+		fileName = (
+			fileName || decodeURIComponent((/[?&](?:path|name)=([^&]*)/.exec(url) || [0, ''])[1] || '')
+		)
+			.split('/')
+			.pop();
+		var kindOf = fileName || viewUrl.split('?')[0];
+		var pdfViewer = window.NaotaFileEditor && window.NaotaFileEditor.openPdf;
+		if (PDF_EXT.test(kindOf) && typeof pdfViewer === 'function' && !/^(blob|data):/i.test(url)) {
+			event.preventDefault();
+			event.stopPropagation();
+			pdfViewer(viewUrl, fileName);
+			return;
+		}
+		if (link.target === '_blank') return; // already a new window
+		event.preventDefault();
+		event.stopPropagation();
+		if (/^(blob|data):/i.test(url))
+			return void shareBlob(url, link.getAttribute('download') || 'file');
+		// From inside the lightbox (its Download button) a picture opens in a window to long-press.
+		if (IMAGE_EXT.test(kindOf) && !overlay) return void openOverlay(viewUrl, fileName);
+		// What Safari can display opens without dl=1; the rest keeps it for the Quick Look sheet.
+		window.open(VIEWABLE_EXT.test(kindOf) ? viewUrl : url, '_blank');
+	};
+	// "- [ ]" boxes: in the editor (.ne-wys) a tick is kept and saved (the editor listens for
+	// nt-task-toggle); in chat and read-only views the box is locked. Dataview results have their
+	// own handler in dataview.js.
+	const taskBoxClicked = (event) => {
+		var box = event.target;
+		if (!box || box.tagName !== 'INPUT' || box.type !== 'checkbox') return;
+		if (!(box.classList && box.classList.contains('md-cb')) || box.closest('.nt-dataview')) return;
+		var editorRoot = box.closest('.ne-wys');
+		if (!editorRoot) return void event.preventDefault();
+		var localLink = event.target.closest ? event.target.closest('a.nt-flocal') : null;
+		if (localLink && localLink.getAttribute('data-local-path')) {
+			event.preventDefault();
+			openOnComputer(localLink.getAttribute('data-local-path'));
+			return;
+		}
+		// Mirror the property into the attribute, so the saved markdown reads [x] or [ ].
+		if (box.checked) box.setAttribute('checked', '');
+		else box.removeAttribute('checked');
+		var item = box.closest('li');
+		if (item) item.classList.toggle('task-done', box.checked);
+		try {
+			editorRoot.dispatchEvent(new CustomEvent('nt-task-toggle', { bubbles: true }));
+		} catch {}
+	};
+	// Task card behaviour and its real state live in mine-cards.js (lazy group "theviec").
+	const callMineCards = (method, arg) => {
+		if (window.NaotaNapCham)
+			window.NaotaNapCham.goi('theviec', () => window.NaotaMineCards[method](arg));
+	};
+	// Code box Copy button, delegated on the document so it works in every place that renders
+	// markdown (main chat, Team chat, file viewer).
+	const codeCopyClicked = (event) => {
+		var button = event.target;
+		if (!button || !button.classList || !button.classList.contains('code-copy')) return;
+		var box = button.closest('.code-wrap');
+		var codeEl = box && box.querySelector('pre');
+		if (!codeEl) return;
+		copyToClipboard(codeEl.innerText).then(() => showCopied(button, '\u29c9 Copy'));
+	};
+	const pictureClicked = (event) => {
+		var link = event.target.closest ? event.target.closest('a.nt-img-link') : null;
+		// Modified clicks open a new tab; inside an editor the picture is being edited.
+		if (!link || !isPlainClick(event)) return;
+		if (event.target.closest('[contenteditable="true"], .jvfe-modal, .note-editor')) return;
+		event.preventDefault();
+		event.stopPropagation();
+		openFromLink(link);
+	};
+
+	if (typeof document !== 'undefined') {
+		// Assigned in here: under node there is no window, and the tests load this file there.
+		window.NaotaLightbox = { open: openOverlay, close: closeOverlay, openFrom: openFromLink };
+		document.addEventListener('keydown', (event) => {
+			if (overlay && event.key === 'Escape') {
+				event.preventDefault();
+				closeOverlay();
+			} else if (
+				overlay &&
+				stepGallery &&
+				(event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+			) {
+				event.preventDefault();
+				stepGallery(event.key === 'ArrowLeft' ? -1 : 1);
+			}
+		});
+		window.addEventListener('popstate', () => {
+			if (!overlay) return;
+			pushedHistory = false; // the entry just popped is ours, so no second back()
+			closeOverlay();
+		});
+		// Capture phase, registered first, so no vault link handler takes picture clicks.
+		document.addEventListener('click', pictureClicked, true);
+		document.addEventListener('click', appleDownload, true);
+		document.addEventListener('click', taskBoxClicked);
+		// A card drawn again (page switch, reload) must show the stored tick, not an empty box.
+		var hydrateTimer = 0;
+		if (typeof MutationObserver !== 'undefined')
+			new MutationObserver(() => {
+				if (hydrateTimer || !document.querySelector('.nt-mt:not([data-st])')) return;
+				hydrateTimer = setTimeout(() => {
+					hydrateTimer = 0;
+					callMineCards('hydrate');
+				}, 120);
+			}).observe(document.documentElement, { childList: true, subtree: true });
+		document.addEventListener('click', (event) => {
+			CLICK_ROUTES.some((route) => route(event));
+		});
+		document.addEventListener('click', codeCopyClicked);
+		document.addEventListener('keydown', (event) => {
+			var active = document.activeElement;
+			var onCard = active && active.classList && active.classList.contains('nt-art');
+			if ((event.key === 'Enter' || event.key === ' ') && onCard) {
+				event.preventDefault();
+				showArtifact(active.dataset.art);
+			}
+		});
+		// Capture phase: Esc closes the viewer before it can shrink a maximised chat behind it.
+		document.addEventListener(
+			'keydown',
+			(event) => {
+				if (event.key !== 'Escape' || !viewer || !viewer.classList.contains('open')) return;
+				event.stopPropagation();
+				hideViewer();
+			},
+			true,
+		);
+	}
+
+	if (typeof window !== 'undefined') {
+		window.mdToHtml = renderMarkdown;
+		window.NaotaMath = { upgrade: renderPendingMath, load: requestKatex };
+		window.NaotaVisibleMarkdown = stripHidden;
+		window.NaotaStreamCut = settledLength;
+		// Shared colouring: code-hl.js calls back here for C-like languages.
+		window.NaotaHighlight = colorize;
+		window.ntImgGone = onImageError; // used by the inline onerror of <img>
+		// get(id) lets the editor's converter turn a card back into its original fence.
+		window.NaotaArtifacts = {
+			open: showArtifact,
+			close: hideViewer,
+			get: (id) => artifacts[id] || null,
+		};
+		// console.js uses the same file: URI rule for deep links and open-file chips.
+		window.NaotaFileRef = fileRefFromHref;
+	}
+	if (typeof module !== 'undefined' && module.exports) {
+		module.exports = {
+			mdToHtml: renderMarkdown,
+			visibleMarkdown: stripHidden,
+			streamCut: settledLength,
+			highlight: colorize,
+			wkResolve: findWikiTarget,
+			appFilePath: filePathFromHref,
+			appFileRef: fileRefFromHref,
+			fileUriPath: pathFromFileUri,
+			localTarget: classifyAbsolute,
+			codeLocalTarget: absoluteFromCode,
+			splitLineSuffix: splitLineAnchor,
+			// Tests set whether local files may open (true, false, or null to ask again).
+			setLocalOpen: (value) => {
+				localOpenAllowed = value;
+			},
+			isDownloadFile: downloadsOnClick,
+			imageSize: parseImageSize,
+			laLinkTaiFile: isDownloadLink,
+			laIOS: isAppleMobile,
+			// The picture fallback chain, run for real by the tests.
+			ungVienAnh: imageCandidates,
+			ghepDuong: joinRelative,
+			imgGone: onImageError,
+			lightboxPinchStep: pinchStep,
+			lightboxClampPan: clampPan,
+			lightboxGalleryStep: galleryStep,
+			lightboxSwipe: swipeDirection,
+			lightboxFileName: downloadName,
+		};
+	}
 })();

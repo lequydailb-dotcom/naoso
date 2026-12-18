@@ -627,7 +627,7 @@ async def chay():
     js = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
     check(
         'bot form has the switch and sends nhan_ket_ban',
-        'id="cbNhanKetBan"' in js and 'nhan_ket_ban:' in js,
+        "tickRow('cbNhanKetBan', bot && bot.nhan_ket_ban" in js and 'nhan_ket_ban:' in js,
     )
     check(
         'the switch sits in a box hidden by default',
@@ -635,12 +635,13 @@ async def chay():
     )
     check(
         'shown only while a personal Zalo account is ticked',
-        'a.channel === "zalo_personal"' in js
-        and 'querySelector("#cbKbBox").style.display = coZaloCaNhan()' in js,
+        "account.channel === 'zalo_personal'" in js
+        and 'const personalZalo = form.hasPersonalZalo();' in js
+        and "querySelector('#cbKbBox').style.display = personalZalo ? '' : 'none'" in js,
     )
     check(
         'never sent as on for a bot without a personal Zalo account',
-        'nhan_ket_ban: coZaloCaNhan() &&' in js,
+        "nhan_ket_ban: flag(personalZalo && tickOf('#cbNhanKetBan'))" in js,
     )
     src = (SERVER / 'main.py').read_text(encoding='utf-8')
     check('POST /chatbots takes nhan_ket_ban', 'nhan_ket_ban: str = Form("")' in src)

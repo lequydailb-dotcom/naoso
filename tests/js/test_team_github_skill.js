@@ -87,11 +87,11 @@ check(
 check('the + menu has GitHub repo', teamsJs.indexOf('data-plus-github="1"') >= 0);
 check(
   'the composer lists skills when typing /',
-  teamsJs.indexOf('skillSuggest(input, box, tok)') >= 0 && teamsJs.indexOf('data-skill="') >= 0,
+  teamsJs.indexOf('suggestSkills(inputEl, boxEl, token)') >= 0 && teamsJs.indexOf('data-skill="') >= 0,
 );
 check(
   'a /skill message is sent as the skill block',
-  teamsJs.indexOf('X.buildSkillInvocation(call.cmd, text, call.mid)') >= 0,
+  teamsJs.indexOf('SLASH.buildSkillInvocation(skillUse.cmd, textVal, skillUse.mid)') >= 0,
 );
 check('team-github.js runs before teams.js', napTruoc('team-github.js', ['teams.js']));
 check(
@@ -139,11 +139,11 @@ check(
 check(
   'the team repo chip has an X like the folder chip',
   /class="tm-chip-x" data-gh-remove="1"/.test(teamsJs) &&
-    /if \(d\.ghRemove\) return removeTeamRepos\(\);/.test(teamsJs),
+    /if \(data\.ghRemove\) return unlinkTeamRepos\(\);/.test(teamsJs),
 );
 check(
   'a repo with unsaved work opens the picker on the question instead of failing silently',
-  /stop\.d\.code === "work_at_risk"\) openGithubPanel\(\{ name: stop\.name, risk: stop\.d\.risk, count: stop\.d\.count \}\)/.test(
+  /stopFn\.d\.code === 'work_at_risk'\)\s*showGithubPanel\(\{ name: stopFn\.name, risk: stopFn\.d\.risk, count: stopFn\.d\.count \}\)/.test(
     teamsJs,
   ),
 );

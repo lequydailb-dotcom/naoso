@@ -282,21 +282,23 @@ check(
   teamsJs.includes(
     `'<div class="tm-jobs bg-strip" hidden></div><div class="tm-composer"></div>'`,
   ) &&
-    teamsJs.includes('if (S.stripOpen && !inside(".tm-jobs")) setStrip(false);') &&
-    teamsJs.includes('if (e.key === "Escape" && S.stripOpen)') &&
-    teamsJs.includes('var seenAt = S.seenAt = Math.max(S.seenAt || 0, ownerSaidAt(S.msgs));') &&
-    teamsJs.includes('S.seenAt = 0;'),
+    teamsJs.includes("if (state.stripOpen && !isInside('.tm-jobs')) applyStrip(false);") &&
+    teamsJs.includes("if (ev.key === 'Escape' && state.stripOpen)") &&
+    teamsJs.includes(
+      'var seenTime = (state.seenAt = Math.max(state.seenAt || 0, ownerSaidAt(state.msgs)));',
+    ) &&
+    teamsJs.includes('state.seenAt = 0;'),
 );
 check(
   "while one job's messages show, the owner's answer elsewhere in the chat still counts, and the empty chat says it is that job's",
-  teamsJs.includes('tw(S.filterTask ? "teams.chat_empty_job" : "teams.chat_empty")') &&
+  teamsJs.includes("tr(state.filterTask ? 'teams.chat_empty_job' : 'teams.chat_empty')") &&
     vi['teams.chat_empty_job'] &&
     en['teams.chat_empty_job'],
 );
 // 17/11/2026: pressing a job's title in the details did nothing, the details were drawn again before the press was handled.
 check(
   "a press on a job or on 'Open the Jobs tab' in the details is handled first, the details close after",
-  /\(t\.dataset\.openJobs \|\| t\.dataset\.viewTask(?: \|\| t\.dataset\.jrOpen)?\) && inside\("\.tm-jobs"\)\) \{\s*S\.stripOpen = false;\s*setTimeout\(drawJobs, 0\);/.test(
+  /\(tm\.dataset\.openJobs \|\| tm\.dataset\.viewTask(?: \|\| tm\.dataset\.jrOpen)?\) &&\s*isInside\('\.tm-jobs'\)\s*\) \{\s*state\.stripOpen = false;\s*setTimeout\(renderJobs, 0\);/.test(
     teamsJs,
   ),
 );
@@ -336,15 +338,15 @@ check(
 );
 check(
   "the owner's own pick of a tab is kept: the choice is made once the jobs have loaded, only if no tab was pressed",
-  teamsJs.includes('if (S.tabAuto && S.side) S.tab = defaultTab(S.queue);') &&
-    teamsJs.includes('S.tab = d.tab; S.tabAuto = false;'),
+  teamsJs.includes('if (state.tabAuto && state.side) state.tab = defaultTab(state.queue);') &&
+    /state\.tab = data\.tab;\s*state\.tabAuto = false;/.test(teamsJs),
 );
 // 18/11/2026 (owner, screenshot): a team that opened on Jobs showed "Loading..." for good under the Info tab, because
 // pressing that tab only redrew the panel and never read the team's files and links.
 check(
   "pressing the Info tab reads the team's files, links and folder, like opening the panel on it",
-  /if \(d\.tab === "info"\) \{ loadInfo\(\); loadFolder\(\); \}/.test(
-    teamsJs.slice(teamsJs.indexOf('S.tab = d.tab; S.tabAuto = false;')).slice(0, 400),
+  /if \(data\.tab === 'info'\) \{\s*fetchInfo\(\);\s*fetchFolder\(\);\s*\}/.test(
+    teamsJs.slice(teamsJs.indexOf('state.tab = data.tab;')).slice(0, 700),
   ),
 );
 // 18/11/2026 (owner): "trong team nhìn được model của các thành viên, như vậy sẽ dễ kiểm soát hơn".
@@ -393,7 +395,7 @@ check(
 );
 check(
   'tabs: an icon per tab in the page code',
-  /TAB_ICON = \{ info: "info", jobs: "list-checks", team: "users" \}/.test(teamsJs),
+  /TAB_ICONS = \{ info: 'info', jobs: 'list-checks', team: 'users' \}/.test(teamsJs),
 );
 
 // ───────────── finished jobs: five a page, a summary on a press ─────────────
@@ -593,8 +595,8 @@ check(
 );
 check(
   "the page reads one job's report from the job endpoint and searches as the owner types",
-  teamsJs.includes('teamUrl("/tasks/" + q(job.task_id))') &&
-    /classList\.contains\("tm-jb-q"\)/.test(teamsJs),
+  teamsJs.includes("teamPath('/tasks/' + qv(jobItem.task_id))") &&
+    /classList\.contains\('tm-jb-q'\)/.test(teamsJs),
 );
 
 // ───────────── the bar over one job's messages: one line (17/11/2026) ─────────────
@@ -638,7 +640,9 @@ check(
 // ───────────── wiring, CSS, words ─────────────
 check(
   'page code: fold, page, Show more and the lazy report are handled',
-  ['d.jobFold', 'd.jobPage', 'd.repMore', 'loadJobDetail('].every((x) => teamsJs.includes(x)),
+  ['data.jobFold', 'data.jobPage', 'data.repMore', 'fetchJobDetail('].every((x) =>
+    teamsJs.includes(x),
+  ),
 );
 check(
   'CSS: the new card, its steps, the pager, the strip line and the icon tabs',

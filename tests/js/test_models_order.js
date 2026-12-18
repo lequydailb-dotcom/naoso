@@ -39,44 +39,47 @@ check('an account moves down one place', eq(MO.move(['a', 'b', 'c'], 0, 1), ['b'
 
 // ---- 2. console.js wiring ----
 const i = JS.indexOf('async function renderModelsCloudTab(el)');
-const CL = JS.slice(i, JS.indexOf('\n  async function', i + 10));
+const CL = JS.slice(i, JS.indexOf('\n\tasync function', i + 10));
 const B = JS.slice(
   JS.indexOf('function bindOrderCards(el, c)'),
   JS.indexOf('async function refreshClaudeCard'),
 );
 check('found the cloud tab and its bindings', i > 0 && B.length > 1000);
+// console.js keeps window.NaotaModelsOrder under a local name; read that name instead of assuming it.
+const MO_NAME = (B.match(/const (\w+) = window\.NaotaModelsOrder;/) || [])[1] || 'MO';
+const moRe = (src, flags) => new RegExp(src.split('MO\\.').join(MO_NAME + '\\.'), flags);
 check("the order comes from the server's routing view", /const R = m\.routing \|\| \{\};/.test(CL));
 check(
   'a Claude card the CLI says is signed out leaves the order',
-  /claudeOut/.test(CL) && /id === "anthropic-cli" && claudeOut/.test(CL),
+  /claudeOut/.test(CL) && /\w+ === ['"]anthropic-cli['"] && claudeOut/.test(CL),
 );
 check(
   'the top card is MAIN, the others are numbered fallbacks',
-  /ord\.idx === 0[\s\S]{0,80}models\.ord_main/.test(CL) && /models\.ord_backup/.test(CL),
+  /order\.idx === 0[\s\S]{0,80}models\.ord_main/.test(CL) && /models\.ord_backup/.test(CL),
 );
 check(
   'a fallback chat runs on right now is marked in use',
-  /R\.chat_in_use === p\.id/.test(CL) && /models\.ord_live/.test(CL),
+  /R\.chat_in_use === entry\.id/.test(CL) && /models\.ord_live/.test(CL),
 );
 check(
   'each card has a model chip and an Effort chip',
   /data-ordpop="model"/.test(CL) && /data-ordpop="eff"/.test(CL),
 );
-check('a Swap button stands between two cards', /\(i \? swapRow\(i\) : ""\)/.test(CL));
+check('a Swap button stands between two cards', /\((\w+) \? swapRow\(\1\) : (''|"")\)/.test(CL));
 check(
   'API cards with several keys get the numbered key list',
-  /multiKey\.indexOf\(p\.id\) >= 0 \? acctList\(p\)/.test(CL),
+  /multiKey\.indexOf\(p\.id\) >= 0\s*\? acctList\(p\)/.test(CL),
 );
 check(
   'unconnected providers hide behind one button',
-  /id="ordMore"/.test(CL) && /id="ordOff" \$\{showOff \? "" : "hidden"\}/.test(CL),
+  /id="ordMore"/.test(CL) && /id="ordOff" \$\{showOff \? (''|"") : ['"]hidden['"]\}/.test(CL),
 );
 //: a first visit with nothing signed in opens on the connect list, at the top.
 check(
   'nothing signed in: the connect list comes first and open, until the owner folds or opens it',
-  /const showOff = ui\.set \? ui\.showOff : !connList\.length;/.test(CL) &&
-    /el\.innerHTML = `\s*\$\{connList\.length \? "" : moreHtml\}/.test(CL) &&
-    /\$\{connList\.length \? moreHtml : ""\}`;/.test(CL) &&
+  /const showOff = (\w+)\.set \? \1\.showOff : !connList\.length;/.test(CL) &&
+    /el\.innerHTML = `\s*\$\{connList\.length \? (''|"") : moreMarkup\}/.test(CL) &&
+    /\$\{connList\.length \? moreMarkup : (''|"")\}`;/.test(CL) &&
     /el\._ordUi\.set = true;/.test(B),
 );
 //: the button matches the Effort chip, and a
@@ -93,9 +96,11 @@ check(
 );
 check(
   'nothing signed in: no empty order section, the note sits above the list',
-  /\$\{connList\.length \? `<div class="cview-section">\s*<h3>◆ \$\{esc\(t\("models\.h_order"\)\)\}/.test(
+  /\$\{\s*connList\.length\s*\? `<div class="cview-section">\s*<h3>◆ \$\{esc\(t\(['"]models\.h_order['"]\)\)\}/.test(
     CL,
-  ) && CL.indexOf('esc(t("models.ord_empty"))') < CL.indexOf('id="ordMore"'),
+  ) &&
+    CL.search(/esc\(t\(['"]models\.ord_empty['"]\)\)/) > 0 &&
+    CL.search(/esc\(t\(['"]models\.ord_empty['"]\)\)/) < CL.indexOf('id="ordMore"'),
 );
 check(
   'the background card sits under the order',
@@ -103,7 +108,7 @@ check(
 );
 check(
   'the background card has its own Effort chip',
-  /data-p="__bg"[\s\S]{0,200}effChip\("__bg", bgCfg\.reasoning\)/.test(CL) &&
+  /data-p="__bg"[\s\S]{0,200}effChip\(['"]__bg['"], bgCfg\.reasoning\)/.test(CL) &&
     /data-ordpop="eff"/.test(CL),
 );
 check("no 'back to MAIN' button on the background card", !/auxReset/.test(CL));
@@ -113,30 +118,31 @@ check(
 );
 check(
   'the background notice says which card runs while the model rests',
-  /bgUse\.step !== "background"/.test(CL) && /models\.bg_using/.test(CL),
+  /bgUse\.step !== ['"]background['"]/.test(CL) && /models\.bg_using/.test(CL),
 );
 
 check(
   'drag and Swap save the whole order',
-  /save\(\{ order: MO\.move\(c\.order, from, to\) \}\)/.test(B) &&
-    /save\(\{ order: MO\.swapAt\(c\.order/.test(B),
+  moRe('save\\(\\{ order: MO\\.move\\(c\\.order, (\\w+), (\\w+)\\) \\}\\)').test(B) &&
+    moRe('save\\(\\{ order: MO\\.swapAt\\(c\\.order').test(B),
 );
 check(
   "a card's model saves to its profile",
-  /save\(\{ profile: \{ provider: pid, model: mid \} \}\)/.test(B),
+  /save\(\{ profile: \{ provider: pid, model: (\w+) \} \}\)/.test(B),
 );
 check(
   "a card's effort saves to its profile, the background's to auxiliary",
-  /\{ auxiliary: \{ reasoning: v \} \}/.test(B) &&
-    /\{ profile: \{ provider: pid, reasoning: v \} \}/.test(B),
+  /\? \{ auxiliary: \{ reasoning: (\w+) \} \}\s*: \{ profile: \{ provider: pid, reasoning: \1 \} \}/.test(
+    B,
+  ),
 );
 check(
   'keys save as one list (order, on/off, new key)',
-  /save\(\{ accounts: \{ provider: pid, items: list, removed: removed \|\| \[\] \} \}\)/.test(B),
+  /save\(\{ accounts: \{ provider: (\w+), items: (\w+), removed: (\w+) \|\| \[\] \} \}\)/.test(B),
 );
 check(
   'removing a plan account names it, a stale page never drops one',
-  /const gone = l\.splice\(i, 1\)\[0\];\s*saveAcc\(pid, l, \[gone\.id\]\);/.test(B),
+  /const (\w+) = (\w+)\.splice\((\w+), 1\)\[0\];\s*saveAcc\(pid, \2, \[\1\.id\]\);/.test(B),
 );
 check(
   'removing the last key warns that the provider leaves the order',
@@ -144,17 +150,17 @@ check(
 );
 check(
   'the background picker lists signed-in providers only',
-  /openModelPicker\(c\.connList,/.test(B) && /connectedOnly: true/.test(B),
+  /openModelPicker\(\s*c\.connList,/.test(B) && /connectedOnly: true/.test(B),
 );
 check(
   'the background picker is the composer-style list in a sheet on every screen',
   /if \(!window\.NaotaModelList\) \{/.test(B) &&
-    /NaotaModelList\.render\(o\)/.test(B) &&
-    !/matchMedia\("\(max-width: 600px\)"\)\.matches \|\| !window\.NaotaModelList/.test(B),
+    /NaotaModelList\.render\((\w+)\)/.test(B) &&
+    !/matchMedia\(['"]\(max-width: 600px\)['"]\)\.matches \|\| !window\.NaotaModelList/.test(B),
 );
 check(
   'Escape and a tap outside close the popover',
-  /e\.key === "Escape"/.test(B) && /closest\("\.ord-chips"\)/.test(B),
+  /\w+\.key === ['"]Escape['"]/.test(B) && /closest\(['"]\.ord-chips['"]\)/.test(B),
 );
 
 // ---- 2b. pickers ("pull up, not drop down" on every screen) ----
@@ -164,27 +170,27 @@ check(
   /ord-sheet-back/.test(SH) &&
     /ord-sheet-x/.test(SH) &&
     !/phone\(\)/.test(SH) &&
-    !/MO\.place/.test(B) &&
+    !moRe('MO\\.place').test(B) &&
     !/sh\.sheet \?/.test(B),
 );
 check(
   'the keyboard waits until the search box is tapped on a phone',
-  /if \(!phone\(\)\) inp\.focus\(\);/.test(B) && !/\n\s*inp\.focus\(\);\n\s*\}\);/.test(B),
+  /if \(!phone\(\)\) input\.focus\(\);/.test(B) && !/\n\s*input\.focus\(\);\n\s*\}\),?\n/.test(B),
 );
 check(
   'the sheet closes on its own button, the backdrop and Escape',
-  /\.ord-sheet-x"\)\.onclick = \(\) => closePop\(\)/.test(B) &&
-    /closest\("\.ord-chips, \.ord-pop"\)/.test(B),
+  /\.ord-sheet-x['"]\)\.onclick = \(\) => closePop\(\)/.test(B) &&
+    /closest\(['"]\.ord-chips, \.ord-pop['"]\)/.test(B),
 );
 check(
   'model list: Default first, the model in use next, the rest A-Z',
-  /\[""\]\.concat\(now \? \[now\] : \[\]\)/.test(B) &&
-    /sort\(\(a, b\) => a\.localeCompare\(b\)\)/.test(B),
+  /\[(''|"")\]\.concat\((\w+) \? \[\2\] : \[\]\)/.test(B) &&
+    /sort\(\((\w+), (\w+)\) => \1\.localeCompare\(\2\)\)/.test(B),
 );
 // the badges stand at the end of the chip row on every screen.
 check(
   'MAIN / Fallback / IN USE / BACKGROUND badges sit at the end of the chip row',
-  /\$\{ordBadges\(p, ord\)\}/.test(CL) &&
+  /\$\{ordBadges\((\w+), order\)\}/.test(CL) &&
     /class="ord-badges-m"/.test(CL) &&
     /models\.badge_bg/.test(CL) &&
     !/\.ord-badges-m \{ display: none; \}/.test(D('console.css')),
@@ -200,20 +206,20 @@ check(
   !/class="ord-menu"/.test(CL) &&
     !/class="ord-addbox" data-acct-box/.test(CL) &&
     /data-acct-menu/.test(CL) &&
-    (B.match(/menuSheet\(btn, name, \[/g) || []).length === 2 &&
+    (B.match(/menuSheet\(\s*button,\s*title,\s*\[/g) || []).length === 2 &&
     /\.ord-mi \{/.test(D('console.css')),
 );
 check(
   'a new key, a new name and a replacement key are typed inside a sheet',
   /const addKeySheet = /.test(B) &&
     /models\.acct_rename/.test(B) &&
-    /formSheet\(btn,\s*t\("models\.acct_rekey"\)/.test(B),
+    /formSheet\(\s*\w+,\s*t\(['"]models\.acct_rekey['"]\)/.test(B),
 );
 check(
   "remove and Disconnect ask in a sheet, not the browser's confirm box",
   /const confirmSheet = /.test(B) &&
     !/window\.confirm/.test(B.slice(0, B.indexOf('async function disconnectCard'))) &&
-    /disconnectCard\(el, pid, btn, p\.label, true\)/.test(B),
+    /disconnectCard\(el, (\w+), (\w+), (\w+)\.label, true\)/.test(B),
 );
 // ---- 2e. approved design: logos, the button row, background work, Fast mode, the connect sheet ----
 check(
@@ -233,12 +239,12 @@ check(
 );
 check(
   'Use for background work saves the card as the background model',
-  /const setBg = \(pid\) => save\(\{ auxiliary: \{ provider: pid/.test(B),
+  /const setBg = \((\w+)\) =>\s*save\(\{ auxiliary: \{ provider: \1/.test(B),
 );
 check(
   "the Effort sheet carries the composer's Fast mode bolt, one app-wide setting",
-  /fast: \{ supported: fn\.supported, on: c\.fast/.test(B) &&
-    /saveSetting\("model", \{ fast: on \}\)/.test(B) &&
+  /fast: \{\s*supported: (\w+)\.supported,\s*on: c\.fast/.test(B) &&
+    /saveSetting\(['"]model['"], \{ fast: (\w+) \}\)/.test(B) &&
     /naota:fast-changed/.test(B) &&
     /naota:fast-changed/.test(D('model-picker.js')),
 );
@@ -246,7 +252,7 @@ check(
 check(
   'Connect another provider unfolds every card in place, no sheet',
   !/menuSheet\(more/.test(B) &&
-    /more\.onclick = \(\) => \{\s*const box = showOff\(el\.querySelector\("#ordOff"\)\.hidden\);/.test(
+    /more\.onclick = \(\) => \{\s*const \w+ = showOff\(el\.querySelector\(['"]#ordOff['"]\)\.hidden\);/.test(
       B,
     ) &&
     /id="ordMore" aria-controls="ordOff" aria-expanded=/.test(CL) &&
@@ -269,44 +275,48 @@ check(
   "first sign-in: a name box on ChatGPT, Grok, Antigravity, Claude Code and an API card's first key",
   /\$\{acctNameField\(p\.id\)\}<button class="gcard-btn" data-oauth-login="1">/.test(CL) &&
     /\$\{acctNameField\(p\.id\)\}<button class="gcard-btn" data-groklogin="1">/.test(CL) &&
-    /\$\{on \? "" : acctNameField\(p\.id\)\}<button class="gcard-btn ghost" data-agycheck="1">/.test(
+    /\$\{on \? (''|"") : acctNameField\(p\.id\)\}<button class="gcard-btn ghost" data-agycheck="1">/.test(
       CL,
     ) &&
     // Connect Claude on every machine (Windows runs the full sign-in), so the button is no longer conditional
-    /\$\{acctNameField\("anthropic-cli"\)\}<button class="gcard-btn" type="button" data-tok-get="1">/.test(
+    /\$\{acctNameField\(['"]anthropic-cli['"]\)\}<button class="gcard-btn" type="button" data-tok-get="1">/.test(
       TB,
     ) &&
-    /box\("gate"\)/.test(RC) &&
+    /showTokenBox\(['"]gate['"]\)/.test(RC) &&
     /!on && multiKey\.indexOf\(p\.id\) >= 0 \? acctNameField\(p\.id\)/.test(CL),
 );
 check(
   "the sign-in waits for the name and saves it as account 1's label before the link opens",
-  /const name = takeAcctName\(el, pid\);\s*if \(name === null\) return;\s*try \{ await savePlanName\(pid, name\); \}/.test(
+  /const (\w+) = takeAcctName\(el, (\w+)\);\s*if \(\1 === null\) return;\s*try \{\s*await savePlanName\(\2, \1\);\s*\}/.test(
     JS,
   ) &&
-    /const name = takeAcctName\(el, "anthropic-cli"\);\s*if \(name === null\) return;/.test(JS) &&
-    /const name = takeAcctName\(el, "grok-cli"\);/.test(JS) &&
-    /label: a\.id === "main" \? name :/.test(JS),
+    /const (\w+) = takeAcctName\(el, ['"]anthropic-cli['"]\);\s*if \(\1 === null\) return;/.test(
+      JS,
+    ) &&
+    /const \w+ = takeAcctName\(el, ['"]grok-cli['"]\);/.test(JS) &&
+    /label: (\w+)\.id === ['"]main['"] \? (\w+) :/.test(JS),
 );
 check(
   "an API card's first key is saved under the typed name",
-  /\{ \[KEYFIELD\[pid\]\]: val, key_label: name \}/.test(JS),
+  /\{ \[KEYFIELD\[(\w+)\]\]: (\w+), key_label: (\w+) \}/.test(JS),
 );
 check(
   "the card's status line carries the name of the account in use (account 1's while it runs)",
   (CL.match(/esc\(acctLine\(p\.id, /g) || []).length === 2 &&
     (CL.match(/esc\(acctNameTag\(p\.id\)\)/g) || []).length === 1 &&
-    /acctLine\("anthropic-cli", \[d\.email, d\.plan\]\)/.test(RC) &&
-    /if \(!cur\) return acctNameTag\(pid\)/.test(JS),
+    /acctLine\(['"]anthropic-cli['"], \[d\.email, d\.plan\]\)/.test(RC) &&
+    /if \(!(\w+)\)\s*return \(?\s*acctNameTag\((\w+)\)/.test(JS),
 );
 check(
   'adding another plan account needs its name; every plan account can be renamed, account 1 too',
   /if \(!box\.dataset\.re && !needLabel\(box\)\) return;/.test(B) &&
     (B.match(/!needLabel\(box\)/g) || []).length === 2 &&
-    /label: t\("models\.acct_rename"\), run: \(\) => renamePlan\(btn, pid, id, name, a\.label\)/.test(
+    /label: t\(['"]models\.acct_rename['"]\),\s*run: \(\) => renamePlan\((\w+), pid, id, (\w+), (\w+)\.label\)/.test(
       B,
     ) &&
-    /label: t\("models\.acname_edit"\)[\s\S]{0,160}renamePlan\(b, pid, "main"/.test(B),
+    /label: t\(['"]models\.acname_edit['"]\)[\s\S]{0,160}renamePlan\(\w+, pid, ['"]main['"]/.test(
+      B,
+    ),
 );
 check(
   'the new strings exist in Vietnamese and English',
@@ -324,21 +334,23 @@ check(
   'OpenAI Compatible (advanced keys) and Claude Compatible: two cards, each a list of gateways',
   /data-dnd="adv:/.test(CL) &&
     /const advSheet = /.test(B) &&
-    /"\/provider\/" \+ ADV \+ "\/connect"/.test(B) &&
-    /const GW_CARDS = \["openai-compat", "anthropic-compat"\]/.test(JS) &&
+    /['"]\/provider\/['"] \+ (ADV|advId) \+ ['"]\/connect['"]/.test(B) &&
+    /const GW_CARDS = \[['"]openai-compat['"], ['"]anthropic-compat['"]\]/.test(JS) &&
     /adv_keys: \{ provider: ADV,/.test(B) &&
     /\/v1/.test(VI['models.adv_add_note']) &&
     !!VI['models.ac_add_note'],
 );
 check(
   'an extra Antigravity account signs in through a command for the Terminal page',
-  /const agySheet = /.test(B) && /r\.terminal/.test(B) && /NaotaNav\.go\("terminal"\)/.test(B),
+  /const agySheet = /.test(B) &&
+    /r\.terminal/.test(B) &&
+    /NaotaNav\.go\(['"]terminal['"]\)/.test(B),
 );
 // ---- 2d. a card's ⋯ and Disconnect for every card ----
 check(
   'every card in the order has a ⋯ button',
-  /data-cmenu="\$\{esc\(p\.id\)\}"/.test(CL) &&
-    (CL.match(/\$\{cardMenuBtn\(p, ord\)\}/g) || []).length === 2,
+  /data-cmenu="\$\{esc\((\w+)\.id\)\}"/.test(CL) &&
+    (CL.match(/\$\{cardMenuBtn\((\w+), order\)\}/g) || []).length === 2,
 );
 check(
   'the card sheet holds model, effort, MAIN, move, add, check and Disconnect',
@@ -352,7 +364,7 @@ check(
     'models.pacct_add',
     'qs.recheck',
     'models.disconnect_full',
-  ].every((k) => B.indexOf('t("' + k + '")') > 0),
+  ].every((k) => B.indexOf('t("' + k + '")') > 0 || B.indexOf("t('" + k + "')") > 0),
 );
 const DC = JS.slice(
   JS.indexOf('async function disconnectCard('),
@@ -360,13 +372,14 @@ const DC = JS.slice(
 );
 check(
   'Disconnect reaches every kind of card',
-  /"antigravity-cli": "\/antigravity\/logout"/.test(JS) &&
-    /"grok-cli": "\/grok\/logout"/.test(JS) &&
-    /"openai-oauth": "\/oauth\/openai\/disconnect"/.test(JS) &&
-    /"anthropic-cli": "\/claude\/logout"/.test(JS) &&
-    /clear_key: pid/.test(DC) &&
+  /['"]antigravity-cli['"]: ['"]\/antigravity\/logout['"]/.test(JS) &&
+    /['"]grok-cli['"]: ['"]\/grok\/logout['"]/.test(JS) &&
+    /['"]openai-oauth['"]: ['"]\/oauth\/openai\/disconnect['"]/.test(JS) &&
+    /['"]anthropic-cli['"]: ['"]\/claude\/logout['"]/.test(JS) &&
+    /clear_key: provId/.test(DC) &&
+    /function disconnectCard\(\w+, provId,/.test(DC) &&
     /\/ollama-local\/endpoint/.test(DC) &&
-    /window\.confirm\(q\)/.test(DC),
+    /window\.confirm\(query\)/.test(DC),
 );
 check(
   'the Antigravity card has Disconnect, and Connect again once switched off',
@@ -374,18 +387,18 @@ check(
 );
 check(
   'a card the router skips for quota says until when, with Use again now',
-  /R\.limited \|\| \{\}/.test(CL) && /data-retry=/.test(CL) && /"\/routing\/retry"/.test(B),
+  /R\.limited \|\| \{\}/.test(CL) && /data-retry=/.test(CL) && /['"]\/routing\/retry['"]/.test(B),
 );
 
 // ---- 2c. several accounts on a plan card ----
 check(
   'ChatGPT, Grok and Claude cards list their accounts',
-  /const planAccts = \(p, ord\) =>/.test(CL) &&
-    (CL.match(/planAccts\(p, ord\)/g) || []).length >= 3,
+  /const planAccts = \((\w+), order\) =>/.test(CL) &&
+    (CL.match(/planAccts\(p, order\)/g) || []).length >= 3,
 );
 check(
   'Claude on an API key shows no plan account list',
-  /p\.id === "anthropic-cli" && p\.auth_mode === "api_key"/.test(CL),
+  /(\w+)\.id === ['"]anthropic-cli['"] && \1\.auth_mode === ['"]api_key['"]/.test(CL),
 );
 check(
   'adding an account shows the gentle warning and asks for a sign-in link',
@@ -400,13 +413,14 @@ check(
 );
 check(
   'account 1 can be turned off but not removed or re-signed here',
-  /if \(!a\.main\) rows\.push\(\{ ic: "log-in", label: t\("models\.pacct_relogin"\)/.test(B) &&
-    /a\.main \? \[\] : \[\{ ic: "trash-2"/.test(B),
+  /if \(!(\w+)\.main\)\s*(\w+)\.push\(\{\s*ic: ['"]log-in['"],\s*label: t\(['"]models\.pacct_relogin['"]\)/.test(
+    B,
+  ) && /(\w+)\.main\s*\? \[\]\s*: \[\s*\{\s*ic: ['"]trash-2['"]/.test(B),
 );
 check(
   'plan accounts reorder by drag and by Move up / Move down in the sheet',
-  /key\.indexOf\("pacct:"\) === 0/.test(B) &&
-    /saveAcc\(pid, MO\.move\(items\(pid\), idx\(\), idx\(\) - 1\)\)/.test(B),
+  /\w+\.indexOf\(['"]pacct:['"]\) === 0/.test(B) &&
+    moRe('saveAcc\\(pid, MO\\.move\\(items\\(pid\\), idx\\(\\), idx\\(\\) - 1\\)\\)').test(B),
 );
 check('cancel stops a sign-in that never finished', /\/plan-accounts\/login-cancel/.test(B));
 const warn = (VI['models.pacct_warn'] || '') + ' ' + (VI['models.pacct_warn2'] || '');
@@ -423,8 +437,8 @@ check(
 );
 const keys = [
   ...new Set(
-    ((CL + B).match(/t\("(models\.(?:ord|acct|pacct|bg|h_order|order)[\w.]*)"/g) || []).map((s) =>
-      s.slice(3, -1),
+    ((CL + B).match(/t\(['"](models\.(?:ord|acct|pacct|bg|h_order|order)[\w.]*)['"]/g) || []).map(
+      (s) => s.slice(3, -1),
     ),
   ),
 ];

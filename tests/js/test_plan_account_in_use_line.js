@@ -18,8 +18,8 @@ function check(name, cond, extra) {
   if (!cond) fails.push(name);
 }
 
-const a = SRC.indexOf('  const acctNameTag = (pid) =>');
-const b = SRC.indexOf('  // A subscription CLI with nothing set picks its own model', a);
+const a = SRC.indexOf('\tconst acctNameTag = (');
+const b = SRC.indexOf('\t// A subscription CLI with nothing set picks its own model', a);
 check('the status line helpers are in console.js', a > 0 && b > a);
 const ctx = { t: (k, v) => (k === 'models.pacct_n' ? 'Account ' + v.n : k), Date, out: {} };
 vm.createContext(ctx);

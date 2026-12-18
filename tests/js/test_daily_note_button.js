@@ -33,7 +33,7 @@ const check = (name, cond) => {
 // 1. Pure functions - run the REAL code from console.js
 // ============================================================
 const start = CON.indexOf('const _VT_DAILY_RE');
-const end = CON.indexOf("  // Open TODAY's note", start);
+const end = CON.indexOf('let _vtDailyOpening', start);
 check('the daily-note helpers can be pulled out of console.js', start > 0 && end > start);
 
 const ctx = { window: { t: (k) => '<' + k + '>' }, LOC: () => 'vi-VN' };
@@ -97,10 +97,10 @@ check(
     HTML.indexOf('id="vtDaily"') < HTML.indexOf('id="vtRefresh"'),
 );
 check('the button has a translatable tooltip', HTML.includes('data-i18n-title="vault.daily"'));
-check('the button is wired in _vtWire', /getElementById\("vtDaily"\)/.test(CON));
+check('the button is wired in _vtWire', /getElementById\(['"]vtDaily['"]\)/.test(CON));
 check(
   'clicking the button calls the right function',
-  /dn\.onclick = \(\) => _vtOpenTodayNote\(\)/.test(CON),
+  /dailyBtn\.onclick = \(\) => _vtOpenTodayNote\(\)/.test(CON),
 );
 
 // An existing note is only OPENED: /files/read runs first and /files/write sits in the missing branch.
@@ -113,7 +113,7 @@ check(
   body.indexOf('/files/read') > 0 && body.indexOf('/files/read') < body.indexOf('/files/write'),
 );
 check('CANARY: an existing note is NOT overwritten', /if \(!exists\) \{/.test(body));
-check('the note is always opened for editing at the end', /openNote\(rel,/.test(body));
+check('the note is always opened for editing at the end', /openNote\(relPath,/.test(body));
 check(
   'a write error is reported instead of silently opening an empty file',
   body.includes('cs.vt_daily_fail') && /return;/.test(body),
@@ -121,26 +121,26 @@ check(
 
 check(
   'the daily note opens in the current frame, not full screen',
-  /openNote\(rel, \{[^}]*\}, \{ inPlace: true \}\)/.test(body),
+  /openNote\(relPath, \{[^}]*\}, \{ inPlace: true \}\)/.test(body),
 );
 // every file now opens in the frame; only the maximize button (or opts.full) goes full screen, and
 // `inPlace` still forces the frame even when the editor was left maximized.
 check(
   'openNote never goes full screen by itself, inPlace forces the frame',
-  /if \(opts && opts\.full\) ed\.classList\.add\("ne-full"\);\s*else if \(!daMo \|\| \(opts && opts\.inPlace\)\) ed\.classList\.remove\("ne-full"\);/.test(
+  /if \(options && options\.full\) editor\.classList\.add\(['"]ne-full['"]\);\s*else if \(!wasOpen \|\| \(options && options\.inPlace\)\) editor\.classList\.remove\(['"]ne-full['"]\);/.test(
     CON,
   ),
 );
 check(
   'CANARY: only a 404 creates a new note, other errors do not overwrite',
-  /exists = r\.status !== 404/.test(body),
+  /exists = resp\.status !== 404/.test(body),
 );
 
 // ============================================================
 // 2b. The Ctrl/Cmd+D shortcut - run the REAL key handler
 // ============================================================
 const keyStart = CON.indexOf('function _vtDailyKey');
-const keyEnd = CON.indexOf('document.addEventListener("keydown", _vtDailyKey)', keyStart);
+const keyEnd = CON.indexOf("document.addEventListener('keydown', _vtDailyKey)", keyStart);
 check(
   'the daily-note key handler is attached at document level',
   keyStart > 0 && keyEnd > keyStart,

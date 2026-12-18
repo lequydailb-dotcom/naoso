@@ -366,10 +366,11 @@ import tasks  # noqa: E402
 src = inspect.getsource(learn.LearnFeature)
 check(
     "a learning batch is scored: unreadable JSON is the model's fault, an engine that will not start is not",
-    'job_scorecard.run("learn", "learn"' in src
-    and '_score.fail(job_scorecard.CAUSE_MODEL' in src
-    and '_score.fail(job_scorecard.CAUSE_OTHER' in src
-    and '_score.ok()' in src,
+    'from job_scorecard import run as scored' in src
+    and "with scored('learn', 'learn'" in src
+    and 'card.fail(job_scorecard.CAUSE_MODEL' in src
+    and 'card.fail(job_scorecard.CAUSE_OTHER' in src
+    and 'card.ok()' in src,
 )
 src = inspect.getsource(self_improve)
 check(
@@ -388,9 +389,9 @@ check(
 src = inspect.getsource(tasks)
 check(
     "a Kanban job is scored by route, after its acceptance check, which runs outside the job's own rung",
-    'job_scorecard.run(f"kanban:' in src
+    "job_scorecard.run(f'kanban:" in src
     and 'settle=False' in src
-    and 'if how in ("ai", "heuristic"):' in src
+    and "if how in ('ai', 'heuristic') or (how == 'empty' and not verdict):" in src
     and 'job_scorecard.settle(score)' in src,
 )
 

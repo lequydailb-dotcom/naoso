@@ -53,15 +53,20 @@ function node(cls, parent) {
 }
 
 // ---- Lấy CHÍNH handler trong source ra chạy ----
-const m = SRC.match(/item\.onclick = function \(e\) \{\n([\s\S]*?)\n      \};/);
+const m = SRC.match(/function onRowClick\(evt, rowEl, chat, open\) \{\n([\s\S]*?)\n\t\}/);
 check('tìm được handler bấm vào một hội thoại', !!m);
 if (!m) {
   console.log('\nFAIL - test_chat_side_actions: không đọc được handler');
   process.exit(1);
 }
+check(
+  'cả hàng danh sách lẫn hàng kết quả tìm đều gắn handler này',
+  SRC.includes('rowEl.onclick = (evt) => onRowClick(evt, rowEl, chat, open);') &&
+    SRC.includes('mountRow(rowEl, chat, () => openChat(chat.id));'),
+);
 
 let calls = [];
-const fn = new Function('e', 's', 'item', 'toggleMenuDong', 'openSession', m[1] + '\n');
+const fn = new Function('evt', 'chat', 'rowEl', 'toggleRowMenu', 'open', m[1] + '\n');
 function bam(target, rowState) {
   calls = [];
   const e = {
@@ -113,7 +118,8 @@ check(
 // ---- 5. Không quay lại cách so class của ĐÚNG node bị bấm ----
 check(
   'CANARY: không so e.target.classList (cách cũ luôn trượt khi bấm icon)',
-  SRC.indexOf('e.target.classList.contains(') === -1,
+  SRC.indexOf('evt.target.classList.contains(') === -1 &&
+    SRC.indexOf('e.target.classList.contains(') === -1,
 );
 
 // ---- 6. Lớp chắn thứ hai bên CSS ----
@@ -133,17 +139,17 @@ check(
 );
 check(
   'chuột phải và nhấn giữ cũng mở menu',
-  SRC.indexOf(
-    'item.oncontextmenu = function (e) { e.preventDefault(); moMenuDong(item, s, false); };',
-  ) !== -1 && SRC.indexOf('item.addEventListener("touchstart"') !== -1,
+  /rowEl\.oncontextmenu = \(evt\) => \{\s*evt\.preventDefault\(\);\s*showRowMenu\(rowEl, chat, false\);\s*\};/.test(
+    SRC,
+  ) && SRC.indexOf("rowEl.addEventListener(\n\t\t\t'touchstart'") !== -1,
 );
 
 // ---- 8. HÀNG ĐÃ GHIM nhìn ra được, không chờ rê chuột ----
 // a small pin before the title, always visible; no bar on the left any more.
-check('hàng ghim mang lớp riêng', /\(s\.pinned \? " ghim" : ""\)/.test(SRC));
+check('hàng ghim mang lớp riêng', SRC.includes("chat.pinned && 'ghim',"));
 check(
   'hàng ghim có dấu ghim trước tiêu đề',
-  SRC.indexOf('(s.pinned ? \'<span class="ci-pin"') !== -1,
+  /chat\.pinned &&\s*`<span class="ci-pin"/.test(SRC),
 );
 check('dấu ghim tô màu nhấn', /\.ci-pin \{[^}]*color:\s*var\(--accent\)/.test(CSS));
 check(

@@ -19,6 +19,7 @@ cũ đã gỡ hết (không còn nửa bản nào sót lại trong server, plugi
 
 import asyncio
 import os
+import re
 import sys
 import tempfile
 
@@ -191,25 +192,30 @@ check('CLAUDE.md không còn cấm tự đặt full', 'NEVER set `mode: full`' n
 JS = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
 check(
     'chi tiết nhắc hẹn và loop hiện mức quyền',
-    'kv(tw("nv.lp.mode"), \'<span class="nv-lvl\'' in JS
-    and '((it.raw || {}).muc_quyen || "full")' in JS,
+    re.search(r"pairHtml\(\s*phrase\('nv\.lp\.mode'\),\s*\[\s*`<span class=\"nv-lvl", JS) is not None
+    and "(entry.raw || {}).muc_quyen || 'full'" in JS,
 )
 check('form có ô chọn mức quyền', 'data-k="mq"' in JS)
 check(
     'không còn confirm() khi lưu toàn quyền',
     'si_full_confirm' not in JS and 'si_toggle_confirm' not in JS,
 )
-check('lời nhắc mới mặc định toàn quyền trên form', 'var lv = f.mq || "full";' in JS)
-check('loop sửa trên form giữ mức của nó, thiếu thì toàn quyền', 'lmode: lp.mode || "full"' in JS)
+check('lời nhắc mới mặc định toàn quyền trên form', "const lv = file.mq || 'full';" in JS)
+check('loop sửa trên form giữ mức của nó, thiếu thì toàn quyền', "lmode: loop.mode || 'full'" in JS)
 check(
     'ô mức quyền chỉ hiện với kiểu tự-làm',
-    '(f.mode === "do" ? \'<div class="nv-fld"><span>\' + esc(tw("nv.lp.mode"))' in JS,
+    re.search(
+        r"file\.mode === 'do'\s*\? `<div class=\"nv-fld\"><span>\$\{escapeHtml\(phrase\('nv\.lp\.mode'\)\)\}",
+        JS,
+    )
+    is not None,
 )
 check(
     'form gửi muc_quyen lên server khi tạo và khi sửa',
-    'muc_quyen: f.mq || "full", call: !!f.call' in JS and 'muc_quyen: f.mq || "full",\n' in JS,
+    re.search(r"muc_quyen: file\.mq \|\| 'full',\s*call: !!file\.call", JS) is not None
+    and "muc_quyen: file.mq || 'full',\n" in JS,
 )
-check('mức toàn quyền nổi bật bằng dòng ghi chú đậm hơn', 'lv === "full" ? " full" : ""' in JS)
+check('mức toàn quyền nổi bật bằng dòng ghi chú đậm hơn', "lv === 'full' ? ' full' : ''" in JS)
 
 if _fails:
     raise SystemExit(f'\nFAIL - test_nhac_hen_muc_quyen: {len(_fails)} lỗi: {_fails}')

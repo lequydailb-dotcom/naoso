@@ -141,14 +141,14 @@ const SEARCH_MIN = constant('SHARE_SEARCH_MIN', 1);
 // The REAL pager of console.js: the Share page pages through the same machinery as the Skills page.
 const pagerBody = cut(
   consoleSrc,
-  'function pager(box, items, perPage, renderPage, emptyHtml, opts) {',
+  'function pager(box, list, perPage, renderPage, emptyMarkup, opts) {',
 );
 const realPager = new Function(
   'box',
-  'items',
+  'list',
   'perPage',
   'renderPage',
-  'emptyHtml',
+  'emptyMarkup',
   'opts',
   'window',
   pagerBody,
@@ -688,10 +688,10 @@ const tokensOf = (h) => (h.match(/data-token="([^"]*)"/g) || []).map((x) => x.sl
   {
     const ui = fs.readFileSync(path.join(ROOT, 'dashboard', 'ui-actions.js'), 'utf8');
     const py = fs.readFileSync(path.join(ROOT, 'server', 'ui_targets.py'), 'utf8');
-    check('console.js has an icon for the page', /\n\s*share: "[^"]+",/.test(consoleSrc));
+    check('console.js has an icon for the page', /\n\s*share: ['"][^'"]+['"],/.test(consoleSrc));
     check(
       'the router knows the share page',
-      /if \(id === "share"\) return renderSharePage\(el\);/.test(consoleSrc),
+      /if \(key === ['"]share['"]\) return renderSharePage\(node\);/.test(consoleSrc),
     );
     check('ui-actions.js lists the share page', /"pet", "share"\]/.test(ui));
     check(
@@ -699,7 +699,7 @@ const tokensOf = (h) => (h.match(/data-token="([^"]*)"/g) || []).map((x) => x.sl
       /"pet", "share",/.test(py) && /"chia se": "share"/.test(py),
     );
     const used = new Set(
-      (body.match(/t\("(share\.[a-z0-9_.]+)"/g) || []).map((x) => x.slice(3, -1)),
+      (body.match(/t\(['"](share\.[a-z0-9_.]+)['"]/g) || []).map((x) => x.slice(3, -1)),
     );
     for (const k of ['page.share.label', 'page.share.title', 'page.share.sub', 'share.heading'])
       used.add(k);

@@ -65,23 +65,23 @@ const ses = read('sessions-ui.js'),
   html = read('index.html');
 check(
   'the project menu offers Reorder projects',
-  ses.indexOf('window.t("reorder.menu_projects")') >= 0 && ses.indexOf('"/projects/order"') >= 0,
+  ses.indexOf("window.t('reorder.menu_projects')") >= 0 && ses.indexOf("'/projects/order'") >= 0,
 );
 check(
   'the pinned group has a Reorder button',
-  ses.indexOf('cside-reorder') >= 0 && ses.indexOf('"/sessions/pin-order"') >= 0,
+  ses.indexOf('cside-reorder') >= 0 && ses.indexOf("'/sessions/pin-order'") >= 0,
 );
 check(
   'the Partners tag menu offers Reorder tags',
-  ws.indexOf('t("reorder.menu_tags")') >= 0 && ws.indexOf('saveTags("tags_agents"') >= 0,
+  ws.indexOf("t('reorder.menu_tags')") >= 0 && ws.indexOf("saveTags('tags_agents'") >= 0,
 );
 check(
   'the Teams tag menu offers Reorder tags',
-  tm.indexOf('tw("reorder.menu_tags")') >= 0 && tm.indexOf('saveTags("tags_teams"') >= 0,
+  tm.indexOf("tr('reorder.menu_tags')") >= 0 && tm.indexOf("saveTags('tags_teams'") >= 0,
 );
 check(
   'both pages redraw when the order changes',
-  ws.indexOf('"naota:order-changed"') >= 0 && tm.indexOf('"naota:order-changed"') >= 0,
+  ws.indexOf("'naota:order-changed'") >= 0 && tm.indexOf("'naota:order-changed'") >= 0,
 );
 check(
   'reorder-dialog.js runs before the pages that use it',

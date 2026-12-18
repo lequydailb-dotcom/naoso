@@ -253,7 +253,7 @@ async function main() {
     'the account menu uses it',
     cjs.includes('NaotaApiMap.html(') && cjs.includes('NaotaApiMap.wire('),
   );
-  check('the Connections page waits for that group', /mcp: \["packs"\]/.test(cjs));
+  check('the Connections page waits for that group', /mcp: \[['"]packs['"]\]/.test(cjs));
 }
 
 main().then(

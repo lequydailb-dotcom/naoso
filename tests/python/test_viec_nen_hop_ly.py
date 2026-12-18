@@ -84,8 +84,8 @@ _src = (SERVER / 'tasks.py').read_text(encoding='utf-8')
 # theo nó là việc "toàn quyền" tụt xuống auto rồi dừng xin phép - ngược lời đã hứa).
 check(
     'CANARY: kẹp trần nằm ĐÚNG chỗ specifier ghi vào kho (prepared)',
-    'self._muc_chay(task.get("execution_mode"), spec["execution_mode"])' in _src
-    and 'return TasksFeature._kep_quyen(tran, xin)' in _src,
+    "self._muc_chay(task.get('execution_mode'), spec['execution_mode'])" in _src
+    and 'return _clamp_level(tran, xin)' in _src,
 )
 _muc = TasksFeature._muc_chay
 check(
@@ -420,7 +420,8 @@ check(
 
 check(
     'CANARY: cửa gom nằm ở nhánh blocked của _report',
-    'if status == "blocked":\n            await self._gom_bao(task)' in _src,
+    "if status == 'blocked':\n            await self._report_blocked(task)" in _src
+    and '        else:\n            await self._gom_bao(task)' in _src,
 )
 
 print()

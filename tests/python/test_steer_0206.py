@@ -233,10 +233,10 @@ check(
 )
 check(
     'three API loops read pending messages',
-    (SERVER / 'engine.py')
-    .read_text(encoding='utf-8')
-    .count('steer_inbox.INBOX.take_note_current()')
-    == 3,
+    # one shared end-of-round step reads them; each of the three loops runs it every round
+    (lambda e: e.count('steer_inbox.INBOX.take_note_current()') == 1
+     and e[e.find('def _round_wrapup('):].split('\ndef ', 1)[0].count('take_note_current()') == 1
+     and e.count('= _round_wrapup(') == 3)((SERVER / 'engine.py').read_text(encoding='utf-8')),
 )
 # ---- 2026-11-16: a message typed while a /goal runs joins the goal ----
 gi = si.SteerInbox()

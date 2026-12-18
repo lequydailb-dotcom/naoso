@@ -164,11 +164,11 @@ check(
     'class="info-body" hidden data-i18n="auth.remember_info"' in form,
 )
 js = open(os.path.join(ROOT, 'dashboard', 'app.js'), encoding='utf-8').read()
-submit = js[js.index('getElementById("authSubmit").addEventListener') :]
+submit = js[js.index("getElementById('authSubmit').addEventListener") :]
 submit = submit[: submit.index('/auth/login')]
 check(
     'the sign-in button sends the choice',
-    'fd.append("remember"' in submit and 'authRemember' in submit,
+    "form.append('remember'" in submit and 'authRemember' in submit,
 )
 for lang in ('vi', 'en'):
     d = json.load(open(os.path.join(ROOT, 'dashboard', 'i18n', f'{lang}.json'), encoding='utf-8'))
@@ -178,15 +178,16 @@ for lang in ('vi', 'en'):
     )
 # Signing in on a browser that never had a session (the borrowed device) must not open on "your sign-in has expired":
 # the refused socket check only says that after this page has seen a valid session.
-lost = js[js.index('async function _checkLoginAfterRefusal(') :]
+lost = js[js.index('async function recheckLoginAfterRefusal(') :]
 lost = lost[: lost.index('\n}\n')]
 check(
     "'sign-in expired' only after this page was signed in",
-    'if (_authedThisPage && err' in lost and 'if (s.authed) { _authedThisPage = true;' in js,
+    'if (signedInHere && failure' in lost and 'if (str.authed) {\n\t\tsignedInHere = true;' in js,
 )
 cjs = open(os.path.join(ROOT, 'dashboard', 'console.js'), encoding='utf-8').read()
 check(
-    'device list shows the tag', 'x.remember === false' in cjs and 't("sec.not_remembered")' in cjs
+    'device list shows the tag',
+    'sess.remember === false' in cjs and "t('sec.not_remembered')" in cjs,
 )
 
 if _fails:

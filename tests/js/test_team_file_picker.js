@@ -108,23 +108,23 @@ c.fire('cancel');
 // 6. No detached picker comes back: pickFiles is the only place teams.js makes an input, and every picker goes through it.
 check(
   'teams.js makes an <input> in one place only',
-  (src.match(/createElement\("input"\)/g) || []).length === 1,
+  (src.match(/createElement\('input'\)/g) || []).length === 1,
 );
 check(
   'attaching in chat uses pickFiles',
-  /d\.plusAttach\) \{ setPlus\(false\); return pickFiles\(attachFiles\); \}/.test(src),
+  /data\.plusAttach\) \{\s*setPlusMenu\(false\);\s*return pickFiles\(addAttachments\);\s*\}/.test(src),
 );
 check(
   'adding team documents uses pickFiles',
-  /d\.infoAddFile\) return pickFiles\(addTeamFiles\)/.test(src),
+  /data\.infoAddFile\) return pickFiles\(uploadTeamDocs\)/.test(src),
 );
 check(
   'documents in the create box use pickFiles',
-  /tmp-doc-upload"\)\) return pickFiles\(pickUploadDocs\)/.test(src),
+  /tmp-doc-upload'\)\) return pickFiles\(pickerUploadDocs\)/.test(src),
 );
 check(
   'importing a team uses pickFiles',
-  /pickFiles\(function \(files\) \{\s*var f = files\[0\];/.test(src),
+  /pickFiles\(function \(fileList\) \{\s*var fileObj = fileList\[0\];/.test(src),
 );
 
 delete global.document;

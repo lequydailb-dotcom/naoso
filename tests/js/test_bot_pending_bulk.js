@@ -22,33 +22,42 @@ function check(name, cond, extra) {
   );
   if (!cond) fails++;
 }
+// chatbots.js is indented with tabs: a function ends at a tab and a brace, a one-line helper at its line end.
 function cut(head) {
   const start = SRC.indexOf(head);
-  const end = SRC.indexOf('\n  }\n', start) + 4;
+  const end = SRC.indexOf('\n\t}\n', start) + 4;
   check('found: ' + head.trim(), start > 0 && end > start);
   return SRC.slice(start, end);
+}
+function cutLine(head) {
+  const start = SRC.indexOf(head);
+  check('found: ' + head.trim(), start > 0);
+  return SRC.slice(start, SRC.indexOf('\n', start) + 1);
 }
 
 // ---- 1. The rows: one tick box each, no button of their own -------------------------------------------------------
 const calls = [];
 const ctx = {
   window: { t: (k, o) => k + (o && o.count !== undefined ? ':' + o.count : '') },
-  esc: (s) => String(s).replace(/</g, '&lt;'),
+  escHtml: (s) => String(s).replace(/</g, '&lt;'),
   ic: (n) => '<i ' + n + '>',
-  api: (url, opts) => {
+  requestJson: (url, opts) => {
     calls.push({ url, body: opts.body });
     return Promise.resolve({ ok: true });
   },
-  fd: (o) => o,
+  toFormData: (o) => o,
   encodeURIComponent,
   JSON,
 };
 vm.createContext(ctx);
 vm.runInContext(
-  cut('  function pendingRows(list) {') +
-    cut('  function statusRow(parts) {') +
-    cut('  function settlePending(b, kind, ids, on) {') +
-    '\nthis.pendingRows = pendingRows; this.statusRow = statusRow; this.settlePending = settlePending;',
+  cut('\tfunction pendingChatRows(list) {') +
+    cutLine('\tconst countPendingRows = ') +
+    cut('\tfunction statusSummary(parts) {') +
+    cutLine('\tconst botUrl = ') +
+    cutLine('\tconst postForm = ') +
+    cut('\tfunction settlePending(bot, kind, chatIds, allow) {') +
+    '\nthis.pendingRows = pendingChatRows; this.statusRow = statusSummary; this.settlePending = settlePending;',
   ctx,
 );
 
@@ -115,10 +124,11 @@ check(
   );
 
   // ---- 3. The popup: select all, counts on the buttons, stays open ------------------------------------------------
-  const pop = cut('  function openStatus(b, pending, rest) {');
+  const pop =
+    cut('\tfunction pendingSectionHtml(rowsHtml) {') + cut('\tfunction openStatusDialog(');
   const whole = SRC.slice(
-    SRC.indexOf('  function openStatus(b, pending, rest) {'),
-    SRC.indexOf('  function settlePending('),
+    SRC.indexOf('\tfunction pendingSectionHtml(rowsHtml) {'),
+    SRC.indexOf('\tfunction settlePending('),
   );
   check(
     'the popup has a select-all box, a counter and one Allow / Ignore bar',
@@ -129,38 +139,41 @@ check(
   );
   check(
     'select all ticks every row, and shows the half state when only some are ticked',
-    /checked = all\.checked/.test(whole) &&
-      /all\.indeterminate = n > 0 && n < rs\.length/.test(whole),
+    /checked = selectAll\.checked/.test(whole) &&
+      /selectAll\.indeterminate = ticked > 0 && ticked < rows\.length/.test(whole),
   );
   check(
     'the buttons carry the number of ticked rows and are off when none is ticked',
-    /window\.t\("cb\.pd_allow"\)\) \+ \(n \? " \(" \+ n \+ "\)" : ""\)/.test(whole) &&
-      /ok\.disabled = skip\.disabled = busy \|\| !n/.test(whole),
+    /const suffix = ticked \? ` \(\$\{ticked\}\)` : ''/.test(whole) &&
+      /window\.t\('cb\.pd_allow'\)\) \+ suffix/.test(whole) &&
+      /window\.t\('cb\.bo_qua'\) \+ suffix/.test(whole) &&
+      /allowButton\.disabled = ignoreButton\.disabled = working \|\| !ticked/.test(whole),
   );
   check(
     'nothing is ticked on opening, except when a single row waits',
-    /if \(total === 1\) rows\(\)\[0\]\.querySelector\("\.cb-pd-c"\)\.checked = true/.test(whole),
+    /if \(initialCount === 1\) tickOf\(allRows\(\)\[0\]\)\.checked = true/.test(whole) &&
+      /const tickOf = \(row\) => row\.querySelector\('\.cb-pd-c'\)/.test(whole),
   );
   check(
     'the select-all line hides when one row is left',
-    /\.cb-pd-pick"\)\.hidden = rs\.length < 2/.test(whole),
+    /\.cb-pd-pick'\)\.hidden = rows\.length < 2/.test(whole),
   );
   check(
     'settling does not close the popup while rows or other status blocks are left',
-    /if \(!rows\(\)\.length\) \{[\s\S]*?if \(!box\.querySelector\("\.cb-st-body"\)\.children\.length\) \{ close\(\); return; \}/.test(
+    /if \(allRows\(\)\.length\) \{\s*refresh\(\);\s*\} else \{[\s\S]*?if \(!overlay\.querySelector\('\.cb-st-body'\)\.children\.length\) \{\s*close\(\);\s*return;\s*\}/.test(
       whole,
-    ) && !/onclick = function \(\) \{ close\(\); /.test(whole),
+    ) && !/onclick = \(\) => \{\s*close\(\);/.test(whole),
   );
   check(
     'a failed request shows its error in the popup instead of an alert, and keeps the rows',
-    /catch \(e\) \{ err = e\.message; \}/.test(whole) &&
-      /"cb\.loi_cap_nhat_nhom"/.test(whole) &&
+    /catch \(err\) \{\s*failure = err\.message;\s*\}/.test(whole) &&
+      /'cb\.loi_cap_nhat_nhom'/.test(whole) &&
       !/alert\(/.test(whole),
   );
-  check('the cards behind are refreshed without the loading flash', /tai\(true\)/.test(whole));
+  check('the cards behind are refreshed without the loading flash', /loadBots\(true\)/.test(whole));
   check(
     'the long explanation sits behind (i)',
-    /infoBody\(esc\(window\.t\("cb\.pd_info"\)\)\)/.test(whole),
+    /infoPanel\(escHtml\(window\.t\('cb\.pd_info'\)\)\)/.test(whole),
   );
 
   // ---- 4. Looks: a thumb-sized row, a bar that stays in view, text a phone can read --------------------------------
@@ -208,7 +221,7 @@ check(
   for (const k of keys) check('i18n key in vi and en: ' + k, !!VI[k] && !!EN[k]);
   check(
     'every key is used by the page',
-    keys.filter((k) => !/\.(one|other)$/.test(k)).every((k) => SRC.includes('"' + k + '"')),
+    keys.filter((k) => !/\.(one|other)$/.test(k)).every((k) => SRC.includes("'" + k + "'")),
   );
   check(
     'the per-row wording of the old buttons is gone from both dictionaries',

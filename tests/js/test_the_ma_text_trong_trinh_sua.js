@@ -72,13 +72,23 @@ check(
 
 // ---- 4. CANARY thứ tự trong handler click: .nt-art phải đứng TRƯỚC chốt trongTrinhSua ----
 // Đây chính là tầng lỗi thứ hai. Đảo lại thứ tự là thẻ chết trong trình sửa như cũ.
-const iArt = RENDER.indexOf('e.target.closest(".nt-art")');
-const iChot = RENDER.indexOf('if (trongTrinhSua(e.target)) return;');
+// Các nhánh của handler click nằm trong mảng CLICK_ROUTES, chạy theo đúng thứ tự viết.
+const tuyen = RENDER.slice(
+  RENDER.indexOf('var CLICK_ROUTES = ['),
+  RENDER.indexOf('];', RENDER.indexOf('var CLICK_ROUTES = [')),
+);
+const iArt = tuyen.indexOf('openArtifactCard,');
+const iChot = tuyen.indexOf('stopInsideEditor,');
 check('tìm thấy cả hai mốc trong handler', iArt !== -1 && iChot !== -1);
 check('CANARY: nhánh .nt-art đứng TRƯỚC chốt trongTrinhSua', iArt < iChot, iArt + ' vs ' + iChot);
 check(
+  'chốt đó đúng là dò khung sửa',
+  /const stopInsideEditor = \(event\) => insideEditor\(event\.target\);/.test(RENDER),
+);
+check(
   'bấm thẻ xong thì dừng hẳn (return), không rơi tiếp xuống các nhánh dưới',
-  /openArtifact\(card\.dataset\.art\); return; \}/.test(RENDER),
+  /showArtifact\(cardEl\.dataset\.art\);\s*return true;\s*\};/.test(RENDER) &&
+    /CLICK_ROUTES\.some\(\(route\) => route\(event\)\)/.test(RENDER),
 );
 
 // ---- 5. console.js phải truyền cờ ở CẢ HAI chỗ render ----
@@ -102,11 +112,11 @@ check(
 // ---- 6. Lưu không được làm hỏng: khối code phải có luật turndown trả về fence ----
 check(
   'turndown có luật jvcodewrap (khối code -> fence ``` khi lưu)',
-  CONSOLE.indexOf('addRule("jvcodewrap"') !== -1,
+  /addRule\(['"]jvcodewrap['"]/.test(CONSOLE),
 );
 check(
   'turndown vẫn giữ luật jvartifact (thẻ mermaid/svg/html -> fence)',
-  CONSOLE.indexOf('addRule("jvartifact"') !== -1,
+  /addRule\(['"]jvartifact['"]/.test(CONSOLE),
 );
 
 // ---- 7. cache-bust ----

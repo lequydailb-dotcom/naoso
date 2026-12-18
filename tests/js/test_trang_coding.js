@@ -178,9 +178,9 @@ check(
 // ---- 3. Icon ----
 check(
   'icon mục Coding KHÔNG còn là git-branch hay file-code',
-  !/coding: "(git-branch|file-code)"/.test(CON),
+  !/coding: ['"](git-branch|file-code)['"]/.test(CON),
 );
-check('icon mục Coding là ký hiệu lập trình </>', /coding: "code-xml"/.test(CON));
+check('icon mục Coding là ký hiệu lập trình </>', /coding: ['"]code-xml['"]/.test(CON));
 check(
   'icon đó có thật trong bộ icon đã sinh sẵn',
   (() => {
@@ -467,8 +467,10 @@ check(
 check('khung trình sửa của trang Coding tự khai data-ne-host', /id="cdEdit" data-ne-host/.test(CD));
 check(
   'console.js dò khung bằng thuộc tính, KHÔNG dò bằng danh sách id viết cứng',
-  /querySelector\("\[data-ne-host\]"\)/.test(CON) &&
-    !/getElementById\("chatPageEdit"\) \|\| document\.getElementById\("wsEdit"\)/.test(CON),
+  /querySelector\(['"]\[data-ne-host\]['"]\)/.test(CON) &&
+    !/getElementById\(['"]chatPageEdit['"]\) \|\|\s*document\.getElementById\(['"]wsEdit['"]\)/.test(
+      CON,
+    ),
 );
 check(
   'cả ba trang mượn khung chat đều khai khung trình sửa của mình',
@@ -534,14 +536,14 @@ check(
 );
 
 // ---- 9. Nối vào rail ----
-check('coding có trong RAIL_ITEMS', /"terminal", "coding"/.test(CON));
+check('coding có trong RAIL_ITEMS', /['"]terminal['"],\s*['"]coding['"]/.test(CON));
 // the Code group left the rail; coding happens in any chat with a folder. The page still
 // exists (old links, voice commands) but is hidden from the rail.
 check(
   'Coding is hidden from the rail but still a real page',
-  /const RAIL_AN = new Set\(\[[^\]]*"coding"/.test(CON) &&
-    !/ids: \[[^\]]*"coding"/.test(CON) &&
-    /if \(id === "coding"\)\s+return renderCoding\(el\)/.test(CON),
+  /const RAIL_AN = new Set\(\[[^\]]*['"]coding['"]/.test(CON) &&
+    !/ids: \[[^\]]*['"]coding['"]/.test(CON) &&
+    /if \((\w+) === ['"]coding['"]\)\s+return renderCoding\(\w+\)/.test(CON),
 );
 check(
   'index.html nạp coding.js TRƯỚC console.js',

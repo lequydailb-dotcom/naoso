@@ -17,22 +17,22 @@ function check(name, cond, extra) {
 }
 
 // The chip, sub line and fit helpers, run as they are in the page.
-const part = src.slice(
-  src.indexOf('  var CHIP_TOI_DA = 3;'),
-  src.indexOf('  // HTML của MỘT hàng.'),
-);
+const part = src.slice(src.indexOf('\tvar MAX_CHIPS = 3;'), src.indexOf('\tfunction rowHtml('));
 const agents = [
   { slug: 'w', name: 'Writer', tags: ['Marketing', 'Content writing', 'Email'] },
   { slug: 'core', name: 'Naota Core', system: true, tags: [] },
 ];
 const ctx = vm.createContext({
   t: (k, o) => (k === 'ws.tag_more' ? '+' + o.n : k),
-  esc: (s) => String(s),
-  tagsCua: (x) => x.tags || [],
-  danhSach: () => agents,
-  S: {},
+  escapeHtml: (s) => String(s),
+  tagNames: (x) => x.tags || [],
+  currentList: () => agents,
+  view: {},
 });
-vm.runInContext(part + '\nglobalThis.api = { cardSubHtml, fitCardTags };', ctx);
+vm.runInContext(
+  part + '\nglobalThis.api = { cardSubHtml: cardLineHtml, fitCardTags: fitChips };',
+  ctx,
+);
 const { cardSubHtml, fitCardTags } = ctx.api;
 
 check(
@@ -174,8 +174,8 @@ check(
 // observer's first report, which only repeats the width the fitting was just done for, no longer fits a second time.
 check(
   'the list refits after each draw and when the column is resized (ResizeObserver)',
-  /noiDanhSach\(host\);\s*if \(laTag\) watchCardTags\(host\);/.test(src) &&
-    /S\.tagRo = new ResizeObserver\(function \(\) \{\s*var w = host\.clientWidth;\s*if \(typeof w === "number" && w > 0 && w === S\.tagFitW\) return;\s*fitCardTags\(host\);\s*\}\);/.test(
+  /wireList\(box\);\s*if \(byTag\) watchChips\(box\);/.test(src) &&
+    /view\.tagRo = new ResizeObserver\(function \(\) \{\s*var width = box\.clientWidth;\s*if \(typeof width === 'number' && width > 0 && width === view\.tagFitW\) return;\s*fitChips\(box\);\s*\}\);/.test(
       src,
     ),
 );

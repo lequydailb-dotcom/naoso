@@ -187,31 +187,33 @@ check(
 );
 check(
   'each message carries its id and a pinned mark',
-  CV.indexOf('(pinned ? " pinned" : "")') !== -1 &&
-    CV.indexOf("' data-mid=\"' + esc(t.id) + '\"'") !== -1,
+  CV.indexOf("(isPinned ? ' pinned' : '')") !== -1 &&
+    CV.indexOf("' data-mid=\"' + esc(msg.id) + '\"'") !== -1,
 );
 check(
   'the poll redraws the bar only when it changed',
   CV.indexOf('if (pinSig() !== _pinSig) drawPins();') !== -1,
 );
-check('pins ride on the messages answer', CV.indexOf('_pins = d.pins || [];') !== -1);
-check('changes go through POST /pins', CV.indexOf('"/conversations/" + id + "/pins"') !== -1);
+check('pins ride on the messages answer', CV.indexOf('_pins = data.pins || [];') !== -1);
+check('changes go through POST /pins', CV.indexOf("'/conversations/' + convId + '/pins'") !== -1);
 check(
   'a tap loads older pages until the message is there',
-  /async function goToPin[\s\S]*?await taiCu\(\)/.test(CV) &&
-    CV.indexOf('classList.add("pin-flash")') !== -1,
+  /async function goToPin[\s\S]*?await loadOlder\(\)/.test(CV) &&
+    CV.indexOf("classList.add('pin-flash')") !== -1,
 );
 check(
   'touch screens: hold a message for Pin and Copy',
-  /MP\.bind\(box, \{\s*selector: "\.ht-msg\[data-mid\]"/.test(CV),
+  /press\.bind\(threadEl, \{\s*selector: '\.ht-msg\[data-mid\]'/.test(CV),
 );
 check(
   'unpin offers Undo',
-  CV.indexOf('toast(window.t("pin.unpinned"), function () { pinAct(mid, "pin", true); })') !== -1,
+  /toast\(window\.t\('pin\.unpinned'\), function \(\) \{\s*pinAct\(msgId, 'pin', true\);\s*\}\)/.test(
+    CV,
+  ),
 );
 check(
   'another chat closes the open list and menu',
-  /if \(id !== _chon\) \{[^}]*_pinsOpen = false; _pinMenu = "";/.test(CV),
+  /if \(convId !== _chon\) \{[^}]*_pinsOpen = false;\s*_pinMenu = '';/.test(CV),
 );
 
 // ---- page and CSS ----

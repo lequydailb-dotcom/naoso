@@ -41,17 +41,17 @@ check(
 );
 check(
   'Info draws the newest few and the true totals from the server',
-  /imgs\.slice\(0, PREVIEW\.image\)/.test(src) &&
-    /docs\.slice\(0, PREVIEW\.file\)/.test(src) &&
-    /links\.slice\(0, PREVIEW\.link\)/.test(src) &&
-    src.includes(
-      'var c = I.counts || { images: imgs.length, files: docs.length, links: links.length };',
+  /imageList\.slice\(0, PREVIEW\.image\)/.test(src) &&
+    /docList\s*\.slice\(0, PREVIEW\.file\)/.test(src) &&
+    /linkList\s*\.slice\(0, PREVIEW\.link\)/.test(src) &&
+    /var ctr = INFO\.counts \|\| \{\s*images: imageList\.length,\s*files: docList\.length,\s*links: linkList\.length,\s*\};/.test(
+      src,
     ) &&
-    src.includes('tw("teams.info_files", { n: c.files })'),
+    src.includes("tr('teams.info_files', { n: ctr.files })"),
 );
 check(
   "the server's counts are kept with the lists",
-  src.includes('counts: (d && d.counts) || null'),
+  src.includes('counts: (data && data.counts) || null'),
 );
 
 // ---- a file row ----
@@ -228,55 +228,57 @@ check(
 // ---- wiring ----
 check(
   'a page is read from the server by kind, search, offset and limit',
-  src.includes(
-    '"/assets?brain=" + q(brain()) + "&kind=" + q(A.kind) + "&q=" + q(String(A.q || "").trim())',
+  /'\/assets\?brain=' \+\s*qv\(currentBrain\(\)\) \+\s*'&kind=' \+\s*qv\(assetView\.kind\) \+\s*'&q=' \+\s*qv\(String\(assetView\.q \|\| ''\)\.trim\(\)\)/.test(
+    src,
   ) &&
-    src.includes('"&offset=" + ((A.page || 0) * per) + "&limit=" + per') &&
+    /'&offset=' \+\s*\(assetView\.page \|\| 0\) \* perPage \+\s*'&limit=' \+\s*perPage;/.test(src) &&
     T.ASSET_PER_PAGE.file === 20 &&
     T.ASSET_PER_PAGE.link === 20,
 );
 check(
   'an answer for an older request (typed on, page turned) is dropped',
-  src.includes('if (S.assets !== A || A.seq !== seq || sessionId() !== sid) return;'),
+  /if \(state\.assets !== assetView \|\| assetView\.seq !== sequence \|\| currentSession\(\) !== sessId\)\s*return;/.test(
+    src,
+  ),
 );
 check(
   'typing redraws the rows and the pager only, the search box keeps focus and the phone keyboard',
-  /function drawAssets\(\) \{[\s\S]*?box\.querySelector\("\.tm-as-body"\)\.innerHTML = assetsBodyHtml\(A\);\n\s*box\.querySelector\("\.tm-as-pg"\)\.innerHTML = assetsPagerHtml\(A\);/.test(
+  /function renderAssets\(\) \{[\s\S]*?boxEl\.querySelector\('\.tm-as-body'\)\.innerHTML = assetsBodyHtml\(assetView\);\n\s*boxEl\.querySelector\('\.tm-as-pg'\)\.innerHTML = assetPagerMarkup\(assetView\);/.test(
     src,
   ) &&
-    src.includes(
-      'if (e.target.classList.contains("tm-as-q")) { assetsSearch(e.target.value); return; }',
+    /if \(ev\.target\.classList\.contains\('tm-as-q'\)\) \{\s*assetQuery\(ev\.target\.value\);\s*return;\s*\}/.test(
+      src,
     ),
 );
 check(
   'See all, back, the tabs and the pager are handled',
-  src.includes('if (d.asOpen) return openAssets(d.asOpen);') &&
-    src.includes('if (d.asBack) return closeAssets();') &&
-    src.includes('if (d.asKind) {') &&
-    src.includes('if (d.jobPage === "assets") return assetsPage(Number(d.dir));'),
+  src.includes('if (data.asOpen) return showAssets(data.asOpen);') &&
+    src.includes('if (data.asBack) return closeAssetView();') &&
+    src.includes('if (data.asKind) {') &&
+    src.includes("if (data.jobPage === 'assets') return assetPageNo(Number(data.dir));"),
 );
 check(
   'the side panel draws the storage view in place of Info while it is open',
-  src.includes(
-    'S.tab === "info" ? (S.assets ? assetsHtml(S.assets, (S.info && S.info.counts) || {}) : infoTabHtml(S.team))',
+  /state\.tab === 'info'\s*\? state\.assets\s*\? assetsHtml\(state\.assets, \(state\.info && state\.info\.counts\) \|\| \{\}\)\s*: infoTabMarkup\(state\.team\)/.test(
+    src,
   ),
 );
 check(
   'another team, closing the panel or pressing the Info tab leaves the storage view',
-  src.includes('S.infoFind = null; S.assets = null;') &&
-    /function closeSide\(\) \{\n\s*S\.side = false;\n\s*S\.assets = null;/.test(src) &&
-    src.includes('if (d.tab === "info") S.assets = null;'),
+  /state\.infoFind = null;\s*state\.assets = null;/.test(src) &&
+    /function hideSidePanel\(\) \{\n\s*state\.side = false;\n\s*state\.assets = null;/.test(src) &&
+    src.includes("if (data.tab === 'info') state.assets = null;"),
 );
 check(
   'Escape empties the search first, then goes back to Info',
-  /if \(e\.target\.value\) \{ e\.target\.value = ""; assetsSearch\(""\); \} else closeAssets\(\);/.test(
+  /if \(ev\.target\.value\) \{\s*ev\.target\.value = '';\s*assetQuery\(''\);\s*\} else closeAssetView\(\);/.test(
     src,
   ),
 );
 check(
   'a new file in the team reads the open page again',
-  src.includes(
-    'if (S.side && S.tab === "info") { if (S.assets) loadAssets(); else drawSide(true); }',
+  /if \(state\.side && state\.tab === 'info'\) \{\s*if \(state\.assets\) fetchAssets\(\);\s*else renderSide\(true\);\s*\}/.test(
+    src,
   ),
 );
 

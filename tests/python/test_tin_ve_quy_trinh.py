@@ -269,7 +269,7 @@ check(
 
 app_js = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 ws_js = (ROOT / 'dashboard' / 'workspace.js').read_text(encoding='utf-8')
-check('app.js gửi cờ wf_run trong gói WebSocket', 'wf_run: !!(opts && opts.wfRun)' in app_js)
+check('app.js gửi cờ wf_run trong gói WebSocket', 'wf_run: !!(options && options.wfRun)' in app_js)
 check('workspace.js: nút Chạy gửi wfRun', '{ wfRun: true }' in ws_js)
 
 if _fails:

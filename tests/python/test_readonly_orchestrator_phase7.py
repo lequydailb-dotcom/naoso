@@ -265,10 +265,11 @@ def _final_generator(*args):
 
 
 def test_phase7_defaults_and_migration_are_non_impacting(tmp_path):
-    source = (SERVER / 'config.py').read_text(encoding='utf-8')
-    block = source.split('"orchestrator_canary":', 1)[1]
-    assert '"allocation_basis_points": 0' in block
-    assert '"capability_profiles": []' in block
+    import config
+
+    block = config._DEFAULT['context_runtime']['orchestrator_canary']
+    assert block['allocation_basis_points'] == 0
+    assert block['capability_profiles'] == []
     runtime = ObserveRuntime(tmp_path, settings_reader=lambda: _settings())
     runtime._conn()
     db = sqlite3.connect(tmp_path / 'runtime.db')

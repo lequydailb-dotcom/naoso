@@ -305,8 +305,10 @@ if (pre) {
 }
 
 // ---- Settings card in console.js ----
+// decl is a RegExp for the function head; its first group is the parameter name.
 function bodyOf(src, decl) {
-  const i = src.indexOf(decl);
+  const m = decl.exec(src);
+  const i = m ? m.index : -1;
   if (i < 0) return null;
   let d = 0,
     j = src.indexOf('{', i);
@@ -318,13 +320,17 @@ function bodyOf(src, decl) {
   return src.slice(start + 1, j);
 }
 const consoleSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const renderBody = bodyOf(consoleSrc, 'function renderThemeBox(box) {');
-const nowBody = bodyOf(consoleSrc, 'function themeNowText(T) {');
+const renderHead = /function renderThemeBox\((\w+)\) \{/;
+const nowHead = /function themeNowText\((\w+)\) \{/;
+const renderBody = bodyOf(consoleSrc, renderHead);
+const nowBody = bodyOf(consoleSrc, nowHead);
+const renderParam = (renderHead.exec(consoleSrc) || [])[1];
+const nowParam = (nowHead.exec(consoleSrc) || [])[1];
 check('found renderThemeBox and themeNowText in console.js', !!renderBody && !!nowBody);
 check(
   'settings page mounts the theme card',
   /id="vpThemeBox"/.test(consoleSrc) &&
-    /renderThemeBox\(document\.getElementById\("vpThemeBox"\)\)/.test(consoleSrc),
+    /renderThemeBox\(document\.getElementById\(['"]vpThemeBox['"]\)\)/.test(consoleSrc),
 );
 
 for (const lang of ['vi', 'en']) {
@@ -342,8 +348,8 @@ for (const lang of ['vi', 'en']) {
     );
   const draw = (b) => {
     const box = { innerHTML: '', querySelectorAll: () => [], querySelector: () => null };
-    const themeNowText = new Function('t', 'T', nowBody).bind(null, t);
-    new Function('box', 'window', 't', 'esc', 'toast', 'themeNowText', renderBody)(
+    const themeNowText = new Function('t', nowParam, nowBody).bind(null, t);
+    new Function(renderParam, 'window', 't', 'esc', 'toast', 'themeNowText', renderBody)(
       box,
       { naotaTheme: b.T },
       t,

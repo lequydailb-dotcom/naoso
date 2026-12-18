@@ -36,47 +36,48 @@ const iChunk = html.indexOf('/static/voice-chunker.js'),
 check('index.html nạp voice-chunker.js trước app.js', iChunk > 0 && iApp > iChunk);
 check(
   'app.js dựng chunker từ NaotaVoiceChunker',
-  /const cum = new window\.NaotaVoiceChunker\.Chunker\(\);/.test(app),
+  /const voiceChunker = new window\.NaotaVoiceChunker\.Chunker\(\);/.test(app),
 );
 check(
   'stream: đổ qua cum.push rồi docCum, bật đồng hồ',
-  /docCum\(cum\.push\(data\.content \|\| "", Date\.now\(\)\), t\);\s*\n\s*batDongHoCum\(\);/.test(
+  /speakChunks\(voiceChunker\.push\(pkt\.content \|\| '', Date\.now\(\)\), run\);\s*\n\s*startChunkClock\(\);/.test(
     app,
   ),
 );
 check(
   'stream: KHÔNG còn enqueueSpeak thẳng từ khung stream',
-  !/const safeChunk = \(data\.content \|\| ""\)\.replace/.test(app),
+  !/const safeChunk = \(data\.content \|\| ""\)\.replace/.test(app) &&
+    !/\(pkt\.content \|\| ''\)\.replace/.test(app),
 );
 check(
   'response: flush phần đuôi rồi mới xét đọc cả câu (tts:false)',
-  /if \(voice\.ttsEnabled && t && data\.tts !== false\) \{\s*docCum\(cum\.flush\(\), t\);[\s\S]*?if \(!t\.spoke && finalText\) \{ voice\.speak\(finalText\); t\.spoke = true; \}/.test(
+  /if \(voice\.ttsEnabled && run && pkt\.tts !== false\) \{\s*speakChunks\(voiceChunker\.flush\(\), run\);[\s\S]*?if \(!run\.spoke && answerText\) \{\s*voice\.speak\(answerText\);\s*run\.spoke = true;\s*\}/.test(
     app,
   ),
 );
-check('turn_done: reset chunker', /runActions\(turn\.turnDone\(\)\); cum\.reset\(\);/.test(app));
-check('gửi tin mới: reset chunker', /voice\.stopSpeaking\(\);\s*\n\s*cum\.reset\(\);/.test(app));
+check('turn_done: reset chunker', /applyActions\(turnTaker\.turnDone\(\)\);\s*voiceChunker\.reset\(\);/.test(app));
+check('gửi tin mới: reset chunker', /voice\.stopSpeaking\(\);\s*\n\s*voiceChunker\.reset\(\);/.test(app));
 check(
   'docCum đánh dấu t.spoke và turn.noteSpoke',
-  /if \(t\) t\.spoke = true;\s*\n\s*turn\.noteSpoke\(\);/.test(app),
+  /if \(run\) run\.spoke = true;\s*\n\s*turnTaker\.noteSpoke\(\);/.test(app),
 );
 
 // 2
 check(
   "đồng hồ: tick kèm 'loa đang im' = !voice.isSpeaking()",
-  /cum\.tick\(Date\.now\(\), !voice\.isSpeaking\(\)\)/.test(app),
+  /voiceChunker\.tick\(Date\.now\(\), !voice\.isSpeaking\(\)\)/.test(app),
 );
 check(
   'câu tiến độ chỉ khi rảnh tay (handsFree)',
-  /if \(handsFree\) runActions\(turn\.fillerCheck\(Date\.now\(\)\)\);/.test(app),
+  /if \(talkMode\) applyActions\(turnTaker\.fillerCheck\(Date\.now\(\)\)\);/.test(app),
 );
 check(
   'runActions có speak_filler -> noiTienDo',
-  /case "speak_filler": noiTienDo\(\); break;/.test(app),
+  /case 'speak_filler':\s*speakProgress\(\);\s*break;/.test(app),
 );
 check(
   'noiTienDo đọc app.voice_filler, tách bằng |',
-  /window\.t\("app\.voice_filler"\)[\s\S]{0,60}split\("\|"\)/.test(app),
+  /window\.t\('app\.voice_filler'\)[\s\S]{0,60}split\('\|'\)/.test(app),
 );
 check(
   'i18n vi/en có app.voice_filler với từ 2 câu trở lên',
@@ -91,18 +92,18 @@ check(
 // 3
 check(
   'khung WS: voice: _tuGiong || handsFree',
-  /const payload = \{ message: outMsg[\s\S]{0,300}voice: _tuGiong \|\| handsFree/.test(app),
+  /const packet = \{\s*message: outgoing,[\s\S]{0,300}voice: fromVoice \|\| talkMode/.test(app),
 );
 // the context block is built by boiNguCanh (shared with a file pasted during Live); the chat turn
 // passes it the same voice flag.
 check(
   'khối ngữ cảnh mang voice: _tuGiong || handsFree',
-  /outMsg = boiNguCanh\(outMsg, _tuGiong \|\| handsFree\);/.test(app) &&
-    /interruptedAt: _ngatLoiTai, voice: voice,/.test(app),
+  /outgoing = wrapContext\(outgoing, fromVoice \|\| talkMode\);/.test(app) &&
+    /interruptedAt: cutSpeechText,\s*voice: spoken,/.test(app),
 );
 check(
   'Live: gõ chữ thì sendText vào phiên Live và return, không đi ws chat',
-  /voiceMode === "live" && !atts\.length && window\.NaotaVoiceLive && window\.NaotaVoiceLive\.isOn\(\)\) \{[\s\S]{0,400}window\.NaotaVoiceLive\.sendText\(msg\);\s*\n\s*return;/.test(
+  /callMode === 'live' &&\s*!files\.length &&\s*window\.NaotaVoiceLive &&\s*window\.NaotaVoiceLive\.isOn\(\)\s*\) \{[\s\S]{0,400}window\.NaotaVoiceLive\.sendText\(note\);\s*\n\s*return;/.test(
     app,
   ),
 );
@@ -139,47 +140,47 @@ check(
 );
 check(
   'app.js: stream ở phiên giọng -> batTheoLoi thay vì vẽ cả câu (trừ lượt đã bị cắt lời)',
-  /if \(dangTheoLoi\(\) && data\.tts !== false && !t\.imLoa\) batTheoLoi\(t\.bubble, t\.text, null, false\);/.test(
+  /if \(followActive\(\) && pkt\.tts !== false && !run\.imLoa\)\s*startFollow\(run\.bubble, run\.text, null, false\);/.test(
     app,
   ),
 );
 check(
   'app.js: response ở phiên giọng -> batTheoLoi mang ask, vẽ đủ + chip khi đọc xong',
-  /if \(dangTheoLoi\(\) && t && finalText && !t\.imLoa\) \{\s*\n\s*batTheoLoi\(msgEl, shownText, ask, false\);/.test(
+  /if \(followActive\(\) && run && answerText && !run\.imLoa\) \{\s*\n\s*startFollow\(msgNode, displayText, askBlock, false\);/.test(
     app,
-  ) && /if \(s\.ask\) window\.NaotaAsk\.render\(s\.el, s\.ask, true\);/.test(app),
+  ) && /if \(str\.ask\) window\.NaotaAsk\.render\(str\.el, str\.ask, true\);/.test(app),
 );
 check(
   'app.js: ngắt lời thật -> đóng băng chỗ đã nói kèm …',
-  /a\.interrupted\) \{[^\n]*ketThucTheoLoi\(true\);/.test(app) &&
-    /takeWords\(full, s\.shown\)\) \+ " …";/.test(app),
+  /item\.interrupted\) \{\s*clearTimeout\(bargeTimer\);\s*bargeTimer = null;\s*endFollow\(true\);/.test(app) &&
+    /takeWords\(fullText, str\.shown\)\) \+ ' …';/.test(app),
 );
 check(
   'app.js: Live -> batTheoLoi live, ngắt -> ketThucTheoLoi(true), turn_done -> chuaXong=false',
-  /batTheoLoi\(_liveNaotaBubble, _liveNaotaText, null, true\)/.test(app) &&
-    /onInterrupted: \(\) => \{ ketThucTheoLoi\(true\);/.test(app) &&
-    /_theoLoi\.chuaXong = false;/.test(app),
+  /startFollow\(liveReplyBubble, liveReplyText, null, true\)/.test(app) &&
+    /onInterrupted: \(\) => \{\s*endFollow\(true\);/.test(app) &&
+    /followState\.chuaXong = false;/.test(app),
 );
 check(
   'app.js: câu tiến độ và tin nền đọc với uncounted',
-  /opts\.length\)\]\, \{ uncounted: true \}\)/.test(app) &&
-    /voice\.enqueueSpeak\(t, \{ uncounted: true \}\)/.test(app) &&
-    /voice\.enqueueSpeak\(_doc, \{ uncounted: true \}\)/.test(app),
+  /options\.length\)\]\, \{ uncounted: true \}\)/.test(app) &&
+    /voice\.enqueueSpeak\(run, \{ uncounted: true \}\)/.test(app) &&
+    /voice\.enqueueSpeak\(taskCard, \{ uncounted: true \}\)/.test(app),
 );
 check(
   'app.js: lượt mới reset số từ và vẽ đủ bong bóng cũ',
-  /ketThucTheoLoi\(false\);[^\n]*\n\s*voice\.resetSpokenWords\(\);/.test(app),
+  /endFollow\(false\);[^\n]*\n\s*voice\.resetSpokenWords\(\);/.test(app),
 );
 check(
   'app.js: vòng vẽ orb gọi nhipTheoLoi',
-  /if \(_theoLoi && \(_stopBtnTick % 3\) === 0\) nhipTheoLoi\(\);/.test(app),
+  /if \(followState && stopBtnStamp % 3 === 0\) followTick\(\);/.test(app),
 );
 check('style.css: có .theo-loi-cho', /\.theo-loi-cho \{/.test(css));
 
 // 6. Chữ đang nghe hiện trong khung chat (bong bóng nháp), không đè lên khối não
 check(
   'app.js: có nhapGiong dựng bong bóng nháp msg-user trong cột chat',
-  /function nhapGiong\(text\)/.test(app) && /className = "msg msg-user msg-nhap-giong"/.test(app),
+  /function nhapGiong\(txt\)/.test(app) && /className = 'msg msg-user msg-nhap-giong'/.test(app),
 );
 check(
   'app.js: không còn ghi chữ tạm lên #voiceInterim ngoài nhapGiong',
@@ -188,7 +189,7 @@ check(
 // Callback behavior is covered by test_voice_focus_app and test_voice_capture_lifecycle.
 check(
   'app.js: gửi tin thì gỡ bong bóng nháp trước',
-  /voice\.resetSpokenWords\(\);[^\n]*\n\s*nhapGiong\(""\);/.test(app),
+  /voice\.resetSpokenWords\(\);[^\n]*\n\s*nhapGiong\(''\);/.test(app),
 );
 check('style.css: có .msg-nhap-giong', /\.msg-nhap-giong \.bubble \{/.test(css));
 
@@ -197,9 +198,9 @@ check('style.css: có .msg-nhap-giong', /\.msg-nhap-giong \.bubble \{/.test(css)
 // NAOTA_VIEC nên F5 vẫn còn) thay cho div chữ nghiêng .voice-nen. Chi tiết: test_the_viec_nen.js.
 check(
   'app.js: response mang background -> dòng đang làm nền dưới bong bóng',
-  /if \(data\.background\) \{/.test(app) &&
-    /status: "giao", title: String\(data\.background\)/.test(app) &&
-    /window\.NaotaViec\.ve\(msgEl, _v\)/.test(app),
+  /if \(pkt\.background\) \{/.test(app) &&
+    /status: 'giao',\s*title: String\(pkt\.background\)/.test(app) &&
+    /window\.NaotaViec\.ve\(msgNode, voiceJob\)/.test(app),
 );
 check('i18n vi/en có nhãn dòng đang làm nền', !!vi['viec.da_giao'] && !!en['viec.da_giao']);
 check('style.css: có .viec-giao', /\.msg-naota \.viec-giao \{/.test(css));

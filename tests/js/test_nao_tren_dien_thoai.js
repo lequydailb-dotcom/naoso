@@ -73,13 +73,13 @@ check(
 // ---- 2. Nhan thu muc: khung hep thi it nhan hon va khong tran mep ----
 check(
   'so nhan + ban kinh tinh theo be ngang khoang nao',
-  /const hep = pw < 620 \|\| ph < 320;/.test(APP) && /hep \? 4 : 8/.test(APP),
+  /const narrow = hostW < 620 \|\| hostH < 320;/.test(APP) && /narrow \? 4 : 8/.test(APP),
 );
-check('khung hep chua khe day rong hon cho chu trang thai', /hep \? 104 : 76/.test(APP));
-check('ban kinh ngang keo vao trong khi hep', /const rx = hep \? 33 : 40;/.test(APP));
+check('khung hep chua khe day rong hon cho chu trang thai', /narrow \? 104 : 76/.test(APP));
+check('ban kinh ngang keo vao trong khi hep', /const radX = narrow \? 33 : 40;/.test(APP));
 check(
   'CANARY: desktop giu nguyen 8 nhan va ban kinh cu',
-  /hep \? 4 : 8/.test(APP) && /hep \? 33 : 40/.test(APP) && /hep \? 34 : 32/.test(APP),
+  /narrow \? 4 : 8/.test(APP) && /narrow \? 33 : 40/.test(APP) && /narrow \? 34 : 32/.test(APP),
 );
 check(
   'ten dai bi kep + cat bang ba cham, khong tran ra ngoai khoang',
@@ -90,13 +90,13 @@ check(
 );
 check(
   'xoay may thi rai lai nhan (co cache + debounce)',
-  /_catsCache/.test(APP) && /addEventListener\("resize"/.test(APP) && /_catsT/.test(APP),
+  /categoriesCache/.test(APP) && /addEventListener\('resize'/.test(APP) && /categoriesTimer/.test(APP),
 );
 
 // ---- 3. San luoi khong an cho cua do thi tren khung thap ----
 check(
   'chan troi tut xuong khi khoang nao thap',
-  /cssH \* \(cssH < 320 \? 0\.86 : 0\.72\)/.test(APP),
+  /heightPx \* \(heightPx < 320 \? 0\.86 : 0\.72\)/.test(APP),
 );
 
 // ---- 4. Dai so lieu mong lai: so va nhan cung mot dong ----
@@ -158,7 +158,7 @@ check(
 );
 check(
   'CANARY: gui tin khi dang bung thi tu thu lai (khong thu = go xong khong thay tra loi)',
-  /document\.body\.classList\.contains\("brain-max"\)[\s\S]{0,260}getElementById\("brainMaxBtn"\)\.click\(\)/.test(
+  /document\.body\.classList\.contains\('brain-max'\)[\s\S]{0,260}getElementById\('brainMaxBtn'\)\.click\(\)/.test(
     APP,
   ),
 );

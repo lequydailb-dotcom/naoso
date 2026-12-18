@@ -18,6 +18,7 @@ thẻ Models nói đúng bước dán tay.
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import re
 import sys
 from unittest import mock
 
@@ -140,7 +141,7 @@ check(
 check('có đường cứu hộ bằng curl cho bản agy cũ', 'curl' in (hd.get('cuu_ho') or ''))
 
 js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check('thẻ Antigravity có vẽ dòng cứu hộ ra màn hình', 'dn.cuu_ho' in js)
+check('thẻ Antigravity có vẽ dòng cứu hộ ra màn hình', bool(re.search(r'esc\((\w+)\.cuu_ho\)', js)))
 
 if _fails:
     print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))

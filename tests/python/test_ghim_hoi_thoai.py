@@ -10,6 +10,7 @@ Yêu cầu: thêm nút ghim ở tất cả các màn có lịch sử hội tho�
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -73,25 +74,28 @@ for fts in (True, False):
     )
 
 ui = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
-tim = ui[ui.index('async function doSearch') : ui.index('async function xoaHan(s)')]
+tim = ui[ui.index('function searchRowHtml(hit)') : ui.index('async function deleteChat(chat)')]
 # pinning a search hit goes through the row's "..." menu, like every list row.
 check(
     'kết quả tìm có nút ... mở menu của hàng',
-    'nutBaCham()' in tim and 'toggleMenuDong(item, s, false)' in tim,
+    'moreButtonHtml(),' in tim
+    and 'mountRow(htmlToNode(searchRowHtml(hit)), chat,' in tim
+    and 'toggleRowMenu(rowEl, chat, false);' in tim,
 )
 check(
     'hàng kết quả đã ghim có dấu ghim như danh sách',
-    '(h.pinned ? " ghim" : "")' in tim and '(h.pinned ? \'<span class="ci-pin"' in tim,
+    "hit.pinned && 'ghim'" in tim and 'hit.pinned &&\n\t\t\t\t`<span class="ci-pin"' in tim,
 )
 check(
     'mở menu không mở hội thoại',
-    'e.stopPropagation(); toggleMenuDong(item, s, false); return;' in tim,
+    'evt.stopPropagation();\n\t\t\ttoggleRowMenu(rowEl, chat, false);\n\t\t} else' in tim,
 )
 check(
     'ghim từ kết quả tìm thì tìm lại đúng câu đó',
-    'timKiem: q' in tim
-    and 'if (act === "pin") { dongMenuDong(false); return togglePin(s, s.timKiem); }' in ui
-    and 'if (q) doSearch(q); else loadList();' in ui,
+    'timKiem: query' in tim
+    and "const chat = hitAsChat(hit, query);" in tim
+    and 'pin: (chat) => flipChatPin(chat, chat.timKiem),' in ui
+    and 'if (query) searchChats(query);\n\t\telse reloadHistory();' in ui,
 )
 check(
     'cả trang Trò chuyện, lịch sử trợ lý và Coding cùng dùng cột này',
@@ -188,25 +192,29 @@ check(
 )
 check(
     'bấm ghim gọi đúng endpoint rồi tải lại danh sách',
-    '"/conversations/" + id + "/pin"' in js
-    and 'tai(true);' in js[js.index('async function ghim') :],
+    "'/conversations/' + convId + '/pin'" in js
+    and 'load(true);' in js[js.index('async function togglePin') :],
 )
 check(
     'bấm ghim không mở cuộc chat',
-    'closest(".ht-pin")) { e.stopPropagation(); ghim(x); return; }' in js,
+    re.search(
+        r"closest\('\.ht-pin'\)\) \{\s*evt\.stopPropagation\(\);\s*togglePin\(row\);\s*return;\s*\}",
+        js,
+    )
+    is not None,
 )
 css = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
 # Pinning moved into the row's "..." menu; only a PINNED row still draws its pin (click to unpin), so
 # unpinned rows stay clean like Zalo's. The pin no longer hides until hover.
 check(
     'only a pinned row draws the pin, always visible',
-    '(c.pinned ? \'<span class="ht-pin on"' in js
+    re.search(r"\(conv\.pinned\s*\? '<span class=\"ht-pin on\"", js) is not None
     and '.ht-pin { flex: none;' in css
     and '.ht-item:hover .ht-pin' not in css,
 )
 check(
     'the row menu offers pin and unpin',
-    '"/conversations/" + id + "/pin"' in js[js.index('async function runRowAction') :],
+    "'/conversations/' + convId + '/pin'" in js[js.index('async function runRowAction') :],
 )
 
 if _fails:

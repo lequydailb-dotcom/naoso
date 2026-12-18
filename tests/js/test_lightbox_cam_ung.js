@@ -72,7 +72,7 @@ check(
 );
 check(
   'chế độ cỡ thật vẫn kéo được bằng một ngón trên điện thoại',
-  /khung\.scrollLeft\s*-\=/.test(source) && /khung\.scrollTop\s*-\=/.test(source),
+  /stage\.scrollLeft\s*-\=/.test(source) && /stage\.scrollTop\s*-\=/.test(source),
 );
 
 if (fails.length) {

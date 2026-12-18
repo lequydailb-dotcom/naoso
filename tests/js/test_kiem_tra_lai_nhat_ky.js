@@ -45,23 +45,29 @@ check(
   'CANARY: hàm đó được truyền vào bộ máy nút bấm',
   /wireUpdateManager\(el, napTimeline\)/.test(CON),
 );
+// the names the code gives the "Kiểm tra lại" button and the list-reload argument of wireUpdateManager
+const NUT = (CON.match(/const (\w+) = q\(['"]updVerCheck['"]\)/) || [])[1] || '?';
+const NAP = (CON.match(/function wireUpdateManager\(\w+, (\w+)\)/) || [])[1] || '?';
 check(
   "CANARY: bấm 'Kiểm tra lại' gọi CẢ loadVersion LẪN nạp danh sách",
-  /check\.onclick = async \(\) => \{[\s\S]{0,700}await loadVersion\(\);[\s\S]{0,200}await napLai\(\);/.test(
-    CON,
-  ),
+  new RegExp(
+    NUT +
+      '\\.onclick = async \\(\\) => \\{[\\s\\S]{0,700}await loadVersion\\(\\);[\\s\\S]{0,200}await ' +
+      NAP +
+      '\\(\\);',
+  ).test(CON),
 );
 // Server giữ bản GitHub 10 phút, nên nút phải dọn cache trang VÀ gửi refresh=1 -
 // thiếu một trong hai là bấm nút lại ra đúng dữ liệu cũ, tức lỗi cũ quay lại y nguyên.
 check(
   'CANARY: nút dọn cache trang trước khi nạp lại',
-  /check\.onclick = async \(\) => \{[\s\S]{0,400}_clReset\(\);/.test(CON),
+  new RegExp(NUT + '\\.onclick = async \\(\\) => \\{[\\s\\S]{0,400}_clReset\\(\\);').test(CON),
 );
 check('CANARY: nút ép server bỏ cache GitHub (refresh)', /_clFetchPage\(0, true\)/.test(CON));
 // Bản cũ gán thẳng loadVersion vào onclick - đó chính là cả cái lỗi.
 check(
   'CANARY: không còn gán thẳng loadVersion vào nút',
-  !/check\.onclick = loadVersion;/.test(CON),
+  !new RegExp(NUT + '\\.onclick = loadVersion;').test(CON),
 );
 
 // ============================================================
@@ -73,14 +79,14 @@ check(
 // khung trên lẫn danh sách) - no-store phải nằm ở đó.
 check(
   'CANARY: /changelog nạp với cache no-store',
-  /fetch\(q, \{ cache: "no-store" \}\)/.test(CON) ||
-    /fetch\("\/changelog", \{ cache: "no-store" \}\)/.test(CON),
+  /const (\w+) =\s*`\/changelog\?[^]{0,200}?fetch\(\1, \{ cache: ['"]no-store['"] \}\)/.test(CON) ||
+    /fetch\(['"]\/changelog['"], \{ cache: ['"]no-store['"] \}\)/.test(CON),
 );
-check('CANARY: không còn lời gọi /changelog trần', !/fetch\("\/changelog"\)/.test(CON));
+check('CANARY: không còn lời gọi /changelog trần', !/fetch\(['"]\/changelog['"]\)/.test(CON));
 // Lấy cả 680 bản cho một trang vẽ 20 dòng là 923 KB mỗi lần - xem chú thích ở _clFetchPage.
 check(
   'CANARY: danh sách lấy THEO TRANG, không lấy cả kho',
-  /\/changelog\?offset=\$\{offset\}&limit=\$\{CL_PAGE_SIZE\}/.test(CON),
+  /\/changelog\?offset=\$\{\w+\}&limit=\$\{CL_PAGE_SIZE\}/.test(CON),
 );
 // Khung trên và danh sách cùng cần những bản mới nhất; gọi mạng hai lần là trả tiền hai lần.
 check(
@@ -89,7 +95,7 @@ check(
 );
 check(
   '/version vẫn giữ no-store như cũ',
-  /fetch\("\/version", \{ cache: "no-store" \}\)/.test(CON),
+  /fetch\(['"]\/version['"], \{ cache: ['"]no-store['"] \}\)/.test(CON),
 );
 
 // ============================================================

@@ -100,14 +100,19 @@ check(
 // ============================================================
 // 3. Đường về: turndown phải trả lại frontmatter nguyên văn
 // ============================================================
-check('console.js có luật turndown cho frontmatter', has(CONSOLE, 'addRule("jvfrontmatter"'));
+check(
+  'console.js có luật turndown cho frontmatter',
+  /addRule\(['"]jvfrontmatter['"]/.test(CONSOLE),
+);
 check(
   'luật đó đọc lại data-fm chứ không dựng lại từ chữ hiển thị',
-  /jvfrontmatter[\s\S]{0,320}getAttribute\("data-fm"\)/.test(CONSOLE),
+  /jvfrontmatter[\s\S]{0,320}getAttribute\(['"]data-fm['"]\)/.test(CONSOLE),
 );
 check(
   'luật đó nằm cùng chỗ với các luật round-trip khác (dataview, code)',
-  CONSOLE.indexOf('addRule("jvfrontmatter"') < CONSOLE.indexOf('addRule("jvcodewrap"'),
+  CONSOLE.search(/addRule\(['"]jvfrontmatter['"]/) >= 0 &&
+    CONSOLE.search(/addRule\(['"]jvfrontmatter['"]/) <
+      CONSOLE.search(/addRule\(['"]jvcodewrap['"]/),
 );
 check(
   'có kiểu dáng cho khối frontmatter',

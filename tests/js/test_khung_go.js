@@ -168,7 +168,7 @@ check(
 check(
   'CHAT_NODE_IDS drops attachBar (it lives inside the card) and bgStrip (header status line)',
   consoleJs.indexOf(
-    'const CHAT_NODE_IDS = ["callBar", "chatArea", "goalBar", "modelBar", "hudVoice"];',
+    "const CHAT_NODE_IDS = ['callBar', 'chatArea', 'goalBar', 'modelBar', 'hudVoice'];",
   ) !== -1,
 );
 check(
@@ -191,11 +191,11 @@ check(
 );
 check(
   'Sources come from the first attachment that has sources (brain files have none)',
-  app.indexOf('(atts.find(a => a.sources) || {}).sources') !== -1,
+  app.indexOf('(files.find((item) => item.sources) || {}).sources') !== -1,
 );
 check(
   'workspace locks + and send while the session is not ready',
-  /\["plusBtn", "sendBtn"\]\.forEach/.test(ws),
+  /\['plusBtn', 'sendBtn'\]\.forEach/.test(ws),
 );
 const coding = fs.readFileSync(path.join(ROOT, 'dashboard/coding.js'), 'utf8');
 check(
@@ -214,14 +214,14 @@ check(
 check(
   'workspace locks send through a flag that app.js honours, so a turn update cannot re-enable it',
   /dataset\.wsLock/.test(ws) && // during a turn the button unlocks for an add-on message (coTheGuiBoSung); the workspace flag still wins.
-    /sendBtn\.disabled = \(isProcessing && !coTheGuiBoSung\(\)\) \|\| sendBtn\.dataset\.wsLock === "1"/.test(
+    /sendBtn\.disabled = \(isBusyTurn && !canSendAddon\(\)\) \|\| sendBtn\.dataset\.wsLock === '1'/.test(
       app,
     ) &&
-    /function setProcessing\(s\) \{[^}]*sendBtn\.dataset\.wsLock === "1"/.test(app),
+    /function markBusy\(str\) \{[^}]*sendBtn\.dataset\.wsLock === '1'/.test(app),
 );
 check(
   'leaving the page mid-turn does not re-enable send (workspace asks app.js to resync)',
-  /NaotaSyncActiveUI/.test(ws) && /window\.NaotaSyncActiveUI = syncActiveUI/.test(app),
+  /NaotaSyncActiveUI/.test(ws) && /window\.NaotaSyncActiveUI = syncBusyUi/.test(app),
 );
 check(
   'no CSS left for the old Effort row and separator',

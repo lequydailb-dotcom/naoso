@@ -37,8 +37,8 @@ def test_agents_by_keys_reads_many_rows_in_one_connection(monkeypatch):
 
 def test_team_list_reads_the_registry_once_for_every_team():
     src = (SERVER / 'team_api.py').read_text(encoding='utf-8')
-    lst = src.split('@app.get("/teams")', 1)[1].split('@app.', 1)[0]
-    assert lst.count('_regs_of(') == 1 and 'api.faces(t, meta, mems[t["team_id"]], regs)' in lst
+    lst = src.split("@app.get('/teams')", 1)[1].split('@app.', 1)[0]
+    assert lst.count('_regs_of(') == 1 and 'api.faces(row, meta, own_members, regs)' in lst
     mv = src.split('def member_views(', 1)[1].split('\n    def ', 1)[0]
     assert 'rs.agent_by_key(' not in mv and '_regs_of(rs, root, members)' in mv
     au = src.split('def authors(', 1)[1].split('\n    def ', 1)[0]
@@ -47,22 +47,22 @@ def test_team_list_reads_the_registry_once_for_every_team():
 
 def test_pages_say_loading_and_teams_open_on_the_info_tab():
     ws = (ROOT / 'dashboard' / 'workspace.js').read_text(encoding='utf-8')
-    assert 'id="wsList">\' + dangTaiHtml("ws.loading_list")' in ws
+    assert 'id="wsList">${loadingHtml(\'ws.loading_list\')}' in ws
     # 2026-11-13: the line also forgets the list remembered for "the same list is not drawn again".
     assert (
-        'if (!daTai && !ds.length) { anTheMini(); host.__wsHtml = null; host.innerHTML = dangTaiHtml("ws.loading_list"); '
-        'return; }'
+        "if (!listLoaded && !list.length) {\n\t\t\thideTip();\n\t\t\tbox.__wsHtml = null;\n"
+        "\t\t\tbox.innerHTML = loadingHtml('ws.loading_list');\n\t\t\treturn;\n\t\t}"
     ) in ws
     tm = (ROOT / 'dashboard' / 'teams.js').read_text(encoding='utf-8')
-    assert 'loadingHtml("teams.loading_list")' in tm and 'loadingHtml("teams.loading_chat")' in tm
-    assert 'S.msgsFor !== S.activeId' in tm
-    open_team = tm.split('function openTeam(', 1)[1].split('\n  function ', 1)[0]
+    assert "loadingMarkup('teams.loading_list')" in tm and "loadingMarkup('teams.loading_chat')" in tm
+    assert 'state.msgsFor !== state.activeId' in tm
+    open_team = tm.split('function selectTeam(', 1)[1].split('\n\tfunction ', 1)[0]
     # 17/11/2026 (owner): a team with jobs opens on the Jobs tab, one without any on Info (teams.js defaultTab).
     assert (
-        'S.side = sideByDefault();' in open_team
-        and 'if (S.side) S.tab = defaultTab(null, listed && listed.counts);' in open_team
+        'state.side = sideOpenByDefault();' in open_team
+        and 'if (state.side) state.tab = defaultTab(null, listedSet && listedSet.counts);' in open_team
     )
-    assert 'rememberSide(false)' in tm.split('function closeSide(', 1)[1].split('\n  }', 1)[0]
+    assert 'storeSideState(false)' in tm.split('function hideSidePanel(', 1)[1].split('\n\t}', 1)[0]
     css = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
     assert '.pg-loading {' in css and '.ws-btn.tm-icon { width: 36px; height: 36px;' in css
     import json

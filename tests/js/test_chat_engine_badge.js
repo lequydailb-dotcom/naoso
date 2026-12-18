@@ -13,10 +13,10 @@ function check(name, ok) {
   if (!ok) fails++;
 }
 
-const start = SRC.indexOf('  var ENGINE_BADGE = {');
-const end = SRC.indexOf('  function renderList(items, hasMore) {');
-check('the badge map sits before renderList', start > 0 && end > start);
-const engineBadge = new Function(SRC.slice(start, end) + '\nreturn engineBadge;')();
+const start = SRC.indexOf('\tconst ENGINE_LABELS = {');
+const end = SRC.indexOf('\tfunction drawHistory(rows, moreLeft) {');
+check('the badge map sits before drawHistory', start > 0 && end > start);
+const engineBadge = new Function(SRC.slice(start, end) + '\nreturn engineLabel;')();
 
 const want = {
   cli: 'Claude',
@@ -40,8 +40,8 @@ check(
 );
 check('no engine shows no badge', engineBadge('') === '' && engineBadge(null) === '');
 
-const rl = SRC.slice(end, SRC.indexOf('async function doSearch(q)'));
-check('the row uses the friendly name', rl.includes('var eng = engineBadge(s.engine);'));
+const rl = SRC.slice(SRC.indexOf('function chatRowHtml(chat, state)'), end);
+check('the row uses the friendly name', rl.includes('badgeHtml(engineLabel(chat.engine)),'));
 
 if (fails) {
   console.log('\n' + fails + ' FAIL');

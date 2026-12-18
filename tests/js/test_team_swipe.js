@@ -18,11 +18,11 @@ function check(name, cond, extra) {
 }
 
 // The options teams.js passes to NaotaMsgSwipe.bind, taken from the source and run with a recording startReply.
-const m = teamsJs.match(/S\.unswipe = SW\.bind\(el, (\{[\s\S]*?\n      \})\);/);
+const m = teamsJs.match(/state\.unswipe = SWIPE\.bind\(node, (\{[\s\S]*?\n\t\t\t\})\);/);
 check('teams.js binds msg-swipe.js on its page root', !!m);
 if (!m) process.exit(1);
 const replied = [];
-const opts = new Function('startReply', 'return ' + m[1])((mid) => replied.push(mid));
+const opts = new Function('beginReply', 'return ' + m[1])((mid) => replied.push(mid));
 check(
   'options: Team message and bubble selectors',
   opts.selector === '.tm-msg' && opts.bubble === '.tm-bubble',
@@ -227,7 +227,7 @@ check(
 );
 check(
   'leave() unbinds the swipe',
-  /if \(S\.unswipe\) \{ S\.unswipe\(\); S\.unswipe = null; \}/.test(teamsJs),
+  /if \(state\.unswipe\) \{\s*state\.unswipe\(\);\s*state\.unswipe = null;\s*\}/.test(teamsJs),
 );
 check(
   "CSS: the old reply dot is gone; Team uses the main chat's quote mark",

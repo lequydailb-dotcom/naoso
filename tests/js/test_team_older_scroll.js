@@ -26,20 +26,20 @@ function check(name, cond, extra) {
   if (!cond) fails++;
 }
 
-// The source of one top-level function of teams.js (two-space indent), up to its closing brace.
+// The source of one top-level function of teams.js (one-tab indent), up to its closing brace.
 function fnSrc(name) {
-  const start = src.indexOf('\n  function ' + name + '(');
+  const start = src.indexOf('\n\tfunction ' + name + '(');
   if (start < 0) return '';
-  const end = src.indexOf('\n  }\n', start);
+  const end = src.indexOf('\n\t}\n', start);
   return src.slice(start, end + 4);
 }
-const near = /var OLDER_NEAR_PX = (\d+);/.exec(src);
+const near = /var OLDER_TRIGGER_PX = (\d+);/.exec(src);
 const code =
   (near ? near[0] : '') +
-  fnSrc('loadOlder') +
-  fnSrc('fillOlder') +
-  fnSrc('onMsgsScroll') +
-  '\nthis.api = { loadOlder: loadOlder, fillOlder: fillOlder, onMsgsScroll: onMsgsScroll };';
+  fnSrc('fetchOlder') +
+  fnSrc('topUpOlder') +
+  fnSrc('handleMsgsScroll') +
+  '\nthis.api = { loadOlder: fetchOlder, fillOlder: topUpOlder, onMsgsScroll: handleMsgsScroll };';
 
 function classes() {
   const set = new Set();
@@ -66,9 +66,9 @@ function makeWorld(opts) {
   };
   const loads = [];
   const ctx = {
-    S: S,
+    state: S,
     Promise: Promise,
-    loadMsgs: function (older) {
+    fetchMessages: function (older) {
       let release;
       const p = new Promise((res) => {
         release = res;
@@ -99,7 +99,7 @@ const tick = () => new Promise((r) => setImmediate(r));
 (async function main() {
   check(
     'the loaders are in teams.js',
-    near && fnSrc('loadOlder') && fnSrc('fillOlder') && fnSrc('onMsgsScroll'),
+    near && fnSrc('fetchOlder') && fnSrc('topUpOlder') && fnSrc('handleMsgsScroll'),
   );
   check(
     'auto-load starts within 240 px of the top, like the main chat',
@@ -167,9 +167,9 @@ const tick = () => new Promise((r) => setImmediate(r));
   const ctx2 = w;
   // A network error: loadMsgs rejects.
   const vmCtx = vm.createContext({
-    S: ctx2.S,
+    state: ctx2.S,
     Promise: Promise,
-    loadMsgs: () => Promise.reject(new Error('offline')),
+    fetchMessages: () => Promise.reject(new Error('offline')),
   });
   vm.runInContext(code, vmCtx);
   check(
@@ -244,25 +244,25 @@ const tick = () => new Promise((r) => setImmediate(r));
   // ───── wiring ─────
   check(
     'page: the list listens to its own scroll (passive) to load older pages',
-    src.includes('msgsBox.addEventListener("scroll", onMsgsScroll, { passive: true });'),
+    src.includes("msgsEl.addEventListener('scroll', handleMsgsScroll, { passive: true });"),
   );
   check(
     'page: the Older button and the quote jump go through the same loader',
-    src.includes('if (t.classList.contains("tm-older")) return loadOlder();') &&
-      src.includes('loadOlder: function () { return loadOlder(); },') &&
-      !src.includes('return loadMsgs(true)'),
+    src.includes("if (tm.classList.contains('tm-older')) return fetchOlder();") &&
+      /loadOlder: function \(\) \{\s*return fetchOlder\(\);\s*\},/.test(src) &&
+      !src.includes('return fetchMessages(true)'),
   );
   check(
     "page: opening a team forgets the last team's 'more above' and its load in flight, then fills a short chat",
-    /S\.hasMore = false; S\.olderBusy = null;/.test(src) &&
-      /keepTeam\(\); loadFolder\(\); loadSkills\(\);\s*if \(S\.side && S\.tab === "info"\) loadInfo\(\);\s*fillOlder\(\);/.test(
+    /state\.hasMore = false;\s*state\.olderBusy = null;/.test(src) &&
+      /rememberTeam\(\);\s*fetchFolder\(\);\s*fetchSkills\(\);\s*if \(state\.side && state\.tab === 'info'\) fetchInfo\(\);\s*topUpOlder\(\);/.test(
         src,
       ),
   );
   check(
     "page: the button holds both labels, so a reused node never keeps 'Loading'",
-    src.includes('<span class="tm-older-idle">\' + esc(tw("teams.older"))') &&
-      src.includes('<span class="tm-older-wait">\' + esc(tw("teams.older_loading"))'),
+    /<span class="tm-older-idle">' \+\s*escapeHtml\(tr\('teams\.older'\)\)/.test(src) &&
+      /<span class="tm-older-wait">' \+\s*escapeHtml\(tr\('teams\.older_loading'\)\)/.test(src),
   );
   check(
     "CSS: the list's busy class swaps the label for a spinner line and blocks a second press",

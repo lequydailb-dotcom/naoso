@@ -198,7 +198,7 @@ function fresh() {
   check(
     "the composer and the team chat both map 'service' to the Dictation note",
     /code === "service" \? \(ios \? "dict\.service_ios"/.test(CD) &&
-      /code === "service" \? \(ios \? "dict\.service_ios"/.test(
+      /codeVal === 'service'\s*\?\s*isIOS\s*\?\s*'dict\.service_ios'/.test(
         fs.readFileSync(path.join(ROOT, 'dashboard/teams.js'), 'utf8'),
       ),
   );

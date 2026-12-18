@@ -64,7 +64,7 @@ check(
 # Canary nguồn: learn.py's fallback "phiên mới nhất của brain" lists with channel="owner": hội thoại cộng
 # sự cũng là hội thoại của chủ, vòng tự học không được bỏ sót; only a chatbot's customer chats are left out.
 _learn_src = (ROOT / 'server' / 'learn.py').read_text(encoding='utf-8')
-check('learn.py fallback dung channel="owner"', 'channel="owner"' in _learn_src)
+check('learn.py fallback dung channel="owner"', ('channel="owner"' in _learn_src or "channel='owner'" in _learn_src))
 e = st.create_session(brain='/b', engine='cli', channel='bot:shop')
 st.append_message(e, 'user', 'xin chào')
 check(

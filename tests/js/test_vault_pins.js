@@ -248,100 +248,169 @@ function makeEnv() {
   );
   const fn = (name) => {
     const m = con.match(
-      new RegExp('  (?:async )?function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}'),
+      new RegExp('\t(?:async )?function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n\t\\}'),
     );
     return m ? m[0] : '';
   };
+  // Local names are the code's own business: read them out of each function, then check the shape.
+  const Q = `['"]`;
+  const name = (src, re) => (src.match(re) || [])[1] || '\u0000';
   const render = fn('renderVaultTree');
+  const rPins = name(render, /(\w+) = window\.NaotaVaultPins/);
+  const rFresh = name(render, /(\w+) = !\((\w+) && \2\.keepState\)/);
+  const rSplit =
+    render.match(
+      new RegExp('const (\\w+) = ' + rPins + '\\.splitRoot\\((\\w+), (\\w+), (\\w+)\\)'),
+    ) || [];
   check(
     'the tree waits for the lists together with the root listing, not one after the other',
-    /Promise\.all\(\[_vtList\(null\), pins\.load\(fbrain\(\), fresh\)\]\)/.test(render),
+    new RegExp(
+      'Promise\\.all\\(\\[_vtList\\(null\\), ' +
+        rPins +
+        '\\.load\\(fbrain\\(\\), ' +
+        rFresh +
+        '\\)\\]\\)',
+    ).test(render),
   );
   check(
     'a fresh draw (page load, Refresh, another brain) asks the server for the lists again, a redraw does not',
-    /fresh = !\(opts && opts\.keepState\)/.test(render),
+    /(\w+) = !\((\w+) && \2\.keepState\)/.test(render),
   );
   check(
     'pinned folders are drawn in their own zone above the rest',
-    /pins\.splitRoot\(items, prefs, home\)/.test(render) &&
-      /className = "vt-pins"/.test(render) &&
-      render.indexOf('parts.pinned.forEach') < render.indexOf('parts.rest.forEach'),
+    rSplit.length > 0 &&
+      new RegExp('className = ' + Q + 'vt-pins' + Q).test(render) &&
+      render.indexOf(rSplit[1] + '.pinned.forEach') > 0 &&
+      render.indexOf(rSplit[1] + '.pinned.forEach') < render.indexOf(rSplit[1] + '.rest.forEach'),
   );
   check(
     'a fresh draw unfolds the folders open by default, a redraw after an edit does not',
-    /if \(fresh\) await _vtOpenPaths\(pins\.openPlan\(prefs, home\)\)/.test(render),
+    rSplit.length > 0 &&
+      new RegExp(
+        'if \\(' +
+          rFresh +
+          '\\) await _vtOpenPaths\\(' +
+          rPins +
+          '\\.openPlan\\(' +
+          rSplit[3] +
+          ', ' +
+          rSplit[4] +
+          '\\)\\)',
+      ).test(render),
   );
   const rebuild = fn('_vtRebuildReExpand');
+  const bFresh = name(rebuild, /const (\w+) = !\w+\.querySelector\(['"]\.vt-node['"]\)/);
   check(
     'a redraw keeps exactly what was open (so a folder just closed by hand stays closed)',
-    /await renderVaultTree\(\{ keepState: !fresh \}\)/.test(rebuild) &&
-      /const fresh = !tree\.querySelector\("\.vt-node"\)/.test(rebuild),
+    new RegExp('await renderVaultTree\\(\\{ keepState: !' + bFresh + ' \\}\\)').test(rebuild) &&
+      /const (\w+) = !(\w+)\.querySelector\(['"]\.vt-node['"]\)/.test(rebuild) &&
+      /const (\w+) = document\.getElementById\(['"]vaultTree['"]\)/.test(rebuild),
   );
   check(
     'a redraw remembers which copy of a pinned folder was open (top zone or its usual place)',
-    /want\(node\.dataset\.rel, !!node\.closest\("\.vt-pins"\)\)/.test(rebuild),
+    /want\((\w+)\.dataset\.rel, !!\1\.closest\(['"]\.vt-pins['"]\)\)/.test(rebuild),
   );
+  const toggle = fn('_vtTogglePref');
+  const tArgs = toggle.match(/function _vtTogglePref\((\w+), (\w+), (\w+)\)/) || [];
+  const tOn = name(toggle, /const (\w+) = \w+\.has\(/);
   check(
     'pinning redraws from the listings already loaded, without asking the server for every open folder',
-    /if \(!keepCache\) \{ _vtCache\.clear\(\); _vtIndex = null; \}/.test(rebuild) &&
-      /await _vtRebuildReExpand\(field === "open" && turnedOn \? rel : null, true\)/.test(
-        fn('_vtTogglePref'),
-      ),
+    /if \(!keepCache\) \{\s*_vtCache\.clear\(\);\s*_vtIndex = null;\s*\}/.test(rebuild) &&
+      new RegExp(
+        'await _vtRebuildReExpand\\(' +
+          tArgs[3] +
+          ' === ' +
+          Q +
+          'open' +
+          Q +
+          ' && ' +
+          tOn +
+          ' \\? ' +
+          tArgs[1] +
+          ' : null, true\\)',
+      ).test(toggle),
   );
   // One "..." button per row; every action of the row is in the pop-up it opens (owner, 2026-11-11).
   const row = fn('_vtRowEl');
   const buttons = (row.match(/<button /g) || []).length;
   check(
     'a row carries exactly one button, the three dots',
-    buttons === 1 && /data-a="more"/.test(row) && /ic\("ellipsis"\)/.test(row),
+    buttons === 1 && /data-a="more"/.test(row) && /ic\(['"]ellipsis['"]\)/.test(row),
     buttons,
   );
+  // _vtRowEl(it, parent, ...): rel, it and isDir are the row's own path, entry and folder flag
+  const rowIt = name(row, /function _vtRowEl\((\w+),/);
+  const rowRel = name(row, /const (\w+) = \w+ \? \w+ \+ '\/' \+ \w+\.name : \w+\.name;/);
+  const rowDir = name(row, /const (\w+) = \w+\.type === ['"]dir['"];/);
   check(
     'the three dots open the row menu and do not unfold the folder under them',
-    /more\.onclick = \(e\) => \{ e\.stopPropagation\(\); _vtRowMenu\(more, rel, it, isDir\); \}/.test(
-      row,
-    ),
+    new RegExp(
+      '(\\w+)\\.onclick = \\((\\w+)\\) => \\{\\s*\\2\\.stopPropagation\\(\\);\\s*_vtRowMenu\\(\\1, ' +
+        rowRel +
+        ', ' +
+        rowIt +
+        ', ' +
+        rowDir +
+        '\\);\\s*\\}',
+    ).test(row),
   );
   check(
     'the button says what it is to a screen reader',
-    /aria-label="\$\{esc\(window\.t\("cs\.vt_more"\)\)\}"/.test(row) &&
+    /aria-label="\$\{esc\(window\.t\(['"]cs\.vt_more['"]\)\)\}"/.test(row) &&
       /aria-haspopup="menu"/.test(row),
   );
   const rowMenu = fn('_vtRowMenu');
+  // _vtRowMenu(btn, rel, it, isDir)
+  const [, , mRel, mIt, mDir] =
+    rowMenu.match(/function _vtRowMenu\((\w+), (\w+), (\w+), (\w+)\)/) || [];
+  const re = (s) =>
+    new RegExp(s.replace(/REL/g, mRel).replace(/IT/g, mIt).replace(/DIR/g, mDir).replace(/Q/g, Q));
   check(
     'the row menu holds every action the row buttons had: create file, create folder, download, rename, delete',
-    /_vtAddFile\(rel, isDir\)/.test(rowMenu) &&
-      /_vtAddFolder\(rel, isDir\)/.test(rowMenu) &&
-      /_dlFolder\(rel, it\.name\); else _dlFile\(rel\)/.test(rowMenu) &&
-      /_vtRename\(rel, it\.name\)/.test(rowMenu) &&
-      /_vtDelete\(rel, it\.name, isDir\)/.test(rowMenu),
+    re('_vtAddFile\\(REL, DIR\\)').test(rowMenu) &&
+      re('_vtAddFolder\\(REL, DIR\\)').test(rowMenu) &&
+      re('if \\(DIR\\) _dlFolder\\(REL, IT\\.name\\);\\s*else _dlFile\\(REL\\)').test(rowMenu) &&
+      re('_vtRename\\(REL, IT\\.name\\)').test(rowMenu) &&
+      re('_vtDelete\\(REL, IT\\.name, DIR\\)').test(rowMenu),
   );
   check(
     'delete is the last line and is marked as dangerous',
-    /danger: true, run: \(\) => _vtDelete\(rel, it\.name, isDir\) \},\s*\]\);/.test(rowMenu),
+    re(
+      'danger: true,\\s*run: \\(\\) => _vtDelete\\(REL, IT\\.name, DIR\\),?\\s*\\},\\s*\\]\\);',
+    ).test(rowMenu),
   );
   check(
     'a file row words its create lines as "here", a folder row as "inside"',
-    /isDir \? "cs\.vt_create_file" : "cs\.vt_create_file_here"/.test(rowMenu) &&
-      /isDir \? "cs\.vt_create_dir" : "cs\.vt_create_dir_here"/.test(rowMenu),
+    re('DIR \\? Qcs\\.vt_create_fileQ : Qcs\\.vt_create_file_hereQ').test(rowMenu) &&
+      re('DIR \\? Qcs\\.vt_create_dirQ : Qcs\\.vt_create_dir_hereQ').test(rowMenu),
   );
   const menu = fn('_vtPinItems');
-  check('the pin lines are part of the row menu', /\.\.\._vtPinItems\(rel, isDir\)/.test(rowMenu));
+  check(
+    'the pin lines are part of the row menu',
+    re('\\.\\.\\._vtPinItems\\(REL, DIR\\)').test(rowMenu),
+  );
   check(
     'only a folder of the brain gets the pin lines',
-    /const path = isDir \? pins\.toBrain\(rel, _vtHome \|\| ""\) : null; if \(!path\) return \[\];/.test(
+    /function _vtPinItems\((\w+), (\w+)\) \{\s*const (\w+) = window\.NaotaVaultPins;\s*const (\w+) = \2 \? \3\.toBrain\(\1, _vtHome \|\| ['"]['"]\) : null;\s*if \(!\4\) return \[\];/.test(
       menu,
     ),
   );
+  const pinOn = name(menu, /icon: (\w+) \? ['"]pin-off['"]/);
+  const openOn = name(menu, /icon: (\w+) \? ['"]folder['"]/);
   check(
     'the menu offers both switches, worded by their current state',
-    /pinned \? "cs\.vt_unpin" : "cs\.vt_pin"/.test(menu) &&
-      /keptOpen \? "cs\.vt_open_off" : "cs\.vt_open_on"/.test(menu),
+    new RegExp(pinOn + ' \\? ' + Q + 'cs\\.vt_unpin' + Q + ' : ' + Q + 'cs\\.vt_pin' + Q).test(
+      menu,
+    ) &&
+      new RegExp(
+        openOn + ' \\? ' + Q + 'cs\\.vt_open_off' + Q + ' : ' + Q + 'cs\\.vt_open_on' + Q,
+      ).test(menu) &&
+      new RegExp('const ' + pinOn + ' = \\w+\\.has\\(\\w+\\.pinned,').test(menu) &&
+      new RegExp(openOn + ' = \\w+\\.has\\(\\w+\\.open,').test(menu),
   );
-  const toggle = fn('_vtTogglePref');
   check(
     'a save that fails says so and redraws the lists the server has',
-    /if \(!\(await saving\)\) \{\s*alert\(window\.t\("app\.err_net"\)\);\s*await _vtRebuildReExpand\(null, true\);/.test(
+    /const (\w+) = \w+\.save\([^]*?if \(!\(await \1\)\) \{\s*alert\(window\.t\(['"]app\.err_net['"]\)\);\s*await _vtRebuildReExpand\(null, true\);/.test(
       toggle,
     ),
   );
@@ -350,7 +419,6 @@ function makeEnv() {
     /await _vtReloadPins\(\);\s*await _vtRebuildReExpand\(null\);/.test(fn('_vtRename')) &&
       /await _vtReloadPins\(\);\s*await _vtRebuildReExpand\(null\);/.test(fn('_vtDelete')),
   );
-
   const vi = JSON.parse(read('i18n/vi.json')),
     en = JSON.parse(read('i18n/en.json'));
   const keys = [

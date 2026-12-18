@@ -18,15 +18,15 @@ function check(name, cond) {
   if (!cond) fails++;
 }
 
-check('one star a day', /var STAR_MAX = 1,/.test(src));
-const star = src.slice(src.indexOf('case "star": {'), src.indexOf('case "tri-move":'));
+check('one star a day', /const STARS_PER_DAY = 1,/.test(src));
+const star = src.slice(src.indexOf("case 'star': {"), src.indexOf("case 'tri-move':"));
 check(
   'starring when the day has its star moves it (old star cleared first)',
   /prevStars/.test(star) && /star: false/.test(star) && /nv\.pu\.ok_star_moved/.test(star),
 );
 check(
   'the move can be undone (old star back)',
-  /prevStars\.map\(function \(pid\) \{ return mine\(\{ __url: "\/my-tasks\/update", id: pid, star: true \}\)/.test(
+  /prevStars\.map\(\(pid\) =>\s*ownerCall\(\{ __url: '\/my-tasks\/update', id: pid, star: true \}\)/.test(
     star,
   ),
 );
@@ -40,18 +40,18 @@ check(
   !('nv.pu.star_full' in vi) && !('nv.pu.star_full_day' in en),
 );
 
-const ho = src.slice(src.indexOf('function habitOverIcons'), src.indexOf('function triIcons'));
+const ho = src.slice(src.indexOf('function habitOverdueIcons'), src.indexOf('function tripleIcons'));
 check(
   'a missed habit time offers Skip and Delete',
   /tri-skip/.test(ho) && /m-del/.test(ho) && !/tri-move/.test(ho),
 );
 check(
   'only a missed time of a habit (mo: id) gets them',
-  /function habitOver\(it\) \{[^}]*habitOn\(it\.raw\) && it\.id\.indexOf\("mo:"\) === 0/.test(src),
+  /function habitOverdue\(entry\) \{[^}]*isHabit\(entry\.raw\) &&\s*entry\.id\.indexOf\('mo:'\) === 0/.test(src),
 );
 check(
   'the row draws them and reserves their width',
-  /hOver \? habitOverIcons\(it\)/.test(src) && /hOver \? 2 : 0/.test(src),
+  /hOver \? habitOverdueIcons\(entry\)/.test(src) && /hOver \? 2 : 0/.test(src),
 );
 
 console.log(fails ? `\n${fails} failed` : '\nall passed');

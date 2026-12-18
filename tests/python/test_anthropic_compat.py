@@ -17,6 +17,7 @@ from _paths import ROOT, SERVER  # noqa: F401
 import asyncio
 import json
 import os
+import re
 
 # vòng tool mặc định gọi model dạng stream. File này thử logic vòng tool trên đường non-stream
 # (giả lập client.post / máy chủ trả JSON), đường đó vẫn là đường lui. Đường stream: test_api_stream_vong.py.
@@ -196,8 +197,8 @@ check(
 _js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(
     'card hides the model box unless names were typed before, opens it on need_models',
-    '${typed ? "" : ";display:none"}' in _js
-    and 'r.need_models' in _js
+    re.search(r'\$\{\w+ \? (\'\'|"") : [\'"];display:none[\'"]\}', _js)
+    and re.search(r'\b\w+\.need_models\b', _js)
     and 'list="acModelSug"' in _js,
 )
 r = connect(base=HOST + '/anthropic', key='sk-wrong', models='m-1')

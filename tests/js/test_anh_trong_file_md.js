@@ -220,7 +220,7 @@ function duPhong(html) {
   );
   check(
     'console.js lấy thư mục từ đường dẫn file đang mở',
-    /neThuMuc\s*=\s*rel\.includes\("\/"\)/.test(csrc),
+    /neThuMuc\s*=\s*rel\.includes\(['"]\/['"]\)/.test(csrc),
   );
   check(
     'file-editor.js lấy thư mục từ đường dẫn file đang mở',

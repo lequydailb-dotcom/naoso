@@ -13,6 +13,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
 import tempfile
+import re
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-team-gh-')
@@ -166,7 +167,12 @@ check(
 )
 check(
     'every path that closes a job as done tells the host',
-    Path(team_runner.__file__).read_text(encoding='utf-8').count('self._job_done(team, task_id)')
+    len(
+        re.findall(
+            r'self\._job_done\(team, \w+\)',
+            Path(team_runner.__file__).read_text(encoding='utf-8'),
+        )
+    )
     == 3,
 )
 

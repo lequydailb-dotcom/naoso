@@ -39,24 +39,28 @@ check(
 );
 
 const con = read('console.js');
-check('it is the toast of console.js', /\n  window\.NaotaToast = toast;\n/.test(con));
+check('it is the toast of console.js', /\n\twindow\.NaotaToast = toast;\n/.test(con));
 check(
   'console.js calls its own toast directly: no guard that could hide a notice',
   !/window\.NaotaToast\(/.test(con),
 );
 check(
   'opening a note on a phone says why nothing opens',
-  con.includes('toast(window.t("cs.note_mobile_off"));'),
+  /toast\(window\.t\(['"]cs\.note_mobile_off['"]\)\);/.test(con),
 );
 check(
   'a refused rename is said as an error',
-  con.includes('if (renameError) { toast(renameError, true); return; }'),
+  /const (\w+) = await _fileOpError\(['"]\/files\/rename['"], \w+\);\s*if \(\1\) \{\s*toast\(\1, true\);\s*return;\s*\}/.test(
+    con,
+  ),
 );
 // NAOTA has no console-models.js: the Models page lives in console.js and calls its own toast there.
 check(
   'the Models page uses the toast for both notices',
-  con.includes('if (r.warn) toast(r.warn, true);') &&
-    con.includes('if (!r || !r.ok) toast((r && r.error) || t("app.err_cap"), true);'),
+  /if \((\w+)\.warn\) toast\(\1\.warn, true\);/.test(con) &&
+    /if \(!(\w+) \|\| !\1\.ok\) toast\(\(\1 && \1\.error\) \|\| t\(['"]app\.err_cap['"]\), true\);/.test(
+      con,
+    ),
 );
 
 // ── every message a caller shows exists in both languages ──
@@ -75,8 +79,8 @@ check(
 );
 
 // ── the real function, run against a small fake page ──
-const start = con.indexOf('  let _toastTimer = 0;\n  function toast(text, isError) {');
-const end = con.indexOf('\n  }\n', start) + 5;
+const start = con.indexOf('\tlet _toastTimer = 0;\n\tfunction toast(');
+const end = con.indexOf('\n\t}\n', start) + 4;
 check('the toast function is found', start > 0 && end > start);
 const timers = [];
 const body = {

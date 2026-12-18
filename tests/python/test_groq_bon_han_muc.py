@@ -284,9 +284,13 @@ check(
 _src_eng = (ROOT / 'server' / 'engine.py').read_text(encoding='utf-8')
 check(
     'CANARY: mọi chỗ báo vượt hạn mức đều mang theo remedy + nguyên văn',
-    _src_eng.count('"shrink_to": limit_learner.shrink_target(_fact),')
-    == _src_eng.count('"remedy": _fact.remedy, "raw": _fact.raw}')
-    and _src_eng.count('"remedy": _fact.remedy, "raw": _fact.raw}') >= 5,
+    # one builder makes every limit_exceeded event, and every report goes through it
+    _src_eng.count("'type': 'limit_exceeded'") == 1
+    and all(
+        k in _src_eng[_src_eng.find('def _limit_event(') :][:900]
+        for k in ("'shrink_to': limit_learner.shrink_target(fact)", "'remedy': fact.remedy", "'raw': fact.raw")
+    )
+    and _src_eng.count('_limit_event(') + _src_eng.count('_learn_limit(') >= 7,
 )
 
 # Khai tay phải THẮNG hạn mức học được: đó là chủ đích rõ ràng của người vận hành.

@@ -115,7 +115,10 @@ const ic = (ten) => '<svg data-ic="' + ten + '"></svg>';
 // PHẦN 1 - console.js: _neCommonBtns phải gắn nút Chia sẻ
 // ============================================================
 const consoleSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const thanCommon = bocHam(consoleSrc, 'function _neCommonBtns(actions, rel, it) {');
+// the three parameters are (actions bar, path in the brain, file entry), whatever the code names them
+const khaiCommon = /function _neCommonBtns\((\w+), (\w+), (\w+)\) \{/.exec(consoleSrc);
+const thamCommon = khaiCommon ? khaiCommon.slice(1, 4) : ['actions', 'rel', 'it'];
+const thanCommon = khaiCommon ? bocHam(consoleSrc, khaiCommon[0]) : null;
 check(
   'bóc được _neCommonBtns khỏi console.js',
   !!thanCommon && thanCommon.length > 300,
@@ -145,9 +148,7 @@ function chayCommonBtns(coShareBtn) {
   };
   const actions = el('span');
   const fn = new Function(
-    'actions',
-    'rel',
-    'it',
+    ...thamCommon,
     'document',
     'window',
     'ic',
@@ -266,7 +267,7 @@ check(
   !!mShare && manifest.indexOf('"' + mShare[1] + '"') >= 0,
 );
 // Trang Chia sẻ trong rail cũng vậy: nhãn nhóm "Kết nối" đã đeo ic("link").
-const mTrang = /\n\s*share:\s*"([^"]+)",/.exec(consoleSrc);
+const mTrang = /\n\s*share:\s*['"]([^'"]+)['"],/.exec(consoleSrc);
 check(
   'icon trang Chia sẻ khác icon nhóm Kết nối',
   !!mTrang && mTrang[1] !== 'link',

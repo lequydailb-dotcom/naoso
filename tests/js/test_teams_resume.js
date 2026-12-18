@@ -14,35 +14,36 @@ function check(name, cond) {
 
 check(
   'every request gives up after a while (a hung fetch kept Send disabled forever)',
-  /var CALL_MS = 30000;/.test(src) &&
-    /opt\.signal = ctl\.signal; timer = setTimeout\(function \(\) \{ ctl\.abort\(\); \}, CALL_MS\);/.test(
+  /var REQUEST_TIMEOUT_MS = 30000;/.test(src) &&
+    /init\.signal = aborter\.signal;\s*watchdog = setTimeout\(function \(\) \{\s*aborter\.abort\(\);\s*\}, REQUEST_TIMEOUT_MS\);/.test(
       src,
     ) &&
-    /function \(x\) \{ clearTimeout\(timer\); return x; \}, function \(e\) \{ clearTimeout\(timer\); throw e; \}/.test(
+    /function \(outcome\) \{\s*stopWatchdog\(\);\s*return outcome;\s*\},\s*function \(failure\) \{\s*stopWatchdog\(\);\s*throw failure;\s*\}/.test(
       src,
-    ),
+    ) &&
+    /var stopWatchdog = function \(\) \{\s*clearTimeout\(watchdog\);/.test(src),
 );
 // Since the pending bubble (teams.js postEntry): the composer is free at once, and a send that gave up turns the
 // bubble "Not sent" with Try again, which posts the SAME body and client id (test_team_pending_send.js).
 check(
   'a send that gave up leaves the composer usable and keeps its client id for the retry',
-  /\}\)\.catch\(function \(\) \{ failed\(tw\("teams\.err_network"\)\); \}\);/.test(src) &&
-    /call\("POST", teamUrl\("\/messages"\), entry\.body\)/.test(src) &&
-    /if \(oe && oe\.state === "failed"\) \{ postEntry\(oe\);/.test(src),
+  /\.catch\(function \(\) \{\s*hasFailed\(tr\('teams\.err_network'\)\);\s*\}\);/.test(src) &&
+    /request\('POST', teamPath\('\/messages'\), outboxEntry\.body\)/.test(src) &&
+    /if \(openEl && openEl\.state === 'failed'\) \{\s*sendOutboxEntry\(openEl\);/.test(src),
 );
 check(
   'back after 20 s or more: the open team is read again (dead socket on iPhone), a short switch reloads nothing',
-  /var AWAY_MS = 20000, hiddenAt = 0;/.test(src) &&
-    /if \(document\.visibilityState === "hidden"\) \{ hiddenAt = Date\.now\(\); return; \}/.test(
+  /var AWAY_THRESHOLD_MS = 20000,\s*hiddenSince = 0;/.test(src) &&
+    /if \(document\.visibilityState === 'hidden'\) \{\s*hiddenSince = Date\.now\(\);\s*return;\s*\}/.test(
       src,
     ) &&
-    /if \(away\) \{\s*if \(S\.jumped === null \|\| S\.jumped === undefined\) loadMsgs\(false\);\s*loadQueue\(\); loadTeam\(\);/.test(
+    /if \(wentAway\) \{\s*if \(state\.jumped === null \|\| state\.jumped === undefined\) fetchMessages\(false\);\s*fetchQueue\(\);\s*fetchTeam\(\);/.test(
       src,
     ),
 );
 check(
   'the resume hook is still bound to visibilitychange',
-  /document\.addEventListener\("visibilitychange", onVisible\)/.test(src),
+  /document\.addEventListener\('visibilitychange', handleVisible\)/.test(src),
 );
 check(
   'no em or en dash',

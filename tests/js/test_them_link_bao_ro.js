@@ -27,34 +27,41 @@ const check = (ten, ok, them) => {
 };
 
 const ham = (ten) =>
-  (SU.match(new RegExp('(async )?function ' + ten + '\\([\\s\\S]*?\\n  \\}')) || [''])[0];
-const THEM = ham('themLink');
+  (SU.match(new RegExp('(async )?function ' + ten + '\\([\\s\\S]*?\\n\\t\\}')) || [''])[0];
+const THEM = ham('attachLink');
 
 // 1. Không còn đường thoát im lặng
-check('themLink có thân', THEM.length > 0);
-check('ô trống không còn `return` im lặng', !/if \(!u\) return;/.test(THEM), THEM.slice(0, 160));
+check('attachLink có thân', THEM.length > 0);
+check(
+  'ô trống không còn `return` im lặng',
+  !/if \(!address\) return;/.test(THEM),
+  THEM.slice(0, 160),
+);
 check(
   'ô trống thì báo trong form',
-  /if \(!u\) \{ baoFormLink\(pdT\("proj\.link_need_url"\), true\)/.test(THEM),
+  /if \(!address\) \{\s*showLinkFormMessage\(phrase\('proj\.link_need_url'\), true\)/.test(THEM),
 );
 check(
   'link trùng được dò TRƯỚC khi gọi server',
-  THEM.indexOf('proj.link_dup') > 0 && THEM.indexOf('proj.link_dup') < THEM.indexOf('pdPost('),
+  THEM.indexOf('proj.link_dup') > 0 && THEM.indexOf('proj.link_dup') < THEM.indexOf('postAsset('),
 );
-check('link trùng làm hàng cũ sáng lên', /nhayHang\(co\.id\)/.test(THEM));
+check('link trùng làm hàng cũ sáng lên', /flashRow\(existing\.id\)/.test(THEM));
 check(
   'lỗi server báo trong form, không bằng alert',
-  !/alert\(/.test(THEM) && /baoFormLink\(pdT\("proj\.err_add_link"\)/.test(THEM),
+  !/alert\(/.test(THEM) && /showLinkFormMessage\(`\$\{phrase\('proj\.err_add_link'\)\}/.test(THEM),
 );
-check('thêm xong cũng nói ra', /baoFormLink\(pdT\("proj\.link_added"\), false\)/.test(THEM));
-check('form có chỗ hiện dòng báo', /'<div class="pd-fmsg" role="status" hidden><\/div>'/.test(SU));
+check(
+  'thêm xong cũng nói ra',
+  /showLinkFormMessage\(phrase\('proj\.link_added'\), false\)/.test(THEM),
+);
+check('form có chỗ hiện dòng báo', SU.includes("'<div class=\"pd-fmsg\" role=\"status\" hidden></div>'"));
 check(
   'gõ lại thì dòng báo cũ biến mất',
-  /o\.oninput = function \(\) \{ baoFormLink\(""\); \};/.test(SU),
+  /field\.oninput = \(\) => showLinkFormMessage\(''\);/.test(SU),
 );
 
 // 2. Thiếu https:// thì tự thêm, scheme lạ để server chặn như cũ
-const chuanHoaUrl = new Function(ham('chuanHoaUrl') + '\nreturn chuanHoaUrl;')();
+const chuanHoaUrl = new Function(ham('withScheme') + '\nreturn withScheme;')();
 [
   ['docs.google.com/spreadsheets/d/x/edit', 'https://docs.google.com/spreadsheets/d/x/edit'],
   ['https://a.com/x', 'https://a.com/x'],

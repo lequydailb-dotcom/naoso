@@ -13,24 +13,24 @@ function check(name, ok) {
 }
 
 const branch = app.slice(
-  app.indexOf('if (data.type === "steer_ack" || data.type === "steer_read"'),
-  app.indexOf('if (data.type === "agent_read")'),
+  app.indexOf("pkt.type === 'steer_ack' ||\n\t\tpkt.type === 'steer_read'"),
+  app.indexOf("if (pkt.type === 'agent_read')"),
 );
 check(
   'steer_read on the open chat moves the running turn below the message',
-  /data\.type === "steer_read" && isActive && t\) \{ try \{ moveTurnBelow\(t\); \} catch \(e\) \{\} \}/.test(
+  /pkt\.type === 'steer_read' && isViewed && run\) \{\s*try \{\s*placeTurnLast\(run\);\s*\} catch \(err\) \{\}\s*\}/.test(
     branch,
   ),
 );
 check(
   'steer_ack (only received, not read yet) does not move anything',
-  !/steer_ack"[^\n]*moveTurnBelow/.test(branch),
+  !/steer_ack'[^\n]*placeTurnLast/.test(branch),
 );
 
 // Run the real function against a tiny chat list: [user1, steps, answer, add-on, chip].
 const src = app.slice(
-  app.indexOf('function moveTurnBelow(t) {'),
-  app.indexOf('// one automatic /goal round'),
+  app.indexOf('function placeTurnLast(run) {'),
+  app.indexOf('// renders one automatic /goal round'),
 );
 const area = [];
 const node = (name) => ({
@@ -39,28 +39,28 @@ const node = (name) => ({
     return area.includes(this);
   },
 });
-function chatAppend(el) {
+function appendToChat(el) {
   const i = area.indexOf(el);
   if (i >= 0) area.splice(i, 1);
   area.push(el);
 }
 let scrolled = 0;
-const scrollBottom = () => {
+const stickToBottom = () => {
   scrolled++;
 };
 const user1 = node('user1'),
   steps = node('steps'),
   answer = node('answer'),
   addOn = node('addon');
-let activityEl = node('chip');
-area.push(user1, steps, answer, addOn, activityEl);
-const moveTurnBelow = new Function(
-  'chatAppend',
-  'scrollBottom',
+let activityNode = node('chip');
+area.push(user1, steps, answer, addOn, activityNode);
+const placeTurnLast = new Function(
+  'appendToChat',
+  'stickToBottom',
   'getChip',
-  src.replace(/activityEl/g, 'getChip()') + '\nreturn moveTurnBelow;',
-)(chatAppend, scrollBottom, () => activityEl);
-moveTurnBelow({ buocEl: steps, bubble: answer });
+  src.replace(/activityNode/g, 'getChip()') + '\nreturn placeTurnLast;',
+)(appendToChat, stickToBottom, () => activityNode);
+placeTurnLast({ buocEl: steps, bubble: answer });
 check(
   'order after: first message, add-on, steps, answer, chip',
   area.map((n) => n.name).join(',') === 'user1,addon,steps,answer,chip',
@@ -69,10 +69,10 @@ check('scrolls to follow', scrolled === 1);
 
 // No bubble yet (still calling tools), no chip: only the step block moves, nothing detached is added.
 area.length = 0;
-activityEl = null;
+activityNode = null;
 const loose = node('loose');
 area.push(user1, steps, addOn);
-moveTurnBelow({ buocEl: steps, bubble: loose });
+placeTurnLast({ buocEl: steps, bubble: loose });
 check(
   'a bubble not in the chat is not added, step block moves',
   area.map((n) => n.name).join(',') === 'user1,addon,steps',

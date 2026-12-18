@@ -357,36 +357,36 @@ global.window = undefined;
   const app = read('dashboard/app.js');
   check(
     'main chat: a tap on the quote of a sent message jumps to its source',
-    /const quoted = t\.closest && t\.closest\("\.msg-user \.uquote"\);\s*if \(quoted\) \{ jumpToQuoted\(quoted\); return; \}/.test(
+    /const quotedEl = run\.closest && run\.closest\('\.msg-user \.uquote'\);\s*if \(quotedEl\) \{\s*scrollToQuoted\(quotedEl\);\s*return;\s*\}/.test(
       app,
     ),
   );
   check(
     'main chat: Enter and Space on the quote jump too',
-    /e\.key !== "Enter" && e\.key !== " "[\s\S]{0,200}jumpToQuoted\(quoted\)/.test(app),
+    /ev\.key !== 'Enter' && ev\.key !== ' '[\s\S]{0,200}scrollToQuoted\(quotedEl\)/.test(app),
   );
   check(
     'main chat: on a phone the tap on the quote does not toggle the action row',
-    app.includes('if (e.target.closest(".uquote")) return;'),
+    app.includes("if (ev.target.closest('.uquote')) return;"),
   );
   check(
     'main chat: searches messages above, skips quote blocks, loads older pages, stops following the end',
-    /J\.before\(chatArea\.querySelectorAll\("\.msg"\), msgEl\)/.test(app) &&
-      app.includes('skip: ".uquote"') &&
-      app.includes('await taiTinCu();') &&
-      app.includes('beforeScroll: () => chatScroll.setStuck(false)'),
+    /quoteJump\.before\(chatArea\.querySelectorAll\('\.msg'\), msgNode\)/.test(app) &&
+      app.includes("skip: '.uquote'") &&
+      app.includes('await loadEarlierMsgs();') &&
+      app.includes('beforeScroll: () => scrollCtl.setStuck(false)'),
   );
   const teams = read('dashboard/teams.js');
   check(
     "Team chat: the owner's quote is a button that jumps to its source",
     teams.includes('class="tm-quote tm-quote-src" data-quote-src="1"') &&
-      teams.includes('if (d.quoteSrc) return jumpToQuoted(t);'),
+      teams.includes('if (data.quoteSrc) return gotoQuoted(tm);'),
   );
   check(
     'Team chat: looks for the words after "Name: ", in the messages above, and loads older pages',
-    teams.includes('quote: quoteParts(quote).words') &&
-      /J\.before\(box\.querySelectorAll\("\.tm-msg\[data-mid\]"\), self\(\)\)/.test(teams) &&
-      teams.includes('loadOlder: function () { return loadOlder(); },'),
+    teams.includes('quote: splitQuote(quoteObj).words') &&
+      /quoteJump\.before\(boxEl\.querySelectorAll\('\.tm-msg\[data-mid\]'\), selfEl\(\)\)/.test(teams) &&
+      /loadOlder: function \(\) \{\s*return fetchOlder\(\);\s*\},/.test(teams),
   );
   check(
     'quote-jump.js loads before app.js and teams.js',

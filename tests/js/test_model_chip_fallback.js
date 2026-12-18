@@ -201,12 +201,12 @@ check(
 check('picker rows carry the route tags', /\+ routeTags\(p\.id\),/.test(mp));
 check(
   'app.js hands each route frame to the chip and writes its line',
-  /data\.type === "route"/.test(app) &&
-    /window\.NaotaModelBar\.noteRoute\(sid, data\)/.test(app) &&
-    /if \(isActive && _dong\) ghiDoiDuong\(_dong\);/.test(app),
+  /pkt\.type === 'route'/.test(app) &&
+    /window\.NaotaModelBar\.noteRoute\(chatId, pkt\)/.test(app) &&
+    /if \(isViewed && pendingLine\) noteRouteSwitch\(pendingLine\);/.test(app),
 );
-const KL = /const KHUNG_LUOT = \[([^\]]*)\]/.exec(app);
-check('a route frame never starts a turn by itself', !!KL && !/"route"/.test(KL[1]));
+const KL = /const TURN_FRAMES = \[([^\]]*)\]/.exec(app);
+check('a route frame never starts a turn by itself', !!KL && !/['"]route['"]/.test(KL[1]));
 check(
   'css: amber dot for a fallback, tags for out of quota and running',
   css.includes('.mb-chip.is-fallback .mb-dot { background: var(--warn-ink); }') &&

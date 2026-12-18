@@ -6,8 +6,8 @@ const path = require('path');
 const root = path.join(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, 'dashboard/workspace.js'), 'utf8');
 const section = source.slice(
-  source.indexOf('  async function moPhien('),
-  source.indexOf('  function veLoi('),
+  source.indexOf('\tasync function openChat('),
+  source.indexOf('\tfunction showError('),
 );
 const deferred = () => {
   let resolve;
@@ -24,33 +24,33 @@ const deferred = () => {
   const input = { value: '  Viết nội dung mới  ' };
   let progress = { trang_thai: 'cho' };
   const ctx = {
-    opening: 0,
-    ready: false,
-    active: true,
+    openTicket: 0,
+    chatUsable: false,
+    pageShown: true,
     setTimeout,
     clearTimeout,
-    S: { loai: 'workflow', sessionCuaPhien: {} },
-    _phienGanNhat: {},
-    khoaGanNhat: (x) => 'test|workflow:' + x.slug,
-    chatReady(v) {
-      ctx.ready = v;
+    view: { loai: 'workflow', sessionCuaPhien: {} },
+    lastChatBy: {},
+    lastChatKey: (x) => 'test|workflow:' + x.slug,
+    setChatUsable(v) {
+      ctx.chatUsable = v;
     },
-    veGiua() {},
-    vePhai() {},
-    phaiDaVeCho: () => false,
-    veBuoc() {},
+    drawHeader() {},
+    drawRight() {},
+    rightDrawnFor: () => false,
+    drawSteps() {},
     toMoiLichSu() {},
-    luuViTri() {},
-    brain: () => 'test',
-    kenh: (x) => 'workflow:' + x.slug,
-    fd: (x) => x,
+    saveSpot() {},
+    brainKey: () => 'test',
+    channelOf: (x) => 'workflow:' + x.slug,
+    formOf: (x) => x,
     t: (k) => k,
-    conDangXem: (x) => x.slug === selected.slug,
-    dangChon: () => selected,
-    tienDoHienTai: () => progress,
-    veLoi: (e) => errors.push(e),
+    stillViewing: (x) => x.slug === selected.slug,
+    selectedItem: () => selected,
+    progressFor: () => progress,
+    showError: (e) => errors.push(e),
     document: { getElementById: () => input },
-    api: () => {
+    getJson: () => {
       const d = deferred();
       requests.push(d);
       return d.promise;
@@ -70,34 +70,34 @@ const deferred = () => {
   };
   vm.createContext(ctx);
   vm.runInContext(section, ctx);
-  const first = ctx.moPhien(selected, false);
+  const first = ctx.openChat(selected, false);
   selected = { slug: 'b' };
-  const second = ctx.moPhien(selected, false);
-  assert.equal(ctx.ready, false);
-  await ctx.chayQuyTrinh();
+  const second = ctx.openChat(selected, false);
+  assert.equal(ctx.chatUsable, false);
+  await ctx.runWorkflow();
   assert.equal(sent.length, 0);
   requests[1].resolve({ sessions: [{ id: 'session-b' }] });
   await second;
   requests[0].resolve({ sessions: [{ id: 'session-a' }] });
   await first;
   assert.equal(current, 'session-b');
-  assert.equal(ctx.ready, true);
-  await ctx.chayQuyTrinh();
+  assert.equal(ctx.chatUsable, true);
+  await ctx.runWorkflow();
   assert.deepEqual(sent, ['Viết nội dung mới']);
   input.value = '';
-  await ctx.chayQuyTrinh();
+  await ctx.runWorkflow();
   assert.equal(sent[1], 'ws.run_default');
   progress = { trang_thai: 'dang' };
-  await ctx.chayQuyTrinh();
+  await ctx.runWorkflow();
   assert.equal(sent.length, 2);
   progress = { trang_thai: 'cho', cho_duyet: { code: 'AB' } };
-  await ctx.chayQuyTrinh();
+  await ctx.runWorkflow();
   assert.equal(sent.length, 2);
-  const failed = ctx.moPhien(selected, true);
+  const failed = ctx.openChat(selected, true);
   requests[2].resolve({ error: 'Cannot create session' });
   await failed;
   assert.equal(current, null);
-  assert.equal(ctx.ready, false);
+  assert.equal(ctx.chatUsable, false);
   assert.equal(errors.length, 1);
   // Câu lỗi THÔ của server không được rơi ra màn hình. Từng thấy nguyên câu
   // "channel phải là agent:<slug> hoặc workflow:<slug>" nằm giữa trang Cộng sự: nó nói về
@@ -111,7 +111,7 @@ const deferred = () => {
   const nguon = fs.readFileSync(path.join(root, 'dashboard/workspace.js'), 'utf8');
   assert.ok(!/veLoi\(e\.message/.test(nguon), 'CANARY: không hiện message của lỗi ném ra');
   assert.ok(!/new Error\(n\.error/.test(nguon), 'CANARY: không bọc chữ server thành thông báo');
-  await ctx.chayQuyTrinh();
+  await ctx.runWorkflow();
   assert.equal(sent.length, 2);
   console.log(
     'OK - latest session wins, loading/failure cannot send, workflow draft/default/busy guards',

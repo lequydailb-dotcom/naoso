@@ -72,7 +72,7 @@ check(
 );
 check(
   'mở một hội thoại thì thư của nó tự đánh dấu đã đọc (chống đếm hai lần)',
-  /docThu\(\{ session_id: sid \}\)/.test(noti) && /window\.NaotaInbox\.docPhien\(id\)/.test(app),
+  /docThu\(\{ session_id: sid \}\)/.test(noti) && /window\.NaotaInbox\.docPhien\(sessId\)/.test(app),
 );
 check(
   'server có đủ ba lối đánh dấu (một mẩu / cả hội thoại / tất cả)',
@@ -82,10 +82,10 @@ check(
 );
 
 // ---- 4. Chấm đỏ cập nhật sống qua WebSocket ----
-check("app.js xử lý sự kiện 'inbox' từ WebSocket", /data\.type === "inbox"/.test(app));
+check("app.js xử lý sự kiện 'inbox' từ WebSocket", /pkt\.type === 'inbox'/.test(app));
 check(
   'thư của hội thoại ĐANG mở thì đánh dấu đọc luôn, còn lại chỉ làm tươi chuông',
-  /sid === savedSessionId\) window\.NaotaInbox\.docPhien\(sid\)/.test(app),
+  /chatId === activeSid\) window\.NaotaInbox\.docPhien\(chatId\)/.test(app),
 );
 
 // ---- 5. Thông báo đẩy: không tự ý xin quyền ----
@@ -195,14 +195,16 @@ check(
   /NaotaSessions\.open\(item\.session_id\)/.test(noti),
 );
 check(
-  'openCommand nhận mã hội thoại và chuyển tiếp xuống moPhien',
-  /function openCommand\(kind, slug, sid\)/.test(ws) && /moPhien\(item, false, cmd\.sid\)/.test(ws),
+  'openCommand nhận mã hội thoại và chuyển tiếp xuống openChat',
+  /openCommand: requestOpen,/.test(ws) &&
+    /function requestOpen\(kind, slug, sessionId\)/.test(ws) &&
+    /openChat\(entry, false, request\.sid\)/.test(ws),
 );
 check(
-  'moPhien mở ĐÚNG hội thoại được chỉ định, không lấy cuộc gần nhất',
-  /async function moPhien\(item, moiHan, sidChiDinh\)/.test(ws) &&
-    /id = sidChiDinh \|\| null;/.test(ws) &&
-    /if \(!id && !moiHan\)/.test(ws),
+  'openChat mở ĐÚNG hội thoại được chỉ định, không lấy cuộc gần nhất',
+  /async function openChat\(entry, forceNew, pickedSession\)/.test(ws) &&
+    /pickedSession \|\| forceNew\s*\? \{ id: pickedSession \|\| null,/.test(ws) &&
+    /: await findSession\(entry, isCurrent\)/.test(ws),
 );
 
 // Chạy THẬT hàm moThu với DOM giả: regex chỉ nói mã có mặt, không nói nó rẽ đúng nhánh.

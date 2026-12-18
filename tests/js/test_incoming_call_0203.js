@@ -71,43 +71,43 @@ check(
 );
 check(
   'push branch rings a call before the plain voice-note autoplay',
-  /if \(!daGoi\) ringReminder\(el, data\.content \|\| ""\);/.test(app),
+  /if \(!wasCalled\) playReminder\(elm, pkt\.content \|\| ''\);/.test(app),
 );
 // it rings whichever chat is open, not only when the reminder's own chat is the open one.
 const pushBranch = app.slice(
-  app.indexOf('if (data.type === "push") {'),
-  app.indexOf('if (isActive) {', app.indexOf('if (data.type === "push") {')),
+  app.indexOf("if (pkt.type === 'push') {"),
+  app.indexOf('if (isViewed) {', app.indexOf("if (pkt.type === 'push') {")),
 );
 check(
   'call rings before the open-chat check',
-  /const daGoi = goiDenTheoLich\(data\.content \|\| ""\);/.test(pushBranch),
+  /const wasCalled = incomingFromReminder\(pkt\.content \|\| ''\);/.test(pushBranch),
 );
-const fn = app.match(/function goiDenTheoLich\(raw\) \{[\s\S]*?\n\}/);
-check('goiDenTheoLich exists', !!fn);
+const fn = app.match(/function incomingFromReminder\(rawText\) \{[\s\S]*?\n\}/);
+check('incomingFromReminder exists (was goiDenTheoLich)', !!fn);
 check(
   'already in a call: nothing rings',
-  fn && /if \(!c \|\| handsFree\) return false;/.test(fn[0]),
+  fn && /if \(!each \|\| talkMode\) return false;/.test(fn[0]),
 );
 check('answer presses the mic', fn && /voiceBtn\.click\(\)/.test(fn[0]));
 check(
   'Live call opens with the reminder line',
-  /if \(handsFree\) batLive\(layMoDauGoiDen\(\)\);/.test(app) &&
-    /function layMoDauGoiDen\(\) \{ const s = _goiDenMoDau; _goiDenMoDau = ""; return s; \}/.test(
+  /if \(talkMode\) startLive\(takeIncomingOpener\(\)\);/.test(app) &&
+    /function takeIncomingOpener\(\) \{\s*const str = incomingOpener;\s*incomingOpener = '';\s*return str;\s*\}/.test(
       app,
     ),
 );
 check(
   'basic voice sends the line as the first message',
-  fn && /if \(handsFree\) sendMessage\(moDau\)/.test(fn[0]),
+  fn && /if \(talkMode\) sendMessage\(opener\)/.test(fn[0]),
 );
 // the Call me box moved to the Tasks page (dashboard/tasks.js): reminder options when adding and editing.
 const tasks = fs.readFileSync(path.join(D, 'tasks.js'), 'utf8');
 check(
   'Tasks page has the Call me box',
-  tasks.includes('box("call", "nv.f.call")') &&
-    tasks.includes('call: !!f.call') &&
-    tasks.includes('call: f.call ? "true" : "false"') &&
-    tasks.includes('call: raw.call ? "1" : ""'),
+  tasks.includes("box('call', 'nv.f.call')") &&
+    tasks.includes('call: !!file.call') &&
+    tasks.includes("call: file.call ? 'true' : 'false'") &&
+    tasks.includes("call: raw.call ? '1' : ''"),
 );
 
 if (fails) {

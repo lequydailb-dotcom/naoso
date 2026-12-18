@@ -56,8 +56,8 @@ check('both file viewers open .html on the preview', () => {
   assert.ok(fe.includes('NaotaHtmlPreview.isHtmlPath(ceil)) renderHtmlEditor(b, ceil, d)'));
   assert.ok(fe.includes('<div class="jvfe-html mode-preview">'));
   const cs = read('console.js');
-  assert.ok(cs.includes('NaotaHtmlPreview.isHtmlPath(rel)) _neHtmlTabs(body, actions, ta, rel)'));
-  assert.ok(cs.includes('body.className = "ne-body mode-preview"'));
+  assert.ok(/NaotaHtmlPreview\.isHtmlPath\(rel\)\)\s*_neHtmlTabs\(\w+, \w+, ta, rel\)/.test(cs));
+  assert.ok(/\w+\.className = ['"]ne-body mode-preview['"]/.test(cs));
 });
 check('html-preview.js loads before the viewers', () => {
   const html = read('index.html');

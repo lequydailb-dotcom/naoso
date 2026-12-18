@@ -46,16 +46,16 @@ const teams = [
 check(
   'the Partners page draws its filter bar and its tag picker with the shared module',
   ws.includes('window.NaotaTagPicker.barHtml({') &&
-    ws.includes('m.innerHTML = TP.pickerHtml(dongChonTag(item, danhSach()))') &&
-    ws.includes('TP.bind(m, {') &&
+    ws.includes('menuEl.innerHTML = picker.pickerHtml(pickerRows(entry, currentList()))') &&
+    /picker\.bind\(\s*menuEl,\s*\{/.test(ws) &&
     !ws.includes('class="ws-tag-new"'),
 );
 check(
   'the Teams page uses the same module and the shared dropdown (NaotaChatSide.menu)',
-  src.includes('TP.barHtml({') &&
-    src.includes('picker.pickerHtml(tagPickRows(') &&
-    src.includes('TP.bind(m, {') &&
-    src.includes('cs.menu(t, tagMenuRows(') &&
+  src.includes('tagUi.barHtml({') &&
+    /pickerObj\.pickerHtml\(\s*tagPickRows\(/.test(src) &&
+    /tagUi\.bind\(\s*msg,\s*\{/.test(src) &&
+    /colStyle\.menu\(\s*tm,\s*tagMenuRows\(/.test(src) &&
     !src.includes('tm-tagf') &&
     !src.includes('tm-tag-input'),
 );
@@ -164,17 +164,17 @@ check('last worked team: nothing when there is no team', TM.lastWorkedTeam([]) =
 
 check(
   'the page opens it once per visit, after the list arrives, unless a team was asked for',
-  /else if \(!append && !S\.autoOpened && !S\.activeId\)/.test(src) &&
-    src.includes('openTeam(lastT.team_id)'),
+  /else if \(!appendRows && !state\.autoOpened && !state\.activeId\)/.test(src) &&
+    src.includes('selectTeam(lastTime.team_id)'),
 );
 check(
   'opening a team tells the server (any device opens it next time)',
-  src.includes('call("POST", "/teams/" + q(id) + "/opened", {})'),
+  src.includes("request('POST', '/teams/' + qv(ident) + '/opened', {})"),
 );
 check(
   'the chosen filter is remembered per device and survives a blocked storage',
-  src.includes('var TAG_FILTER_KEY = "naota.teams.tagFilter"') &&
-    /try \{ return \(typeof localStorage/.test(src),
+  src.includes("var TAG_FILTER_STORE = 'naota.teams.tagFilter'") &&
+    /try \{\s*return \(typeof localStorage/.test(src),
 );
 [
   'teams.tags_all',

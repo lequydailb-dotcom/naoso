@@ -41,40 +41,41 @@ check(
 
 check(
   'bấm ảnh trong chat mở cả thư viện ảnh của khung chat đó',
-  /moTuLink\(a\);\n    \}, true\);/.test(src) &&
-    /var LB_LINKS = "a\.nt-img-link, a\.ht-anh";/.test(src),
+  /openFromLink\(link\);\n\t\};/.test(src) &&
+    /document\.addEventListener\('click', pictureClicked, true\);/.test(src) &&
+    /var PICTURE_LINKS = 'a\.nt-img-link, a\.ht-anh';/.test(src),
 );
 check(
   'khung chat là danh sách cuộn gần nhất (chat chính, Nhóm, hộp thư khách...)',
   /\[data-lb-scope\], \.transcript, \.tm-msgs, \.tm-info-imgs/.test(src) &&
-    /oy === "auto" \|\| oy === "scroll"/.test(src),
+    /overflow === 'auto' \|\| overflow === 'scroll'/.test(src),
 );
 check(
   'ảnh trùng chỉ tính một lần, ảnh hỏng bị bỏ',
-  /if \(thay\[m\.url\] !== undefined\) return;/.test(src) &&
-    /if \(l\.classList\.contains\("hong"\)\) return;/.test(src),
+  /if \(seen\[item\.url\] !== undefined\) return;/.test(src) &&
+    /if \(other\.classList\.contains\('hong'\)\) return;/.test(src),
 );
 check(
   'ảnh khách hàng ở trang Hội thoại cũng mở theo thư viện',
-  /window\.NaotaLightbox\.openFrom\(a\)/.test(htSrc) && /openFrom: moTuLink/.test(src),
+  /window\.NaotaLightbox\.openFrom\(a\)/.test(htSrc) && /openFrom: openFromLink/.test(src),
 );
 check(
   'phím mũi tên trái, phải đổi ảnh',
-  /e\.key === "ArrowLeft" \|\| e\.key === "ArrowRight"/.test(src),
+  /event\.key === 'ArrowLeft' \|\| event\.key === 'ArrowRight'/.test(src),
 );
 check(
   'vuốt chỉ đổi ảnh khi ảnh đang vừa màn (đang phóng to thì kéo ảnh)',
-  /zoom\.scale <= 1 && !_lb\.classList\.contains\("that"\)/.test(src) &&
-    /lightboxSwipe\(ev\.changedTouches\[0\]\.clientX - vuot\.x/.test(src),
+  /var fitted = view\.scale <= 1 && !overlay\.classList\.contains\('that'\);/.test(src) &&
+    /swipeDirection\(lifted\.clientX - swipeStart\.x/.test(src),
 );
 check(
   'vuốt xong không đóng nhầm lightbox',
-  /if \(buoc\) \{ vuaKeoLuc = Date\.now\(\); chuyen\(buoc\); \}/.test(src),
+  /if \(step\) \{\s*draggedAt = Date\.now\(\);\s*moveBy\(step\);\s*\}/.test(src),
 );
-check('ảnh trước, sau được tải sẵn', /\[i - 1, i \+ 1\]\.forEach/.test(src));
+check('ảnh trước, sau được tải sẵn', /\[idx - 1, idx \+ 1\]\.forEach/.test(src));
 check(
   'nút Mở tab mới mở đúng ảnh đang xem',
-  /window\.open\(_lbUrl, "_blank", "noopener"\)/.test(src),
+  /window\.open\(shownUrl, '_blank', 'noopener'\)/.test(src),
 );
 check(
   'CSS: nút tròn hai bên, bộ đếm 16px, ẩn nút khi đang phóng to',

@@ -34,8 +34,8 @@ function check(name, cond, extra) {
   if (!cond) fails.push(name);
 }
 
-const a = CV.indexOf('  function drawTokenForm(');
-const b = CV.indexOf('  // {network: label of the core channel');
+const a = CV.indexOf('\tfunction drawTokenForm(');
+const b = CV.indexOf('\t// {network: label of the core channel');
 check('drawTokenForm found', a > 0 && b > a);
 const SRC = CV.slice(a, b);
 

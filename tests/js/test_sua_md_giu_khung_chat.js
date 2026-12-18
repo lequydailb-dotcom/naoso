@@ -95,8 +95,10 @@ check(
 );
 check(
   'JS gắn nút + nhớ localStorage naota_editchat_thu',
-  cjs.indexOf('"naota_editchat_thu"') !== -1 &&
-    cjs.indexOf('et.className = "cedit-thu-btn"') !== -1,
+  /localStorage\.setItem\(['"]naota_editchat_thu['"]/.test(cjs) &&
+    /const (\w+) = document\.createElement\(['"]button['"]\);\s*\1\.className = ['"]cedit-thu-btn['"]/.test(
+      cjs,
+    ),
 );
 
 // ---- 3. Màn hẹp giữ lối cũ, trang Tệp tin không vạ lây ----

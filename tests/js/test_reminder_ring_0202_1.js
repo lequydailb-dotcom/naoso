@@ -9,8 +9,8 @@ function check(name, ok) {
   if (!ok) fails++;
 }
 
-const m = src.match(/function ringReminder\(el, raw\) \{[\s\S]*?\n\}/);
-check('ringReminder exists', !!m);
+const m = src.match(/function playReminder\(elm, rawText\) \{[\s\S]*?\n\}/);
+check('playReminder exists', !!m);
 const ringReminder = new Function('return ' + m[0])();
 let played = 0;
 const audio = {
@@ -46,7 +46,7 @@ check('autoplay blocked is swallowed', !threw);
 // a reminder marked "call" rings as an incoming call instead (test_incoming_call_0203.js).
 check(
   'called from the live push branch',
-  /appendNaotaMessage\(data\.content \|\| ""\);\s*recordTurn\("naota"[\s\S]{0,300}?ringReminder\(el, data\.content \|\| ""\);/.test(
+  /addAssistantMessage\(pkt\.content \|\| ''\);\s*logTurn\('naota'[\s\S]{0,300}?playReminder\(elm, pkt\.content \|\| ''\);/.test(
     src,
   ),
 );

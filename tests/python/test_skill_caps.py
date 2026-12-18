@@ -88,7 +88,7 @@ def _region(path, start_marker, end_marker):
 
 
 hub = _region(
-    'mcp_hub.py', 'metas = skill_router.list_enabled_meta(vault_root', 'add("naota_use_skill"'
+    'mcp_hub.py', 'metas = skill_router.list_enabled_meta(self.vault_root', '# -- web (API engines'
 )
 check(
     'mcp_hub: naota_use_skill names skills, it does not carry descriptions',

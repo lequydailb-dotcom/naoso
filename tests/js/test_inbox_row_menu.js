@@ -210,16 +210,18 @@ check(
     F.renameHint({ channel_label: 'Messenger' }) === 'ht.rename_hint_local#Messenger',
 );
 const RN = CV.slice(
-  CV.indexOf('  async function renameConv(id) {'),
-  CV.indexOf('  // A chat removed for good'),
+  CV.indexOf('\tasync function renameConv(convId) {'),
+  CV.indexOf('\tfunction dropConv(convId) {'),
 );
 check(
   'rename: the menu and the Info pencil open the edit box and post to /rename, a refusal is shown',
-  /act === "rename"\) \{ closeRowMenu\(false\); return renameConv\(id\); \}/.test(CV) &&
-    /rn\.onclick = function \(\) \{ renameConv\(c\.id\); \};/.test(CV) &&
-    /E\.open\(\{/.test(RN) &&
-    /"\/conversations\/" \+ id \+ "\/rename"/.test(RN) &&
-    /if \(res\.warning\) alert\(res\.warning\);/.test(RN) &&
+  /action === 'rename'\) \{\s*closeRowMenu\(false\);\s*return renameConv\(convId\);\s*\}/.test(
+    CV,
+  ) &&
+    /renameBtn\.onclick = function \(\) \{\s*renameConv\(conv\.id\);\s*\};/.test(CV) &&
+    /editor\.open\(\{/.test(RN) &&
+    /'\/conversations\/' \+ convId \+ '\/rename'/.test(RN) &&
+    /if \(result\.warning\) alert\(result\.warning\);/.test(RN) &&
     /class="s-btn-ghost ib-rename"/.test(CV) &&
     /singleLine: true/.test(RN),
 );
@@ -309,10 +311,10 @@ check(
 );
 check(
   'the menu runs Unblock and Leave',
-  /act === "unblock"\) return menuUnblock/.test(CV) &&
-    /act === "leave"\) return menuLeave/.test(CV) &&
-    /"\/conversations\/" \+ id \+ "\/unblock"/.test(CV) &&
-    /"\/conversations\/" \+ id \+ "\/leave"/.test(CV),
+  /action === 'unblock'\) return menuUnblock/.test(CV) &&
+    /action === 'leave'\) return menuLeave/.test(CV) &&
+    /'\/conversations\/' \+ convId \+ '\/unblock'/.test(CV) &&
+    /'\/conversations\/' \+ convId \+ '\/leave'/.test(CV),
 );
 check(
   'Threads reply: profile, block, delete which hides the reply on Threads',
@@ -395,61 +397,65 @@ check(
 );
 check(
   "clicking the '...' opens the menu and never the chat",
-  /closest\("\.ht-rmore"\)\) \{ e\.stopPropagation\(\); toggleRowMenu\(x, false\); return; \}/.test(
+  /closest\('\.ht-rmore'\)\) \{\s*evt\.stopPropagation\(\);\s*toggleRowMenu\(row, false\);\s*return;\s*\}/.test(
     CV,
   ),
 );
 check(
   "Enter, Space or ArrowDown on the '...' opens it with keyboard focus",
-  /e\.key === "ArrowDown"\) \{ e\.preventDefault\(\); e\.stopPropagation\(\); toggleRowMenu\(x, true\)/.test(
+  /evt\.key === 'ArrowDown'\) \{\s*evt\.preventDefault\(\);\s*evt\.stopPropagation\(\);\s*toggleRowMenu\(row, true\)/.test(
     CV,
   ),
 );
 check(
   'right click / long press and the context-menu key open the same menu',
-  /x\.oncontextmenu = function \(e\) \{ e\.preventDefault\(\); openRowMenu\(x, false\); \}/.test(
+  /row\.oncontextmenu = function \(evt\) \{\s*evt\.preventDefault\(\);\s*openRowMenu\(row, false\);\s*\}/.test(
     CV,
-  ) && /e\.key === "ContextMenu"/.test(CV),
+  ) && /evt\.key === 'ContextMenu'/.test(CV),
 );
 check(
   "Escape closes and returns focus to the '...'; arrows move between rows",
-  /e\.key === "Escape"\) \{ e\.preventDefault\(\); e\.stopPropagation\(\); return closeRowMenu\(true\); \}/.test(
+  /evt\.key === 'Escape'\) \{\s*evt\.preventDefault\(\);\s*evt\.stopPropagation\(\);\s*return closeRowMenu\(true\);\s*\}/.test(
     CV,
-  ) && /e\.key === "ArrowUp"/.test(CV),
+  ) && /evt\.key === 'ArrowUp'/.test(CV),
 );
 check(
   'a click outside closes it',
-  /document\.addEventListener\("mousedown"[^]*?closeRowMenu\(false\);\s*\}, true\)/.test(CV),
+  /document\.addEventListener\(\s*'mousedown'[^]*?closeRowMenu\(false\);\s*\},\s*true,?\s*\)/.test(
+    CV,
+  ),
 );
 check(
   'the menu lives on <body>, so the list redraw does not remove it',
-  /document\.body\.appendChild\(m\)/.test(CV) &&
-    /\(_rm && _rm\.id === c\.id \? " menu-on" : ""\)/.test(CV),
+  /document\.body\.appendChild\(menu\)/.test(CV) &&
+    /\(_rm && _rm\.id === conv\.id \? ' menu-on' : ''\)/.test(CV),
 );
 check(
   'a redraw whose row is gone closes the menu, otherwise re-anchors it',
-  /if \(_rm\) \{ if \(!rmAnchor\(\)\) closeRowMenu\(false\); else placeRowMenu\(\); \}/.test(CV),
+  /if \(_rm\) \{\s*if \(!rmAnchor\(\)\) closeRowMenu\(false\);\s*else placeRowMenu\(\);\s*\}/.test(
+    CV,
+  ),
 );
 check(
   'phones get a bottom sheet over a scrim',
-  /var PHONE_MQ = "\(max-width: 640px\)"/.test(CV) &&
-    /" ht-rsheet"/.test(CV) &&
+  /var PHONE_MQ = '\(max-width: 640px\)'/.test(CV) &&
+    /' ht-rsheet'/.test(CV) &&
     /ht-rsheet-bg/.test(CV),
 );
 check(
   'opening a chat or switching tab closes the menu',
-  /async function mo\(id\) \{\n    closeRowMenu\(false\);/.test(CV) &&
-    /if \(!body\) return;\n    closeRowMenu\(false\);/.test(CV),
+  /async function openConv\(convId\) \{\n\t\tcloseRowMenu\(false\);/.test(CV) &&
+    /if \(!pane\) return;\n\t\tcloseRowMenu\(false\);/.test(CV),
 );
 check(
   'actions call the routes',
   [
-    '"/conversations/" + id + "/unread"',
-    '"/conversations/" + id + "/read"',
-    '"/conversations/" + id + "/pin"',
-    '"/conversations/" + id + "/hide"',
-    '"/conversations/" + id + "/mode"',
-    '"/conversations/" + convId + "/tags"',
+    "'/conversations/' + convId + '/unread'",
+    "'/conversations/' + convId + '/read'",
+    "'/conversations/' + convId + '/pin'",
+    "'/conversations/' + convId + '/hide'",
+    "'/conversations/' + convId + '/mode'",
+    "'/conversations/' + targetId + '/tags'",
   ].every((s) => CV.indexOf(s) >= 0),
 );
 check(
@@ -459,35 +465,35 @@ check(
       CV.indexOf(route === '/block' ? 'async function menuBlock(' : 'async function menuDelete('),
     );
     const ask = fn.indexOf('if (!confirm('),
-      call = fn.indexOf('"/conversations/" + id + "' + route + '"');
+      call = fn.indexOf("'/conversations/' + convId + '" + route + "'");
     return ask >= 0 && call > ask;
   }),
 );
 check(
   'a reply-mode change from the menu updates the open thread too',
-  /if \(_conv && _conv\.id === id\) \{ _conv\.mode = mode; _dauVetTin = ""; taiTin\(false\); \}/.test(
+  /if \(_conv && _conv\.id === convId\) \{\s*_conv\.mode = nextMode;\s*_threadSig = '';\s*loadThread\(false\);\s*\}/.test(
     CV,
   ),
 );
 check(
   "toggling a tag keeps the menu open and updates the row and an open thread's chips",
-  /it\.tags = d\.tags \|\| \[\][^]*?_conv\.tags = d\.tags \|\| \[\]; _vetMeta = metaSig\(\); veTagRow\(\);/.test(
+  /item\.tags = resp\.tags \|\| \[\][^]*?_conv\.tags = resp\.tags \|\| \[\];\s*_headSig = metaSig\(\);\s*drawTagRow\(\);/.test(
     CV,
   ),
 );
 check(
   'copy: Clipboard API, then execCommand, then the value shown to copy by hand',
   /navigator\.clipboard && window\.isSecureContext/.test(CV) &&
-    /document\.execCommand\("copy"\)/.test(CV) &&
-    /_rm\.view = "copy"/.test(CV),
+    /document\.execCommand\('copy'\)/.test(CV) &&
+    /_rm\.view = 'copy'/.test(CV),
 );
 check(
   'hidden rows carry an eye mark (seen in search and the Hidden filter)',
-  /c\.hidden \? '<span class="ht-hid-mark"/.test(CV),
+  /conv\.hidden\s*\? '<span class="ht-hid-mark"/.test(CV),
 );
 check(
   'a hidden or unhidden row leaves the list it no longer belongs to (search keeps both)',
-  /if \(!_q\) _items = _items\.filter\(function \(k\) \{ return k\.id !== id \|\| \(_statusLoc === "hidden"\) === !!k\.hidden; \}\)/.test(
+  /if \(!_q\)\s*_items = _items\.filter\(function \(item\) \{\s*return item\.id !== convId \|\| \(_statusLoc === 'hidden'\) === !!item\.hidden;\s*\}\)/.test(
     CV,
   ),
 );
@@ -533,49 +539,55 @@ check(
     F.infoActItems(zg).find((x) => x.act === 'delete').danger === true,
 );
 const PI = CV.slice(
-  CV.indexOf('  function paintInfo() {'),
-  CV.indexOf('  async function saveNote('),
+  CV.indexOf('\tfunction paintInfo() {'),
+  CV.indexOf('\tasync function saveNote('),
 );
 check(
   "Info draws them with the menu's HTML (no menu roles) and runs the menu's own functions",
-  /\+ infoActsHtml\(c\);/.test(PI) &&
-    /F\.rowMenuHtml\(items, ic\)\.replace\(\/ role="menuitem\[a-z\]\*"\/g, ""\)/.test(CV) &&
-    /act === "block"\) menuBlock\(c\.id\)/.test(PI) &&
-    /act === "unblock"\) menuUnblock\(c\.id\)/.test(PI) &&
-    /act === "leave"\) menuLeave\(c\.id\)/.test(PI) &&
-    /act === "delete"\) menuDelete\(c\.id\)/.test(PI),
+  /\+\s*infoActsHtml\(conv\);/.test(PI) &&
+    /filters\.rowMenuHtml\(entries, ic\)\.replace\(\/ role="menuitem\[a-z\]\*"\/g, ''\)/.test(CV) &&
+    /action === 'block'\) menuBlock\(conv\.id\)/.test(PI) &&
+    /action === 'unblock'\) menuUnblock\(conv\.id\)/.test(PI) &&
+    /action === 'leave'\) menuLeave\(conv\.id\)/.test(PI) &&
+    /action === 'delete'\) menuDelete\(conv\.id\)/.test(PI),
 );
 check(
   'a Block / Unblock / Leave reaches the open chat, which redraws its header and Info',
-  (CV.match(/syncOpen\(id, c\);/g) || []).length === 3 &&
-    /function syncOpen\(id, c\)/.test(CV) &&
-    /!!\(c\.metadata && c\.metadata\.blocked\), !!\(c\.metadata && c\.metadata\.left\)/.test(CV),
+  (CV.match(/syncOpen\(convId, conv\);/g) || []).length === 3 &&
+    /function syncOpen\(convId, conv\)/.test(CV) &&
+    /!!\(conv\.metadata && conv\.metadata\.blocked\),\s*!!\(conv\.metadata && conv\.metadata\.left\)/.test(
+      CV,
+    ),
 );
 
 // Leaving a group deletes its chat from Naota too, and a deleted chat leaves the screen.
 const DC = CV.slice(
-  CV.indexOf('  function dropConv(id) {'),
-  CV.indexOf('  async function menuToggleTag('),
+  CV.indexOf('\tfunction dropConv(convId) {'),
+  CV.indexOf('\tasync function menuToggleTag('),
 );
 check(
   'Delete and Leave both drop the chat: list, open chat, cache, and a list answer already on its way',
-  /_gone\[id\] = true;/.test(DC) &&
-    /_items = _items\.filter\(function \(it\) \{ return it\.id !== id; \}\);/.test(DC) &&
-    /if \(_chon === id\) dongThread\(\);/.test(DC) &&
-    /boCache\(id\);/.test(DC) &&
-    (DC.match(/dropConv\(id\);/g) || []).length === 2 &&
-    /\(d\.items \|\| \[\]\)\.filter\(function \(it\) \{ return !_gone\[it\.id\]; \}\)/.test(CV),
+  /_gone\[convId\] = true;/.test(DC) &&
+    /_items = _items\.filter\(function \(item\) \{\s*return item\.id !== convId;\s*\}\);/.test(
+      DC,
+    ) &&
+    /if \(_chon === convId\) closeThread\(\);/.test(DC) &&
+    /forgetThread\(convId\);/.test(DC) &&
+    (DC.match(/dropConv\(convId\);/g) || []).length === 2 &&
+    /\(data\.items \|\| \[\]\)\.filter\(function \(item\) \{\s*return !_gone\[item\.id\];\s*\}\)/.test(
+      CV,
+    ),
 );
 check(
   'Leave says before it happens that the chat is deleted from Naota; both end with a toast, not a second dialog',
   /Naota/.test(VI['ht.leave_q']) &&
     /xoá/.test(VI['ht.leave_q']) &&
     /delete/.test(EN['ht.leave_q']) &&
-    /toast\(window\.t\("ht\.left", \{ ten: ten \}\)\)/.test(DC) &&
-    /toast\(window\.t\("ht\.deleted", \{ ten: ten \}\)\)/.test(DC) &&
+    /toast\(window\.t\('ht\.left', \{ ten: name \}\)\)/.test(DC) &&
+    /toast\(window\.t\('ht\.deleted', \{ ten: name \}\)\)/.test(DC) &&
     !!VI['ht.deleted'] &&
     !!EN['ht.deleted'] &&
-    !/alert\(window\.t\("ht\.left"/.test(CV),
+    !/alert\(window\.t\(["']ht\.left/.test(CV),
 );
 
 [
@@ -601,7 +613,7 @@ check(
 );
 const keys = new Set();
 [MOD, CV].forEach((t) =>
-  [...t.matchAll(/"(ht\.(?:rm_[a-z_]+|f_st_hidden))"/g)].forEach((m) => keys.add(m[1])),
+  [...t.matchAll(/["'](ht\.(?:rm_[a-z_]+|f_st_hidden))["']/g)].forEach((m) => keys.add(m[1])),
 );
 const missing = [...keys].filter((k) => !VI[k] || !EN[k]);
 check(

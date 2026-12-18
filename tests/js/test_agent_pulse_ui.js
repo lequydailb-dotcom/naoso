@@ -460,7 +460,7 @@ function fakeTimers() {
   const tsrc = read('teams.js');
   check(
     'Bỏ qua gọi máy chủ bác đề xuất và chỉ vẽ lại sau 200',
-    /if \(d\.skip\) \{\s*return call\("POST", teamUrl\("\/messages\/" \+ q\(d\.skip\) \+ "\/reject"\)\)\.then\(function \(r\) \{\s*if \(r\.code !== 200\) return fail\(r\);/.test(
+    /if \(data\.skip\) \{\s*return request\('POST', teamPath\('\/messages\/' \+ qv\(data\.skip\) \+ '\/reject'\)\)\.then\(\s*function \(resp\) \{\s*if \(resp\.code !== 200\) return showError\(resp\);/.test(
       tsrc,
     ),
   );
@@ -480,20 +480,20 @@ function fakeTimers() {
   );
   check(
     'trang Cộng sự: khung #wsPulse dưới Cộng hưởng và gắn NaotaPulse.mount',
-    ws.includes('id="wsPulse"') && ws.includes('NaotaPulse.mount(ph'),
+    ws.includes('id="wsPulse"') && ws.includes('NaotaPulse.mount(pulseBox'),
   );
   check(
     'ngăn Nhóm: dòng thành viên mở ra có nhịp đúng nhóm (only: team:<id>)',
-    tm.includes('data-pulse-ctx="team:') && tm.includes('only: el.getAttribute("data-pulse-ctx")'),
+    tm.includes('data-pulse-ctx="team:') && tm.includes("only: node.getAttribute('data-pulse-ctx')"),
   );
   check(
     'khung tin nhóm mang mã nhóm cho sự kiện đã xem',
-    tm.includes('setAttribute("data-seen-team"'),
+    tm.includes("setAttribute('data-seen-team'"),
   );
   check(
     'bảng giới hạn: dòng max_tier và dự trữ 20% có nhãn',
-    tm.includes('max_tier: "teams.limits.max_tier"') &&
-      tm.includes('autonomous_reserve: "teams.limits.autonomous_reserve"'),
+    tm.includes("max_tier: 'teams.limits.max_tier'") &&
+      tm.includes("autonomous_reserve: 'teams.limits.autonomous_reserve'"),
   );
   check(
     'CSS: chữ 16px, nút 44px, xuống dòng ở màn hẹp, màu theo token',

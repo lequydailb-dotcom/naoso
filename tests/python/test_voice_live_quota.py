@@ -307,7 +307,7 @@ check(
     '"code": "use_basic"' in route,
 )
 app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-check('the page changes path on a quota frame', 'code === "quota"' in app and 'doiDuongGoi(' in app)
+check('the page changes path on a quota frame', "errCode === 'quota'" in app and 'switchCallRoute(' in app)
 vl = (ROOT / 'dashboard' / 'voice-live.js').read_text(encoding='utf-8')
 check(
     'voice-live.js passes the error code on',

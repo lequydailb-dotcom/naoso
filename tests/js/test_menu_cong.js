@@ -59,7 +59,7 @@ check(
   !P.brainAttachment({ ok: true, path: 'D:/b/a.md', name: 'a.md', kind: 'file' }, 'a.md', 'D:/b')
     .url,
 );
-check('app.js keeps the url of a brain file', /addBrainFile[\s\S]{0,400}url: it\.url/.test(app));
+check('app.js keeps the url of a brain file', /addBrainFile[\s\S]{0,400}url: row\.url/.test(app));
 check(
   'a failed brain file lookup says so instead of closing silently',
   src.indexOf('tw("cp.brain_failed")') !== -1,

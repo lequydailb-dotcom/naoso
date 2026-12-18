@@ -21,17 +21,19 @@ function check(name, ok) {
 
 check(
   'webhooks in the Advanced group',
-  /ids: \["terminal", "plugins", "webhooks", "logins", "share"\]/.test(cons),
+  /ids: \[['"]terminal['"],\s*['"]plugins['"],\s*['"]webhooks['"],\s*['"]logins['"],\s*['"]share['"]\]/.test(
+    cons,
+  ),
 );
 check(
   'webhooks page has an icon, meta and a renderer',
-  /webhooks: "webhook"/.test(cons) &&
-    /if \(id === "webhooks"\) return renderWebhooks\(el\);/.test(cons) &&
-    /"tasks", "webhooks", "chatbots"/.test(cons),
+  /webhooks: ['"]webhook['"]/.test(cons) &&
+    /if \(key === ['"]webhooks['"]\) return renderWebhooks\(node\);/.test(cons) &&
+    /['"]tasks['"],\s*['"]webhooks['"],\s*['"]chatbots['"]/.test(cons),
 );
 check(
   'page lists agree (console, ui-actions, ui_targets)',
-  /"tasks", "webhooks", "learn"/.test(cons) &&
+  /['"]tasks['"],\s*['"]webhooks['"],\s*['"]learn['"]/.test(cons) &&
     /"tasks", "webhooks", "learn"/.test(uia) &&
     /"tasks", "webhooks", "learn"/.test(tgt),
 );
@@ -41,7 +43,7 @@ check(
 );
 check(
   'the Scheduled page no longer mounts webhooks',
-  !/NaotaWebhooks\.mount\(el\.querySelector\("#whSection"\),\s*\{ brains: \(\) => allBrains/.test(
+  !/NaotaWebhooks\.mount\(\w+\.querySelector\(['"]#whSection['"]\),\s*\{ brains: \(\) => allBrains/.test(
     cons,
   ),
 );

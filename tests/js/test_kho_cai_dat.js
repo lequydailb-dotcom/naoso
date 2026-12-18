@@ -94,7 +94,7 @@ check('loai la cung khong lam vo, van mo kho', !loiLa && daGo.length === 2);
 // file, va lech nhau thi tab dan sang kho voi mot loai khong ton tai - im lang, khong bao loi.
 const CON = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
 const khoiLoaiKho = (CON.match(/const LOAI_KHO = \{([\s\S]*?)\};/) || [])[1] || '';
-const loaiTuConsole = [...khoiLoaiKho.matchAll(/:\s*"([a-z]+)"/g)].map((m) => m[1]);
+const loaiTuConsole = [...khoiLoaiKho.matchAll(/:\s*['"]([a-z]+)['"]/g)].map((m) => m[1]);
 // Ba trang, khong phai nam: hai trang Tro ly va Quy trinh da gop vao trang Cong su, va trang
 // do tu co nut Naota Store rieng (workspace.js goi thang NaotaPacks.moKho theo tab dang mo),
 // nen no khong di qua bang LOAI_KHO nay.

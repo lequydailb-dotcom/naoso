@@ -31,15 +31,23 @@ def test_picker_stays_hidden_until_filled_and_in_the_icon_only_rail():
 
 def test_picker_uses_the_same_list_and_save_path_as_settings():
     con = _read('console.js')
-    block = con.split('document.getElementById("railLangWrap")', 1)[1][:1500]
-    assert 'uiLangChoices(s)' in block and 'langs.length > 1' in block
-    assert 'NaotaI18n.setLang(sel.value)' in block
-    assert 'saveSetting("locale", { ui_lang: uiLangForServer(sel.value, s) })' in block
-    assert 'wrap.hidden = false' in block
+    m = re.search(
+        r"const (\w+) = document\.getElementById\('railLangWrap'\);\s*"
+        r"const (\w+) = document\.getElementById\('railLang'\);\s*"
+        r'const (\w+) = uiLangChoices\((\w+)\);',
+        con,
+    )
+    assert m, 'the rail picker block is not found'
+    wrap, sel, langs, s = m.groups()
+    block = con[m.start() : m.start() + 1500]
+    assert f'{langs}.length > 1' in block
+    assert f'NaotaI18n.setLang({sel}.value)' in block
+    assert f"saveSetting('locale', {{ ui_lang: uiLangForServer({sel}.value, {s}) }})" in block
+    assert f'{wrap}.hidden = false' in block
 
 
 def test_both_pickers_follow_the_language_in_use():
-    assert 'for (const id of ["railLang", "vpUiLang"])' in _read('console.js')
+    assert re.search(r"for \(const \w+ of \['railLang', 'vpUiLang'\]\)", _read('console.js'))
 
 
 if __name__ == '__main__':

@@ -71,25 +71,27 @@ check(
 // ---- 2. hợp đồng với chatbots.js ----
 check(
   'chatbots.js dựng dòng giải thích trong phần chọn khi nào lên tiếng',
-  /RP\.formHtml\(\)/.test(CB),
+  /policy \? policy\.formHtml\(\) : ''/.test(CB) &&
+    /const policy = window\.NaotaReplyPolicy;/.test(CB),
 );
 check(
   'dòng giải thích chỉ hiện khi chọn Tự đánh giá (veRw)',
-  /rpBox\.style\.display = v === "auto" \? "" : "none"/.test(CB),
+  /policyNote\.style\.display = mode === 'auto' \? '' : 'none'/.test(CB) &&
+    /const policyNote = box\.querySelector\('#cbRpBox'\)/.test(CB),
 );
 check(
   'lưu bot KHÔNG gửi reply_policy nữa (form không được ghi đè aliases và người được dạy)',
-  CB.indexOf('chung.reply_policy') < 0 && CB.indexOf('RP.read') < 0 && CB.indexOf('RP.bind') < 0,
+  !/reply_policy/.test(CB) && CB.indexOf('policy.read') < 0 && CB.indexOf('policy.bind') < 0,
 );
 // Owner, 12/11/2026: "em bật nó luôn hiện cho anh". The item used to appear only in Auto-judge mode and people kept asking where it was.
 check(
   'the bot card lists the judge menu item for every bot, whatever its reply mode',
-  /\(window\.NaotaReplyPolicy\s*\?\s*'<button class="cb-rp"/.test(CB) &&
-    !/b\.reply_when === "auto"\s*\?\s*'<button class="cb-rp"/.test(CB),
+  /const policyItem = window\.NaotaReplyPolicy\s*\?\s*`<button class="cb-rp"/.test(CB) &&
+    !/reply_when === 'auto'\s*\?\s*`<button class="cb-rp"/.test(CB),
 );
 check(
   'the card opens the panel telling it whether the judge is idle, and how to reach the bot form',
-  /NaotaReplyPolicy\.openPanel\(b, \{ idle: b\.reply_when !== "auto", onEdit: function \(\) \{ moForm\(b\); \} \}\)/.test(
+  /NaotaReplyPolicy\.openPanel\(bot, \{\s*idle: bot\.reply_when !== 'auto',\s*onEdit: \(\) => openBotForm\(bot\),\s*\}\)/.test(
     CB,
   ),
 );
@@ -116,7 +118,8 @@ check(
 );
 check(
   'dòng tóm tắt của thẻ dùng NaotaReplyPolicy.summary',
-  /NaotaReplyPolicy\.summary\(b\)/.test(CB),
+  /const policy = window\.NaotaReplyPolicy;\s*const fullyAutomatic/.test(CB) &&
+    /policy\.summary\(bot\)/.test(CB),
 );
 check(
   'index.html nạp module TRƯỚC chatbots.js',
@@ -220,7 +223,7 @@ check(
     .filter((k) => k.startsWith('rp.'))
     .every((k) => VI[k].trim() && EN[k].trim()),
 );
-const usados = new Set([...keys, ...[...CB.matchAll(/"(rp\.[a-z_]+)"/g)].map((m) => m[1])]);
+const usados = new Set([...keys, ...[...CB.matchAll(/["'](rp\.[a-z_]+)["']/g)].map((m) => m[1])]);
 const chet = Object.keys(VI).filter(
   (k) => k.startsWith('rp.') && !usados.has(k) && !/^rp\.(code|label|source)_/.test(k),
 );

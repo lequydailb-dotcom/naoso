@@ -244,47 +244,53 @@ su = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
 ws = (ROOT / 'dashboard' / 'workspace.js').read_text(encoding='utf-8')
 check(
     "the compact column (an assistant's history) draws the project bar",
-    "(projectsOn() ? '<div class=\"cside-proj\"></div>' : '')" in su
-    and su.count("(projectsOn() ? '<div class=\"cside-proj\"></div>' : '')") == 2,
+    # One pane builder serves both the compact and the full column, so the bar is in both.
+    "const projectSlot = usesProjects() ? '<div class=\"cside-proj\"></div>' : '';" in su
+    and '${projectSlot}' in su.split('function chatPaneHtml')[1].split('\n\t}')[0]
+    and "chatPaneHtml(true, 'on')" in su
+    and "chatPaneHtml(false, '')" in su,
 )
 check("a workflow's history stays without projects", '/^(agent|coding):/' in su)
 check(
     'each column keeps its own pick; the Chat page keeps its old key',
-    'PROJ_KEY + "." + brain() + (channel ? "|" + channel : "")' in su,
+    "return `${PROJECT_PICK_KEY}.${activeBrain()}${channel ? `|${channel}` : ''}`;" in su,
 )
 check(
     "a chat the dashboard mints is claimed into the Chat page's pick, whatever column is mounted",
-    'var p = mainProject();' in su,
+    'const proj = chatPageProject();' in su.split('claim: (sid) =>')[1].split('},')[0],
 )
 check(
     "the row menu offers 'Chuyển vào project' wherever projects are on",
-    'if (projectsOn()) h2 += smItem("proj", "folder", "sess.move_to", { more: true });' in su,
+    "if (usesProjects()) markup += rowMenuItem('proj', 'folder', 'sess.move_to', { more: true });" in su,
 )
 check(
     "a new project from an assistant's history opens a chat with that assistant",
-    'if (hamTaoMoi) hamTaoMoi();' in su,
+    'newChatHandler ? newChatHandler() : sessionsApi() && sessionsApi().new()' in su,
 )
 check(
     "switching columns hides the other column's counts until this one's arrive",
-    'p.unread_count = 0; p.session_count = null;' in su
-    and 'p.session_count == null ? "" : String(p.session_count)' in su,
+    'proj.unread_count = 0;\n\t\t\t\tproj.session_count = null;' in su
+    and "proj.session_count == null ? '' : String(proj.session_count)" in su,
 )
 check(
     "the chip's fallback load asks for the mounted column's counts",
-    'fetch("/projects?brain=" + encodeURIComponent(brain()) + chanQuery())' in su,
+    'const url = `/projects?brain=${encodeURIComponent(activeBrain())}${channelParams()}`;' in su
+    and 'await getJson(url)' in su.split('async function drawChatChips')[1].split('\n\t}')[0],
 )
 check(
     "an unsaved chat on the Partners page shows the assistant column's pick",
-    'var loc = partnersPageOnScreen() ? curProject() : mainProject();' in su,
+    'const picked = onPartnersPage() ? pickedProject() : chatPageProject();' in su,
 )
 check(
     'the Partners page sends the picked project with POST /sessions/new',
-    'window.NaotaProjects.forChannel(ch)' in ws and 'project_id: pid' in ws,
+    'var projects = window.NaotaProjects;' in ws
+    and 'projects.forChannel(channel)' in ws
+    and "project_id: projectId || ''" in ws,
 )
 check(
     "the Partners page bar shows the chat's project chip alone (it has its own paperclip)",
     'class="proj-chip-host ws-proj-host" data-proj-only' in ws
-    and 'h.hasAttribute("data-proj-only") ? chipHtml : html' in su,
+    and "host.hasAttribute('data-proj-only') ? chipHtml : markup" in su,
 )
 
 if fails:

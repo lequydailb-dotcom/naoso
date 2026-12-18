@@ -58,7 +58,7 @@ check(
 );
 check(
   'app.js shares its passing note for mic errors',
-  /window\.NaotaNoteFlash = ghiChuThoang;/.test(app),
+  /window\.NaotaNoteFlash = flashNote;/.test(app),
 );
 [
   'bar.mic',
@@ -94,15 +94,15 @@ function buttons(state) {
     'st',
     'env',
     `
-    let isProcessing = st.processing, pendingAttachments = st.atts || [];
+    let isBusyTurn = st.processing, queuedFiles = st.atts || [];
     const voice = { isSpeaking: () => !!st.speaking };
     const chatInput = { value: st.text || "" };
     const sendBtn = env.sendBtn, voiceBtn = env.voiceBtn, stopBtn = env.stopBtn;
     const document = { getElementById: () => env.dict };
     const window = { t: k => k };
     function handsFreeActive() { return !!st.call; }
-    ${grab('updateStopBtn')} ${grab('coNoiDungGui')} ${grab('coTheGuiBoSung')}
-    updateStopBtn();`,
+    ${grab('refreshStopBtn')} ${grab('composerHasContent')} ${grab('canSendAddon')}
+    refreshStopBtn();`,
   );
   run(state, env);
   buttons.last = env;
@@ -127,7 +127,7 @@ check(
 );
 check(
   "the send in Stop's spot is unlocked when text arrives without a keystroke",
-  /if \(isProcessing\) sendBtn\.disabled = !boSung \|\| \(sendBtn\.dataset \|\| \{\}\)\.wsLock === "1";/.test(
+  /if \(isBusyTurn\) sendBtn\.disabled = !canAddon \|\| \(sendBtn\.dataset \|\| \{\}\)\.wsLock === '1';/.test(
     app,
   ),
 );
@@ -155,12 +155,12 @@ check(
 );
 check(
   'the box value is watched, so code that empties or fills it flips the button too',
-  /Object\.defineProperty\(chatInput, "value"/.test(app) &&
-    /set\(v\) \{ d\.set\.call\(this, v\); try \{ updateStopBtn\(\); \}/.test(app),
+  /Object\.defineProperty\(chatInput, 'value'/.test(app) &&
+    /set\(next\) \{\s*nativeValue\.set\.call\(this, next\);\s*try \{\s*refreshStopBtn\(\);\s*\}/.test(app),
 );
 check(
   'attachments refresh the button',
-  /function renderChips\(\) \{\n  try \{ updateStopBtn\(\); \}/.test(app),
+  /function drawChips\(\) \{\n\ttry \{\s*refreshStopBtn\(\);\s*\}/.test(app),
 );
 check(
   'CSS: send stays while dictating, voice chat wears the filled circle',

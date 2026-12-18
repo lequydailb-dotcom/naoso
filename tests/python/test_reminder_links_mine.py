@@ -142,7 +142,7 @@ else:
 
 # ---- the dashboard reads what the server writes ----
 render = (Path(ROOT) / 'dashboard' / 'chat-render.js').read_text(encoding='utf-8')
-rx = re.search(r'var mt = /(.+?)/\.exec\(href\);', render)
+rx = re.search(r'var (?:mt|cardMatch) = /(.+?)/\.exec\(href\);', render)
 check('chat-render has the #mt rule', bool(rx))
 if rx:
     js = rx.group(1).replace('\\/', '/')
@@ -207,8 +207,9 @@ check(
 check(
     'a card that lands in the chat loads that code and runs it',
     '.nt-mt:not([data-st])' in render
-    and 'mineDo("hydrate")' in render
-    and 'mineDo("toggle", mk)' in render
+    and re.search(r'''(mineDo|callMineCards)\(["']hydrate["']\)''', render) is not None
+    and re.search(r'''(mineDo|callMineCards)\(["']toggle["'], \w+\)''', render) is not None
+    and re.search(r'''NaotaNapCham\.goi\(["']theviec["']''', render) is not None
     and '"theviec": [\n  "/static/mine-cards.js' in html_idx,
 )
 feat.save(

@@ -39,35 +39,34 @@ check(
 );
 
 // ---- the reply box ----
-const vt = CV.slice(
-  CV.indexOf('  function veThread() {'),
-  CV.indexOf('  // The phone\'s "who replies" sheet'),
-);
+const vt = CV.slice(CV.indexOf('\tfunction drawThread() {'), CV.indexOf('\tfunction setSheet('));
 check(
   'the reply box asks the shared rule, with its own IME tracking',
-  /var A = window\.NaotaActs, soan = A \? A\.trackComposition\(ta\)/.test(vt) &&
-    /var send = A \? A\.enterSends\(e, soan\(\)\)/.test(vt) &&
-    /if \(send\) \{ e\.preventDefault\(\); gui\(c\); \}/.test(vt),
+  /var acts = window\.NaotaActs,\s*composeCtx = acts\s*\? acts\.trackComposition\(input\)/.test(
+    vt,
+  ) &&
+    /var shouldSend = acts\s*\? acts\.enterSends\(evt, composeCtx\(\)\)/.test(vt) &&
+    /if \(shouldSend\) \{\s*evt\.preventDefault\(\);\s*sendReply\(conv\);\s*\}/.test(vt),
 );
 check(
   'CANARY: no Enter-sends-always handler left in the Chatbot page',
-  !/if \(e\.key === "Enter" && !e\.shiftKey && !e\.isComposing\) \{ e\.preventDefault\(\); gui\(c\); \}/.test(
+  !/if \((e|evt)\.key === ["']Enter["'] && !\1\.shiftKey && !\1\.isComposing\) \{\s*\1\.preventDefault\(\);\s*(gui|sendReply)\((c|conv)\);\s*\}/.test(
     CV,
   ),
 );
 const comp = CV.slice(
-  CV.indexOf('  function veCompose(c) {'),
-  CV.indexOf('  async function gui(c) {'),
+  CV.indexOf('\tfunction composeHtml(conv) {'),
+  CV.indexOf('\tasync function sendReply(conv) {'),
 );
 check(
   "a phone's placeholder does not say 'Enter to send'",
-  /t\(laBot \? "ib\.cin_ph_ai" : cham \? "ib\.cin_ph_touch" : "ht\.gui_ph"\)/.test(comp) &&
+  /t\(hasBot \? 'ib\.cin_ph_ai' : touchUi \? 'ib\.cin_ph_touch' : 'ht\.gui_ph'\)/.test(comp) &&
     !/Enter/.test(VI['ib.cin_ph_touch']) &&
     !/Enter/.test(EN['ib.cin_ph_touch']),
 );
 check(
   "the box's spoken label names it, without key hints",
-  /aria-label="' \+ esc\(t\("ib\.cin_aria"\)\)/.test(comp) &&
+  /aria-label="' \+\s*esc\(t\('ib\.cin_aria'\)\)/.test(comp) &&
     !/Enter/.test(VI['ib.cin_aria']) &&
     !/Enter/.test(EN['ib.cin_aria']),
 );

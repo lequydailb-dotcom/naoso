@@ -206,14 +206,16 @@ check(
 const cons = D('console.js');
 check(
   'sidebar: the Advanced group has logins',
-  /ids: \["terminal", "plugins", "webhooks", "logins", "share"\]/.test(cons),
+  /ids: \[['"]terminal['"], ['"]plugins['"], ['"]webhooks['"], ['"]logins['"], ['"]share['"]\]/.test(
+    cons,
+  ),
 );
 // Choosing the brain is Naota's own setting, not an outside connection: Models sits under System.
 check(
   'sidebar: Models is in the System group',
-  /ids: \["models", "settings", "account", "logs"\]/.test(cons),
+  /ids: \[['"]models['"], ['"]settings['"], ['"]account['"], ['"]logs['"]\]/.test(cons),
 );
-check('sidebar: logins has the cookie icon', /logins: "cookie"/.test(cons));
+check('sidebar: logins has the cookie icon', /logins: ['"]cookie['"]/.test(cons));
 check(
   'page is called Phiên đăng nhập / Cookies',
   VI['page.logins.label'] === 'Phiên đăng nhập' && EN['page.logins.label'] === 'Cookies',
@@ -224,7 +226,16 @@ check(
 );
 check(
   'page delegates to login-vault.js',
-  /id === "logins"[\s\S]{0,200}NaotaLoginVault\.mount\(el\)/.test(cons),
+  (() => {
+    // renderPage(id) { let el = body(); ... }: the logins branch hands that page element to login-vault.js
+    const m = /function renderPage\((\w+)\) \{\s*let (\w+) = body\(\);/.exec(cons);
+    return (
+      !!m &&
+      new RegExp(
+        m[1] + ' === [\'"]logins[\'"][\\s\\S]{0,200}NaotaLoginVault\\.mount\\(' + m[2] + '\\)',
+      ).test(cons)
+    );
+  })(),
 );
 check(
   'voice commands know the page',

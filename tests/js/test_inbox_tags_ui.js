@@ -150,7 +150,7 @@ const F = win.NaotaConvFilters;
   check('no chips, no +N', F.tagChips([], 2) === '' && F.tagChips(null, 2) === '');
   check(
     'server palette and dashboard palette are the same nine colours',
-    /TAG_COLORS = \("gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"\)/.test(
+    /TAG_COLORS = \((["'])gray\1, \1red\1, \1orange\1, \1yellow\1, \1green\1, \1teal\1, \1blue\1, \1purple\1, \1pink\1\)/.test(
       src('server/conversations.py'),
     ) &&
       JSON.stringify(F.TAG_COLORS) ===
@@ -170,11 +170,13 @@ const F = win.NaotaConvFilters;
   // ---- 2b. wiring in conversations.js ----
   check(
     "list rows draw the owner's tags (max 2 + N) and a phone/mail mark when the customer left one",
-    /F\.tagChips\(c\.tags, 2\)/.test(CV) && /ht-has-contact/.test(CV),
+    /filters\.tagChips\(conv\.tags, 2\)/.test(CV) && /ht-has-contact/.test(CV),
   );
   check(
     'a deleted tag drops out of the saved tag filters',
-    /_tagsAny = _tagsAny\.filter\(keep\); _tagsNone = _tagsNone\.filter\(keep\);/.test(CV),
+    /_tagsAny = _tagsAny\.filter\(stillExists\);\s*_tagsNone = _tagsNone\.filter\(stillExists\);/.test(
+      CV,
+    ),
   );
   check(
     'Info panel: tag row with chips that come off, and the Tag picker (the contact has its own line there)',
@@ -182,32 +184,32 @@ const F = win.NaotaConvFilters;
       /ht-tag-x/.test(CV) &&
       /ht-tag-add/.test(CV) &&
       /function tagPopHtml/.test(CV) &&
-      /_host\.querySelector\("\.ht-info \.ht-tagrow"\)/.test(CV),
+      /_host\.querySelector\('\.ht-info \.ht-tagrow'\)/.test(CV),
   );
   check(
     'picker calls the tag routes',
     [
-      '"/conversations/" + convId + "/tags"',
-      '"/conversations/tags"',
-      '"/conversations/tags/" + id',
+      "'/conversations/' + targetId + '/tags'",
+      "'/conversations/tags'",
+      "'/conversations/tags/' + tagId",
     ].every((s) => CV.indexOf(s) >= 0),
   );
   check(
     "tags are part of the thread header's signature (another device's change redraws it)",
-    /c\.tags \|\| \[\], c\.contact \|\| ""/.test(CV),
+    /conv\.tags \|\| \[\],\s*conv\.contact \|\| ''/.test(CV),
   );
   check(
     "a tag made from a conversation's picker goes on that conversation",
-    /await setTag\(convId, d\.tag\.id, true\)/.test(CV),
+    /await setTag\(targetId, resp\.tag\.id, true\)/.test(CV),
   );
 
   // ---- 3. drag the list column ----
   check(
     'list column uses the shared col-resize handle with snap to a strip, remembered width',
-    /CR\.attach\(col, o\)/.test(CV) &&
-      /key: "naota_ht_list_w"/.test(CV) &&
-      /snap: \{ below: CR\.FOLD_AT\(LIST_MIN_W\), to: LIST_MINI_W/.test(CV) &&
-      /wrap\.classList\.toggle\("ht-mini", !!on\)/.test(CV),
+    /resizer\.attach\(listCol, options\)/.test(CV) &&
+      /key: 'naota_ht_list_w'/.test(CV) &&
+      /snap: \{\s*below: resizer\.FOLD_AT\(LIST_MIN_W\),\s*to: LIST_MINI_W/.test(CV) &&
+      /wrapEl\.classList\.toggle\('ht-mini', !!snapped\)/.test(CV),
   );
   check(
     'CSS: width var and handle on wide screens only; the strip shows initials',
@@ -226,7 +228,7 @@ const F = win.NaotaConvFilters;
   [MOD, CV].forEach((t) =>
     [
       ...t.matchAll(
-        /"(ht\.(?:tag_[a-z_]+|f_tag_[a-z]+|f_st_(?:wait|contact)|f_aria_tag|contact_left|resize_list))"/g,
+        /["'](ht\.(?:tag_[a-z_]+|f_tag_[a-z]+|f_st_(?:wait|contact)|f_aria_tag|contact_left|resize_list))["']/g,
       ),
     ].forEach((m) => keys.add(m[1])),
   );

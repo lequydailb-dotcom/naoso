@@ -31,7 +31,7 @@ const check = (ten, ok, them) => {
   if (!ok) fails.push(ten);
 };
 // Thân hàm openPurgeModal: mọi phép soi dưới đây chỉ nhìn trong đó, không quét cả file.
-const HAM = (JS.match(/async function openPurgeModal\([\s\S]*?\n  \}\n/) || [''])[0];
+const HAM = (JS.match(/async function openPurgeModal\([\s\S]*?\n\t\}\n/) || [''])[0];
 // Bản ĐÃ BÓC CHÚ THÍCH, dành cho mấy phép canary: chú thích ở đây có nhắc tên lớp cũ để giải
 // thích vì sao bỏ nó, và soi cả chú thích thì canary đỏ vì đúng cái câu giải thích ấy.
 const CHAY = HAM.split('\n')
@@ -42,13 +42,17 @@ const CHAY = HAM.split('\n')
 // 1. Dùng vỏ .pkm
 // ============================================================
 check('bóc được hàm openPurgeModal', HAM.length > 500, HAM.length);
-check('connModal nhận biến thể pkm', /function connModal\(html, maxw, pkm\)/.test(JS));
+check('connModal nhận biến thể pkm', /function connModal\(markup, maxw, pickerModal\)/.test(JS));
 check(
   'và gắn đúng lớp cho cả lớp phủ lẫn hộp',
-  /"mp-overlay open" \+ \(pkm \? " pkm-lop" : ""\)/.test(JS) &&
-    /'<div class="mp-box' \+ \(pkm \? " pkm" : ""\)/.test(JS),
+  /'mp-overlay open' \+ \(pickerModal \? ' pkm-lop' : ''\)/.test(JS) &&
+    /'<div class="mp-box' \+\s*\(pickerModal \? ' pkm' : ''\)/.test(JS),
 );
-check('hộp xoá kết nối mở ở chế độ pkm', /, 560, true\)|, 0, true\)/.test(HAM), HAM.slice(0, 400));
+check(
+  'hộp xoá kết nối mở ở chế độ pkm',
+  /,\s*560,\s*true,?\s*\)|,\s*0,\s*true,?\s*\)/.test(HAM),
+  HAM.slice(0, 400),
+);
 check(
   'đầu hộp theo khuôn pkm (icon + tên + dòng phụ)',
   /class="pkm-dau"/.test(JS) && /class="pkm-ico"/.test(JS) && /class="pkm-phu"/.test(JS),
@@ -75,16 +79,19 @@ check(
 // ============================================================
 check(
   'chân hộp gắn thẳng vào .mp-box chứ không nằm trong thân',
-  /function pgChan\(hop, html\)[\s\S]{0,400}hop\.appendChild\(el\)/.test(JS),
+  /function pgChan\(box, markup\)[\s\S]{0,400}box\.appendChild\(node\)/.test(JS),
 );
 check(
   'gọi lại nhiều lần cũng chỉ còn một chân',
-  /function pgChan\([\s\S]{0,300}querySelector\("\.pkm-chan"\)[\s\S]{0,60}remove\(\)/.test(JS),
+  /function pgChan\([\s\S]{0,300}querySelector\('\.pkm-chan'\)[\s\S]{0,60}remove\(\)/.test(JS),
 );
 // Hai lối cụt (đọc hỏng, kết nối đang bận) trước đây in mỗi một dòng chữ vào thân rồi dừng:
 // không nút, không lối ra ngoài phím Esc.
-check('lối cụt vẫn có nút đóng', /function cut\(mau, chu\)[\s\S]{0,400}pgChan\(hop,/.test(HAM));
-check('và cả hai lối cụt đều đi qua nó', /cut\("do",/.test(HAM) && /cut\("vang",/.test(HAM));
+check(
+  'lối cụt vẫn có nút đóng',
+  /function cut\(tone, text\)[\s\S]{0,400}pgChan\(\s*hop,/.test(HAM),
+);
+check('và cả hai lối cụt đều đi qua nó', /cut\('do',/.test(HAM) && /cut\('vang',/.test(HAM));
 
 // ============================================================
 // 3. Ô tích 13px thành hàng gạt bấm được cả dải
@@ -93,7 +100,7 @@ check('ô tích nhật ký thành hàng gạt .pkm-gat', /class="pkm-gat"/.test(
 check('CANARY: không còn <input type=checkbox> trần', !/type="checkbox"/.test(CHAY));
 check(
   'đọc trạng thái từ aria-pressed khi gửi đi',
-  /purge_audit: !!\(gat && gat\.getAttribute\("aria-pressed"\) === "true"\)/.test(HAM),
+  /purge_audit: !!\(gat && gat\.getAttribute\('aria-pressed'\) === 'true'\)/.test(HAM),
 );
 check(
   'câu phụ nói rõ mặc định là GIỮ nhật ký',
@@ -106,21 +113,26 @@ check(
 // ============================================================
 check(
   'bấm trúng lớp phủ thì đóng',
-  /m\.onclick = pkm \? \(e\) => \{ if \(e\.target === m\) closeConnModal\(\); \} : null;/.test(JS),
+  /modal\.onclick = pickerModal\s*\?\s*\(ev\) => \{\s*if \(ev\.target === modal\) closeConnModal\(\);\s*\}\s*:\s*null;/.test(
+    JS,
+  ),
 );
 // Và CHỈ ở hộp pkm: mấy hộp thường của khối kết nối là nơi dán khoá API, bấm trượt ra nền mà
 // mất sạch chữ đang gõ thì tệ hơn việc phải với tay lên nút X.
 check(
   'hộp thường KHÔNG đóng khi bấm ra ngoài (đang dán khoá API thì mất chữ)',
-  /m\.onclick = pkm \?/.test(JS) && /: null;/.test(JS),
+  /modal\.onclick = pickerModal\s*\?/.test(JS) && /: null;/.test(JS),
 );
 check(
   'đóng hộp thì gỡ luôn tay bắt đó',
-  /function closeConnModal\(\)[\s\S]{0,500}m\.onclick = null;/.test(JS),
+  /function closeConnModal\(\)[\s\S]{0,500}modal\.onclick = null;/.test(JS),
 );
 // Hộp pkm tự khai bề ngang trong CSS (kèm biến thể tờ trượt trên điện thoại). Nhét max-width
 // nội tuyến là style nội tuyến thắng cả media query, và hộp kẹt ở bề ngang máy tính.
-check('chế độ pkm KHÔNG nhét max-width nội tuyến', /\(pkm \? '"' : '" style="max-width:/.test(JS));
+check(
+  'chế độ pkm KHÔNG nhét max-width nội tuyến',
+  /\(pickerModal \? '"' : '" style="max-width:/.test(JS),
+);
 
 // ============================================================
 // 5. Thứ vỏ .pkm chưa có thì phải thêm
@@ -129,7 +141,7 @@ check('có kiểu cho ô icon đầu hộp', /\.pkm-ico \{/.test(CSS));
 check('và cho chữ mờ dùng chung', /\.pkm-nhe \{/.test(CSS));
 check(
   'dòng phụ gộp tên kết nối + tên dịch vụ, không nói lại lần hai trong thân',
-  /function pgPhu\(ten, dichVu\)/.test(JS) && !/pkm-mota/.test(HAM),
+  /function pgPhu\(label, dichVu\)/.test(JS) && !/pkm-mota/.test(HAM),
 );
 ['cs.cn_pg_warn_head'].forEach((k) => {
   check('khoá ' + k + ' có ở cả vi và en', !!VI[k] && !!EN[k]);

@@ -205,18 +205,20 @@ check(
 
 # ---- 5. dashboard
 js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
-start = js.find('async function dropDraft(c)')
-body = js[start : js.find('\n  }\n', start)] if start >= 0 else ''
+start = js.find('async function dropDraft(conv)')
+body = js[start : js.find('\n\t}\n', start)] if start >= 0 else ''
 check(
     "dropDraft reads the draft's order before discarding it",
-    'c.draft' in body
+    'conv.draft' in body
     and 'instruction' in body
-    and body.find('instruction') < body.find('action: "discard"'),
+    and body.find('instruction') < body.find("action: 'discard'"),
     body,
 )
 check(
     'dropDraft puts the order back only into an empty composer',
-    'replyBox()' in body and '!ta.value.trim()' in body and 'ta.value = order' in body,
+    'replyBox()' in body
+    and '!input.value.trim()' in body
+    and 'input.value = instruction' in body,
     body,
 )
 

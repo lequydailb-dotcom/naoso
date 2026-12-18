@@ -117,7 +117,11 @@ vb.xoa_loi_lan_nhanh()
 
 # ---- 3b. thẻ Cài đặt và i18n ----
 cjs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check('console.js vẽ last_error vào thẻ Giọng nói', 'o.last_error' in cjs and 'v2LastErr' in cjs)
+check(
+    'console.js vẽ last_error vào thẻ Giọng nói',
+    re.search(r"const (\w+) = \w+\.last_error \|\| \{\},\s*\w+ = \$\('v2LastErr'\)", cjs)
+    is not None,
+)
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
     txt = d.get('settings.v2_last_error', '')

@@ -8,7 +8,7 @@ on every 5-second tick. Now:
 1. without the parameter the first page still carries `channels` (page load, other callers unchanged),
 2. `channels=0` leaves it out and keeps everything else of the first page,
 3. later pages never carried it,
-4. conversations.js asks with `channels=0` only on a tick (`im`) and only once it holds a channel list.
+4. conversations.js asks with `channels=0` only on a tick (`quiet`) and only once it holds a channel list.
 """
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: F401
@@ -72,7 +72,7 @@ check('3. later pages carry no channel list', r2.status_code == 200 and 'channel
 src = (DASHBOARD / 'conversations.js').read_text(encoding='utf-8')
 check(
     '4. the inbox tick asks without the channel list once it has one',
-    'urlDanhSach(soDong, 0) + (im && _kenhDS.length ? "&channels=0" : "")' in src,
+    "listUrl(rowCount, 0) + (quiet && _channels.length ? '&channels=0' : '')" in src,
 )
 
 print()

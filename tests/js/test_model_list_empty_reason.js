@@ -147,7 +147,7 @@ const count = (pid) => asked.filter((x) => x === pid).length;
   );
   check(
     'saving the model section forgets the lists',
-    /if \(section === "model"\) \{ forgetModelLists\(\);/.test(cs),
+    /if \(section === 'model'\) \{\s*forgetModelLists\(\);/.test(cs),
   );
   const connects = cs.split('forgetModelLists();').length - 1;
   check(

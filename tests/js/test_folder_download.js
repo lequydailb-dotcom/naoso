@@ -339,19 +339,19 @@ function page(opt) {
   const con = read('dashboard/console.js');
   check(
     'console.js hands every folder download to the lazy file',
-    /const _dlFolder = \(rel, name\) => _goiNhom\("folderdl", \(\) => window\.NaotaFolderDownload\.start\(\{ url: _dlZipUrl\(rel\), name, go: _dlGo \}\)\);/.test(
+    /const _dlFolder = \((\w+), (\w+)\) =>\s*_goiNhom\(['"]folderdl['"], \(\) =>\s*window\.NaotaFolderDownload\.start\(\{ url: _dlZipUrl\(\1\), name: \2, go: _dlGo \}\),?\s*\);/.test(
       con,
     ),
   );
   check(
     'the toolbar button no longer swaps its own text',
-    /el\.querySelector\("#fmZipCur"\)\.onclick = \(\) => _dlFolder\(cur, cur\.split\("\/"\)\.pop\(\) \|\| "brain"\);/.test(
+    /el\.querySelector\(['"]#fmZipCur['"]\)\.onclick = \(\) => _dlFolder\(cur, cur\.split\(['"]\/['"]\)\.pop\(\) \|\| ['"]brain['"]\);/.test(
       con,
-    ) && !/b\.textContent = window\.t\("cs\.fm_zipping"\)/.test(con),
+    ) && !/textContent = window\.t\(['"]cs\.fm_zipping['"]\)/.test(con),
   );
   check(
     'the folder row and the Vault tree use the same entry',
-    (con.match(/_dlFolder\(rel, it\.name\)/g) || []).length >= 2,
+    (con.match(/_dlFolder\((\w+), (\w+)\.name\)/g) || []).length >= 2,
   );
   const html = read('dashboard/index.html');
   const lazy = JSON.parse(

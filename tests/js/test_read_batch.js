@@ -278,7 +278,7 @@ function wiring() {
   check('every page draw is a moment', /api\.visit\("page:" \+ page\);/.test(g));
   check(
     'every chat switch is a moment',
-    /window\.NaotaFetchGop\.visit\("chat", \{ sid: id \}\)/.test(read('dashboard/app.js')),
+    /window\.NaotaFetchGop\.visit\('chat', \{ sid: sessId \}\)/.test(read('dashboard/app.js')),
   );
   for (const f of ['dashboard/fetch-gop.js', 'tests/js/test_read_batch.js']) {
     const s = read(f);

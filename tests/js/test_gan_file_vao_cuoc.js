@@ -44,17 +44,17 @@ check(
 // 2026-11-13 (owner): files, folders and links share ONE documents pane, so every mode draws it with paneFile.
 check(
   'veDrawer dùng chung MỘT pane tài liệu (file, thư mục, link) cho mọi chế độ',
-  /projTab === "learned" \? paneLearned\(p\) : projTab === "instr" \? paneHuongDan\(p\) : paneFile\(p\)/.test(
+  /drawerTab === 'learned'\s*\? notesPaneHtml\(data\)\s*: drawerTab === 'instr'\s*\? instructionsPaneHtml\(data\)\s*: documentsPaneHtml\(data\)/.test(
     SU,
   ) &&
-    (SU.match(/function paneFile\(/g) || []).length === 1 &&
+    (SU.match(/function documentsPaneHtml\(/g) || []).length === 1 &&
     !/function paneLink\(/.test(SU),
 );
 // Ba chế độ (project / cuộc / trợ lý) dùng chung một ngăn kéo, nên "dữ liệu đang mở" phải
 // đọc ở MỘT chỗ. Rẽ nhánh lại ở từng hàm là thêm chế độ thứ tư sẽ sót đúng một chỗ.
 check(
   'có hàm đọc dữ liệu đang mở, không rẽ nhánh ở từng chỗ',
-  /function pdDuLieu\(\) \{ return pdLaCuoc\(\) \? cuocTS : pdLaAgent\(\) \? agentTS : projChiTiet; \}/.test(
+  /function drawerData\(\) \{\s*return inChatMode\(\) \? chatDocs : inAssistantMode\(\) \? assistantDocs : projectDetail;\s*\}/.test(
     SU,
   ),
 );
@@ -63,58 +63,69 @@ check(
 // 2. Gốc URL đổi ở MỘT chỗ
 // ============================================================
 check(
-  'có hàm pdApi trả gốc theo chế độ',
-  /function pdApi\(\)[\s\S]{0,240}\/sessions\/"[\s\S]{0,120}\/assets"[\s\S]{0,120}\/projects\/"/.test(
+  'có hàm assetBase trả gốc theo chế độ',
+  /function assetBase\(\)[\s\S]{0,240}`\/sessions\/\$\{[\s\S]{0,80}\}\/assets`[\s\S]{0,120}`\/projects\//.test(
     SU,
   ),
 );
-['themFile', 'goNhanhFile', 'ghimFile', 'goFile', 'themLink', 'ghimLink', 'goLink'].forEach(
-  (fn) => {
-    const than = (SU.match(new RegExp('async function ' + fn + '\\([\\s\\S]*?\\n  \\}')) || [
-      '',
-    ])[0];
-    // pdPost() = pdApi() cộng các trường đi kèm của chế độ (chế độ trợ lý phải gửi `brain`).
-    check(
-      fn + ' gọi qua pdApi()/pdPost(), không nhúng cứng /projects/',
-      /pdApi\(\)|pdPost\(/.test(than) && !/"\/projects\//.test(than),
-      than.slice(0, 90),
-    );
-  },
-);
+[
+  'attachFile',
+  'detachFromResults',
+  'toggleFilePin',
+  'detachFile',
+  'attachLink',
+  'toggleLinkPin',
+  'detachLink',
+].forEach((fn) => {
+  const than = (SU.match(new RegExp('async function ' + fn + '\\([\\s\\S]*?\\n\\t\\}')) || [''])[0];
+  // postAsset() = assetBase() cộng các trường đi kèm của chế độ (chế độ trợ lý phải gửi `brain`).
+  check(
+    fn + ' gọi qua assetBase()/postAsset(), không nhúng cứng /projects/',
+    /assetBase\(\)|postAsset\(/.test(than) && !/[`'"]\/projects\//.test(than),
+    than.slice(0, 90),
+  );
+});
 check(
   'nạp lại chi tiết cũng theo chế độ',
-  /async function napLaiChiTiet\(\)[\s\S]{0,200}napCuocTS\(\)[\s\S]{0,120}napProjChiTiet/.test(SU),
+  /async function reloadDrawerData\(\)[\s\S]{0,200}loadChatDocs\(\)[\s\S]{0,160}loadProjectDetail/.test(SU),
 );
 // Chip chỉ hiện số của PROJECT. Gọi loadProjects() sau mỗi lần gắn file vào một cuộc là quét
 // lại toàn bộ project mỗi cú bấm, không đổi gì trên màn hình.
 check(
   'chỉ project mới nạp lại danh sách cho chip',
-  /function napLaiChip\(\) \{ if \(pdCheDo === "project"\) loadProjects\(\); \}/.test(SU),
+  /function refreshChipCounts\(\) \{\s*if \(drawerMode === 'project'\) fetchProjects\(\);\s*\}/.test(SU),
 );
 
 // ============================================================
 // 3. Hàng TỰ DÒ: mở được, nhưng không có nút gỡ/ghim
 // ============================================================
-const hang = (SU.match(/function hangMuc\([\s\S]*?\n  \}\n/) || [''])[0];
-// Cắt riêng nhánh tự dò rồi mới soi: soi cả hàm thì regex trườn sang nhánh dưới và bao giờ
-// cũng thấy pd-ghim, tức là phép kiểm luôn xanh dù code có sai.
-const nhanhTuDong = (hang.match(/if \(o\.tuDong\) \{[\s\S]*?\n    \}/) || [''])[0];
+// Hàng tự dò có hàm dựng riêng. Cắt riêng hàm đó rồi mới soi: soi cả assetRowHtml thì regex
+// trườn sang hàng thường và bao giờ cũng thấy pd-ghim, tức là phép kiểm luôn xanh dù code có sai.
+const nhanhTuDong = (SU.match(/function autoRowHtml\(spec\) \{[\s\S]*?\n\t\}\n/) || [''])[0];
+check(
+  'assetRowHtml chuyển hàng tự dò sang hàm riêng',
+  /function assetRowHtml\(spec\) \{\s*if \(spec\.tuDong\) return autoRowHtml\(spec\);/.test(SU),
+);
 check(
   'hàng tự dò có nhánh riêng, không mang nút hành động',
   !!nhanhTuDong && !/pd-ghim/.test(nhanhTuDong) && !/pd-go/.test(nhanhTuDong),
 );
-check('và vẫn mở ra đọc được - việc chính của nó', /pd-row-body mo-duoc/.test(nhanhTuDong));
+check(
+  'và vẫn mở ra đọc được - việc chính của nó',
+  /rowBodyOpen\(spec, phrase\('proj\.open_file'\)\)/.test(nhanhTuDong) &&
+    /function rowBodyOpen[\s\S]{0,160}pd-row-body mo-duoc/.test(SU),
+);
 check(
   'noiHang bỏ qua hàng không có id thay vì gọi route với id rỗng',
-  /if \(!row\.dataset\.id\) \{[\s\S]{0,220}return;/.test(SU),
+  /if \(!rowEl\.dataset\.id\) \{[\s\S]{0,220}return;/.test(SU),
 );
 check(
   'danh sách chia nhóm: gắn tay lên trên, tự dò xuống dưới',
-  /cts\.added_group/.test(SU) && /cts\.auto_group/.test(SU) && /f\.manual/.test(SU),
+  /cts\.added_group/.test(SU) && /cts\.auto_group/.test(SU) && /file\.manual/.test(SU),
 );
 check(
   'kết quả tìm kiếm chỉ đối chiếu file GẮN TAY (file tự dò không gỡ được)',
-  /if \(f\.id\) theoDuong\[f\.path\] = f;/.test(SU),
+  /if \(file\.id\) byPath\[file\.path\] = file;/.test(SU),
 );
 
 // ============================================================
@@ -125,11 +136,11 @@ check(
 // đúng cái phản xạ bị phụ đã sửa cho project trước đó.
 check(
   'vùng thả không còn loại trừ chế độ cuộc',
-  !/pdCheDo !== "project"/.test(SU) && !/coFile\(e\) \|\| pdCheDo/.test(SU),
+  !/drawerMode !== 'project'/.test(SU) && !/carriesFiles\(evt\) \|\| drawerMode/.test(SU),
 );
 check(
   'cờ data-localdrop bật ở CẢ hai chế độ (không gỡ đi ở chế độ cuộc)',
-  !/removeAttribute\("data-localdrop"\)/.test(SU),
+  !/removeAttribute\(['"]data-localdrop['"]\)/.test(SU),
 );
 
 // ============================================================
@@ -143,11 +154,11 @@ check(
 // Lưu brain lần nữa ở đây là mở cửa cho một cuộc trỏ sang file của brain khác - phá rào
 // _safe_path bằng DỮ LIỆU chứ không bằng lỗi code, nên không rào nào bắt được.
 // Cắt đúng câu CREATE TABLE rồi mới soi, cùng lý do như trên.
-const bangSF = (PYS.match(/CREATE TABLE IF NOT EXISTS session_files \([\s\S]*?\n\);/) || [''])[0];
+const bangSF = (PYS.match(/CREATE TABLE IF NOT EXISTS session_files \([\s\S]*?\);/) || [''])[0];
 check('CANARY: bảng KHÔNG có cột brain (brain lấy từ phiên)', !!bangSF && !/brain/.test(bangSF));
 check(
   'xoá hội thoại thì tài liệu đi theo (khoá ngoại)',
-  /session_id TEXT NOT NULL REFERENCES sessions\(id\) ON DELETE CASCADE,\n    path/.test(PYS),
+  /session_files \(id TEXT PRIMARY KEY, session_id TEXT NOT NULL\s+REFERENCES sessions\(id\) ON DELETE CASCADE, path/.test(PYS),
 );
 check(
   'có trần số lượng để một cuộc dài không âm thầm phình',
@@ -234,41 +245,47 @@ check(
 // cả hai dòng là bắt đọc hai lần một thứ trong một hàng cao 40px.
 check(
   'link tự dò không lặp địa chỉ ở cả hai dòng',
-  /tuDong: true, icon: "link", tenHtml: linkAnchor\(l\),\s*\n\s*sub: l\.vai === "user"/.test(SU),
+  /tuDong: true,\s*icon: 'link',\s*tenHtml: linkTagHtml\(link\),\s*sub: link\.vai === 'user'/.test(SU),
 );
 // Gạch ngang là dấu "file này đã dời đi". Suy nó từ moDuoc thì mọi hàng link đều bị gạch,
 // vì link không có khái niệm mở-được.
 check(
   'gạch ngang là cờ RIÊNG, không suy từ moDuoc',
-  /if \(o\.tuDong\) \{\s*\n\s*return '<div class="pd-row' \+ \(o\.mat \? " mat" : ""\)/.test(SU),
+  nhanhTuDong.includes("`<div class=\"pd-row${spec.mat ? ' mat' : ''}\" data-path=") &&
+    !/spec\.moDuoc \? ' mat'/.test(SU),
 );
 check(
   'chú thích ghim chỉ hiện khi đã có hàng ghim được',
-  /function coGhimDuoc\(p\)/.test(SU) &&
-    /coGhimDuoc\(p\)\s*\n\s*\? '<div class="pd-note">/.test(SU),
+  /function hasPinnableRows\(data\)/.test(SU) &&
+    /hasPinnableRows\(data\)\s*\? `<div class="pd-note">/.test(SU),
 );
 
 // ---- a whole folder (2026-11-12, owner: "chọn được cả thư mục") ----
 // The drawer is shared by the project, the chat and the agent, so these hold for all three.
-const timFile = (SU.match(/async function timFile\([\s\S]*?\n  \}\n/) || [''])[0];
+const timFile =
+  (SU.match(/function searchResultHtml\([\s\S]*?\n\t\}\n/) || [''])[0] +
+  (SU.match(/async function findFiles\([\s\S]*?\n\t\}\n/) || [''])[0];
 check(
   'the brain search asks for folders too',
   timFile.includes('&mode=name&include_dirs=true&limit=20&q='),
 );
 check(
   'a folder result goes by its path with a trailing slash, the spelling the server stores',
-  /var dir = it\.type === "dir", duong = dir \? folderPath\(it\.path\) : it\.path;/.test(timFile) &&
-    /data-path="' \+ esc\(duong\)/.test(timFile) &&
-    /ic\(dir \? "folder" : icoFile\(it\.name\)\)/.test(timFile),
+  /const isDir = item\.type === 'dir';\s*const pathText = isDir \? asFolderPath\(item\.path\) : item\.path;/.test(
+    timFile,
+  ) &&
+    timFile.includes('data-path="${escapeHtml(pathText)}"') &&
+    timFile.includes("ic(isDir ? 'folder' : fileIconName(item.name))") &&
+    timFile.includes('rows.map(searchResultHtml)'),
 );
 // The helper is run for real: the Add / Remove button finds a row again only when both sides spell the path alike.
 const folderPath = new Function(
-  (SU.match(/function folderPath\(p\) \{[^\n]*\}/) || ['function folderPath(){}'])[0] +
-    '; return folderPath;',
+  (SU.match(/function asFolderPath\(raw\) \{[\s\S]*?\n\t\}/) || ['function asFolderPath(){}'])[0] +
+    '; return asFolderPath;',
 )();
 const isFolderRow = new Function(
-  (SU.match(/function isFolderRow\(f\) \{[^\n]*\}/) || ['function isFolderRow(){}'])[0] +
-    '; return isFolderRow;',
+  (SU.match(/function isFolderEntry\(file\) \{[\s\S]*?\n\t\}/) || ['function isFolderEntry(){}'])[0] +
+    '; return isFolderEntry;',
 )();
 check(
   'folderPath leaves exactly one trailing slash',
@@ -283,13 +300,13 @@ check(
 );
 check(
   "a folder row never gets the 'delete from the brain' button",
-  SU.includes('xoaDuoc: con && !dir'),
+  SU.includes('xoaDuoc: present && !isDir'),
 );
 check(
   'a folder row opens the Files page instead of the editor',
-  /function moFile\(f\) \{\s*\n\s*if \(isFolderRow\(f\)\) \{ openFolderRow\(f\); return; \}/.test(
+  /function openDocument\(file\) \{\s*if \(isFolderEntry\(file\)\) \{\s*openFolderEntry\(file\);\s*return;\s*\}/.test(
     SU,
-  ) && /window\.NaotaOpenFiles\(folderPath\(duong\)\)/.test(SU),
+  ) && /window\.NaotaOpenFiles\(asFolderPath\(pathText\)\)/.test(SU),
 );
 check(
   "the folder's pin and open titles exist in both languages",

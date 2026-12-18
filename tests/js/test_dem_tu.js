@@ -124,19 +124,16 @@ check(
 check('console.js: có bộ đếm của trình sửa', /function _neGanDemTu\(/.test(cs));
 check(
   'console.js: .md đặt bộ đếm ở thanh công cụ định dạng',
-  /_neGanDemTu\(body\.querySelector\("\.ne-fmt"\)/.test(cs),
+  /_neGanDemTu\(\s*\w+\.querySelector\(['"]\.ne-fmt['"]\)/.test(cs),
 );
-check(
-  'console.js: file chữ khác đặt bộ đếm ở thanh nút phía trên',
-  /_neGanDemTu\(actions,/.test(cs),
-);
+check('console.js: file chữ khác đặt bộ đếm ở thanh nút phía trên', /_neGanDemTu\(acts,/.test(cs));
 check(
   'console.js: đếm lại khi gõ (input) ở cả hai chế độ',
-  /addEventListener\("input", hen\)/.test(cs),
+  /addEventListener\(['"]input['"], hen\)/.test(cs),
 );
 check(
   'console.js: nút định dạng (chèn chữ không bắn input) cũng đếm lại',
-  /ctx\.onChange\(\)/.test(cs),
+  /context\.onChange\(\)/.test(cs),
 );
 for (const k of ['cs.ne_count', 'cs.ne_count_title'])
   check('i18n vi+en có ' + k, typeof vi[k] === 'string' && typeof en[k] === 'string');

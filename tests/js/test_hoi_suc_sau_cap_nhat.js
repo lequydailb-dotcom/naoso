@@ -156,7 +156,7 @@ function page({ downCalls, typed }) {
   );
   check(
     'the rail version falls back to the always fresh naota-fresh block, not the fallback',
-    /JSON\.parse\(document\.getElementById\("naota-fresh"\)\.textContent\)\.version \|\| APP_VERSION/.test(
+    /JSON\.parse\(document\.getElementById\(['"]naota-fresh['"]\)\.textContent\)\.version \|\| APP_VERSION/.test(
       consoleJs,
     ),
   );
@@ -179,18 +179,18 @@ function page({ downCalls, typed }) {
   // tab coming back or `in-console` leaving <body> wakes it (the full shape is in test_idle_and_page_leaks.js).
   check(
     'the starfield draws nothing behind a management page and waits there to be woken',
-    /const isParked = \(\) => document\.hidden \|\| document\.body\.classList\.contains\("in-console"\);/.test(
+    /const parkedNow = \(\) => document\.hidden \|\| document\.body\.classList\.contains\('in-console'\);/.test(
       app,
     ) &&
-      /if \(watchingPark\) parkedAsleep = true;\n\s*else setTimeout\(wake, STAR_PARKED_MS\);/.test(
+      /if \(parkWatch\) sleeping = true;\n\s*else setTimeout\(wakeFn, STARS_PARKED_MS\);/.test(
         app,
       ) &&
-      /else if \(parked\) wake\(\);/.test(app) &&
-      /if \(parked \|\| wait > 0\) return;/.test(app),
+      /else if \(isAway\) wakeFn\(\);/.test(app) &&
+      /if \(isAway \|\| delayLeft > 0\) return;/.test(app),
   );
   check(
     'the brain graph is paused right after it is built when the app opens on another page',
-    /await reloadGraph\(\);\n[\s\S]{0,300}window\.NaotaRecomputeGraph\(\)/.test(app) &&
+    /await rebuildGraph\(\);\n[\s\S]{0,300}window\.NaotaRecomputeGraph\(\)/.test(app) &&
       /window\.NaotaRecomputeGraph = recomputeGraph;/.test(consoleJs),
   );
 

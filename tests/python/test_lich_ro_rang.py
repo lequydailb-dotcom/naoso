@@ -201,9 +201,12 @@ check(
 )
 check(
     'dashboard khoá nút Kiểu khi sửa job script',
-    'script: raw.mode === "script"' in TASKS
-    and '(me || f.script ? "" :' in TASKS
-    and 'var fields = f.script ? { id: f.edit, brain: b, text: txt } :' in TASKS,
+    "script: raw.mode === 'script'" in TASKS
+    and re.search(r"me \|\| file\.script\s*\? ''\s*:", TASKS) is not None
+    and re.search(
+        r'const fields = file\.script\s*\? \{ id: file\.edit, brain: b, text: textValue \}\s*:', TASKS
+    )
+    is not None,
 )
 ready_feat, ready_brain = make_feature(notify_ready=lambda: (True, ''))
 check(
@@ -312,22 +315,26 @@ VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='ut
 # xác. Gộp chung một khoá thì thẻ nhắc hẹn mọc thêm "~" và nói sai về độ chắc chắn.
 check(
     'thẻ nhắc hẹn hiện lần chạy kế tiếp bằng ngày giờ cụ thể',
-    'tw("nv.rep.next", { t: it.next ? whenText(it.next) : "-" })' in TASKS
-    and 'function whenText(sec) { var d = new Date(sec * 1000); return dayLabel(isoOf(d))' in TASKS,
+    "phrase('nv.rep.next', { t: entry.next ? whenLabel(entry.next) : '-' })" in TASKS
+    and re.search(
+        r'function whenLabel\(sec\) \{\s*const dayVal = new Date\(sec \* 1000\);\s*return `\$\{dayTitle\(isoDate\(dayVal\)\)\}',
+        TASKS,
+    )
+    is not None,
 )
-check('thẻ nhắc hẹn hiện cron bằng lời', 'if (r.cron_human) return r.cron_human;' in TASKS)
+check('thẻ nhắc hẹn hiện cron bằng lời', 'if (rec.cron_human) return rec.cron_human;' in TASKS)
 check(
     'nhắc hẹn có Sửa và Xoá',
-    '["edit", "pencil", "nv.a.edit"]' in TASKS and '"/reminders/delete"' in TASKS,
+    "['edit', 'pencil', 'nv.a.edit']" in TASKS and "'/reminders/delete'" in TASKS,
 )
-check('form sửa được nhắc hẹn qua /reminders/update', '"/reminders/update"' in TASKS)
+check('form sửa được nhắc hẹn qua /reminders/update', "'/reminders/update'" in TASKS)
 check(
     'thiếu kênh báo thì hỏi lại chứ không im lặng',
-    'r.can_force' in TASKS and 'tw("nv.f.force")' in TASKS,
+    'rec.can_force' in TASKS and "phrase('nv.f.force')" in TASKS,
 )
 check(
     'trang Nhiệm vụ cảnh báo khi chưa có kênh báo',
-    'bad = nt.ok === false' in TASKS and 'tw("nv.nochan.go")' in TASKS,
+    'bad = nt.ok === false' in TASKS and "phrase('nv.nochan.go')" in TASKS,
 )
 check(
     'tool naota_schedule có op=update để sửa lịch bằng chat',

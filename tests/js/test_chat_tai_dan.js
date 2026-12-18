@@ -43,12 +43,12 @@ const check = (name, cond) => {
 // ============================================================
 check(
   'mở hội thoại cũ kèm limit, không kéo cả cuộc về',
-  /\/sessions\/\$\{encodeURIComponent\(id\)\}\?limit=\$\{TIN_MOI_LUOT\}/.test(APP),
+  /\/sessions\/\$\{encodeURIComponent\(sessId\)\}\?limit=\$\{MSGS_PER_PAGE\}/.test(APP),
 );
-check('có hằng số số tin mỗi lượt', /const TIN_MOI_LUOT = \d+;/.test(APP));
+check('có hằng số số tin mỗi lượt', /const MSGS_PER_PAGE = \d+;/.test(APP));
 check(
   'vẫn rơi xuống đáy sau khi dựng xong',
-  /scrollBottom\(true\);\s*\n\s*ghimDay\(ticket\);\s*\n\s*syncActiveUI\(\);\s*\n\s*if \(capNhat\) return;\s*\n\s*notifySessions\("open"\);/.test(
+  /stickToBottom\(true\);\s*\n\s*pinBottom\(token\);\s*\n\s*syncBusyUi\(\);\s*\n\s*if \(isUpdate\) return;\s*\n\s*announceSessions\('open'\);/.test(
     APP,
   ),
 );
@@ -57,27 +57,27 @@ check(
 // đứng cách đáy 174px, câu trả lời gần nhất bị cắt. Nên phải ghim lại trong một quãng ngắn.
 check(
   'ghim lại đáy qua vài nhịp vẽ, vì khung còn cao thêm sau lượt mở',
-  /function ghimDay\(ticket, ms\)/.test(APP) && /requestAnimationFrame\(nhip\)/.test(APP),
+  /function pinBottom\(token, holdMs\)/.test(APP) && /requestAnimationFrame\(beat\)/.test(APP),
 );
 check(
   'nhả ghim ngay khi người dùng tự cuộn',
-  /addEventListener\("wheel", nhaTay/.test(APP) &&
-    /addEventListener\("touchmove", nhaTay/.test(APP),
+  /addEventListener\('wheel', releaseHold/.test(APP) &&
+    /addEventListener\('touchmove', releaseHold/.test(APP),
 );
 check(
   'và nhả luôn khi đổi sang hội thoại khác',
-  /if \(thoi \|\| ticket !== sessionOpenSeq\)/.test(APP),
+  /if \(quit \|\| token !== openCounter\)/.test(APP),
 );
 // Con trỏ lấy từ tin ĐẦU của khúc đang hiện, tức tin già nhất trên màn.
 check(
   'giữ con trỏ (ts, id) của tin già nhất đang hiện',
-  /ts: ds\[0\]\.ts, id: ds\[0\]\.id, con: !!sess\.has_more/.test(APP),
+  /ts: list\[0\]\.ts,\s*id: list\[0\]\.id,\s*con: !!session\.has_more/.test(APP),
 );
 
 // ============================================================
 // B. Cuộn lên tải tiếp
 // ============================================================
-check('có hàm tải khúc cũ hơn', /async function taiTinCu\(\)/.test(APP));
+check('có hàm tải khúc cũ hơn', /async function loadEarlierMsgs\(\)/.test(APP));
 check(
   'gọi đúng đường /messages với cặp con trỏ',
   APP.indexOf('/messages?limit=') !== -1 &&
@@ -90,18 +90,18 @@ check(
 );
 check(
   'còn nút bấm tay khi trình duyệt không có IntersectionObserver',
-  /typeof IntersectionObserver !== "function"/.test(APP),
+  /typeof IntersectionObserver !== 'function'/.test(APP),
 );
 // Bẫy 1.
 check(
   'có cờ chặn cuộn trong lúc chèn ngược',
-  /let _neoChenCu = null, _dangChenCu = false(, _dangDungLoat = false)?;/.test(APP),
+  /let olderAnchor = null,\s*insertingOlder = false(,\s*buildingBatch = false)?;/.test(APP),
 );
 // building a whole chat (open, F5) also holds the scroll, then scrolls once: one layout, not one per bubble.
 check(
   'dựng cả cuộc chat chỉ cuộn một lần ở cuối',
-  /_dangDungLoat = true;\s*\n\s*try \{ ngoaiAlpine\(\(\) => ds\.forEach\(/.test(APP) &&
-    /finally \{ _dangDungLoat = false; \}/.test(APP),
+  /buildingBatch = true;\s*\n\s*try \{\s*outsideAlpine\(\(\) =>\s*list\.forEach\(/.test(APP) &&
+    /finally \{\s*buildingBatch = false;\s*\}/.test(APP),
 );
 // scrollBottom goes through chat-scroll.js, which does not scroll while suspended() says older messages go in.
 const CS = require(path.join(__dirname, '..', '..', 'dashboard', 'chat-scroll.js'));
@@ -126,44 +126,44 @@ inserting = false;
 sc.toBottom(true);
 check(
   'scrollBottom thoát sớm khi đang chèn ngược',
-  /suspended: \(\) => _dangChenCu( \|\| _dangDungLoat)?,/.test(APP) &&
-    /function scrollBottom\(force\) \{ chatScroll\.toBottom\(force\); \}/.test(APP) &&
+  /suspended: \(\) => insertingOlder( \|\| buildingBatch)?,/.test(APP) &&
+    /function stickToBottom\(forced\) \{\s*scrollCtl\.toBottom\(forced\);\s*\}/.test(APP) &&
     held &&
     fakeArea.scrollTop === 2000,
 );
 check(
-  'chatAppend chèn trước cái neo khi có neo',
-  /chatArea\.insertBefore\(el, _neoChenCu \|\| newMsgBtn\)/.test(APP),
+  'appendToChat chèn trước cái neo khi có neo',
+  /chatArea\.insertBefore\(elm, olderAnchor \|\| newMsgButton\)/.test(APP),
 );
 // Bẫy 2.
 check(
   'giữ chỗ cuộn đo theo ĐÁY khung, không theo scrollTop',
-  /const cachDay = chatArea\.scrollHeight - chatArea\.scrollTop;/.test(APP) &&
-    /chatArea\.scrollTop = chatArea\.scrollHeight - cachDay;/.test(APP),
+  /const distFromBottom = chatArea\.scrollHeight - chatArea\.scrollTop;/.test(APP) &&
+    /chatArea\.scrollTop = chatArea\.scrollHeight - distFromBottom;/.test(APP),
 );
 check(
   'đặt lại chỗ cuộn SAU khi dựng lại mồi, không phải trước',
-  APP.indexOf('datMoiTinCu();\n    chatArea.scrollTop = chatArea.scrollHeight - cachDay;') !== -1,
+  APP.indexOf('showOlderPrompt();\n\t\tchatArea.scrollTop = chatArea.scrollHeight - distFromBottom;') !== -1,
 );
 // Đổi phiên giữa chừng: khúc vừa về là của cuộc khác.
 check(
   'vứt khúc về muộn khi đã đổi phiên',
-  /_tinCu !== st \|\| st\.sid !== savedSessionId/.test(APP),
+  /oldestMsgEl !== snap \|\| snap\.sid !== activeSid/.test(APP),
 );
 check(
   'khoá không cho hai lượt tải chồng nhau',
-  /if \(!st \|\| !st\.con \|\| st\.dangTai\) return;/.test(APP),
+  /if \(!snap \|\| !snap\.con \|\| snap\.dangTai\) return;/.test(APP),
 );
 // Bẫy 3.
-check('chỉ chèn mồi khi CÒN tin cũ', /if \(!_tinCu \|\| !_tinCu\.con\) return;/.test(APP));
-check('mở hội thoại mới thì dọn mồi và con trỏ', /_tinCu = null; goMoiTinCu\(\);/.test(APP));
+check('chỉ chèn mồi khi CÒN tin cũ', /if \(!oldestMsgEl \|\| !oldestMsgEl\.con\) return;/.test(APP));
+check('mở hội thoại mới thì dọn mồi và con trỏ', /oldestMsgEl = null;\s*removeOlderPrompt\(\);/.test(APP));
 // Neo theo bong bóng đầu tiên chứ không theo firstChild: đầu khung còn có đồ nội thất dán
 // sẵn (thanh mốc hội thoại) tính là mình vẫn đứng đầu, chen lên trước là đẩy nó khỏi chỗ.
 check(
   'mồi neo theo bong bóng đầu tiên, không phải firstChild',
-  /function dauKhungChat\(\)/.test(APP) &&
-    /return chatArea\.querySelector\("\.msg"\);/.test(APP) &&
-    !/dauKhungChat[\s\S]{0,200}chatArea\.firstChild/.test(APP),
+  /function chatTop\(\)/.test(APP) &&
+    /return chatArea\.querySelector\('\.msg'\);/.test(APP) &&
+    !/chatTop[\s\S]{0,200}chatArea\.firstChild/.test(APP),
 );
 
 // ============================================================
@@ -171,9 +171,9 @@ check(
 // ============================================================
 check(
   'con trỏ tin cũ được lưu xuống localStorage',
-  /tinCu: \(_tinCu && convo\.length <= 200\)/.test(APP),
+  /tinCu: oldestMsgEl && chatLog\.length <= 200/.test(APP),
 );
-check('khôi phục phiên thì dựng lại mồi', /_tinCu = \(s\.tinCu && savedSessionId\)/.test(APP));
+check('khôi phục phiên thì dựng lại mồi', /oldestMsgEl = str\.tinCu && activeSid/.test(APP));
 
 // ============================================================
 // D. Chữ hiển thị + CSS
@@ -191,7 +191,7 @@ check(
 // E. Phân trang trang Kỹ năng - dùng LẠI pager() sẵn có
 // ============================================================
 check('console.js xuất pager ra cho module khác', /window\.NaotaPager = pager;/.test(CONSOLE));
-check('pager nhận được cả Node lẫn chuỗi HTML', /if \(ruot && ruot\.nodeType\)/.test(CONSOLE));
+check('pager nhận được cả Node lẫn chuỗi HTML', /if \((\w+) && \1\.nodeType\)/.test(CONSOLE));
 check(
   'trang Kỹ năng gọi pager dùng chung, không tự viết bản thứ hai',
   /window\.NaotaPager\(box, list, SK_MOI_TRANG, veTrang[,)]/.test(STUDIO),

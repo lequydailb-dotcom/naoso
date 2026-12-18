@@ -351,11 +351,11 @@ check(
     '"/connect/oauth/paste"' not in src[: src.index('@app.')],
 )
 js = open(os.path.join(ROOT, 'dashboard', 'console.js'), encoding='utf-8').read()
-calls = js.count('openOauthPaste(el, r)') - js.count('function openOauthPaste(el, r)')
+calls = js.count('openOauthPaste(node, resp)') - js.count('function openOauthPaste(node, resp)')
 check(
     'every dashboard sign-in start offers the paste box',
-    js.count('postJson("/connect/oauth/start"') == calls,
-    (js.count('postJson("/connect/oauth/start"'), calls),
+    js.count("postJson('/connect/oauth/start'") == calls > 0,
+    (js.count("postJson('/connect/oauth/start'"), calls),
 )
 box = open(os.path.join(ROOT, 'dashboard', 'oauth-paste.js'), encoding='utf-8').read()
 html = open(os.path.join(ROOT, 'dashboard', 'index.html'), encoding='utf-8').read()
@@ -368,7 +368,10 @@ check(
     'the paste box loads on demand (lazy group oauthpaste), not at start-up',
     any(u.startswith('/static/oauth-paste.js?v=') for u in lazy.get('oauthpaste', []))
     and 'oauth-paste.js' not in re.sub(r'<script id="naota-lazy".*?</script>', '', html, flags=re.S)
-    and 'window.NaotaNapCham.goi("oauthpaste", () => window.NaotaOauthPaste.open(' in js,
+    and re.search(
+        r"window\.NaotaNapCham\.goi\('oauthpaste', \(\) =>\s*window\.NaotaOauthPaste\.open\(", js
+    )
+    is not None,
 )
 check(
     'the paste box posts the pasted address and keeps the long explanation behind (i)',

@@ -518,7 +518,7 @@ async def main():
     check('main: có WS /ws/voice-live', '@app.websocket("/ws/voice-live")' in src)
     cfg_src = (SERVER / 'config.py').read_text(encoding='utf-8')
     # Mặc định là Làn nhanh.
-    for k in ('brain_provider', 'stt_provider', 'live_provider', '"mode": "fast"'):
+    for k in ('brain_provider', 'stt_provider', 'live_provider', "'mode': 'fast'"):
         check(f'config mặc định có {k}', k in cfg_src)
 
 
@@ -681,7 +681,7 @@ check(
 _src_app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8', errors='replace')
 check(
     'app.js: nhận user_text, thay bong bóng người dùng cuối và convo',
-    'data.type === "user_text"' in _src_app and 'function capNhatTinNguoiDung' in _src_app,
+    "pkt.type === 'user_text'" in _src_app and 'function updateUserMsg' in _src_app,
 )
 # Bong bóng chỉ hiện câu đã nhận diện, không kèm dòng "Máy nghe: ..." bên dưới.
 check(

@@ -16,6 +16,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -181,10 +182,13 @@ check('...and no message is lost', all(f'tin {i}' in joined for i in range(8)), 
 zp = (SERVER / 'zalo_personal_channel.py').read_text(encoding='utf-8')
 check(
     'personal Zalo reads the same setting',
-    'chatbot_store.quiet_wait_of(cfg' in zp and 'default=CHO_KHACH_IM' in zp,
+    # The module may import chatbot_store under a local alias.
+    re.search(r'import chatbot_store as (\w+)[\s\S]*?\b\1\.quiet_wait_of\(cfg', zp) is not None
+    or 'chatbot_store.quiet_wait_of(cfg' in zp,
 )
+check('personal Zalo falls back to its own default wait', 'default=CHO_KHACH_IM' in zp)
 rt = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
-check('the runtime gives customer bots the wait', 'tb.quiet_wait_fn = ' in rt)
+check('the runtime gives customer bots the wait', 'poller.quiet_wait_fn = ' in rt)
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'create route takes the field',
@@ -192,7 +196,11 @@ check(
 )
 js = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
 check(
-    'form: the control is drawn and saved', 'id="cbQuietWait"' in js and 'quiet_wait_s: quiet' in js
+    'form: the control is drawn and saved',
+    bool(re.search(r"numberRow\(\s*'cbQuietWait',", js))
+    and '<input type="number" id="${id}"' in js
+    and "const quiet = field('#cbQuietWait')" in js
+    and 'quiet_wait_s: timing.quiet' in js,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

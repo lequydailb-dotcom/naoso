@@ -122,10 +122,10 @@ check(
     0 < html.find('/static/tz-picker.js') < html.find('/static/app.js'),
 )
 check('the first-run setup has a timezone picker', 'id="wzTz"' in html)
-check('the setup saves it to locale.tz', 'section: "locale"' in app and 'wzTz' in app)
+check('the setup saves it to locale.tz', "section: 'locale'" in app and 'wzTz' in app)
 check(
     'Settings has a timezone picker that saves locale.tz',
-    'id="vpTz"' in con and 'saveSetting("locale", { tz:' in con,
+    'id="vpTz"' in con and "saveSetting('locale', { tz:" in con,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

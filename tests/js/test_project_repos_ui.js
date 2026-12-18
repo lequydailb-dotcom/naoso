@@ -77,22 +77,24 @@ check(
 const SU = read('sessions-ui.js');
 check(
   'the documents tab counts the repos of a project or an assistant',
-  /\(pdCoRepo\(\) \? \(p\.repos \|\| \[\]\)\.length : 0\)/.test(SU),
+  /const repoCount = drawerHasRepos\(\) \? \(data\.repos \|\| \[\]\)\.length : 0;/.test(SU) &&
+    /const docCount = \(data\.files \|\| \[\]\)\.length \+ \(data\.links \|\| \[\]\)\.length \+ repoCount;/.test(SU),
 );
 check(
   'a repo row is wired by its own code, not as a file',
-  /if \(row\.dataset\.kind === "repo"\) return;/.test(SU) && /function noiRepo\(pane\)/.test(SU),
+  /if \(rowEl\.dataset\.kind === 'repo'\) return;/.test(SU) && /function wireRepoRows\(paneEl\)/.test(SU),
 );
 check(
   'removing a repo from the list keeps the others',
-  /repoNames\(pdDuLieu\(\)\)\.filter\(function \(x\) \{ return x !== n; \}\)/.test(SU),
+  /repoIds\(drawerData\(\)\)\.filter\(\(other\) => other !== repo\)/.test(SU),
 );
 check(
   'a fourth add mode lays the modes out two by two',
-  /'<div class="pd-modes' \+ \(pdCoRepo\(\) \? " four" : ""\)/.test(SU) &&
+  /<div class="pd-modes\$\{withRepos \? ' four' : ''\}">/.test(SU) &&
+    /const withRepos = drawerHasRepos\(\);/.test(SU) &&
     read('style.css').includes('.pd-modes.four { display: grid; grid-template-columns: 1fr 1fr; }'),
 );
-check("the assistant's repos are read with its documents", /repos: d\.repos \|\| \[\]/.test(SU));
+check("the assistant's repos are read with its documents", /repos: reply\.repos \|\| \[\]/.test(SU));
 
 // ---- the "+" row of the picker (owner 15/11: "cần thêm nút + để thêm repo mới như ở hội thoại") ----
 const G = require(path.join(root, 'dashboard', 'team-github.js'));

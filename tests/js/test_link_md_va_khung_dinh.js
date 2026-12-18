@@ -28,12 +28,22 @@ const check = (name, cond) => {
 };
 
 // ---- Khối handler click chính (khối có cả wikilink lẫn link file) ----
-const iWiki = CR.indexOf(
-  'closest("a.nt-wikilink")',
-  CR.indexOf('document.addEventListener("click"'),
-);
-const iFloc = CR.indexOf('closest("a.nt-floc")', iWiki);
-const iRao = CR.indexOf('if (trongTrinhSua(e.target)) return;', iWiki);
+// Các nhánh của handler click nằm trong mảng CLICK_ROUTES và chạy theo đúng thứ tự viết.
+const iTuyen = CR.indexOf('var CLICK_ROUTES = [');
+const tuyen = iTuyen < 0 ? '' : CR.slice(iTuyen, CR.indexOf('];', iTuyen));
+const iWiki =
+  tuyen.indexOf('openWikiTarget,') > 0 && /closestTo\(event, 'a\.nt-wikilink'\)/.test(CR)
+    ? tuyen.indexOf('openWikiTarget,')
+    : -1;
+const iFloc =
+  tuyen.indexOf('openBrainLink,') > 0 && /closestTo\(event, 'a\.nt-floc'\)/.test(CR)
+    ? tuyen.indexOf('openBrainLink,')
+    : -1;
+const iRao =
+  tuyen.indexOf('stopInsideEditor,') > 0 &&
+  /const stopInsideEditor = \(event\) => insideEditor\(event\.target\)/.test(CR)
+    ? tuyen.indexOf('stopInsideEditor,')
+    : -1;
 
 check('tìm được nhánh wikilink', iWiki > 0);
 check('tìm được nhánh link file vault', iFloc > 0);
@@ -46,10 +56,10 @@ check('CANARY: nhánh link file nằm TRƯỚC hàng rào contenteditable', iFlo
 check('nhánh wikilink cũng vẫn trước hàng rào (không được đổi ngược lại)', iWiki < iRao);
 
 // Hàng rào cũ dò bằng chuỗi selector lặp lại ở nhiều chỗ; gom về một hàm để sửa một nơi.
-check('hàng rào gom thành hàm dùng chung', /function trongTrinhSua\(node\)/.test(CR));
+check('hàng rào gom thành hàm dùng chung', /const insideEditor = \(node\) =>/.test(CR));
 check(
   'hàm đó dò đúng ba loại khung sửa',
-  /trongTrinhSua[\s\S]{0,260}contenteditable="true"[\s\S]{0,80}\.jvfe-modal[\s\S]{0,40}\.note-editor/.test(
+  /insideEditor = [\s\S]{0,260}contenteditable="true"[\s\S]{0,80}\.jvfe-modal[\s\S]{0,40}\.note-editor/.test(
     CR,
   ),
 );
@@ -60,7 +70,7 @@ check(
 // Ảnh phải kéo thả và xoá được như một ký tự khi đang soạn; cướp click là không sửa được nữa.
 check(
   'CANARY: ảnh trong bản render giữ nguyên hành vi cũ',
-  /if \(!\(isImg && trongTrinhSua\(e\.target\)\)\)/.test(CR),
+  /if \(hasImage && insideEditor\(event\.target\)\) return false;/.test(CR),
 );
 
 // ============================================================
@@ -69,11 +79,13 @@ check(
 // Trong contenteditable, thẻ <a target="_blank"> KHÔNG tự mở tab - trình duyệt chỉ đặt con trỏ.
 check(
   'link http trong bản render được mở hộ',
-  /trongTrinhSua\(e\.target\) && \/\^\(https\?:\|mailto:\)\/i\.test/.test(CR),
+  /if \(!outside \|\| !insideEditor\(event\.target\)\) return false;\s*if \(!\/\^\(https\?:\|mailto:\)\/i\.test/.test(
+    CR,
+  ),
 );
 check(
   'mở tab mới kèm noopener',
-  /window\.open\(ext\.getAttribute\("href"\), "_blank", "noopener"\)/.test(CR),
+  /window\.open\(outside\.getAttribute\('href'\), '_blank', 'noopener'\)/.test(CR),
 );
 
 // ============================================================
@@ -88,13 +100,13 @@ check('CSS đó chừa ảnh ra (ảnh vẫn để sửa)', /:not\(:has\(img\)\)
 // ============================================================
 // 5. Mở file = khung sửa DÍNH, popup chỉ là đường lui
 // ============================================================
-check('có hàm mở file dùng chung', /function moFileVault\(rel\)/.test(CR));
+check('có hàm mở file dùng chung', /const openBrainFile = \(relPath\) =>/.test(CR));
 // Cắt rộng tay: Thân hàm dài thêm vì có nhánh chính mới + khối chú thích giải thích
 // vì sao. Cắt 700 ký tự như trước là hai indexOf dưới đây cùng ra -1 rồi "-1 < -1" thành sai -
 // test đỏ trong khi hợp đồng không hề đổi.
 const mo = CR.slice(
-  CR.indexOf('function moFileVault(rel)'),
-  CR.indexOf('function moFileVault(rel)') + 1600,
+  CR.indexOf('const openBrainFile = (relPath)'),
+  CR.indexOf('const openBrainFile = (relPath)') + 1600,
 );
 // dời QUYẾT ĐỊNH sang console.js (openVaultPath) để deep-link `#open=` và cú bấm thường
 // dùng chung một luật - trước đó hai đường xử khác nhau nên cùng một file .html lúc mở ra sửa
@@ -102,24 +114,26 @@ const mo = CR.slice(
 // console.js cũ, nên hai check kế tiếp vẫn còn nguyên giá trị.
 check(
   'CANARY: quyết định mở ở đâu nằm ở MỘT chỗ dùng chung, không phải bản sao trong chat-render',
-  mo.indexOf('window.NaotaOpenVaultPath(rel)') >= 0 &&
-    mo.indexOf('window.NaotaOpenVaultPath(rel)') < mo.indexOf('window.NaotaOpenNote(rel)'),
+  mo.indexOf('window.NaotaOpenVaultPath(relPath)') >= 0 &&
+    mo.indexOf('window.NaotaOpenVaultPath(relPath)') < mo.indexOf('window.NaotaOpenNote(relPath)'),
 );
 check(
   'CANARY: đường lui vẫn ưu tiên NaotaOpenNote (khung dính) chứ không phải popup',
-  mo.indexOf('window.NaotaOpenNote(rel)') < mo.indexOf('window.NaotaEditFile(rel)'),
+  mo.indexOf('window.NaotaOpenNote(relPath)') >= 0 &&
+    mo.indexOf('window.NaotaOpenNote(relPath)') < mo.indexOf('window.NaotaEditFile(relPath)'),
 );
 check(
   'màn hẹp thì vẫn dùng popup (không đủ chỗ cho khung dính)',
-  /matchMedia\("\(max-width: 860px\)"\)/.test(mo),
+  /matchMedia\('\(max-width: 860px\)'\)/.test(mo),
 );
 check('popup vẫn còn làm đường lui khi console.js chưa nạp', mo.indexOf('NaotaEditFile') !== -1);
-check('wikilink cũng đi qua đúng hàm đó', /moFileVault\(hit\.rel\)/.test(CR));
-check('link file cũng đi qua đúng hàm đó', /moFileVault\(trimmed\)/.test(CR));
+check('wikilink cũng đi qua đúng hàm đó', /openBrainFile\(match\.rel\)/.test(CR));
+check('link file cũng đi qua đúng hàm đó', /openBrainFile\(cleanPath\)/.test(CR));
 // Không được quay lại gọi thẳng popup từ nhánh link - đó chính là hành vi cũ.
 check(
   'CANARY: nhánh link file không còn gọi thẳng NaotaEditFile',
-  CR.indexOf('window.NaotaEditFile(trimmed)') === -1,
+  CR.indexOf('window.NaotaEditFile(cleanPath)') === -1 &&
+    CR.indexOf('window.NaotaEditFile(trimmed)') === -1,
 );
 
 // ============================================================
@@ -128,18 +142,18 @@ check(
 check('console.js phơi hàm xổ cây ra ngoài', /window\.NaotaRevealInTree = /.test(CONSOLE));
 check(
   'CANARY: đi tới file bằng link thì cây sổ theo',
-  /window\.NaotaOpenNote = function \(brainRel\)[\s\S]{0,1600}_vtRevealInTree\(ceilingRel\)/.test(
+  /window\.NaotaOpenNote = function \(relInBrain\)[\s\S]{0,1600}_vtRevealInTree\(ceilingRel\)/.test(
     CONSOLE,
   ),
 );
 // Đặt trong openNote thì chính cây gọi openNote khi bấm node cũng dựng lại cây - thừa và chớp.
 check(
   'KHÔNG nhét lệnh xổ cây vào trong openNote',
-  !/async function openNote\(rel, it\)[\s\S]{0,1200}_vtRevealInTree/.test(CONSOLE),
+  !/async function openNote\(rel\b[^)]*\)[\s\S]{0,1200}_vtRevealInTree/.test(CONSOLE),
 );
 check(
   'xổ cây bọc try/catch (cây chưa dựng thì không được làm hỏng việc mở file)',
-  /try \{ _vtRevealInTree\(ceilingRel\); \} catch \(e\) \{\}/.test(CONSOLE),
+  /try \{\s*_vtRevealInTree\(ceilingRel\);\s*\} catch (\(\w+\) )?\{\}/.test(CONSOLE),
 );
 
 if (fails.length) {

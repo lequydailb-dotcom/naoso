@@ -158,51 +158,54 @@ function dungVoi(tuDienSan) {
 }
 
 // ---- 2. console.js dựng lại trang Cộng sự khi từ điển về ----
-const i = CON.indexOf('window.addEventListener("naota:i18n", () => {');
-const NGHE = i === -1 ? '' : CON.slice(i, CON.indexOf('\n  });', i));
+const mNghe = /window\.addEventListener\(['"]naota:i18n['"], \(\) => \{/.exec(CON);
+const i = mNghe ? mNghe.index : -1;
+// the listener ends at the first "});" back at its own indentation
+const ind = i === -1 ? '' : CON.slice(CON.lastIndexOf('\n', i) + 1, i);
+const NGHE = i === -1 ? '' : CON.slice(i, CON.indexOf('\n' + ind + '});', i));
 check('tìm thấy bộ nghe naota:i18n của console.js', NGHE.length > 0);
 check(
   'bộ nghe hỏi workspace.js xem khung có dựng khi chưa có từ điển không',
   /NaotaWorkspace\.dungKhiChuaCoTuDien\(\)/.test(NGHE),
 );
-check('chỉ dựng lại khi đang đứng ở trang Cộng sự', /\.active === "workspace"/.test(NGHE));
+check('chỉ dựng lại khi đang đứng ở trang Cộng sự', /\.active === ['"]workspace['"]/.test(NGHE));
 check(
   'dựng lại bằng renderPage (đường tại chỗ đã có, giống lúc đổi brain)',
-  /renderPage\("workspace"\)/.test(NGHE),
+  /renderPage\(['"]workspace['"]\)/.test(NGHE),
 );
 // Lỗi ở đây không được làm hỏng phần còn lại của bộ nghe (đổi ô ngôn ngữ, quét nhãn tĩnh).
 const iw = NGHE.indexOf('dungKhiChuaCoTuDien');
 check(
   'nằm trong try/catch riêng để không chặn phần quét nhãn tĩnh phía sau',
   iw !== -1 &&
-    /try \{[^]*dungKhiChuaCoTuDien[^]*\} catch/.test(NGHE) &&
+    /try \{[^]*dungKhiChuaCoTuDien[^]*\} catch\b/.test(NGHE) &&
     NGHE.indexOf('applyDom') > iw,
 );
 
 // ---- 3. Số note/liên kết ở thanh trên (app.graph_stats) cũng không được kẹt ở mã khoá ----
 // Cùng gốc: số liệu đồ thị về trước từ điển thì t() trả về chính khoá. Thấy trong lúc tái hiện.
 check(
-  'chỉ còn đúng hai chỗ ghi app.graph_stats vào graphStats: veGraphStats và bộ nghe i18n',
-  (APP.match(/graphStats\.textContent = window\.t\("app\.graph_stats"/g) || []).length === 2,
+  'chỉ còn đúng hai chỗ ghi app.graph_stats vào graphStats: drawGraphStats và bộ nghe i18n',
+  (APP.match(/graphStats\.textContent = window\.t\('app\.graph_stats'/g) || []).length === 2,
 );
 check(
-  'veGraphStats nhớ số cuối',
-  /function veGraphStats\(n, l\) \{\s*_graphStatsCuoi = \{ n: n, l: l \};/.test(APP),
+  'drawGraphStats nhớ số cuối',
+  /function drawGraphStats\(num, linkCount\) \{\s*lastGraphStats = \{ n: num, l: linkCount \};/.test(APP),
 );
 check(
-  'cả hai đường cập nhật (tải đồ thị, note mới sinh) đều đi qua veGraphStats',
-  /veGraphStats\(stats\.total_notes, stats\.total_links\)/.test(APP) &&
-    /veGraphStats\(s\.nodes, s\.links\)/.test(APP),
+  'cả hai đường cập nhật (tải đồ thị, note mới sinh) đều đi qua drawGraphStats',
+  /drawGraphStats\(statNums\.total_notes, statNums\.total_links\)/.test(APP) &&
+    /drawGraphStats\(str\.nodes, str\.links\)/.test(APP),
 );
 check(
   'nghe naota:i18n để vẽ lại số đã nhớ',
-  /addEventListener\("naota:i18n", \(\) => \{\s*if \(_graphStatsCuoi\) graphStats\.textContent = window\.t\("app\.graph_stats", _graphStatsCuoi\);/.test(
+  /addEventListener\('naota:i18n', \(\) => \{\s*if \(lastGraphStats\) graphStats\.textContent = window\.t\('app\.graph_stats', lastGraphStats\);/.test(
     APP,
   ),
 );
 check(
   'tải đồ thị lỗi thì xoá số đã nhớ (chuỗi lỗi không bị vẽ đè khi từ điển về)',
-  /catch \(e\) \{ _graphStatsCuoi = null; graphStats\.textContent = window\.t\("models\.err"\)/.test(
+  /catch \(err\) \{\s*lastGraphStats = null;\s*graphStats\.textContent = window\.t\('models\.err'\)/.test(
     APP,
   ),
 );

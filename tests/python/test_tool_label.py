@@ -95,8 +95,7 @@ check(
 ENG = (SERVER / 'engine.py').read_text(encoding='utf-8')
 check(
     'engine API kèm input trong sự kiện tool_call',
-    ENG.count('"type": "tool_call", "name": fn, "input": args') == 1
-    and ENG.count('"input": args}') >= 3,
+    ENG.count("{'type': 'tool_call', 'name': name, 'input': args}") == 3,
 )
 
 # Antigravity (agy 1.5.15): parameters come in PascalCase. A lowercase-only

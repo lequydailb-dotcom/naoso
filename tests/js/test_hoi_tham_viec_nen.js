@@ -33,7 +33,10 @@ check(
   'dải trạng thái đẩy voice_count sang app',
   /window\.NaotaOrb\.setVoiceJobs\(\(d && d\.voice_count\) \|\| 0\)/.test(strip),
 );
-check('app nhận qua NaotaOrb.setVoiceJobs', /setVoiceJobs: \(n\) => datSoViecGiong\(n\)/.test(app));
+check(
+  'app nhận qua NaotaOrb.setVoiceJobs',
+  /setVoiceJobs: \(num\) => setVoiceJobCount\(num\)/.test(app),
+);
 check(
   'có câu hỏi thăm trong cả hai ngôn ngữ',
   !!vi['app.voice_cho_viec'] &&
@@ -59,7 +62,7 @@ check(
 
 // ---- 2. Nhấc nguyên khối logic ra chạy thật ----
 const m = app.match(
-  /let _soViecGiong = 0[\s\S]*?\n_hoiThamTimer = setInterval\(hoiThamViecNen, 2000\);/,
+  /let voiceJobCount = 0[\s\S]*?\ncheckInTimer = setInterval\(checkBackgroundJobs, 2000\);/,
 );
 check('tìm được khối hỏi thăm trong app.js', !!m);
 
@@ -79,18 +82,18 @@ const winGia = {
       : 'Em vẫn đang xem, chờ chút nhé.|Chưa xong đâu, đợi em tí.',
 };
 const api = new Function(
-  'handsFree',
+  'talkMode',
   'voice',
-  'turn',
+  'turnTaker',
   'window',
   'setInterval',
   'Date',
   (m ? m[0] : '') +
     `
   return {
-    dat: datSoViecGiong, hoi: hoiThamViecNen, nhip: nhipHoiTham,
-    ranhTay: (v) => { handsFree = v; },
-    xem: () => ({ so: _soViecGiong, lan: _lanHoiTham, moc: _mocViecGiong })
+    dat: setVoiceJobCount, hoi: checkBackgroundJobs, nhip: scheduleCheckIn,
+    ranhTay: (v) => { talkMode = v; },
+    xem: () => ({ so: voiceJobCount, lan: checkInCount, moc: voiceJobMark })
   };`,
 )(true, voiceGia, turnGia, winGia, () => 0, { now: () => gio });
 

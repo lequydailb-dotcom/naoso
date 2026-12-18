@@ -374,18 +374,22 @@ check(
 );
 check(
   'thẻ trợ lý vẽ huy hiệu ở ô riêng, tách khỏi công tắc Auto',
-  /badgeHtml\(S\.jc\[x\.slug\]\)/.test(ws) &&
-    ws.indexOf('badgeHtml(S.jc[x.slug])') <
-      ws.indexOf('rowToggleHtml(he ? coreAutoRow(x) : S.rs[x.slug]'),
+  /badgeHtml\(view\.jc\[member\.slug\]\)/.test(ws) &&
+    /<span class="ws-item-tt">\$\{info\.badge\}<\/span>/.test(ws) &&
+    /<div class="ws-item-end">\$\{timeHtml\(member\.last_chat_at\)\}\$\{muteMarkHtml\(member\)\}\$\{toggle\}<\/div>/.test(
+      ws,
+    ) &&
+    ws.indexOf('badgeHtml(view.jc[member.slug])') <
+      ws.indexOf('rowToggleHtml(isCore ? coreAutoEntry(member) : view.rs[member.slug]'),
 );
 check(
   'huy hiệu tải lại theo cùng sự kiện với tab Công việc',
-  /\["naota:team-event", "naota:sessions-changed", "naota:agent-jobs-changed"\]/.test(ws) &&
-    /function henDemViec\(\)[\s\S]{0,800}800\)/.test(ws),
+  /\['naota:team-event', 'naota:sessions-changed', 'naota:agent-jobs-changed'\]/.test(ws) &&
+    /function scheduleJobCounts\(\)[\s\S]{0,800}800\)/.test(ws),
 );
 check(
   'rời trang Cộng sự gỡ tab Công việc',
-  /function roi\(\) \{[\s\S]{0,400}_congViec\.destroy\(\); _congViec = null;/.test(ws),
+  /function leavePage\(\) \{[\s\S]{0,400}jobsPanel\.destroy\(\);\s*jobsPanel = null;/.test(ws),
 );
 
 // ───────────── gắn thật: lọc, phân trang, thao tác, đồng bộ trực tiếp ─────────────
@@ -1011,12 +1015,14 @@ function field(cls, value) {
   mW.destroy();
   check(
     'workspace opens a workflow from the Jobs tab',
-    /openWorkflow: function \(wfSlug, sid\) \{ if \(wfSlug\) openCommand\("workflow"/.test(ws),
+    /openWorkflow: function \(wfSlug, sessionId\) \{\s*if \(wfSlug\) requestOpen\('workflow'/.test(
+      ws,
+    ),
   );
 
   check(
     "workspace passes the open chat's turn to the tab",
-    /liveTurn: function \(\) \{ return window\.NaotaChatLive/.test(ws),
+    /liveTurn: function \(\) \{\s*return window\.NaotaChatLive/.test(ws),
   );
 
   console.log(fails ? '\nĐỎ ' + fails + ' mục' : '\nTất cả xanh.');

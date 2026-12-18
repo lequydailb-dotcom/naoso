@@ -148,7 +148,7 @@ check('thu hồi id không có thì báo false', cfg.revoke_api_token('tok_khong
 _CFG_SRC = (ROOT / 'server' / 'config.py').read_text(encoding='utf-8')
 check(
     'CANARY: so token bằng compare_digest, không so chuỗi',
-    'secrets.compare_digest(str(x.get("hash") or ""), h)' in _CFG_SRC,
+    "secrets.compare_digest(str(entry.get('hash') or ''), digest)" in _CFG_SRC,
 )
 check('băm bằng sha256', 'hashlib.sha256' in _CFG_SRC)
 

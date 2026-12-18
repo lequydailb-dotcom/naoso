@@ -13,6 +13,7 @@ lâu").
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import re
 import sys
 import tempfile
 import time
@@ -171,7 +172,8 @@ js = (Path(ROOT) / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
 body = js[js.index('function renderInbox(') : js.index('function filterState(')]
 check(
     'the inbox does not wait for the accounts before asking for the list',
-    'tai(false, tk)' in body and '.then(function () { paintHead(); tai();' not in body,
+    'load(false, accountsReady)' in body
+    and re.search(r'\.then\(function \(\) \{\s*paintHead\(\);\s*load\(\);', body) is None,
 )
 
 # ---- the routes still answer ----------------------------------------------------------------------------------------------

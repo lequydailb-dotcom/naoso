@@ -322,7 +322,7 @@ src_hub = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 i = src_hub.index('def _store_mtime')
 check(
     'hub nhận ra kho gói và sổ đã gỡ cũng đổi được danh sách tool',
-    '"packs"' in src_hub[i : i + 900] and 'core-off.json' in src_hub[i : i + 900],
+    "'packs'" in src_hub[i : i + 900] and 'core-off.json' in src_hub[i : i + 900],
 )
 
 # Endpoint gói nằm ở routes/packs.py (bóc riêng), main.py chỉ gọi register.

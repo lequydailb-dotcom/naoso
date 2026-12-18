@@ -137,8 +137,8 @@ check(
 rt = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check(
     'the guard sits with the engine-notice gate, so a hit is a failed turn the owner is told about',
-    'if isinstance(out, dict) and leak_notice(out.get("text"), cfg):' in rt
-    and rt.index('leak_notice(out.get') > rt.index('out = engine_notice(out.get("text"))'),
+    "if isinstance(out, dict) and leak_notice(out.get('text'), cfg):" in rt
+    and rt.index('leak_notice(out.get') > rt.index("out = engine_notice(out.get('text'))"),
 )
 
 if fails:

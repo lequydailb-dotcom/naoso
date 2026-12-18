@@ -51,7 +51,11 @@ for ten in ('openApikeyFlow', 'openOauthFlow', 'openQrFlow'):
     check(f'{ten} có vẽ khối cảnh báo rủi ro (conn-risk)', 'conn-risk' in than)
     check(
         f'{ten} chỉ vẽ khi connector THẬT SỰ có cảnh báo (không hiện hộp rỗng)',
-        re.search(r'con\.risk\s*\?', than) is not None,
+        # the connector is the function's 2nd parameter, whatever its name
+        re.search(
+            re.escape(re.search(rf'function {ten}\(\w+, (\w+)', js).group(1)) + r'\.risk\s*\?', than
+        )
+        is not None,
     )
 
 # ---- catalog: mọi connector rủi ro cao phải có cảnh báo ----

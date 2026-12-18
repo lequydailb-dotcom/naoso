@@ -119,8 +119,8 @@ check(
 const tj = read('teams.js');
 check(
   'team Done / Delete use the same marks, Delete all asks first',
-  tj.includes('call("POST", "/jobs/marks", { brain: brain(), ids: ids, state: state })') &&
-    tj.includes('tw("teams.archive_clear_confirm"'),
+  /request\('POST', '\/jobs\/marks', \{\s*brain: currentBrain\(\),\s*ids: idList,\s*state: stateVal,?\s*\}\)/.test(tj) &&
+    tj.includes("tr('teams.archive_clear_confirm'"),
 );
 
 // ---- reasoning and private chat ----
@@ -135,7 +135,7 @@ check(
 check(
   'from a team the editor has Message privately',
   st.includes('opts.chatButton && a && a.slug') &&
-    tj.includes('St.editAgent({ slug: slug }, { chatButton: true,') &&
+    /STUDIO\.editAgent\(\s*\{ slug: slugVal \},\s*\{\s*chatButton: true,/.test(tj) &&
     tj.includes('data-agent-chat="'),
 );
 const mp = read('model-picker.js');

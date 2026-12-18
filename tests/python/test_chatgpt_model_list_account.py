@@ -15,6 +15,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -268,16 +269,14 @@ check(
 
 # ---- 10. the Models page picker asks again on every open ----
 console = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-picker = console[
-    console.index('const ML = window.NaotaModelList;') : console.index(
-        'Background model: the composer-style'
-    )
-]
+_ml = re.search(r'const (\w+) = window\.NaotaModelList;', console)
+ML = _ml.group(1)
+picker = console[_ml.start() : console.index('Background model: the composer-style')]
 check(
     'the Models page picker asks the server on every open (refresh), not only when nothing is cached',
-    'ML.refresh(pid)' in picker and 'ids == null && ML' not in picker,
+    ML + '.refresh(pid)' in picker and 'ids == null && ' + ML not in picker,
 )
-check('...and says it is loading while it asks', 'loading ? wait' in picker)
+check('...and says it is loading while it asks', 'loading ? loadingHtml' in picker)
 
 print()
 if _fails:

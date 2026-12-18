@@ -19,13 +19,15 @@ const check = (name, cond) => {
 };
 
 const con = fs.readFileSync(path.join(DASH, 'console.js'), 'utf8');
-const nav = (con.match(/\n  function navigateTo\(id\) \{[\s\S]*?\n  \}\n/) || [''])[0];
+const nav = (con.match(/\n\tfunction navigateTo\(id\) \{[\s\S]*?\n\t\}\n/) || [''])[0];
 check('found navigateTo', nav.length > 500);
-check('CANARY: navigateTo runs the swap directly', /\n    swap\(\);\n  \}\n$/.test(nav));
+check('CANARY: navigateTo runs the swap directly', /\n\t\tswap\(\);\n\t\}\n$/.test(nav));
 check('navigateTo starts no view transition', !/startViewTransition/.test(nav));
 check(
   'the swap is still one function, with the old page cleaned up first',
-  /const swap = \(\) => \{\n\s*const leave = _pageLeave; _pageLeave = null;/.test(nav),
+  /const swap = \(\) => \{\n\s*const (\w+) = _pageLeave;\s*_pageLeave = null;\s*if \(\1\)/.test(
+    nav,
+  ),
 );
 
 // Nothing else in the dashboard may wrap a page change in a transition either, and no stylesheet may time one.

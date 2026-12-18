@@ -26,9 +26,9 @@ const cut = (from, to) => {
 };
 
 // ───────────── giờ nhắn gần nhất ─────────────
-const gioSrc = cut('  function gioNgan(ts, now) {', '  function gioNhanHtml(ts) {');
+const gioSrc = cut('\tfunction shortTime(stamp, now) {', '\tfunction timeHtml(stamp) {');
 const g = vm.createContext({ t: (k) => (k === 'ws.yesterday' ? vi['ws.yesterday'] : k) });
-vm.runInContext(gioSrc + '\nglobalThis.gioNgan = gioNgan;', g);
+vm.runInContext(gioSrc + '\nglobalThis.gioNgan = shortTime;', g);
 const now = new Date(2026, 9, 14, 22, 30).getTime();
 const at = (y, m, d, hh, mm) => new Date(y, m, d, hh, mm).getTime() / 1000;
 check(
@@ -48,13 +48,16 @@ check(
 );
 check(
   'thẻ trợ lý: giờ nhỏ đứng cùng cụm với công tắc Auto ở góc dưới phải, chỉ ở tab Trợ lý',
-  /\(laAgent \? '<div class="ws-item-end">' \+ gioNhanHtml\(x\.last_chat_at\) \+/.test(src) &&
-    !/'<\/strong>' \+\s*\(he \? '<span class="ws-sys">'[^\n]*gioNhanHtml/.test(src) &&
-    /var laAgent = S\.loai === "agent";/.test(src),
+  /\(isAgent \? rowCorner\(member, isCore\) : ''\)/.test(src) &&
+    /return `<div class="ws-item-end">\$\{timeHtml\(member\.last_chat_at\)\}/.test(src) &&
+    !/<\/strong>[^\n]*timeHtml/.test(src) &&
+    /var isAgent = view\.loai === 'agent';/.test(src),
 );
 check(
   'xong một lượt chat: giờ trên thẻ đổi ngay',
-  /function onTurnDone\(sid\) \{[\s\S]{0,400}ag\.last_chat_at = Date\.now\(\) \/ 1000/.test(src),
+  /function turnEnded\(sessionId\) \{[\s\S]{0,400}partner\.last_chat_at = Date\.now\(\) \/ 1000/.test(
+    src,
+  ),
 );
 check(
   'CSS: tên co giãn; giờ nhỏ 12px, không phóng to trên màn hẹp',
@@ -65,7 +68,7 @@ check(
 );
 
 // ───────────── cột phải mặc định ẩn, nhớ lựa chọn ─────────────
-const phaiSrc = cut('  function manRong() {', '  // ---------- kéo đường biên');
+const phaiSrc = cut('\tfunction isWide() {', '\tvar COLUMNS = {');
 function dungPhai(narrow, saved) {
   const cls = new Set();
   const store = saved == null ? {} : { naota_ws_right: saved };
@@ -79,7 +82,7 @@ function dungPhai(narrow, saved) {
     },
   };
   const ctx = vm.createContext({
-    S: { el: { querySelector: () => page } },
+    view: { el: { querySelector: () => page } },
     window: { matchMedia: () => ({ matches: narrow }) },
     localStorage: {
       getItem: (k) => (k in store ? store[k] : null),
@@ -89,7 +92,8 @@ function dungPhai(narrow, saved) {
     },
   });
   vm.runInContext(
-    phaiSrc + '\nglobalThis.api = { manRong, nhoPhaiHien, phaiDangHien, datPhai };',
+    phaiSrc +
+      '\nglobalThis.api = { manRong: isWide, nhoPhaiHien: rightRemembered, phaiDangHien: rightVisible, datPhai: setRight };',
     ctx,
   );
   return { api: ctx.api, cls, store, page };
@@ -117,11 +121,11 @@ check(
 );
 check(
   'render: màn rộng mặc định thêm right-open khi chưa nhớ hiện',
-  /if \(manRong\(\) && !nhoPhaiHien\(\)\) page\.classList\.add\("right-open"\);/.test(src),
+  /if \(isWide\(\) && !rightRemembered\(\)\) pageEl\.classList\.add\('right-open'\);/.test(src),
 );
 
 // ───────────── kéo đường biên ─────────────
-const keoSrc = cut('  var BE_RONG = {', '  function thuGonCaiDat() {');
+const keoSrc = cut('\tvar COLUMNS = {', '\tfunction foldRight() {');
 const props = {},
   store2 = {};
 const handlers = {};
@@ -161,10 +165,10 @@ const page2 = {
   querySelector: () => cot,
 };
 const k = vm.createContext({
-  S: { el: null },
+  view: { el: null },
   document: { getElementById: () => null },
-  heptLai: () => false,
-  esc: String,
+  isDrawerWidth: () => false,
+  escapeHtml: String,
   localStorage: {
     getItem: (x) => store2[x] || null,
     setItem: (x, v) => {
@@ -175,7 +179,11 @@ const k = vm.createContext({
     },
   },
 });
-vm.runInContext(keoSrc + '\nglobalThis.api = { chanBeRong, apBeRong, noiKeoBien };', k);
+vm.runInContext(
+  keoSrc +
+    '\nglobalThis.api = { chanBeRong: clampWidth, apBeRong: restoreWidths, noiKeoBien: wireResizers };',
+  k,
+);
 k.api.noiKeoBien(page2);
 handlers.pointerdown({ button: 0, clientX: 300, preventDefault() {}, pointerId: 1 });
 handlers.pointermove({ clientX: 380 });
@@ -236,19 +244,19 @@ check(
 // Rà soát trước khi phát hành.
 check(
   'đổi khổ màn: đặt lại right-open theo nghĩa mới (màn hẹp đóng ngăn, màn rộng theo lựa chọn)',
-  /function theoKhoMan\(\)[\s\S]{0,600}page\.classList\.toggle\("right-open", manRong\(\) \? !nhoPhaiHien\(\) : false\)/.test(
+  /function followWidth\(\)[\s\S]{0,600}pageEl\.classList\.toggle\('right-open', isWide\(\) \? !rightRemembered\(\) : false\)/.test(
     src,
-  ) && /mq\.addEventListener\("change", doi\)/.test(src),
+  ) && /query\.addEventListener\('change', onChange\)/.test(src),
 );
 check(
   'lưu cài đặt không thu cột phải khi chủ đã chọn hiện',
-  /function thuGonCaiDat\(\) \{[\s\S]{0,200}if \(manRong\(\) && nhoPhaiHien\(\)\) return;/.test(
+  /function foldRight\(\) \{[\s\S]{0,200}if \(isWide\(\) && rightRemembered\(\)\) return;/.test(
     src,
   ),
 );
 check(
   'rời tab Công việc thì gỡ tab đó',
-  /if \(S\.tabPhai === "viec"\) ganCongViec\(dangChon\(\)\);[\s\S]{0,300}else if \(_congViec\) \{ _congViec\.destroy\(\); _congViec = null; \}/.test(
+  /if \(view\.tabPhai === 'viec'\) mountJobs\(selectedItem\(\)\);[\s\S]{0,300}else if \(jobsPanel\) \{\s*jobsPanel\.destroy\(\);\s*jobsPanel = null;\s*\}/.test(
     src,
   ),
 );
@@ -260,7 +268,7 @@ check(
   const k3 = vm.createContext({
     getComputedStyle: () => ({ display: 'block', position: 'relative' }),
   });
-  vm.runInContext(keoSrc + '\nglobalThis.chan = chanBeRong;', k3);
+  vm.runInContext(keoSrc + '\nglobalThis.chan = clampWidth;', k3);
   check(
     'kéo hai cột: khung chat giữa luôn còn ít nhất 360px',
     k3.chan('left', 900, page3) === 340,
@@ -275,7 +283,7 @@ check(
 );
 check(
   'tay kéo là separator có nhãn, focus được',
-  /role="separator" aria-orientation="vertical" tabindex="0"/.test(src),
+  /role="separator" ` \+\s*`aria-orientation="vertical" tabindex="0"/.test(src),
 );
 check(
   'i18n đủ vi/en',

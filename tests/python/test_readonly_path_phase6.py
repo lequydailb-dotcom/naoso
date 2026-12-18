@@ -606,11 +606,12 @@ def test_main_executor_uses_two_model_rounds_one_tool_and_provenance(tmp_path, m
 
 
 def test_phase6_defaults_and_migration_are_non_impacting(tmp_path):
-    source = (SERVER / 'config.py').read_text(encoding='utf-8')
-    assert '"mode": "shadow"' in source
-    block = source.split('"readonly_canary":', 1)[1]
-    assert '"allocation_basis_points": 0' in block
-    assert '"capability_profiles": []' in block
+    import config
+
+    assert config._DEFAULT['context_runtime']['mode'] == 'shadow'
+    block = config._DEFAULT['context_runtime']['readonly_canary']
+    assert block['allocation_basis_points'] == 0
+    assert block['capability_profiles'] == []
 
     runtime = ObserveRuntime(tmp_path, settings_reader=lambda: _settings())
     runtime._conn()

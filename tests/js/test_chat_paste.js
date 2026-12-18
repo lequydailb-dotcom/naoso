@@ -34,18 +34,18 @@ check('Windows line endings count the same', () => {
 check('the main chat asks instead of turning text into a file', () => {
   const app = read('app.js');
   assert.ok(!app.includes('PASTE_TXT_CHARS'), 'old 1500-char limit is gone');
-  assert.match(app, /if \(e\.defaultPrevented \|\| e\.target !== chatInput\) return;/);
-  assert.match(app, /if \(!paste \|\| !paste\.isLong\(txt\)\) return;/);
+  assert.match(app, /if \(ev\.defaultPrevented \|\| ev\.target !== chatInput\) return;/);
+  assert.match(app, /if \(!pasteApi \|\| !pasteApi\.isLong\(pastedText\)\) return;/);
   assert.match(
     app,
-    /paste\.offer\(txt, \(value\) => paste\.insertAt\(chatInput, range, value\), pasteAsTxt\)/,
+    /pasteApi\.offer\(pastedText, \(val\) => pasteApi\.insertAt\(chatInput, selRange, val\), pasteAsTextFile\)/,
   );
 });
 check('the team chat uses the same dialog', () => {
   const tj = read('teams.js');
   assert.ok(!tj.includes('PASTE_TXT_CHARS'));
-  assert.ok(tj.includes('paste.isLong(txt)') && tj.includes('paste.offer(txt,'));
-  assert.ok(tj.includes('attachFiles([paste.textFile(value)])'));
+  assert.ok(tj.includes('pasteText.isLong(txtVal)') && /pasteText\.offer\(\s*txtVal,/.test(tj));
+  assert.ok(tj.includes('addAttachments([pasteText.textFile(valueText)])'));
 });
 check('chat-paste.js loads before app.js', () => {
   const html = read('index.html');

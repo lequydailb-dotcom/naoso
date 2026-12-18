@@ -24,16 +24,17 @@ function check(name, cond, extra) {
 }
 
 // Pull the function out of the IIFE and run it with tiny stand-ins for the page helpers.
-const start = SRC.indexOf('  function statusRow(parts) {');
-const end = SRC.indexOf('\n  }\n', start) + 4;
-check('statusRow exists', start > 0 && end > start);
+// The row counter (a one-line helper) sits right above the function; the file is tab-indented.
+const start = SRC.indexOf('\tconst countPendingRows = ');
+const end = SRC.indexOf('\n\t}\n', SRC.indexOf('\tfunction statusSummary(parts) {')) + 4;
+check('statusSummary exists', start > 0 && end > start);
 const ctx = {
   window: { t: (k, o) => k + (o && o.count !== undefined ? ':' + o.count : '') },
-  esc: (s) => String(s).replace(/</g, '&lt;'),
+  escHtml: (s) => String(s).replace(/</g, '&lt;'),
   ic: (n) => '<i ' + n + '>',
 };
 vm.createContext(ctx);
-vm.runInContext(SRC.slice(start, end) + '\nthis.statusRow = statusRow;', ctx);
+vm.runInContext(SRC.slice(start, end) + '\nthis.statusRow = statusSummary;', ctx);
 const row = ctx.statusRow;
 
 check('nothing to report: no row at all', row({ err: ['', ''], warn: [''], wait: [''] }) === '');
@@ -54,21 +55,22 @@ check('the long text itself is never on the card row', !r.includes('cb-err'));
 
 check(
   'the card renders the status row instead of the raw blocks',
-  SRC.includes(
-    'statusRow({ err: [loiTen, mat, lluot, loi], warn: [riengTu, cbao], wait: [cho] })',
-  ) && !SRC.includes('cho + loiTen + riengTu + mat + lluot + cbao + loi +\n'),
+  /statusSummary\(\{\s*err: \[alerts\.identity, alerts\.agentMissing, alerts\.turnError, alerts\.lastError\],\s*warn: \[alerts\.privacy, alerts\.turnWarning\],\s*wait: \[alerts\.pending\],\s*\}\)/.test(
+    SRC,
+  ) && !/cardHeader\(bot\) \+[^;]*alerts\./.test(SRC),
 );
 check(
   'the popup gets the waiting rows and the full blocks, and wires allow/ignore',
-  /function openStatus\(b, pending, rest\)/.test(SRC) &&
-    SRC.includes('openStatus(b, cho, stRest)') &&
-    SRC.includes('settle(true)') &&
-    SRC.includes('settle(false)'),
+  /function openStatusDialog\(bot, pendingHtml, detailsHtml\)/.test(SRC) &&
+    SRC.includes('openStatusDialog(bot, alerts.pending, details)') &&
+    SRC.includes('decide(true)') &&
+    SRC.includes('decide(false)'),
 );
 check(
   'errors are no longer cut at 160/200 characters for the popup',
-  SRC.includes('String(b.loi_luot).slice(0, 2000)') &&
-    SRC.includes('String(st.last_error).slice(0, 2000)'),
+  SRC.includes('const clip = (text) => String(text).slice(0, 2000);') &&
+    SRC.includes('clip(bot.loi_luot)') &&
+    SRC.includes('clip(status.last_error)'),
 );
 check(
   'long words and links wrap instead of running out of the card',
@@ -82,8 +84,8 @@ check(
 check(
   'the bot menu names the import action for each account that can import old messages',
   SRC.includes('class="cb-nhap-cu"') &&
-    SRC.includes('window.t("ht.nhap_cu")') &&
-    SRC.includes('querySelectorAll(".cb-kenh-nhap-cu, .cb-nhap-cu")'),
+    SRC.includes("window.t('ht.nhap_cu')") &&
+    SRC.includes("querySelectorAll('.cb-kenh-nhap-cu, .cb-nhap-cu')"),
 );
 for (const k of ['cb.st_title', 'cb.st_open', 'cb.st_err', 'cb.st_warn', 'cb.st_wait'])
   check('i18n key in vi and en: ' + k, !!VI[k] && !!EN[k]);

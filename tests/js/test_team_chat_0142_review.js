@@ -111,11 +111,11 @@ check(
 );
 check(
   'khung soạn: phím lên/xuống/Enter/Tab/Escape cho gợi ý, không gửi khi đang chọn, bỏ qua bộ gõ (IME)',
-  /function sugKey\(e\)[\s\S]{0,300}e\.isComposing \|\| e\.keyCode === 229/.test(teamsJs) &&
-    /ArrowDown[\s\S]{0,400}pickMention\(S\.sugKeys/.test(teamsJs) &&
-    /classList\.contains\("tm-input"\) && sugKey\(e\)\) return;/.test(teamsJs) &&
-    teamsJs.indexOf('contains("tm-input") && sugKey(e)') <
-      teamsJs.indexOf('if (e.key === "Escape" && S.side)'),
+  /function handleSuggestKey\(ev\)[\s\S]{0,300}ev\.isComposing \|\|\s*ev\.keyCode === 229/.test(teamsJs) &&
+    /ArrowDown[\s\S]{0,400}chooseMention\(state\.sugKeys/.test(teamsJs) &&
+    /classList\.contains\('tm-input'\) && handleSuggestKey\(ev\)\)\s*return;/.test(teamsJs) &&
+    teamsJs.indexOf("contains('tm-input') && handleSuggestKey(ev)") <
+      teamsJs.indexOf("if (ev.key === 'Escape' && state.side)"),
 );
 check(
   'gợi ý là listbox có aria-activedescendant',
@@ -306,9 +306,9 @@ check(
 );
 check(
   'Tạo nhóm gửi mã yêu cầu chống trùng, tạo xong focus khung soạn',
-  teamsJs.includes('client_req_id: st.reqId') &&
-    /S\.focusComposer = true;[\s\S]{0,120}openTeam/.test(teamsJs) &&
-    /if \(S\.focusComposer && !off\)/.test(teamsJs),
+  teamsJs.includes('client_req_id: stateObj.reqId') &&
+    /state\.focusComposer = true;[\s\S]{0,120}selectTeam/.test(teamsJs) &&
+    /if \(state\.focusComposer && !isOff\)/.test(teamsJs),
 );
 check(
   'chữ mới của hộp chọn và gợi ý tối thiểu 16px',
@@ -324,19 +324,19 @@ check(
 // ───────────── kết nối lại: tải lại nhóm đang mở ─────────────
 check(
   'socket nối lại phát team_resync',
-  /if \(_daChao\) \{ try \{ window\.dispatchEvent\(new CustomEvent\("naota:team-event", \{ detail: \{ type: "team_resync" \} \}\)\)/.test(
+  /if \(greetedOnce\) \{\s*try \{\s*window\.dispatchEvent\(\s*new CustomEvent\('naota:team-event', \{ detail: \{ type: 'team_resync' \} \}\),?\s*\);/.test(
     appJs,
   ),
 );
 check(
   'trang Nhóm nhận team_resync: tải lại tin, hàng việc, nhóm',
-  /d\.type === "team_resync"\)[\s\S]{0,260}loadMsgs\(false\); loadQueue\(\); loadTeam\(\);/.test(
+  /data\.type === 'team_resync'\)[\s\S]{0,260}fetchMessages\(false\);\s*fetchQueue\(\);\s*fetchTeam\(\);/.test(
     teamsJs,
   ),
 );
 check(
   'Auto đổi ở nơi khác: trang Nhóm đọc lại thành viên',
-  teamsJs.includes('addEventListener("naota:resonance-agents-changed"'),
+  teamsJs.includes("addEventListener('naota:resonance-agents-changed'"),
 );
 
 // ───────────── review độc lập ─────────────
@@ -390,13 +390,13 @@ check(
 const wsJs = fs.readFileSync(path.join(ROOT, 'dashboard', 'workspace.js'), 'utf8');
 check(
   'review #6: đếm việc chỉ khi danh sách trợ lý đang hiện và tab đang mở',
-  /function henDemViec\(\) \{[\s\S]{0,400}S\.loai !== "agent"[\s\S]{0,80}document\.hidden/.test(
+  /function scheduleJobCounts\(\) \{[\s\S]{0,400}view\.loai !== 'agent'[\s\S]{0,80}document\.hidden/.test(
     wsJs,
   ),
 );
 check(
   'lọc theo việc đã xong: thanh lọc và nhãn hiện tên việc (không hiện mã)',
-  /S\.filterTask && r\.j\.task && r\.j\.task\.id\)[\s\S]{0,200}S\.taskTitles\[r\.j\.task\.id\]/.test(
+  /state\.filterTask && resp\.j\.task && resp\.j\.task\.id\)[\s\S]{0,200}state\.taskTitles\[resp\.j\.task\.id\]/.test(
     teamsJs,
   ),
 );
@@ -413,15 +413,15 @@ check(
 );
 check(
   'Thử lại: phản hồi 200 có trạng thái mới thì mở khoá nút, không chỉ trông vào gói WS',
-  /x\.agent_key === d\.retryKey && x\.status !== "error"\) delete S\.retrying\[rk\]/.test(teamsJs),
+  /it\.agent_key === data\.retryKey && it\.status !== 'error'\)\s*delete state\.retrying\[rankKey\]/.test(teamsJs),
 );
 check(
   'hộp chọn: chọn xong focus lại đúng ô, Escape đóng được cả khi focus ở ngoài',
-  /function pickToggle\(slug\)[\s\S]{0,900}back\.focus\(\{ preventScroll: true \}\)/.test(
+  /function pickerToggle\(slugVal\)[\s\S]{0,900}goBack\.focus\(\{ preventScroll: true \}\)/.test(
     teamsJs,
   ) &&
-    /document\.addEventListener\("keydown", pickEsc, true\)/.test(teamsJs) &&
-    /document\.removeEventListener\("keydown", pickEsc, true\)/.test(teamsJs),
+    /document\.addEventListener\('keydown', onPickerEscape, true\)/.test(teamsJs) &&
+    /document\.removeEventListener\('keydown', onPickerEscape, true\)/.test(teamsJs),
 );
 // chọn tới người thứ ba ở dưới thấp thì cả hộp chọn bị cuộn (tiêu đề trôi mất, đáy hộp trống). Ô tick ẩn phải nằm
 // trong dòng của nó (.tmp-row position: relative) và hộp không được cuộn bằng code (overflow: clip).
@@ -433,13 +433,14 @@ check(
 );
 check(
   'ghi chú cho chủ đọc không bị lọc (chỉ lọc mã như daily_cap)',
-  teamsJs.includes('return !/^[a-z_]+$/.test(n);'),
+  teamsJs.includes('return !/^[a-z_]+$/.test(cnt);'),
 );
 const consoleJs = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
 check(
   'Vị trí file ở trang Cộng sự: mở trang Tệp tin (không còn tab Thư mục)',
-  /if \(workspace\) \{[\s\S]{0,300}window\.NaotaNav\.go\("files"\)/.test(consoleJs) &&
-    !/\[data-rtab="files"\]'\)\?\.click\(\)/.test(consoleJs),
+  /if \(workspace\) \{[\s\S]{0,300}window\.NaotaNav\.go\(['"]files['"]\)/.test(consoleJs) &&
+    !/\[data-rtab="files"\]['"]\)\?\.click\(\)/.test(consoleJs) &&
+    !/\[data-rtab=\\?['"]files\\?['"]\]/.test(consoleJs),
 );
 
 // ───────────── i18n đủ hai thứ tiếng ─────────────

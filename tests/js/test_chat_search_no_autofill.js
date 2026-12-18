@@ -39,9 +39,12 @@ function grab(name) {
 
 const ctx = {};
 vm.createContext(ctx);
-vm.runInContext(grab('chatSearchAttrs') + '\n' + grab('isAutofilled'), ctx);
+vm.runInContext(
+  [grab('attempt'), grab('searchInputAttributes'), grab('wasAutofilled')].join('\n'),
+  ctx,
+);
 
-const attrs = ctx.chatSearchAttrs();
+const attrs = ctx.searchInputAttributes();
 check('ô tìm có type="search"', /\btype="search"/.test(attrs));
 check('ô tìm có autocomplete="off"', /\bautocomplete="off"/.test(attrs));
 check('ô tìm có name riêng, không giống tên đăng nhập', /\bname="naota-chat-q"/.test(attrs));
@@ -50,12 +53,17 @@ check(
   /data-lpignore="true"/.test(attrs) && /data-1p-ignore/.test(attrs),
 );
 
-// Cả hai chỗ dựng ô tìm (trang Trò chuyện và cột lịch sử gọn của cộng sự) đều phải gắn bộ thuộc tính.
+// Một hàm dựng ô tìm dùng chung cho trang Trò chuyện và cột lịch sử gọn của cộng sự; nó phải gắn bộ
+// thuộc tính, và cả hai chế độ của cột đều đi qua hàm đó.
 const builds = SRC.match(/<input class="cside-search"[^\n]*/g) || [];
-check('có đủ hai chỗ dựng ô tìm', builds.length === 2);
+check('chỉ một chỗ dựng ô tìm, dùng chung', builds.length === 1);
 check(
-  'cả hai chỗ đều gắn chatSearchAttrs()',
-  builds.every((l) => l.includes('chatSearchAttrs()')),
+  'chỗ dựng đó gắn searchInputAttributes()',
+  builds.every((l) => l.includes('${searchInputAttributes()}')),
+);
+check(
+  'cả cột gọn lẫn cột đầy đủ đều dựng qua chatPaneHtml',
+  /compact\s*\? chatPaneHtml\(true, 'on'\)\s*: sideTabsHtml\(\) \+ chatPaneHtml\(false, ''\)/.test(SRC),
 );
 
 // isAutofilled: nhận cả :autofill chuẩn lẫn :-webkit-autofill, và không ném lỗi khi trình duyệt
@@ -71,22 +79,22 @@ function fakeEl(on) {
     },
   };
 }
-check('nhận :autofill', ctx.isAutofilled(fakeEl(':autofill')) === true);
-check('nhận :-webkit-autofill', ctx.isAutofilled(fakeEl(':-webkit-autofill')) === true);
-check('ô người dùng gõ thì không coi là tự điền', ctx.isAutofilled(fakeEl(null)) === false);
+check('nhận :autofill', ctx.wasAutofilled(fakeEl(':autofill')) === true);
+check('nhận :-webkit-autofill', ctx.wasAutofilled(fakeEl(':-webkit-autofill')) === true);
+check('ô người dùng gõ thì không coi là tự điền', ctx.wasAutofilled(fakeEl(null)) === false);
 check(
   'trình duyệt không hiểu :autofill vẫn không ném lỗi',
-  ctx.isAutofilled(fakeEl('throw-std')) === false,
+  ctx.wasAutofilled(fakeEl('throw-std')) === false,
 );
 
 // Handler: xoá chữ tự điền trước khi tìm, và nghe cả change (Chrome phát cả hai khi tự điền).
-const wire = grab('noiODoTimVaNutMoi');
+const wire = grab('wireSearchAndNew');
 check(
   'handler nghe cả input lẫn change',
-  /searchEl\.oninput = searchEl\.onchange = function/.test(wire),
+  /searchBox\.oninput = searchBox\.onchange = \(\) =>/.test(wire),
 );
-const iClear = wire.indexOf('isAutofilled(searchEl)) searchEl.value = ""');
-const iSearch = wire.indexOf('var q = searchEl.value.trim()');
+const iClear = wire.indexOf("wasAutofilled(searchBox)) searchBox.value = ''");
+const iSearch = wire.indexOf('const query = searchBox.value.trim()');
 check('xoá chữ tự điền TRƯỚC khi đọc từ khoá để tìm', iClear > 0 && iSearch > iClear);
 
 if (fails.length) {

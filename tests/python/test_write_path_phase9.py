@@ -168,10 +168,11 @@ def _prepare(stack, objective='tạo sự kiện lịch calendar create event'):
 
 
 def test_defaults_ship_disabled_and_fail_closed():
-    source = (SERVER / 'config.py').read_text(encoding='utf-8')
-    block = source.split('"write_canary":', 1)[1]
-    assert '"allocation_basis_points": 0' in block
-    assert '"capability_profiles": []' in block
+    import config
+
+    block = config._DEFAULT['context_runtime']['write_canary']
+    assert block['allocation_basis_points'] == 0
+    assert block['capability_profiles'] == []
     policy = WritePolicy.from_settings({'context_runtime': {'mode': 'canary'}})
     assert policy.allocation_basis_points == 0
     assert policy.capability_profiles == ()

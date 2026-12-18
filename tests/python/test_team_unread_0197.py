@@ -53,7 +53,7 @@ async def _fake_notify(session_id, text):
 
 def _spawn(coro):
     # Only the inbox delivery runs here; member turns (model calls) and socket packets are dropped.
-    if getattr(getattr(coro, 'cr_code', None), 'co_name', '') == 'go':
+    if getattr(getattr(coro, 'cr_code', None), 'co_name', '') == 'deliver':
         return asyncio.run(coro)
     coro.close()
 
@@ -256,15 +256,15 @@ check(
 src = (ROOT / 'dashboard' / 'teams.js').read_text(encoding='utf-8')
 check(
     'the page reads the open team as messages land and on returning to the tab',
-    'readSoon()' in src and '"visibilitychange", onVisible' in src,
+    'readLater()' in src and "'visibilitychange', handleVisible" in src,
 )
 check(
     'the mute switch reuses the pin saver',
-    'function muteTeam(' in src and 'return pinTeamWith(id, on, btn, {' in src,
+    'function toggleMute(' in src and 'return pinTeamWith(ident, isOn, button, {' in src,
 )
 check(
     'app.js hands team_read to the Teams page',
-    'data.type === "team_read"' in (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8'),
+    "pkt.type === 'team_read'" in (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8'),
 )
 for name in (
     'server/team_store.py',

@@ -24,9 +24,12 @@ function check(name, fn) {
 
 const sheet = src.slice(src.indexOf('const museGwSheet'), src.indexOf('const museCookieSheet'));
 check('the gateway sheet has a model box and sends it', () => {
-  assert.ok(/f: "models"/.test(sheet), 'no models field in museGwSheet');
-  assert.ok(sheet.includes('cardOf("muse").muse_models'), 'box not filled from the saved names');
-  assert.ok(/models: v\("models"\)/.test(sheet), 'gateway save does not send models');
+  assert.ok(/f: ['"]models['"]/.test(sheet), 'no models field in museGwSheet');
+  assert.ok(
+    /cardOf\(['"]muse['"]\)\.muse_models/.test(sheet),
+    'box not filled from the saved names',
+  );
+  assert.ok(/models: read\(['"]models['"]\)/.test(sheet), 'gateway save does not send models');
 });
 check('after saving, the model list is asked again so the names show at once', () => {
   assert.ok(

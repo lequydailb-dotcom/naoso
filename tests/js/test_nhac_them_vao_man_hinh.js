@@ -164,7 +164,7 @@ check(
 );
 check(
   'và app.js vẫn là nơi DUY NHẤT bắt event đó',
-  (app.match(/addEventListener\("beforeinstallprompt"/g) || []).length === 1,
+  (app.match(/addEventListener\(\s*["']beforeinstallprompt["']/g) || []).length === 1,
 );
 check(
   'popup mượn hộp cài qua NaotaInstall.moHopCai',
@@ -172,7 +172,7 @@ check(
 );
 check(
   'moHopCai trả về CÓ CÀI HAY KHÔNG để còn quyết định thôi nhắc',
-  /ket && ket\.outcome === "accepted"/.test(app),
+  /result && result\.outcome === 'accepted'/.test(app),
 );
 
 // ---- 6. Nạp + style ----

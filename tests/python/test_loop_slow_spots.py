@@ -162,18 +162,18 @@ check(
 tasks_src = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')
 check(
     'claiming a job runs in a worker thread',
-    'claimed = await asyncio.to_thread(_claim)' in tasks_src,
+    'leased = await asyncio.to_thread(take_lease)' in tasks_src,
 )
 check(
     'the heartbeat writes in a worker thread',
-    'await asyncio.to_thread(self.store.heartbeat, task_id, worker_id, LEASE_SECONDS)' in tasks_src,
+    'await asyncio.to_thread(self.store.heartbeat, job_id, holder, LEASE_SECONDS)' in tasks_src,
 )
 check(
     'the nudge route scans in a worker thread',
-    'candidate = await asyncio.to_thread(_scan)' in tasks_src,
+    'pick = await asyncio.to_thread(next_job)' in tasks_src,
 )
 check(
-    "a finished job's snapshot leaves the loop", 'create_task(self._asnapshot(root))' in tasks_src
+    "a finished job's snapshot leaves the loop", 'create_task(self._asnapshot(board))' in tasks_src
 )
 
 # ---- 3. Claude Code's model list ----------------------------------------------------------------------------------------

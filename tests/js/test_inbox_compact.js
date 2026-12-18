@@ -42,7 +42,7 @@ const V = win.NaotaInboxV5;
 const I = (n) => '[' + n + ']';
 const fn = (head) => {
   const i = CV.indexOf(head);
-  return i < 0 ? '' : CV.slice(i, CV.indexOf('\n  }\n', i) + 4);
+  return i < 0 ? '' : CV.slice(i, CV.indexOf('\n\t}\n', i) + 4);
 };
 
 // ---- 1. the mode chip and its sheet (phones) ----
@@ -81,35 +81,37 @@ check(
 // ---- 2. conversations.js: the list head ----
 check(
   'the who button opens its menu; a choice closes it, saves, reloads and gives the focus back',
-  /\.ib-whobtn"\)\.onclick = function \(\) \{ setPop\(_wm \? "" : "who"\); \};/.test(CV) &&
-    /_who = b\.dataset\.who \|\| "";\s*setPop\(""\);\s*onFilterChange\(\);\s*focusOpener\("\.ib-whobtn"\);/.test(
+  /\.ib-whobtn'\)\.onclick = function \(\) \{\s*setPop\(_wm \? '' : 'who'\);\s*\};/.test(CV) &&
+    /_who = option\.dataset\.who \|\| '';\s*setPop\(''\);\s*onFilterChange\(\);\s*focusOpener\('\.ib-whobtn'\);/.test(
       CV,
     ),
 );
 check(
   'one popover at a time; a click outside or Escape closes the who menu too',
-  /_pick = which === "pick"; _fm = which === "fm"; _wm = which === "who";/.test(CV) &&
-    /t\.closest\("\.ib-whobtn"\)/.test(CV) &&
-    /var from = _pick \? "\.ib-picker" : _wm \? "\.ib-whobtn" : "\.ib-fbtn";/.test(CV),
+  /_pick = name === 'pick';\s*_fm = name === 'fm';\s*_wm = name === 'who';/.test(CV) &&
+    /target\.closest\('\.ib-whobtn'\)/.test(CV) &&
+    /var openerSel = _pick \? '\.ib-picker' : _wm \? '\.ib-whobtn' : '\.ib-fbtn';/.test(CV),
 );
 check(
   "the menu is drawn on the owner's action only, never by the 5-second refresh",
-  /wm\.innerHTML = _wm \? V\.whoMenuHtml\(_who, _whoCounts, ic\) : "";/.test(
+  /whoMenu\.innerHTML = _wm \? view\.whoMenuHtml\(_who, _whoCounts, ic\) : '';/.test(
     fn('function paintPops() {'),
-  ) && !/whoMenuHtml/.test(fn('async function tai(')),
+  ) && !/whoMenuHtml/.test(fn('async function load(')),
 );
 check(
   'the button follows the counts on every refresh, redrawn only when it changed',
-  /var wh = V\.whoButtonHtml\(_who, _whoCounts, ic\);\s*if \(wb\.dataset\.sig !== wh\)/.test(CV),
+  /var whoHtml = view\.whoButtonHtml\(_who, _whoCounts, ic\);\s*if \(whoBtn\.dataset\.sig !== whoHtml\)/.test(
+    CV,
+  ),
 );
 check(
   'the channel picker is one line; the names behind it are its tooltip',
-  /pb\.title = sub \? sum\.title \+ ": " \+ sub : sum\.title;/.test(CV) &&
-    !/'<small>' \+ esc\(sub\)/.test(CV),
+  /pickBtn\.title = subtitle \? summary\.title \+ ': ' \+ subtitle : summary\.title;/.test(CV) &&
+    !/'<small>' \+\s*esc\(subtitle\)/.test(CV),
 );
 check(
   'Filter sits inside the search box, with a spoken label',
-  /<input class="ht-search"[\s\S]{0,200}'<button type="button" class="ib-fbtn"[^']*aria-label="' \+ esc\(window\.t\("ib\.f_aria"\)\)/.test(
+  /<input class="ht-search"[\s\S]{0,200}'<button type="button" class="ib-fbtn"[^']*aria-label="' \+\s*esc\(window\.t\('ib\.f_aria'\)\)/.test(
     CV,
   ),
 );
@@ -121,89 +123,86 @@ check(
 );
 check(
   'rows: tags on a third line only when there are some; the nick in the tooltip, no line of its own',
-  /\(userTags \? '<span class="ht-item-utags">' \+ userTags \+ '<\/span>' : ""\)/.test(CV) &&
-    /title="' \+ esc\(accName \? accName \+ " · " \+ say : say\)/.test(CV) &&
+  /\(tagChips \? '<span class="ht-item-utags">' \+ tagChips \+ '<\/span>' : ''\)/.test(CV) &&
+    /esc\(accountName \? accountName \+ ' · ' \+ sentence : sentence\)/.test(CV) &&
     !/ib-acc/.test(CV),
 );
 
 // ---- 4. the chat head, the bar, the sheet ----
-const vt = CV.slice(
-  CV.indexOf('  function veThread() {'),
-  CV.indexOf('  // The phone\'s "who replies" sheet'),
-);
+const vt = CV.slice(CV.indexOf('\tfunction drawThread() {'), CV.indexOf('\tfunction setSheet('));
 check(
   'head: the name with its tags (three, then +N) and a Tag button that opens Info with the tag picker',
-  /F\.tagChips\(c\.tags, 3\)/.test(vt) &&
+  /filters\.tagChips\(conv\.tags, 3\)/.test(vt) &&
     /class="ib-htag-add"/.test(vt) &&
-    /var tagAdd = box\.querySelector\("\.ib-htag-add"\);\s*if \(tagAdd\) tagAdd\.onclick = function \(\) \{ _tagPop = true; _tagEdit = 0; _tagErr = ""; _infoTab = "info"; setInfo\(true\); \};/.test(
+    /var tagAddBtn = threadEl\.querySelector\('\.ib-htag-add'\);\s*if \(tagAddBtn\)\s*tagAddBtn\.onclick = function \(\) \{\s*_tagPop = true;\s*_tagEdit = 0;\s*_tagErr = '';\s*_infoTab = 'info';\s*setInfo\(true\);\s*\};/.test(
       vt,
     ),
 );
 check(
   "head: channel, nick, group and the chat's message count under the name",
-  /window\.t\("sess\.msgs", \{ count: soTin \}\)/.test(vt) &&
-    /c\.message_count \|\| item\.message_count/.test(vt),
+  /window\.t\('sess\.msgs', \{ count: msgCount \}\)/.test(vt) &&
+    /conv\.message_count \|\| listed\.message_count/.test(vt),
 );
 check(
   'head: the modes and the chip only when the A.I. may answer here; Info is an icon button with a spoken label',
-  /\(threeModes \? '<span class="ib-hmode"/.test(vt) &&
-    /class="s-btn-ghost ib-info-btn" aria-expanded="' \+ \(infoOpen\(\) && _infoTab !== "agent"\) \+ '" aria-label="'/.test(
+  /\(hasThreeModes\s*\? '<span class="ib-hmode"/.test(vt) &&
+    /class="s-btn-ghost ib-info-btn" aria-expanded="' \+\s*\(infoOpen\(\) && _infoTab !== 'agent'\) \+\s*'" aria-label="'/.test(
       vt,
     ),
 );
 check(
   "the head's tags follow every tag change made in Info",
-  /function veTagRow\(\) \{\s*paintHeadTags\(\);/.test(CV) &&
-    /F\.tagChips\(_conv\.tags, 3\)/.test(fn('function paintHeadTags() {')),
+  /function drawTagRow\(\) \{\s*paintHeadTags\(\);/.test(CV) &&
+    /filters\.tagChips\(_conv\.tags, 3\)/.test(fn('function paintHeadTags() {')),
 );
 check(
   'sheet: the chip opens it; a mode goes through setWho, Customer info opens Info; Escape closes it',
-  /chip\.onclick = function \(\) \{ setSheet\(true\); \};/.test(vt) &&
-    /if \(b\.classList\.contains\("ib-mso"\)\) setWho\(c, b\.dataset\.m\);/.test(vt) &&
-    /else if \(b\.classList\.contains\("ib-mso-info"\)\) \{ _infoTab = "info"; setInfo\(true\); \}/.test(
+  /modeChip\.onclick = function \(\) \{\s*setSheet\(true\);\s*\};/.test(vt) &&
+    /if \(hit\.classList\.contains\('ib-mso'\)\) setWho\(conv, hit\.dataset\.m\);/.test(vt) &&
+    /else if \(hit\.classList\.contains\('ib-mso-info'\)\) \{\s*_infoTab = 'info';\s*setInfo\(true\);\s*\}/.test(
       vt,
     ) &&
-    /if \(_msheet\) \{ setSheet\(false\); return; \}/.test(CV),
+    /if \(_msheet\) \{\s*setSheet\(false\);\s*return;\s*\}/.test(CV),
 );
 check(
   'sheet: survives the 5-second redraw, drawn again from _msheet',
-  /'<div class="ib-msheet"' \+ \(_msheet && threeModes \? "" : " hidden"\)/.test(vt),
+  /'<div class="ib-msheet"' \+\s*\(_msheet && hasThreeModes \? '' : ' hidden'\)/.test(vt),
 );
 check(
   'closing the chat on a phone also closes Info and the sheet',
-  /_infoN = false; _msheet = false;/.test(fn('function dongThread() {')),
+  /_infoN = false;\s*_msheet = false;/.test(fn('function closeThread() {')),
 );
 
 // ---- 5. messages and composer ----
-const tin = fn('function renderMessage(t) {');
+const tin = fn('function renderMessage(msg) {');
 check(
   "who and when go under the bubble; a private chat's customer is not named again",
   tin.indexOf('class="ht-bubble"') < tin.indexOf('class="ht-msg-h"') &&
-    /if \(side === "khach" && _conv && _conv\.chat_type !== "group" && !cmtThread\) who = "";/.test(
+    /if \(align === 'khach' && _conv && _conv\.chat_type !== 'group' && !commentThread\)\s*senderLabel = '';/.test(
       tin,
     ),
 );
-const comp = fn('function veCompose(c) {');
+const comp = fn('function composeHtml(conv) {');
 check(
   "composer: one card; the draft (or the 'A.I. is writing' box in its place) sits on top of the box inside it",
-  /'<div class="ib-cbox">' \+\s*\(writing && V \? V\.workingHtml\(aiWorkView\(\), ic\) : draft && V \? V\.draftHtml/.test(
+  /'<div class="ib-cbox">' \+\s*\(aiWriting && view\s*\? view\.workingHtml\(aiWorkView\(\), ic\)\s*: draftObj && view\s*\? view\.draftHtml/.test(
     comp,
   ) && /has-draft/.test(comp),
 );
 check(
   'composer buttons keep a spoken label when a phone shows only their icons',
-  /class="s-btn ht-send ib-icon-btn" title="' \+ esc\(t\("ht\.gui"\)\) \+ '" aria-label="'/.test(
+  /class="s-btn ht-send ib-icon-btn" title="' \+\s*esc\(t\('ht\.gui'\)\) \+\s*'" aria-label="'/.test(
     comp,
   ) &&
-    /'" aria-label="' \+ esc\(t\(_aiBusy === "ask" \? "ib\.ai_busy" : "ib\.ai_reply"\)\)/.test(
+    /'" aria-label="' \+\s*esc\(t\(_aiBusy === 'ask' \? 'ib\.ai_busy' : 'ib\.ai_reply'\)\)/.test(
       comp,
     ),
 );
 // Naota draft and Send show their icon only, on every screen size, the name on hover.
 check(
   'composer: Naota draft and Send are icons only, named by their tooltip',
-  !/<span>' \+ esc\(t\("ht\.gui"\)\)/.test(comp) &&
-    !/"ib\.ai_busy" : "ib\.ai_reply"\)\) \+ '<\/span>/.test(comp) &&
+  !/<span>' \+\s*esc\(t\(["']ht\.gui["']\)\)/.test(comp) &&
+    !/["']ib\.ai_busy["'] : ["']ib\.ai_reply["']\)\) \+\s*'<\/span>/.test(comp) &&
     /class="s-btn-ghost ib-ask ib-icon-btn"/.test(comp) &&
     /\.ib-v5 \.ib-cin \.ib-icon-btn \{ width: 38px; padding: 0;/.test(
       fs.readFileSync(path.join(ROOT, 'dashboard/inbox-compact.css'), 'utf8'),
@@ -211,13 +210,13 @@ check(
 );
 check(
   'the box grows with what is typed',
-  /ta\.style\.height = "auto"; ta\.style\.height = ta\.scrollHeight \+ "px";/.test(CV),
+  /input\.style\.height = 'auto';\s*input\.style\.height = input\.scrollHeight \+ 'px';/.test(CV),
 );
 
 // ---- 6. tabs ----
 check(
   'tabs: the name is the tooltip and stays readable to screen readers when a phone shows the icon only',
-  /' title="' \+ esc\(ten\) \+ '">' \+ ic\(NHAN\[t\]\[1\]\) \+ ' <span class="ht-tab-t">'/.test(
+  /' title="' \+\s*esc\(caption\) \+\s*'">' \+\s*ic\(LABELS\[tab\]\[1\]\) \+\s*' <span class="ht-tab-t">'/.test(
     CV,
   ) && /aria-current="page"/.test(CV),
 );

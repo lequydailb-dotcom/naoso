@@ -27,7 +27,7 @@ function check(name, cond) {
 // lop noi thi khong con gi de treo. Chi tiet duong di moi o test_chat_zoom_sang_trang.js;
 // o day chi khoa cai INVARIANT: khong duoc de mot lop noi muon node cua HUD quay lai.
 const navStart = CONSOLE.indexOf('function navigateTo(id)');
-const navEnd = CONSOLE.indexOf('\n  function ', navStart + 10);
+const navEnd = CONSOLE.indexOf('\n\tfunction ', navStart + 10);
 check('tim thay navigateTo', navStart !== -1 && navEnd > navStart);
 const NAV = CONSOLE.slice(navStart, navEnd);
 // _pageLeave tra node ve HUD truoc khi cviewBody bi ghi de - day moi la duong tra node that.
@@ -44,7 +44,7 @@ check(
 
 // ---- 2. Dien thoai: khong mo trinh sua note ----
 const onStart = CONSOLE.indexOf('window.NaotaOpenNote = function');
-const onEnd = CONSOLE.indexOf('\n  };', onStart);
+const onEnd = onStart < 0 ? -1 : onStart + CONSOLE.slice(onStart).search(/\n\s*\};/);
 check('tim thay NaotaOpenNote', onStart !== -1 && onEnd > onStart);
 const ON = CONSOLE.slice(onStart, onEnd);
 check('dien thoai thi KHONG mo trinh sua note', ON.indexOf('isNarrow()') !== -1);
@@ -52,7 +52,7 @@ check('dien thoai thi KHONG mo trinh sua note', ON.indexOf('isNarrow()') !== -1)
 check(
   'khong im lang: co bao ly do cho nguoi dung',
   // The reason is said with the toast of console.js (window.NaotaToast was never set, so the old call was silent).
-  ON.indexOf('toast(window.t("cs.note_mobile_off"))') !== -1,
+  /toast\(window\.t\(['"]cs\.note_mobile_off['"]\)\)/.test(ON),
 );
 check('chan TRUOC khi goi openNote', ON.indexOf('isNarrow()') < ON.indexOf('openNote('));
 
@@ -67,11 +67,17 @@ check('lam moi thanh chon model', CONSOLE.indexOf('window.initModelBar') !== -1)
 // hoi thoai. Doi model van phai dong bo hai cho con lai (thanh chon model + trang Models); mot
 // canary tro vao ham da xoa thi khong canh gi ca, chi do cho vui.
 
-const saveStart = CONSOLE.indexOf('async function saveSetting(section, dataObj)');
-const saveEnd = CONSOLE.indexOf('\n  // Đồng bộ mọi chỗ', saveStart);
+const saveStart = CONSOLE.search(/async function saveSetting\(\w+, dataObj\)/);
+const saveEnd = CONSOLE.indexOf('\n\t}', saveStart);
+// the name of saveSetting's first parameter (the settings section)
+const secVar = (CONSOLE.slice(saveStart).match(/^async function saveSetting\((\w+),/) || [])[1];
 const SAVE = CONSOLE.slice(saveStart, saveEnd > saveStart ? saveEnd : saveStart + 900);
 check('luu cai dat model thi lam moi ngay', SAVE.indexOf('refreshModelUi()') !== -1);
-check('chi lam moi khi doi model, khong lam moi bua', SAVE.indexOf('section === "model"') !== -1);
+check(
+  'chi lam moi khi doi model, khong lam moi bua',
+  new RegExp('\\b' + secVar + ' === [\'"]model[\'"]').test(SAVE) &&
+    new RegExp('append\\([\'"]section[\'"], ' + secVar + '\\)').test(SAVE),
+);
 check('ve trang chat/home cung lam moi', NAV.indexOf('refreshModelUi()') !== -1);
 
 console.log();

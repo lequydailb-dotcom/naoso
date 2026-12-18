@@ -179,7 +179,8 @@ check('CANARY: không có gì bị ẩn -> chuỗi rỗng, không nhiễu', mcp_
 src = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 check(
     'validate_connection soát scope trước khi dial (nút Test hết báo xanh oan)',
-    'scope_report' in src.split('async def validate_connection')[1],
+    '_scope_check_error(conn_id)' in src.split('async def validate_connection')[1]
+    and 'scope_report' in src.split('def _scope_check_error')[1].split('\ndef ')[0],
 )
 health = (SERVER / 'connect_health.py').read_text(encoding='utf-8')
 check('vòng check sức khoẻ cũng soát scope', 'scope_report' in health)

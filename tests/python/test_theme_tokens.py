@@ -34,7 +34,7 @@ def check(name: str, condition: bool) -> None:
 
 
 # --- 1. Khối CSS tiêm động của tab Trò chuyện ---------------------------------
-_m = re.search(r'function _injectChatCss\(\)[\s\S]*?const css = `([\s\S]*?)`;', CONSOLE_JS)
+_m = re.search(r'function _injectChatCss\(\)[\s\S]*?const \w+ = `([\s\S]*?)`;', CONSOLE_JS)
 check('tìm được khối cp-css trong console.js', _m is not None)
 CP_CSS = _m.group(1) if _m else ''
 # Bỏ chú thích trước khi soi màu: chú thích có quyền nhắc lại giá trị cũ để giải thích

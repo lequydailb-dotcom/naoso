@@ -356,8 +356,8 @@ hub = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'the hub marks a chat turn before any call that is not a read',
-    hub.index('turn_ledger.mark_acted(') < hub.index('result = await once_ledger.run(')
-    and 'if cls == "read":'
+    hub.index('turn_ledger.mark_acted(') < hub.index('outcome = await once_ledger.run(')
+    and "if cls == 'read':"
     in hub[hub.index('turn_ledger.mark_acted(') - 400 : hub.index('turn_ledger.mark_acted(')],
 )
 # A plugin tool that acts outside (strongest level `full`) counts like a connector call that is not a read.
@@ -411,7 +411,8 @@ check(
 TL.drop('chat-plugin')
 check(
     'the hub wraps only plugin tools whose strongest level is full',
-    'if route[fn].get("effect") == "danger" and route[fn].get("call"):' in hub,
+    "if entry.get('call') and entry.get('effect') == 'danger':" in hub
+    and "entry['call'] = _outside_plugin_call(name, entry['call'])" in hub,
 )
 run_turn_src = src[
     src.index('        async def run_turn(') : src.index('        async def run_workflow_turn(')

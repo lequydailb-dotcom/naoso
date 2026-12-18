@@ -379,7 +379,7 @@ check(
 );
 check(
   'app.js đồng bộ cờ rảnh tay sang voice.js',
-  /voice\.handsFree = handsFree && voiceMode !== "live";/.test(appSrc) &&
+  /voice\.handsFree = talkMode && callMode !== 'live';/.test(appSrc) &&
     /voice\.handsFree = false;/.test(appSrc),
 );
 
@@ -398,7 +398,7 @@ p3._huyNha();
 // ---- 7. app.js đã gắn móc mới ----
 check(
   'app.js gắn onBargeConfirm vào đạo diễn',
-  /onBargeConfirm: \(\) => runActions\(turn\.bargeConfirmed\(voice\.lastSpokenPrefix\(\)\)\)/.test(
+  /onBargeConfirm: \(\) => applyActions\(turnTaker\.bargeConfirmed\(voice\.lastSpokenPrefix\(\)\)\)/.test(
     appSrc,
   ),
 );

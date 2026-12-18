@@ -9,6 +9,7 @@ files linked from the Agent (unchanged). No bot on the turn, no Agent, or an Age
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import re
 from pathlib import Path
 
 import chatbot_doc_tools
@@ -131,13 +132,23 @@ def test_doc_tools_read_the_bot_of_the_turn_and_fail_closed_without_one(tmp_path
 
 def test_every_bot_call_site_passes_the_agent_files():
     rt = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
-    assert 'chatbot_grounding.thu_thap, root, text, 4, linked["docs"], chat_id, files)' in rt
-    assert (
-        'chatbot_doc_tools.table_of_contents, root, chatbot_doc_tools.INDEX_MAX, chat_id,\n' in rt
+    # Every call site passes the bot's own (agent) files, whatever the local name of that list.
+    files_var = r'(\w+) = (?:await asyncio\.to_thread\(bot_doc_files, cfg\)|bot_doc_files\(cfg\))'
+    names = set(re.findall(files_var, rt))
+    assert names, 'the agent files are read with bot_doc_files(cfg)'
+    alt = '|'.join(map(re.escape, names))
+    assert re.search(
+        r"chatbot_grounding\.thu_thap, root, text, 4, linked\[(['\"])docs\1\], chat_id, (" + alt + r')\s*\)',
+        rt,
     )
-    assert (
-        'chatbot_grounding.chi_muc(root, None, files)' in rt
-        and 'has_scoped_docs(root, files)' in rt
+    assert re.search(
+        r'chatbot_doc_tools\.table_of_contents, root, chatbot_doc_tools\.INDEX_MAX, chat_id,\s*('
+        + alt
+        + r')\b',
+        rt,
+    )
+    assert re.search(r'chatbot_grounding\.chi_muc\(root, None, (' + alt + r')\)', rt) and re.search(
+        r'has_scoped_docs\(root, (' + alt + r')\)', rt
     )
     assert 'list_doc_titles(root)' not in rt
     tools = (SERVER / 'chatbot_doc_tools.py').read_text(encoding='utf-8')

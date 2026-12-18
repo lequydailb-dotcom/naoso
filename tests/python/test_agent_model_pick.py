@@ -489,7 +489,8 @@ check(
 src_learn = (ROOT / 'server' / 'learn.py').read_text(encoding='utf-8')
 check(
     'a learned assistant asks for a model before it is written',
-    'fm_data.update(self.deps.pick_agent_model(dict(fm_data), new_body) or {})' in src_learn
+    'chooser = self.deps.pick_agent_model' in src_learn
+    and 'meta.update(chooser(dict(meta), body) or {})' in src_learn
     and 'pick_agent_model=lambda meta, body: _auto_agent_model(meta, body),' in src,
 )
 

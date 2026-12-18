@@ -68,35 +68,35 @@ const conv = read('dashboard/conversations.js');
 check(
   'inbox: a document Enter listener is set up when the mic starts',
   /function watchDictEnter\(\)/.test(conv) &&
-    /watchDictEnter\(\);\n\s*paintMic\(\);\n\s*dict\.start\(\);/.test(conv),
+    /watchDictEnter\(\);\n\s*paintMic\(\);\n\s*session\.start\(\);/.test(conv),
 );
 check(
-  'inbox: it accepts the page, the reply box and the mic, then calls gui',
-  /tag === "BODY" \|\| tag === "HTML" \|\| tg === replyBox\(\)/.test(conv) &&
-    /contains\("ib-mic"\)/.test(conv) &&
-    /e\.preventDefault\(\); e\.stopPropagation\(\);\n\s*gui\(_conv\);/.test(conv),
+  'inbox: it accepts the page, the reply box and the mic, then calls sendReply',
+  /tagName === 'BODY' \|\|\s*tagName === 'HTML' \|\|\s*target === replyBox\(\)/.test(conv) &&
+    /contains\('ib-mic'\)/.test(conv) &&
+    /evt\.preventDefault\(\);\s*evt\.stopPropagation\(\);\n\s*sendReply\(_conv\);/.test(conv),
 );
 check(
-  'inbox: gui while recording still waits for the last words',
-  /if \(dictOn\(c\)\) \{ _dictSend = true;/.test(conv),
+  'inbox: sendReply while recording still waits for the last words',
+  /if \(dictOn\(conv\)\) \{\s*_dictSend = true;/.test(conv),
 );
 
 // ───────────── Team chat ─────────────
 const teams = read('dashboard/teams.js');
 check(
   'team: send while recording stops and waits instead of sending a half-heard sentence',
-  /if \(S\.dict && S\.dictState !== "idle"\) \{\n\s*S\.dictSend = true;\n\s*if \(S\.dict\.active\(\)\) S\.dict\.stop\(\);\n\s*return;/.test(
+  /if \(state\.dict && state\.dictState !== 'idle'\) \{\n\s*state\.dictSend = true;\n\s*if \(state\.dict\.active\(\)\) state\.dict\.stop\(\);\n\s*return;/.test(
     teams,
   ),
 );
 check(
   'team: the end of the recording sends when it was asked to',
-  /var sendNow = st === "idle" && was !== "idle" && S\.dictSend;/.test(teams) &&
-    /if \(sendNow\) \{ send\(\); return; \}/.test(teams),
+  /var sendImmediately = stateObj === 'idle' && wasVal !== 'idle' && state\.dictSend;/.test(teams) &&
+    /if \(sendImmediately\) \{\s*sendFn\(\);\s*return;\s*\}/.test(teams),
 );
 check(
   'team: Enter on the recording mic sends instead of only stopping',
-  /var onMic = S\.dictState !== "idle" && e\.target\.classList && e\.target\.classList\.contains\("tm-mic"\);/.test(
+  /var handleMic =\s*state\.dictState !== 'idle' && ev\.target\.classList && ev\.target\.classList\.contains\('tm-mic'\);/.test(
     teams,
   ),
 );

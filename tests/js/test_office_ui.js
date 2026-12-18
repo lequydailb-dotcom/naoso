@@ -256,7 +256,7 @@ check(
 );
 check(
   'Office sits on the rail after Tasks',
-  /ids: \["home", "chat", "tasks", "office"\]/.test(
+  /ids: \[['"]home['"], ['"]chat['"], ['"]tasks['"], ['"]office['"]\]/.test(
     fs.readFileSync(path.join(__dirname, '../../dashboard/console.js'), 'utf8'),
   ),
 );

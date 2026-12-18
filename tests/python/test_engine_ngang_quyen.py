@@ -145,21 +145,23 @@ for name, text in (
 
 check(
     "nhãn kiểu của provider API là 'MCP Naota', không phải 'chat'",
-    '"MCP Naota"' in CONSOLE_JS
-    and re.search(r'p\.kind === "cli" \? "MCP/skill" : "chat"', CONSOLE_JS) is None,
+    re.search(r"""['"]MCP Naota['"]""", CONSOLE_JS) is not None
+    and re.search(r"""\w+\.kind === ['"]cli['"] \? ['"]MCP/skill['"] : ['"]chat['"]""", CONSOLE_JS)
+    is None,
 )
 _vi_i18n_api = (ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8')
 # the Main Model box gave way to the usage order (its top card is MAIN); each card still names its kind.
 check(
     'thẻ trong thứ tự dùng vẫn ghi kiểu MCP Naota cho provider API',
-    '"MCP Naota"' in CONSOLE_JS and '"models.h_order"' in _vi_i18n_api,
+    re.search(r"""['"]MCP Naota['"]""", CONSOLE_JS) is not None
+    and '"models.h_order"' in _vi_i18n_api,
 )
 
 # Gemini từng bị sót khỏi MCP_PROVIDERS nên trang Kết nối báo nhầm "chưa hỗ trợ gọi công cụ"
 # dù _api_stream_mcp đã phục vụ nó. Danh sách trên UI phải khớp danh sách thật ở server.
 _ui = re.search(r'const MCP_PROVIDERS = \[([^\]]*)\]', CONSOLE_JS)
 check('tìm được MCP_PROVIDERS trên UI', _ui is not None)
-_ui_set = set(re.findall(r'"([^"]+)"', _ui.group(1))) if _ui else set()
+_ui_set = set(re.findall(r"""['"]([^'"]+)['"]""", _ui.group(1))) if _ui else set()
 # Đọc danh sách THẬT ở server thay vì chép lại tay lần thứ ba. Bản trước ghim cứng đúng năm
 # tên, nên thêm một provider là test đỏ dù mọi thứ đều đúng - hàng rào quay ra chặn việc sửa.
 # Bất biến cần canh không phải "có đúng năm cái", mà là "UI khớp server".

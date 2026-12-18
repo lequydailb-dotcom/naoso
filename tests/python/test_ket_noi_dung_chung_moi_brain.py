@@ -51,7 +51,7 @@ check(
         'mcp_store.resolved(enabled_only=True)' in _disc
         or 'asyncio.to_thread(mcp_store.resolved, enabled_only=True)' in _disc
     )
-    and 'brain' not in _disc.split('conns = ')[1].split('\n')[0],
+    and 'brain' not in _disc.split('connections = ')[1].split('\n')[0],
 )
 check(
     'CANARY: kho kết nối không có cột brain',

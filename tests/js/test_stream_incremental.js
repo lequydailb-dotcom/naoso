@@ -11,9 +11,9 @@ const vm = require('node:vm');
 const { streamCut, mdToHtml } = require('../../dashboard/chat-render.js');
 const source = fs.readFileSync('dashboard/app.js', 'utf8');
 
-const a = source.indexOf('const _VE_STREAM_MS');
-const b = source.indexOf('function huyVeStream');
-const helpers = source.slice(a, source.indexOf('\n', b) + 1);
+const a = source.indexOf('const streamPaintDelay');
+const b = source.indexOf('function cancelStreamPaint');
+const helpers = source.slice(a, source.indexOf('\n}\n', b) + 3);
 
 // ---- a stand-in DOM: a parent with an ordered child list is all the helper touches ----
 function node(kind, text) {
@@ -83,7 +83,7 @@ const ctx = {
     rendered.push(s);
     return s;
   }, // identity: the bubble then holds the source text
-  scrollBottom: () => {
+  stickToBottom: () => {
     scrolls++;
   },
   window: { NaotaStreamCut: streamCut },
@@ -99,7 +99,7 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(
   helpers.replace(/^const /m, 'var ') +
-    '\nthis.henVeStream=henVeStream;this.huyVeStream=huyVeStream;this._veStreamNgay=_veStreamNgay;',
+    '\nthis.henVeStream=scheduleStreamPaint;this.huyVeStream=cancelStreamPaint;this._veStreamNgay=paintStreamNow;',
   ctx,
 );
 function run(until) {
@@ -332,9 +332,9 @@ test('rendering the pieces gives the same HTML as rendering the whole answer', (
 });
 
 test('app.js: the final render still replaces the whole bubble', () => {
-  const j = source.indexOf('data.type === "response"');
-  const k = source.indexOf('_renderCtxLine(msgEl, data)', j);
-  assert.ok(source.slice(j, k).includes('.innerHTML = markdownToHtml(shownText'));
+  const j = source.indexOf("pkt.type === 'response'");
+  const k = source.indexOf('drawContextLine(msgNode, pkt)', j);
+  assert.ok(/\.innerHTML = markdownToHtml\(\s*displayText,/.test(source.slice(j, k)));
 });
 
 if (failures) process.exit(1);

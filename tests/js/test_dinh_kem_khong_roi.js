@@ -41,12 +41,14 @@ function catHam(ten) {
   const j = APP.indexOf('\n}\n', i);
   return APP.slice(i, j + 3);
 }
-// docDinhKem dùng hai hằng khai ngay trên nó; lấy cả hai dòng đó theo.
+// readAttachments (tên cũ docDinhKem) dùng hai hằng khai ngay trên nó; lấy cả hai khối đó theo.
 const hang =
-  (APP.match(/const _KHOI_NGU_CANH = \[[^\n]*\];/) || [''])[0] +
+  (APP.match(/const CONTEXT_BLOCKS = \[[^\]]*\];/) || [''])[0] +
   '\n' +
-  (APP.match(/const _ANH_EXT = [^\n]*;/) || [''])[0];
-const fn = new Function(hang + '\n' + catHam('docDinhKem') + '\nreturn { docDinhKem };')();
+  (APP.match(/const IMAGE_EXT_RE = [^\n]*;/) || [''])[0];
+const fn = new Function(
+  hang + '\n' + catHam('readAttachments') + '\nreturn { docDinhKem: readAttachments };',
+)();
 
 // ============================================================
 // 1. Mở lại hội thoại: đọc lại đính kèm từ khối ngữ cảnh server đã lưu
@@ -116,18 +118,21 @@ check(
 // dựng lại MỘT tin đã lưu, dùng chung cho cả lượt mở hội thoại lẫn lượt cuộn lên tải tin cũ,
 // nên soi nó là soi đúng cả hai đường. (Trước đây khối này nằm thẳng trong
 // openStoredSession; tách ra để đường tải dần khỏi phải chép lại lần thứ hai.)
-const i0 = APP.indexOf('function veTinDaLuu(');
+const i0 = APP.indexOf('function drawStoredMsg(');
 const thanOpen = APP.slice(i0, APP.indexOf('\n}\n', i0));
-check('dựng lại tin cũ thì đọc đính kèm bằng docDinhKem', /docDinhKem\(m\.content/.test(thanOpen));
+check(
+  'dựng lại tin cũ thì đọc đính kèm bằng readAttachments',
+  /readAttachments\(msg\.content/.test(thanOpen),
+);
 check(
   'và truyền vào appendUserMessage thay vì mảng rỗng',
-  /appendUserMessage\(_sach, _atts, ts[,)]/.test(thanOpen) &&
-    !/appendUserMessage\(_sach, \[\], ts\)/.test(thanOpen),
+  /appendUserMessage\(cleanText, parsedAtts, timeMs[,)]/.test(thanOpen) &&
+    !/appendUserMessage\(cleanText, \[\], timeMs\)/.test(thanOpen),
 );
 check(
   'convo lưu lại cũng mang đính kèm (F5 lần sau còn)',
   // The entry may carry more (the message id and the assistant's emoji), after the attachments.
-  /return \{ role: "user", text: _sach, atts: _atts, ts, voice_metadata:m.voice_metadata[ ,]/.test(
+  /return \{\s*role: 'user',\s*text: cleanText,\s*atts: parsedAtts,\s*ts: timeMs,\s*voice_metadata: msg\.voice_metadata[\s,]/.test(
     thanOpen,
   ),
 );
@@ -139,45 +144,45 @@ const i1 = APP.indexOf('function sendMessage(');
 const thanSend = APP.slice(i1, APP.indexOf('\n}\n', i1));
 check(
   'sendMessage nhìn thấy file còn đang tải (a.uploading)',
-  /filter\(a => a\.uploading\)/.test(thanSend),
+  /filter\(\(item\) => item\.uploading\)/.test(thanSend),
 );
 // Lời gọi lại phải mang THEO cả `opts`: cú gửi bị hoãn là cùng một lượt của người dùng, nên
 // cờ `wfRun` (bấm nút Chạy ở trang Cộng sự) không được rơi mất dọc đường - rơi là câu lệnh
 // chạy quy trình bị server đem ra đoán lại như một tin gõ tay.
 check(
   'còn đang tải thì ĐỢI (Promise.all trên a.xong) rồi tự gọi lại sendMessage',
-  /Promise\.all\(dangTai\.map\(a => a\.xong/.test(thanSend) &&
-    /sendMessage\(text, opts\)/.test(thanSend),
+  /Promise\.all\(stillUploading\.map\(\(item\) => item\.xong/.test(thanSend) &&
+    /sendMessage\(txt, options\)/.test(thanSend),
 );
 check(
   'chỉ giữ MỘT lượt chờ (Enter hai lần không thành hai tin)',
-  /if \(!_choTaiLen\)/.test(thanSend),
+  /if \(!uploadWait\)/.test(thanSend),
 );
 check(
   'trong lúc chờ có báo cho người dùng biết vì sao tin chưa đi',
-  /showActivity\(escapeHtml\(window\.t\("app\.att_wait_send"\)\)\)/.test(thanSend),
+  /showActivity\(escapeHtml\(window\.t\('app\.att_wait_send'\)\)\)/.test(thanSend),
 );
 check(
   'file tải HỎNG thì chặn gửi và nói ra, không nuốt',
-  /some\(a => !a\.uploading && !a\.path\)/.test(thanSend) && /app\.att_failed_send/.test(thanSend),
+  /some\(\(item\) => !item\.uploading && !item\.path\)/.test(thanSend) && /app\.att_failed_send/.test(thanSend),
 );
 // Thứ tự: hai cổng trên phải đứng TRƯỚC dòng lọc a.path - đứng sau là file chưa tải xong đã bị lọc mất.
 check(
   "cổng 'đang tải' đứng trước dòng lọc a.path",
-  thanSend.indexOf('a.uploading') < thanSend.indexOf('filter(a => a.path)'),
+  thanSend.indexOf('item.uploading') < thanSend.indexOf('filter((item) => item.path)'),
 );
 
 // uploadFile phải hứa "xong" và giữ lời trong MỌI nhánh (thành, lỗi HTTP, lỗi mạng, timeout).
-const i2 = APP.indexOf('async function uploadFile(');
+const i2 = APP.indexOf('async function sendFile(');
 const thanUp = APP.slice(i2, APP.indexOf('\n}\n', i2));
-check('uploadFile gắn lời hứa att.xong', /att\.xong = new Promise/.test(thanUp));
+check('sendFile (tên cũ uploadFile) gắn lời hứa att.xong', /attEntry\.xong = new Promise/.test(thanUp));
 check(
   'lời hứa được giải quyết trong finally (hỏng cũng xong, không treo Enter mãi)',
-  /finally \{[\s\S]*_xong\(\)/.test(thanUp),
+  /finally \{[\s\S]*doneCb\(\)/.test(thanUp),
 );
 check(
   'finally cũng hạ cờ uploading để cổng chờ không kẹt',
-  /finally \{[\s\S]*att\.uploading = false/.test(thanUp),
+  /finally \{[\s\S]*attEntry\.uploading = false/.test(thanUp),
 );
 
 // ============================================================
@@ -189,11 +194,11 @@ for (const k of ['app.att_wait_send', 'app.att_failed_send']) {
 }
 check(
   'thanh đính kèm vẽ được dòng nhắc (.attach-note)',
-  /className = "attach-note"/.test(APP) && /\.attach-note\b/.test(CSS),
+  /className = 'attach-note'/.test(APP) && /\.attach-note\b/.test(CSS),
 );
 check(
   'gỡ file hay tải file mới thì xoá dòng nhắc cũ',
-  (APP.match(/attachNote = "";/g) || []).length >= 3,
+  (APP.match(/attachmentNote = '';/g) || []).length >= 3,
 );
 check(
   'index.html bump app.js để trình duyệt không giữ bản cũ',

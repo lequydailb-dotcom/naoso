@@ -380,7 +380,7 @@ check(
 )
 check(
     'bật bot thì tra sổ chứ không ghim cứng TelegramBot',
-    'Lop = _lop_kenh(kenh)' in _RT and 'channels.module(kenh)' in _RT,
+    'transport = _lop_kenh(channel)' in _RT and 'channels.module(kenh)' in _RT,
 )
 check('kênh không có lớp thì TỪ CHỐI kèm lý do', 'chưa có lớp vận chuyển nào' in _RT)
 

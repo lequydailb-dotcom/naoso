@@ -19,64 +19,70 @@ function check(name, ok) {
 // One request for partners AND workflows, leaving out the chats running or open on screen (as the history).
 check(
   'unread read with the list, one request per brain',
-  /loadUnread\(\)\.then\(function \(ok\) \{ if \(ok && active\) \{ if \(S\.el\) drawTabUnread\(S\.el\); veDanhSach\(\); \} \}\);/.test(
+  /fetchUnread\(\)\.then\(function \(fresh\) \{\s*if \(fresh && pageShown\) \{\s*if \(view\.el\) paintTabDots\(view\.el\);\s*drawList\(\);\s*\}\s*\}\);/.test(
     ws,
   ) &&
-    ws.includes('api("/agents/unread?brain=" + encodeURIComponent(b0) + unreadSkip())') &&
-    ws.includes('S.unWf = d.workflows || {};'),
+    /getJson\(\s*'\/agents\/unread\?brain=' \+ encodeURIComponent\(brainAtStart\) \+ unreadSkipQuery\(\),?\s*\)/.test(
+      ws,
+    ) &&
+    ws.includes('view.unWf = reply.workflows || {};'),
 );
-const lu = ws.slice(ws.indexOf('async function loadUnread()'), ws.indexOf('function henUnread()'));
+const lu = ws.slice(
+  ws.indexOf('async function fetchUnread()'),
+  ws.indexOf('function scheduleUnread()'),
+);
 check(
   'newest message moves a partner up (re-sort)',
-  /a\.last_chat_at = Number\(u\.last_at\)/.test(lu) &&
-    /S\.agents = sapXep\(S\.agents, "last_chat_at"\);/.test(lu),
+  /agent\.last_chat_at = Number\(mark\.last_at\)/.test(lu) &&
+    /view\.agents = sortByRecent\(view\.agents, 'last_chat_at'\);/.test(lu),
 );
 const td = ws.slice(
-  ws.indexOf('function onTurnDone(sid) {'),
-  ws.indexOf('function onTurnDone(sid) {') + 900,
+  ws.indexOf('function turnEnded(sessionId) {'),
+  ws.indexOf('function turnEnded(sessionId) {') + 900,
 );
 check(
   'a reply just written re-sorts too, and every finished turn recounts',
-  /S\.agents = sapXep\(S\.agents, "last_chat_at"\);/.test(td) &&
-    /if \(sid\) henUnread\(\);/.test(td),
+  /view\.agents = sortByRecent\(view\.agents, 'last_chat_at'\);/.test(td) &&
+    /if \(sessionId\) scheduleUnread\(\);/.test(td),
 );
 // A chat read, marked unread or answered anywhere recounts; a plain chat switch still does not.
 check(
   'events read the counts again',
-  /\["naota:sessions-changed", "naota:agent-read", "naota:session-read", "naota:chat-activity"\]\.forEach\(function \(ev\) \{\s*window\.addEventListener\(ev, function \(e\) \{ if \(!laDoiPhien\(e\)\) henUnread\(\); \}\);/.test(
+  /\[\s*'naota:sessions-changed',\s*'naota:agent-read',\s*'naota:session-read',\s*'naota:chat-activity',\s*\]\.forEach\(function \(eventName\) \{\s*window\.addEventListener\(eventName, function \(evt\) \{\s*if \(!isPlainSwitch\(evt\)\) scheduleUnread\(\);\s*\}\);/.test(
     ws,
   ) &&
-    /data\.type === "agent_read"/.test(app) &&
-    /data\.type === "session_read"/.test(app),
+    /pkt\.type === 'agent_read'/.test(app) &&
+    /pkt\.type === 'session_read'/.test(app),
 );
 // Only when something is unread (or the counts are not loaded yet): a zero count skips the POST.
 // Opening a partner no longer marks the
 // whole partner read; opening a chat reads that chat (sessions-ui.js), and the count follows.
 check(
   'opening a partner does not mark the partner read',
-  !ws.includes('api("/agents/opened"') && !/function daDoc\(/.test(ws),
+  !ws.includes("getJson('/agents/opened'") && !/function daDoc\(/.test(ws),
 );
 check(
   'muted mark in the corner cluster',
-  ws.includes('gioNhanHtml(x.last_chat_at) + tinHtml(x) +'),
+  ws.includes('${timeHtml(member.last_chat_at)}${muteMarkHtml(member)}${toggle}'),
 );
 // 2026-11-18: the count sits on the avatar's bottom left corner, not in the corner cluster.
 check(
   'unread pill on the avatar',
-  ws.includes('avatar(x, 40) + soTinHtml(x, "agent")') &&
-    !/gioNhanHtml\(x\.last_chat_at\) \+ soTinHtml/.test(ws) &&
+  ws.includes("avatarHtml(member, 40) + unreadPillHtml(member, 'agent')") &&
+    !/timeHtml\(member\.last_chat_at\)\}\$\{unreadPillHtml/.test(ws) &&
     /\.ws-av-unread \{ position: absolute; left: -4px; bottom: -4px;/.test(css) &&
     /\.ws-item-ic \{ position: relative; \}/.test(css),
 );
 check(
   'the workflow row gets the same pill',
-  ws.includes('ic("workflow")) + soTinHtml(x, "workflow")'),
+  /picture = flowIcon \+ unreadPillHtml\(member, 'workflow'\);/.test(ws) &&
+    /: iconHtml\('workflow'\);/.test(ws),
 );
 check(
   'menu item and the four lengths',
-  /nutMenu\("bell-off", t\("ws\.mute"\), "tb"\)/.test(ws) &&
-    ['1h', '4h', '8am', 'forever'].every((c) => ws.includes('["' + c + '", "ws.mute_')) &&
-    ws.includes('datTat(item, "off")'),
+  /menuButton\('bell-off', t\('ws\.mute'\), 'tb'\)/.test(ws) &&
+    ['1h', '4h', '8am', 'forever'].every((c) => ws.includes("['" + c + "', 'ws.mute_")) &&
+    ws.includes("setMute(entry, 'off')"),
 );
 const keys = [
   'ws.mute',
@@ -166,8 +172,8 @@ check(
 );
 check(
   'tab and filter dots',
-  ws.includes('function drawTabUnread(el)') &&
-    ws.includes('drawFilterUnread(el);') &&
+  ws.includes('function paintTabDots(root)') &&
+    ws.includes('paintFilterDot(root);') &&
     vi['ws.unread_hidden'] &&
     en['ws.unread_hidden'] &&
     /\.wspage\.ws-mini \.ws-tab-unread/.test(css),

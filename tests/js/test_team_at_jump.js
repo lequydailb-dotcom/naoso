@@ -17,7 +17,7 @@ const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'teams.js'), 'utf8');
 
 // ic() draws nothing under node, so the icon name is read from the source.
 function teamsSrcIcon() {
-  return /function atJumpHtml\(n\) \{\s*return n \? ic\("chevrons-up"\)/.test(src);
+  return /function atJumpHtml\(cnt\) \{\s*return cnt\s*\? iconSvg\('chevrons-up'\)/.test(src);
 }
 
 let fails = 0;
@@ -93,30 +93,30 @@ check(
 // ───────────── page wiring ─────────────
 check(
   "page: the messages counted are the ones drawn with the 'asks you' flag",
-  src.includes('box.querySelectorAll(".tm-msg-asks[data-mid]")') &&
-    src.includes('atPending(asks, ownerSaidAt(S.msgs), atSeenMap())'),
+  src.includes("boxEl.querySelectorAll('.tm-msg-asks[data-mid]')") &&
+    src.includes('atPending(askList, ownerSaidAt(state.msgs), readAtSeenMap())'),
 );
 check(
   "page: the button is the list's first child (sticky top) and is refreshed on every draw of the list",
-  /if \(S\.atBtn\) \{\s*if \(box\.firstChild !== S\.atBtn\) box\.insertBefore\(S\.atBtn, box\.firstChild\);\s*updateAtJump\(true\);/.test(
+  /if \(state\.atBtn\) \{\s*if \(boxEl\.firstChild !== state\.atBtn\) boxEl\.insertBefore\(state\.atBtn, boxEl\.firstChild\);\s*refreshAtJump\(true\);/.test(
     src,
-  ) && src.includes('box.firstChild.classList.contains("tm-at-jump") ? box.firstChild : null;'),
+  ) && /boxEl\.firstChild\.classList\.contains\('tm-at-jump'\)\s*\? boxEl\.firstChild\s*: null;/.test(src),
 );
 check(
   'page: a press goes to the oldest waiting message, in the middle, flashing, and counts it read',
-  /function atJump\(\) \{[^]*?\(S\.atPend \|\| \[\]\)\[0\][^]*?scrollIntoView\(\{ block: "center", behavior: "smooth" \}\)[^]*?tm-msg-flash[^]*?markAtSeen\(id\)/.test(
+  /function jumpBtn\(\) \{[^]*?\(state\.atPend \|\| \[\]\)\[0\][^]*?scrollIntoView\(\{ block: 'center', behavior: 'smooth' \}\)[^]*?tm-msg-flash[^]*?markAtRead\(ident\)/.test(
     src,
-  ) && src.includes('if (t.classList.contains("tm-at-jump")) return atJump();'),
+  ) && src.includes("if (tm.classList.contains('tm-at-jump')) return jumpBtn();"),
 );
 check(
   'page: a message is read once half of it is on screen, watched with IntersectionObserver',
-  src.includes('new IO(onAtSeen, { root: box') &&
-    src.includes('en.intersectionRatio < 0.5 && !tall'),
+  /new ioObserver\(handleAtSeen, \{\s*root: boxEl/.test(src) &&
+    src.includes('english.intersectionRatio < 0.5 && !isTall'),
 );
 check(
   'page: what was read is kept per team on this device, never throwing without storage',
-  src.includes('var AT_SEEN_KEY = "naota.teams.atSeen";') &&
-    /function markAtSeen[^]*?try \{[^]*?localStorage\.setItem\(AT_SEEN_KEY/.test(src),
+  src.includes("var AT_SEEN_STORE = 'naota.teams.atSeen';") &&
+    /function markAtRead[^]*?try \{[^]*?localStorage\.setItem\(AT_SEEN_STORE/.test(src),
 );
 check(
   'CSS: round, sticky at the TOP right, takes no room in the list, hidden until shown, 44px on a phone, red count',

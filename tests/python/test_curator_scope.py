@@ -20,6 +20,7 @@ Phủ:
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
 import os
+import re
 import sys
 import tempfile
 import time
@@ -150,13 +151,13 @@ check('wiki rong -> bo qua', feat._curator_scope(cfg, empty)['mode'] == 'skip')
 src = SERVER.joinpath('learn.py').read_text(encoding='utf-8')
 check(
     'run_curator chi doi moc khi THAT SU quet',
-    'if not skipped:\n                st["last_scan"]' in src,
+    re.search(r"if not skipped:\n(?:\s*#[^\n]*\n)*\s*mark\['last_scan'\]", src) is not None,
 )
-check('run_curator co goi _curator_scope', 'scope = self._curator_scope(cfg, brain)' in src)
+check('run_curator co goi _curator_scope', 'scope = self._curator_scope(conf, brain)' in src)
 check('prompt quet-phan-doi co dan danh sach note', 'NOTE MỚI ĐỔI:' in src)
 check('prompt quet-phan-doi cam quet ca wiki', 'KHÔNG quét lại cả wiki' in src)
-check('config mac dinh co full_every_days', '"full_every_days": 30' in src)
-check('run_curator luu ca so luong note', 'st["n"] = scope.get("n", 0)' in src)
+check('config mac dinh co full_every_days', re.search(r'["\']full_every_days["\']: 30', src) is not None)
+check('run_curator luu ca so luong note', "mark['n'] = scope.get('n', 0)" in src)
 
 print()
 if fails:

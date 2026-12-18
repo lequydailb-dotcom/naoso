@@ -204,32 +204,32 @@ check(
 );
 check(
   "rows: coloured edge by who, avatar with the channel logo (a comment or an Instagram chat gets its own), 'A.I.:' or 'You:' before the last message",
-  /'<button type="button" class="ht-item w-' \+ who/.test(CV) &&
-    /'<span class="ib-kl">' \+ badgeOf\(c, "21px"\)/.test(CV) &&
-    /return logoKenh\(c\.channel, size\);/.test(CV) &&
-    /c\.last_sender_type === "ai" \? window\.t\("ib\.pre_ai"\)/.test(CV),
+  /'<button type="button" class="ht-item w-' \+\s*whoKey/.test(CV) &&
+    /'<span class="ib-kl">' \+\s*badgeOf\(conv, '21px'\)/.test(CV) &&
+    /return channelLogo\(conv\.channel, px\);/.test(CV) &&
+    /conv\.last_sender_type === 'ai'\s*\? window\.t\('ib\.pre_ai'\)/.test(CV),
 );
 check(
   'rows name the nick or Page only when several are in view',
-  /var many = _accs\.length !== 1;/.test(CV),
+  /var multiAccount = _accs\.length !== 1;/.test(CV),
 );
 check(
   'Info stays closed until asked, the choice kept in this browser on wide screens only',
-  /function infoOpen\(\) \{ return narrow\(\) \? _infoN : _info; \}/.test(CV) &&
-    /localStorage\.getItem\(INFO_KEY\) === "1"/.test(CV) &&
-    /if \(narrow\(\)\) _infoN = !!on;/.test(CV) &&
+  /function infoOpen\(\) \{\s*return narrow\(\) \? _infoN : _info;\s*\}/.test(CV) &&
+    /localStorage\.getItem\(INFO_KEY\) === '1'/.test(CV) &&
+    /if \(narrow\(\)\) _infoN = !!open;/.test(CV) &&
     /localStorage\.setItem\(INFO_KEY/.test(CV) &&
     /max-width: 1200px/.test(CV),
 );
 const PI = CV.slice(
-  CV.indexOf('  function paintInfo() {'),
-  CV.indexOf('  async function saveNote('),
+  CV.indexOf('\tfunction paintInfo() {'),
+  CV.indexOf('\tasync function saveNote('),
 );
 check(
   'Info: customer, phone and email (private chats), tags, note, A.I. in this chat, channel',
   /ib-kh/.test(PI) &&
-    /c\.chat_type !== "group" \|\| phone \? contactLine\(c, "phone", phone\)/.test(PI) &&
-    /c\.chat_type !== "group" \|\| email \? contactLine\(c, "email", email\)/.test(PI) &&
+    /conv\.chat_type !== 'group' \|\| phoneNo \? contactLine\(conv, 'phone', phoneNo\)/.test(PI) &&
+    /conv\.chat_type !== 'group' \|\| mail \? contactLine\(conv, 'email', mail\)/.test(PI) &&
     /class="ht-tagrow"/.test(PI) &&
     /class="ib-notebox"/.test(PI) &&
     /ib\.i_ai/.test(PI) &&
@@ -237,33 +237,35 @@ check(
 );
 check(
   "Info 'Who replies' offers off and the three modes; 'In groups, speaks up when' only for an allowed group",
-  /\[\["off", t\("ib\.i_off"\)\], \["ai", t\("ib\.m_ai"\)\], \["draft", t\("ib\.m_draft"\)\], \["human", t\("ib\.m_human"\)\]\]/.test(
+  /\[\s*\['off', t\('ib\.i_off'\)\],\s*\['ai', t\('ib\.m_ai'\)\],\s*\['draft', t\('ib\.m_draft'\)\],\s*\['human', t\('ib\.m_human'\)\],?\s*\]/.test(
     PI,
-  ) && /c\.chat_type === "group" && c\.ai_allowed \? sel\("when"/.test(PI),
+  ) && /conv\.chat_type === 'group' && conv\.ai_allowed\s*\? selectHtml\(\s*'when'/.test(PI),
 );
 check(
   "bot-wide settings say so once, and go through the bot's own update route",
   /ib\.i_botwide/.test(PI) &&
-    /api\("\/chatbots\/" \+ encodeURIComponent\(botId\) \+ "\/update"/.test(CV),
+    /api\('\/chatbots\/' \+ encodeURIComponent\(targetBot\) \+ '\/update'/.test(CV),
 );
 check(
   'the note is saved when the box loses focus, and typing survives the 5-second redraw',
-  /note\.onblur = function \(\) \{ saveNote\(c\.id\); \};/.test(PI) &&
-    /_noteEdit && _noteEdit\.id === c\.id \? _noteEdit\.text/.test(PI) &&
-    /\/note", \{ method: "POST", body: fd\(\{ note: text \}\) \}/.test(CV),
+  /noteArea\.onblur = function \(\) \{\s*saveNote\(conv\.id\);\s*\};/.test(PI) &&
+    /_noteEdit && _noteEdit\.id === conv\.id \? _noteEdit\.text/.test(PI) &&
+    /\/note', \{\s*method: 'POST',\s*body: fd\(\{ note: noteText \}\),?\s*\}/.test(CV),
 );
 // 2026-11-12: in a private chat the note box IS the customer profile (the background model writes it, the bot reads it).
 // 2026-11-13: a group and a public comment thread are not one person; the server says which chats have a profile.
 check(
   'Info: a private chat shows the customer profile in its own section, a group or a comment thread keeps the plain note',
-  /var prof = hasProfile\(c\)/.test(PI) &&
-    /function hasProfile\(c\) \{ return !!\(c && c\.profile_chat\); \}/.test(CV) &&
+  /var hasProf = hasProfile\(conv\)/.test(PI) &&
+    /function hasProfile\(conv\) \{\s*return !!\(conv && conv\.profile_chat\);\s*\}/.test(CV) &&
     /class="ib-sec ib-prof"/.test(PI) &&
-    /\(prof \? "" : noteBox\)/.test(PI) &&
-    /t\(prof \? "ib\.i_profile_ph" : grp \? "ib\.i_note_group_ph" : "ib\.i_note_ph"\)/.test(PI) &&
+    /\(hasProf \? '' : noteHtml\)/.test(PI) &&
+    /t\(hasProf \? 'ib\.i_profile_ph' : isGroup \? 'ib\.i_note_group_ph' : 'ib\.i_note_ph'\)/.test(
+      PI,
+    ) &&
     /data-profile="1" rows="8"/.test(PI) &&
     /maxlength="4000"/.test(PI) &&
-    /hasProfile\(_conv\) \? "ib\.t_profile" : "ib\.t_note"/.test(CV),
+    /hasProfile\(_conv\) \? 'ib\.t_profile' : 'ib\.t_note'/.test(CV),
 );
 check(
   "a group's note box says it is about the group, in both languages",
@@ -274,9 +276,9 @@ check(
 );
 check(
   "the profile's explanation sits behind the (i) button, and the panel says when the A.I. last wrote it",
-  /JI\.body\(esc\(t\("ib\.i_profile_info"\)\)\)/.test(PI) &&
-    /c\.profile_at \? '<p class="ib-hint ib-prof-at">'/.test(PI) &&
-    /c\.note \|\| "", c\.profile_at \|\| 0/.test(CV),
+  /info\.body\(esc\(t\('ib\.i_profile_info'\)\)\)/.test(PI) &&
+    /conv\.profile_at\s*\? '<p class="ib-hint ib-prof-at">'/.test(PI) &&
+    /conv\.note \|\| '',\s*conv\.profile_at \|\| 0/.test(CV),
 );
 check(
   "profile strings exist in both languages and name the bot's 30 messages",
@@ -293,19 +295,22 @@ check(
 );
 check(
   "'Open the settings of bot X' asks the Bot tab to open that bot, which says so when it lives in another brain",
-  /naota:chatbot-open", \{ detail: \{ bot_id: c\.bot_id \} \}/.test(CV) &&
-    /addEventListener\("naota:chatbot-open"/.test(CB) &&
+  /naota:chatbot-open', \{ detail: \{ bot_id: conv\.bot_id \} \}/.test(CV) &&
+    /addEventListener\('naota:chatbot-open'/.test(CB) &&
     /ib\.bot_other_brain/.test(CB),
 );
 check(
   'every change from the chat or Info shows a toast; Undo where it can be put back',
-  /function toast\(text, undo\)/.test(CV) &&
+  /function toast\(message, onUndo\)/.test(CV) &&
     /ib\.undo/.test(CV) &&
-    /setTimeout\(function \(\) \{ if \(t\.parentNode\) t\.parentNode\.removeChild\(t\); \}, 6000\)/.test(
+    /setTimeout\(function \(\) \{\s*if \(toastEl\.parentNode\) toastEl\.parentNode\.removeChild\(toastEl\);\s*\}, 6000\)/.test(
       CV,
     ),
 );
-check('CANARY: no robot icon in the inbox', !/ic\("bot"\)/.test(CV) && !/I\("bot"\)/.test(V5SRC));
+check(
+  'CANARY: no robot icon in the inbox',
+  !/ic\(["']bot["']\)/.test(CV) && !/I\(["']bot["']\)/.test(V5SRC),
+);
 
 // ---- 5. CSS ----
 check(

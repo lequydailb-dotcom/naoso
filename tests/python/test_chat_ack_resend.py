@@ -186,24 +186,25 @@ def _fn(name):
 
 def test_page_holds_and_resends_until_ack():
     send = _fn('sendMessage')
-    assert 'payload.client_msg_id = newSid();' in send and '_trackUnacked(' in send
-    assert '_sendUnacked(_held)' in send and '_dropUnacked(_held.id)' in send
-    assert '_dropDeadSocket()' in _fn('_sendUnacked') and 'ACK_WAIT_MS' in _fn('_sendUnacked')
-    i = APP.index('if (data.type === "hello") {')
-    hello = APP[i : APP.index('guiTinDutMang();', i)]
-    assert (
-        hello.index('(data.running || []).forEach')
-        < hello.index('_resendUnacked();')
-        < hello.index('hideActivity()')
+    assert 'packet.client_msg_id = newSid();' in send and 'rememberUnacked(' in send
+    assert 'transmitUnacked(heldText)' in send and 'forgetUnacked(heldText.id)' in send
+    assert 'discardDeadSocket()' in _fn('transmitUnacked') and 'ACK_TIMEOUT_MS' in _fn(
+        'transmitUnacked'
     )
-    assert 'if (data.type === "chat_ack") { _onChatAck(data); return; }' in APP
-    ack = _fn('_onChatAck')
-    assert '_dropUnacked(d.client_msg_id)' in ack and 'openStoredSession(sid)' in ack
-    assert '_drawUnacked(id, ds);' in _fn('_veLaiPhien')
-    assert '_unackedOverdue()' in _fn('_resumeSauNgu')
-    assert '_unacked.filter(u => u.sid !== sid)' in _fn('stopCurrent')
-    assert 'localStorage.setItem(UNACKED_KEY' in _fn('_saveUnacked')
-
+    i = APP.index("if (pkt.type === 'hello') {")
+    hello = APP[i : APP.index('flushOffline();', i)]
+    assert (
+        hello.index('(pkt.running || []).forEach')
+        < hello.index('resendPending();')
+        < hello.index('clearActivity()')
+    )
+    assert "if (pkt.type === 'chat_ack') {\n\t\thandleChatAck(pkt);\n\t\treturn;\n\t}" in APP
+    ack = _fn('handleChatAck')
+    assert 'forgetUnacked(obj.client_msg_id)' in ack and 'loadSession(chatId)' in ack
+    assert 'paintUnacked(sessId, list);' in _fn('repaintSession')
+    assert 'unackedLate()' in _fn('resumeAfterSleep')
+    assert 'unackedList.filter((entry) => entry.sid !== chatId)' in _fn('stopTurn')
+    assert 'localStorage.setItem(PENDING_KEY' in _fn('persistUnacked')
 
 if __name__ == '__main__':
     import sys

@@ -24,9 +24,9 @@ function cut(from, to) {
   const b = a === -1 ? -1 : src.indexOf(to, a);
   return a === -1 || b === -1 ? '' : src.slice(a, b);
 }
-const hasClient = cut('  function hasClientFields(con) {', '  function jsonDropHtml(con) {');
-const jsonDrop = cut('  function jsonDropHtml(con) {', '  function wireJsonDrop(m) {');
-const reuse = cut('  const REUSE_SETS = ', '  function openOauthFlow(');
+const hasClient = cut('\tfunction hasClientFields(connector) {', '\tfunction jsonDropHtml(connector) {');
+const jsonDrop = cut('\tfunction jsonDropHtml(connector) {', '\tfunction wireJsonDrop(m) {');
+const reuse = cut('\tconst REUSE_SETS = ', '\tfunction openOauthFlow(');
 check('the reuse block is found in console.js', !!(hasClient && jsonDrop && reuse));
 
 const window = { t: (k) => k };
@@ -204,9 +204,9 @@ check(
 
 // Where the row sits: first in the form, above the setup steps it makes unnecessary, in both sign-in flows.
 for (const flow of ['function openApikeyFlow(', 'function openOauthFlow(']) {
-  const body = cut('  ' + flow, '\n  }\n');
-  const r = body.indexOf('reuseHtml(reuseDonors(con, ctx), con)'),
-    st = body.indexOf('stepsHtml(con)');
+  const body = cut('\t' + flow, '\n\t}\n');
+  const r = body.indexOf('reuseHtml(reuseDonors(connector, context), connector)'),
+    st = body.indexOf('stepsHtml(connector)');
   check(
     flow.slice(9, -1) + ': the reuse row comes before the setup steps',
     r !== -1 && st !== -1 && r < st,
@@ -219,54 +219,54 @@ check(
 );
 
 // Change key (owner 2026-11-16: keys stay per connection, each with add, change and delete, no separate key store).
-const rekey = cut('  function openReKey(', '\n  }\n');
+const rekey = cut('\tfunction openReKey(', '\n\t}\n');
 check(
   'the change-key form offers the reuse row, without the account itself as donor',
-  rekey.includes('reuseHtml(reuseDonors(con, otherAccounts(ctx, c)), con)') &&
-    rekey.includes('wireReuse(m, con, otherAccounts(ctx, c))'),
+  rekey.includes('reuseHtml(reuseDonors(connector, otherAccounts(context, conn)), connector)') &&
+    rekey.includes('wireReuse(modal, connector, otherAccounts(context, conn))'),
 );
 check(
   'the change-key form sends the donor to the server, and a borrowed key alone is enough to save',
-  rekey.includes('reuse_from: m._reuseFrom || ""') &&
-    rekey.includes('!Object.keys(fields).length && !m._reuseFrom'),
+  rekey.includes("reuse_from: modal._reuseFrom || ''") &&
+    rekey.includes('!Object.keys(values).length && !modal._reuseFrom'),
 );
-const orekey = cut('  function openOauthReKey(', '\n  }\n');
+const orekey = cut('\tfunction openOauthReKey(', '\n\t}\n');
 check('a Google OAuth account has a change-key form too', orekey.length > 0);
 check(
   'it borrows through /connect/oauth/start with the connector id (the server checks the family)',
-  /\/connect\/oauth\/start", \{ id: c\.id, connector_id: c\.connector_id, fields: fields,\s*reuse_from: m\._reuseFrom/.test(
+  /\/connect\/oauth\/start',\s*\{\s*id: conn\.id,\s*connector_id: conn\.connector_id,\s*fields: values,\s*reuse_from: modal\._reuseFrom/.test(
     orekey,
   ),
 );
 check(
   'it offers the reuse row and the JSON drop zone',
-  orekey.includes('reuseHtml(reuseDonors(con, otherAccounts(ctx, c)), con)') &&
-    orekey.includes('jsonDropHtml(con)'),
+  orekey.includes('reuseHtml(reuseDonors(connector, otherAccounts(context, conn)), connector)') &&
+    orekey.includes('jsonDropHtml(connector)'),
 );
-const recon = cut('  function reconnectAccount(', '\n  }\n');
+const recon = cut('\tfunction reconnectAccount(', '\n\t}\n');
 check(
   'from the account menu, a Google OAuth account opens the change-key form',
-  recon.includes(
-    'if (ctx && con && con.auth_type === "oauth" && hasClientFields(con)) return openOauthReKey(el, c, con, ctx);',
+  /if \(context && connector && connector\.auth_type === 'oauth' && hasClientFields\(connector\)\)\s*return openOauthReKey\(node, conn, connector, context\);/.test(
+    recon,
   ),
 );
 check(
   'the account menu passes the page context to it',
-  src.includes('closeConnModal(); reconnectAccount(el, c, con, ctx);') &&
-    src.includes('if (c) openAccountMenu(el, c, byId[c.connector_id], ctx);'),
+  /closeConnModal\(\);\s*reconnectAccount\(node, conn, connector, context\);/.test(src) &&
+    src.includes('if (conn) openAccountMenu(el, conn, lookup[conn.connector_id], context);'),
 );
 check(
   'the red Reconnect chip keeps its one-tap sign-in (no context passed)',
-  src.includes(
-    'fix.onclick = () => own ? signInOwn(el, c) : reconnectAccount(el, c, byId[c.connector_id]);',
+  /fixBtn\.onclick = \(\) =>\s*mine \? signInOwn\(node, conn\) : reconnectAccount\(node, conn, lookup\[conn\.connector_id\]\);/.test(
+    src,
   ),
 );
 check(
   'borrowing greys out the change-key inputs too',
-  src.includes("'[data-f=\"' + k + '\"], [data-rk=\"' + k + '\"]'"),
+  src.includes("'[data-f=\"' + key + '\"], [data-rk=\"' + key + '\"]'"),
 );
 const others = new Function(
-  cut('  function otherAccounts(', '\n  }\n') + '\n  }\nreturn otherAccounts;',
+  cut('\tfunction otherAccounts(', '\n\t}\n') + '\n\t}\nreturn otherAccounts;',
 )();
 check(
   'otherAccounts leaves the account itself out',

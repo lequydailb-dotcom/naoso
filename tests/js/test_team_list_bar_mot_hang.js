@@ -35,12 +35,12 @@ check(
 );
 check(
   'teams.js measures the bar and toggles icon-only',
-  /function fitListBar\(\)/.test(js) &&
-    /bar\.scrollWidth > bar\.clientWidth \+ 1\) bar\.classList\.add\("tm-chi-icon"\)/.test(js),
+  /function fitTagBar\(\)/.test(js) &&
+    /barEl\.scrollWidth > barEl\.clientWidth \+ 1\)\s*barEl\.classList\.add\('tm-chi-icon'\)/.test(js),
 );
 check(
   'it re-measures when the list column is resized',
-  /new ResizeObserver\(fitListBar\)/.test(js) && /S\.barRO\.disconnect\(\)/.test(js),
+  /new ResizeObserver\(fitTagBar\)/.test(js) && /state\.barRO\.disconnect\(\)/.test(js),
 );
 check(
   'Create keeps its name on hover when only the icon shows',
@@ -48,7 +48,7 @@ check(
 );
 
 // The measuring rule itself, on a fake bar.
-const m = js.match(/function fitListBar\(\) \{[\s\S]*?\n  \}/);
+const m = js.match(/function fitTagBar\(\) \{[\s\S]*?\n\t\}/);
 function fakeBar(client, scroll) {
   const cls = new Set();
   return {
@@ -62,8 +62,8 @@ function fakeBar(client, scroll) {
   };
 }
 function run(bar) {
-  const S = { el: { querySelector: () => bar } };
-  new Function('S', m[0] + '\nfitListBar();')(S);
+  const state = { el: { querySelector: () => bar } };
+  new Function('state', m[0] + '\nfitTagBar();')(state);
   return bar.classList.contains('tm-chi-icon');
 }
 check('room for both labels: text stays', run(fakeBar(264, 264)) === false);

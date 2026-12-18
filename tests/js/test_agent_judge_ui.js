@@ -131,8 +131,8 @@ check('lý do im theo mã được dịch', html.includes(vi['judge.code.below_t
   const tjs = fs.readFileSync(path.join(ROOT, 'dashboard', 'teams.js'), 'utf8');
   check(
     'the team limits form has the per-message emoji cap',
-    /var CAP_FIELDS = \[[^\]]*"react_k"/.test(tjs) &&
-      tjs.includes('react_k: "teams.cap.react_k"') &&
+    /var OWNER_CAP_FIELDS = \[[^\]]*'react_k'/.test(tjs) &&
+      tjs.includes("react_k: 'teams.cap.react_k'") &&
       vi['teams.cap.react_k'] &&
       en['teams.cap.react_k'],
   );
@@ -334,10 +334,10 @@ function fakeFetch(status, body, seen) {
     JSON.stringify(pl),
   );
   const tjs = fs.readFileSync(path.join(ROOT, 'dashboard', 'teams.js'), 'utf8');
-  check('ngăn Nhóm gọi hydrate sau khi vẽ', tjs.includes('window.NaotaAgentJudge.hydrate(side)'));
+  check('ngăn Nhóm gọi hydrate sau khi vẽ', tjs.includes('window.NaotaAgentJudge.hydrate(sidePanel)'));
   check(
     "gợi ý 'sao không trả lời' mở lịch sử quyết định của đúng người",
-    tjs.includes('data-judge-hint') && tjs.includes('if (d.judgeHint)'),
+    tjs.includes('data-judge-hint') && tjs.includes('if (data.judgeHint)'),
   );
 
   // Ghép T3: trang nhịp gọi render(view, null, {slug}) và cần chuỗi HTML (mục ở view.parts.judge).

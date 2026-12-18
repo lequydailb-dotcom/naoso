@@ -131,7 +131,7 @@ check(
   "Change: sends the old 'changes' decision with the words as its note",
   fix.includes('data-ap-send="changes"') &&
     fix.includes(T('teams.ap.send_changes')) &&
-    /if \(d\.apSend !== "ask"\) return apDecide\(btn, d\.ap, d\.apRev, d\.apSend, words\);/.test(
+    /if \(data\.apSend !== 'ask'\)\s*return decideApproval\(button, data\.ap, data\.apRev, data\.apSend, wordList\);/.test(
       src,
     ),
   fix,
@@ -155,30 +155,30 @@ check(
 
 check(
   'Ask is a chat message quoting the card or the picked line, calling the member who asked, the card keeps waiting',
-  /tw\("teams\.ap\.title"\) \+ " · " \+ tw\(row\[0\]\) \+ ": "/.test(src) &&
-    /Q\.ghep\(quote, words\)/.test(src) &&
-    /who\.indexOf\("mandate:"\) !== 0 \? memberOf\(S\.team\.members, who\)/.test(src) &&
-    /call\("POST", teamUrl\("\/messages"\), body\)/.test(src),
+  /tr\('teams\.ap\.title'\) \+\s*' · ' \+\s*tr\(rowEl\[0\]\) \+\s*': '/.test(src) &&
+    /quotes\.ghep\(quoteObj, wordList\)/.test(src) &&
+    /whoVal\.indexOf\('mandate:'\) !== 0 \? findMember\(state\.team\.members, whoVal\)/.test(src) &&
+    /request\('POST', teamPath\('\/messages'\), bodyEl\)/.test(src),
 );
 check(
   'a retry of the same question sends the same client id (never twice)',
-  /client_msg_id: AP_REPLY\.cid \|\| \(AP_REPLY\.cid = newClientId\(\)\)/.test(src),
+  /client_msg_id: APPROVAL_DRAFT\.cid \|\| \(APPROVAL_DRAFT\.cid = newClientId\(\)\)/.test(src),
 );
 check(
   'the words typed survive a redraw of the card',
-  /if \(AP_REPLY\.id\) apRestore\(false\);/.test(src) &&
-    /classList\.contains\("tm-ap-ta"\)\) \{ AP_REPLY\.draft = e\.target\.value; return; \}/.test(
+  /if \(APPROVAL_DRAFT\.id\) restoreApprovalDraft\(false\);/.test(src) &&
+    /classList\.contains\('tm-ap-ta'\)\) \{\s*APPROVAL_DRAFT\.draft = ev\.target\.value;\s*return;\s*\}/.test(
       src,
     ),
 );
 check(
   'Ctrl or Cmd+Enter sends, Escape closes',
-  /e\.key === "Enter" && \(e\.ctrlKey \|\| e\.metaKey\)/.test(src) &&
-    /e\.key === "Escape"\) \{ e\.preventDefault\(\); apOpen\(""/.test(src),
+  /ev\.key === 'Enter' && \(ev\.ctrlKey \|\| ev\.metaKey\)/.test(src) &&
+    /ev\.key === 'Escape'\) \{\s*ev\.preventDefault\(\);\s*approvalOpenSet\(''/.test(src),
 );
 check(
   'no browser prompt() for reject or changes any more',
-  !/prompt\(tw\(dec === "reject"/.test(src),
+  !/prompt\(tr\(decimals === 'reject'/.test(src),
 );
 
 check(

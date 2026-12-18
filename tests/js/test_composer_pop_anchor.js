@@ -248,23 +248,23 @@ check(
 );
 
 // ---- Team chat: the same rule ----
-const draw = (tm.match(/function drawComposer\(\) \{[\s\S]*?\n {2}\}\n/) || [''])[0];
+const draw = (tm.match(/function renderComposer\(\) \{[\s\S]*?\n\t\}\n/) || [''])[0];
 check(
   'Team chat: the open + menu is placed after the composer is drawn',
-  /grow\(box\.querySelector\("\.tm-input"\)\);[\s\S]*?if \(S\.plusOpen\) placePlusMenu\(box\);/.test(
+  /autoGrow\(boxEl\.querySelector\('\.tm-input'\)\);[\s\S]*?if \(state\.plusOpen\) positionPlusMenu\(boxEl\);/.test(
     draw,
   ),
 );
 check(
   'Team chat: the + menu sits 6px above the + button',
-  /function placePlusMenu\(box\) \{[\s\S]*?menu\.style\.bottom = Math\.max\(0, box\.clientHeight - pb\.offsetTop \+ 6\) \+ "px";/.test(
+  /function positionPlusMenu\(boxEl\) \{[\s\S]*?menuEl\.style\.bottom = Math\.max\(0, boxEl\.clientHeight - progressBar\.offsetTop \+ 6\) \+ 'px';/.test(
     tm,
   ),
 );
 check(
   'Team chat: the folder and GitHub panels open above the + button too',
-  (tm.match(/placeAbovePlus\(pop, comp\);/g) || []).length === 2 &&
-    !tm.includes('window.innerHeight - r.top'),
+  (tm.match(/positionAbovePlus\(popEl, composerEl\);/g) || []).length === 2 &&
+    !tm.includes('window.innerHeight - resp.top'),
 );
 
 const dash = String.fromCharCode(0x2014),

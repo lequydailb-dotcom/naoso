@@ -404,21 +404,45 @@ check(
 
 src_con = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
 src_ws = (DASHBOARD / 'workspace.js').read_text(encoding='utf-8')
+
+
+def _seq(*words, tail=''):
+    """A run of quoted words in console.js, whatever the quote style or line breaks."""
+    import re as _r
+
+    pat = r',\s*'.join(r"""['"]%s['"]""" % _r.escape(w) for w in words) + tail
+    return _r.search(pat, src_con) is not None
+
+
+def _has(pat):
+    import re as _r
+
+    return _r.search(pat, src_con) is not None
+
+
 check(
     'mọi loại năng lực có đường sang kho, trợ lý và quy trình đi qua Cộng sự',
-    all(x in src_con for x in ('skills: "skill"', 'plugins: "tool"', 'mcp: "connector"'))
-    and 'window.NaotaPacks.moKho(S.loai, "workspace",' in src_ws
-    and 'data-loai="agent"' in src_ws
-    and 'data-loai="workflow"' in src_ws,
+    all(
+        _has(r"""%s: ['"]%s['"]""" % kv)
+        for kv in (('skills', 'skill'), ('plugins', 'tool'), ('mcp', 'connector'))
+    )
+    and "window.NaotaPacks.moKho(view.loai, 'workspace'," in src_ws
+    and 'data-loai="${kind}"' in src_ws
+    and "kindTab('agent'," in src_ws
+    and "kindTab('workflow'," in src_ws,
 )
 # Năm bản sao của lưới kho là năm thứ sẽ lệch nhau sau vài tháng. Tab chỉ ĐIỀU HƯỚNG.
 check(
     'tab kho điều hướng sang kho chứ không nhúng bản sao lưới',
-    'NaotaPacks.moKho(kind' in src_con and 'veKho' not in src_con,
+    _has(r'const (\w+) = LOAI_KHO\[\w+\];[\s\S]{0,2000}?NaotaPacks\.moKho\(\1,')
+    and 'veKho' not in src_con,
 )
 # Kho không nằm trên thanh bên, nên vào rồi mà không có nút quay lại là người dùng thấy mình
 # bị lạc. Tab phải truyền cả trang gốc, và kho phải vẽ nút đó.
-check('tab truyền cả trang gốc để kho vẽ được nút quay lại', 'moKho(kind, id,' in src_con)
+check(
+    'tab truyền cả trang gốc để kho vẽ được nút quay lại',
+    _has(r'function hangTabKho\((\w+),[\s\S]{0,2000}?moKho\(\w+, \1,'),
+)
 check(
     'kho vẽ nút quay lại khi vào từ một trang', 'id="pkQuayLai"' in src_js and '_veTrang' in src_js
 )
@@ -453,17 +477,20 @@ check(
 import re as _re
 
 _an = _re.search(r'const RAIL_AN = new Set\((.*?)\);', src_con)
-check('kho hiện trên thanh bên', _an is not None and '"packs"' not in _an.group(1))
+check(
+    'kho hiện trên thanh bên',
+    _an is not None and '"packs"' not in _an.group(1) and "'packs'" not in _an.group(1),
+)
 # the Login vault moved into the folded Advanced group, so Connections ends at Channels.
-check('và nằm trong nhóm Kết nối', '"mcp", "packs", "channels"]' in src_con)
+check('và nằm trong nhóm Kết nối', _seq('mcp', 'packs', 'channels', tail=r'\]'))
 check(
     'vẫn giữ trong danh sách trang (nguồn icon và nhãn)',
-    '"packs", "logs", "account", "usage",' in src_con,
+    _seq('packs', 'logs', 'account', 'usage', tail=','),
 )
 # VIEW_META thiếu "packs" từ đầu nên header trang kho ghi nhầm là tiêu đề Trang chủ.
 check(
     'trang kho có tiêu đề riêng, không mượn tiêu đề Trang chủ',
-    '"plugins", "packs", "logs"' in src_con,
+    _seq('plugins', 'packs', 'logs'),
 )
 
 # Khối "Đã cài" ở cuối trang đã bỏ hẳn: nó lặp lại đúng những gì lưới đã hiện, chỉ

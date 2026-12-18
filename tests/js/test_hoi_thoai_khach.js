@@ -34,9 +34,9 @@ check(
   'xuat global NaotaConversations voi render, mo, chonTab va themTaiKhoan',
   /window\.NaotaConversations\s*=\s*\{/.test(SRC) &&
     /\brender:\s*render\b/.test(SRC) &&
-    /\bmo:\s*moTu\b/.test(SRC) &&
-    /\bchonTab:\s*chonTab\b/.test(SRC) &&
-    /\bthemTaiKhoan:\s*moThemTK\b/.test(SRC),
+    /\bmo:\s*openFrom\b/.test(SRC) &&
+    /\bchonTab:\s*selectTab\b/.test(SRC) &&
+    /\bthemTaiKhoan:\s*openAddAccount\b/.test(SRC),
 );
 
 // ------------------------------------------------------------------ MOT form dan token duy nhat
@@ -52,25 +52,28 @@ check(
 // Masked text (data-secret), not type=password, so the browser never fills the Naota password in here.
 check(
   'o token duoc che (data-secret) va KHONG do token cu vao lai',
-  /id="htToken" ' \+ SECRET \+/.test(SRC) &&
+  /id="htToken" ' \+\s*SECRET \+/.test(SRC) &&
     /var SECRET = 'type="text" data-secret /.test(SRC) &&
     !/id="htToken"[^>]*value="/.test(SRC),
 );
 check(
   'co nut kiem token truoc khi luu, hoi dung nen tang theo kenh dang chon',
-  SRC.includes('/channels/verify-token') && /body: fd\(\{ channel: chon, token: t \}\)/.test(SRC),
+  SRC.includes('/channels/verify-token') &&
+    /body: fd\(\{ channel: picked, token: token \}\)/.test(SRC),
 );
 check(
   'doi kenh thi BO token da kiem (no la danh tinh o nen tang KIA)',
-  /function apKenh\(id\) \{\s*\n\s*chon = id; uname = ""; meta = \{\};/.test(SRC),
+  /function applyChannel\(channelId\) \{\s*\n\s*picked = channelId;\s*username = '';\s*extra = \{\};/.test(
+    SRC,
+  ),
 );
 check(
   'doi kenh la doi theo ca form (nhan token, cho lay token)',
-  SRC.includes('htTokenLabel') && SRC.includes('htTokenNote') && SRC.includes('k.lay_token'),
+  SRC.includes('htTokenLabel') && SRC.includes('htTokenNote') && SRC.includes('channel.lay_token'),
 );
 check(
   'moi kenh noi ro uu va nhuoc ngay tren nut, cau chu lay tu server',
-  /esc\(k\.tom_tat \|\| ""\)/.test(SRC) && !/KENH_TOM\s*=/.test(SRC),
+  /esc\(channel\.tom_tat \|\| ''\)/.test(SRC) && !/KENH_TOM\s*=/.test(SRC),
 );
 check(
   'chon kenh bang the bam co logo, khong phai <select> tron',
@@ -87,7 +90,7 @@ check(
   'form tao bot mo duoc dung form nay, va nhan lai tai khoan vua noi',
   CB.includes('NaotaConversations.themTaiKhoan') &&
     CB.includes('onXong') &&
-    /opts\.onXong\(moi\)/.test(SRC),
+    /options\.onXong\(created\)/.test(SRC),
 );
 check(
   'nhip tu lam moi tu dung khi node roi khoi DOM',
@@ -95,42 +98,44 @@ check(
 );
 check(
   'nhip im khi tab an hoac dang mo hop thoai Kenh',
-  SRC.includes('document.hidden') && SRC.includes('querySelector(".ht-modal")'),
+  SRC.includes('document.hidden') && SRC.includes("querySelector('.ht-modal')"),
 );
 check(
   'lan nap ngam KHONG xoa danh sach dang hien (giu man hinh cu khi mang hong mot nhip)',
-  /if \(!im\) box\.innerHTML/.test(SRC) && SRC.includes('vet === _dauVet'),
+  /if \(!quiet\)\s*listEl\.innerHTML/.test(SRC) && SRC.includes('before === _listSig'),
 );
-check('doc mot hoi thoai thi danh dau da doc', SRC.includes('"/read", { method: "POST" }'));
+check('doc mot hoi thoai thi danh dau da doc', SRC.includes("'/read', { method: 'POST' }"));
 check(
   'tiep quan / tra lai AI goi dung duong mode',
-  SRC.includes('"/mode", { method: "POST", body: fd({ mode: mode })'),
+  /'\/mode', \{\s*method: 'POST',\s*body: fd\(\{ mode: nextMode \}\)/.test(SRC),
 );
 // cong tac ghi di qua API tai khoan kenh CHUNG (khong con duong rieng cho Zalo).
 check(
   'bat/tat ghi theo tung tai khoan kenh qua API chung /channels/accounts',
   SRC.includes('/channels/accounts/') &&
-    SRC.includes('"/watch"') &&
+    SRC.includes("'/watch'") &&
     !SRC.includes('/conversations/zalo/'),
 );
 check(
   'khong doan gi theo id kenh: logo va nhan lay tu danh sach server (khong con nhanh zalo_personal)',
-  !SRC.includes('"zalo_personal"') && SRC.includes('k.logo'),
+  !SRC.includes('"zalo_personal"') &&
+    !SRC.includes("'zalo_personal'") &&
+    SRC.includes('channel.logo'),
 );
 check(
   'tra loi khach tu Hop thu qua /reply, chi khi kenh co nang luc',
-  SRC.includes(
-    '"/reply", { method: "POST", body: fd(rep ? { text: txt, reply_to: rep.mid } : { text: txt })',
-  ) && SRC.includes('nangLuc(c.channel, "tra_loi_tu_naota")'),
+  /'\/reply', \{\s*method: 'POST',\s*body: fd\(replyTarget \? \{ text: text, reply_to: replyTarget\.mid \} : \{ text: text \}\)/.test(
+    SRC,
+  ) && SRC.includes("canDo(conv.channel, 'tra_loi_tu_naota')"),
 );
 check(
   'bon tab Hoi thoai | Bot | Kenh | Thong ke (Chatbot v5), tab Bot uy quyen cho chatbots.js',
-  /TABS = \["inbox", "bot", "kenh", "thongke"\]/.test(SRC) &&
+  /TABS = \['inbox', 'bot', 'kenh', 'thongke'\]/.test(SRC) &&
     SRC.includes('window.NaotaChatbots.render'),
 );
 check(
   'dien thoai: mo hoi thoai la them lop thread-on, co nut quay lai',
-  SRC.includes('classList.add("thread-on")') &&
+  SRC.includes("classList.add('thread-on')") &&
     SRC.includes('.ht-back') &&
     /\.ht-wrap\.thread-on \.ht-list \{ display: none; \}/.test(CSS) &&
     /\.ht-back \{ display: inline-flex; \}/.test(CSS),
@@ -141,11 +146,12 @@ check(
 );
 check(
   'cau bot ve qua mdToHtml (co loc), tin khach chi escape',
-  SRC.includes('window.mdToHtml(t.text') && SRC.includes('body = esc(t.text'),
+  SRC.includes('window.mdToHtml(msg.text') && SRC.includes('bodyHtml = esc(msg.text'),
 );
 check(
   'the bot o trang Chatbot co nut mo hop thu loc theo bot',
-  CB.includes('NaotaConversations.mo({ bot_id: b.id })'),
+  CB.includes('conversations().mo({ bot_id: bot.id })') &&
+    CB.includes('const conversations = () => window.NaotaConversations'),
 );
 // ------------------------------------------------------------------ the tai khoan kenh
 // Lỗi đã gặp khi nhin tab Kenh: "dang bi loi tran ky tu, va dang khong co phan
@@ -156,8 +162,8 @@ check(
 //    ngat dong - nen chu tran ra de sang the ben canh.
 check(
   'cau loi duoc boc trong <span> chu khong de lam text tran',
-  /class="ht-acc-loi" title="' \+ esc\(a\.loi\)/.test(SRC) &&
-    /'<span>' \+ esc\(String\(a\.loi\)\.slice\(0, 200\)\) \+ '<\/span>/.test(SRC),
+  /class="ht-acc-loi" title="' \+\s*esc\(account\.loi\)/.test(SRC) &&
+    /'<span>' \+\s*esc\(String\(account\.loi\)\.slice\(0, 200\)\) \+\s*'<\/span>/.test(SRC),
 );
 check(
   'CSS cho phep ngat dong giua chu trong cau loi',
@@ -173,11 +179,13 @@ check(
 //    nut di", nen nguoi dung nhin the nao cung khong thay cho xoa va khong co gi noi vi sao.
 check(
   'CANARY: nut Xoa KHONG con bi an theo xoa_duoc',
-  !/a\.xoa_duoc \? '<button[^']*ht-acc-xoa/.test(SRC) && SRC.includes('ht-acc-xoa'),
+  !/(a|account)\.xoa_duoc\s*\? '<button[^']*ht-acc-xoa/.test(SRC) && SRC.includes('ht-acc-xoa'),
 );
 check(
   'moi the kenh bot deu co nut Xoa',
-  /a\.kind === "bot"\s*\n?\s*\? '<button type="button" class="s-btn-ghost ht-acc-xoa">/.test(SRC),
+  /account\.kind === 'bot'\s*\n?\s*\? '<button type="button" class="s-btn-ghost ht-acc-xoa">/.test(
+    SRC,
+  ),
 );
 // tai khoan bot THUOC MOT BRAIN (truong `brain` trong kho tai khoan), va tab nay loc
 // theo brain dang mo. Truoc do tai khoan la toan cuc nen tab tron het moi brain, nhin khong
@@ -194,52 +202,55 @@ check(
 );
 check(
   'tab goi API kem brain dang mo',
-  /api\("\/channels\/accounts\?brain=" \+ encodeURIComponent\(brain\(\)\)/.test(SRC),
+  /api\(\s*'\/channels\/accounts\?brain=' \+ encodeURIComponent\(brain\(\)\)/.test(SRC),
 );
 check(
   'co cong tac xem MOI brain, de tim lai tai khoan gan nham cho',
-  /_tkMoiBrain \? "&tat_ca=1" : ""/.test(SRC) &&
+  /_allBrains \? '&tat_ca=1' : ''/.test(SRC) &&
     KN.includes('t("ht.tk_xem_moi_brain")') &&
     /class="kn-allbr-cb"/.test(KN),
 );
 check(
   'hang loc noi ro dang xem brain nao (danh sach ngan di phai co ly do)',
   KN.includes('t("ht.tk_loc_brain", { brain: C.brainName() })') &&
-    SRC.includes('brainName: function () { return tenBrain(brain()); }') &&
+    /brainName: function \(\) \{\s*return brainLabel\(brain\(\)\);\s*\}/.test(SRC) &&
     VI['ht.tk_loc_brain'].includes('{brain}'),
 );
 // Khoa brain that la "brain" hoac mot duong dan tuyet doi. Dan nguyen no len giao dien thi ra
 // "brain brain" hoac mot dong path dai ngoang - da thay tan mat luc chup man hinh.
 check(
   'nhan brain hien TEN doc duoc, khong phai khoa tho',
-  /function tenBrain\(v\)/.test(SRC) &&
-    /o\.dataset && \(o\.dataset\.brainLabel \|\| o\.dataset\.brainName\)/.test(SRC) && // tên đã đổi trước
+  /function brainLabel\(key\)/.test(SRC) &&
+    /option\.dataset && \(option\.dataset\.brainLabel \|\| option\.dataset\.brainName\)/.test(
+      SRC,
+    ) && // tên đã đổi trước
     /replace\(\/\\s\*·\\s\*\\d\+\\\+\?\$\//.test(SRC),
 );
 // Nhan brain tren the chi hien khi CO CHUYEN de noi. Loc theo brain roi ma the nao cung dan
 // ten brain dang mo thi chi la tieng on.
 check(
   'the noi brain khi: xem moi brain / chua gan chu / bot truc o brain khac',
-  SRC.includes('window.t("ht.tk_chua_brain")') &&
-    SRC.includes('window.t("ht.tk_bot_brain_khac", { brain: tenBrain(botBr) })') &&
-    /_tkMoiBrain \|\| brTK !== brNay/.test(SRC) &&
+  SRC.includes("window.t('ht.tk_chua_brain')") &&
+    SRC.includes("window.t('ht.tk_bot_brain_khac', { brain: brainLabel(botBrain) })") &&
+    /_allBrains \|\| accBrain !== openBrain/.test(SRC) &&
     SRV.includes('"bot_brain": (b or {}).get("brain") or ""'),
 );
 check(
   'CANARY: khong con dan brain vo dieu kien vao sau ten bot',
-  !SRC.includes('window.t("ht.o_brain", { brain: a.bot_brain })'),
+  !SRC.includes('window.t("ht.o_brain", { brain: a.bot_brain })') &&
+    !SRC.includes("window.t('ht.o_brain', { brain: account.bot_brain })"),
 );
 check(
   'doi duoc brain cua tai khoan (loi thoat khi them nham cho)',
-  SRC.includes('window.t("ht.lb_brain_tk")') &&
-    /than\.brain = oBr\.value/.test(SRC) &&
+  SRC.includes("window.t('ht.lb_brain_tk')") &&
+    /payload\.brain = brainSel\.value/.test(SRC) &&
     ACC.includes('"brain"') &&
     /"meta", "brain"\)/.test(ACC),
 );
 check(
   'bam Xoa thi go khoi bot roi xoa NGAY, trong mot lan hoi',
-  /window\.t\(a\.bot_mot_tk \? "ht\.xoa_go_bot_cuoi" : "ht\.xoa_go_bot"/.test(SRC) &&
-    /go_khoi_bot: a\.bot_id \? "1" : ""/.test(SRC),
+  /window\.t\(account\.bot_mot_tk \? 'ht\.xoa_go_bot_cuoi' : 'ht\.xoa_go_bot'/.test(SRC) &&
+    /go_khoi_bot: account\.bot_id \? '1' : ''/.test(SRC),
 );
 check(
   'cau hoi noi du ten bot va brain cua no',
@@ -255,7 +266,7 @@ check(
 );
 check(
   'server tat bot thi giao dien noi ra',
-  /if \(r && r\.bot_tat\) alert\(window\.t\("ht\.da_tat_bot"/.test(SRC) &&
+  /if \(resp && resp\.bot_tat\) alert\(window\.t\('ht\.da_tat_bot'/.test(SRC) &&
     SRV.includes('bot_tat = b.get("name") or ""'),
 );
 // CANARY: duong cut cu. Tab Chatbot chi nap bot cua brain dang mo, nen nhay sang do de sua
@@ -264,7 +275,7 @@ check(
 // bo duong nay co nhac lai chinh cai ten do, va soi ten tran thi canary do vi cau giai thich.
 check(
   'CANARY: khong con nhay sang tab Chatbot de go tai khoan',
-  !/dispatchEvent\(new CustomEvent\("naota:chatbot-edit"/.test(SRC) &&
+  !/dispatchEvent\(\s*new CustomEvent\(["']naota:chatbot-edit["']/.test(SRC) &&
     !/addEventListener\("naota:chatbot-edit"/.test(CB),
 );
 check('CANARY: cau bao tac cua duong do cung duoc don khoi tu dien', !('cb.khong_thay_bot' in VI));
@@ -273,8 +284,8 @@ check('CANARY: cau bao tac cua duong do cung duoc don khoi tu dien', !('cb.khong
 check(
   'the kenh khong xoa duoc o day thi chi duong sang trang Ket noi',
   SRC.includes('ht-acc-ket-noi') &&
-    SRC.includes('window.t("ht.mo_ket_noi")') &&
-    /kn\.onclick = function \(\) \{ try \{ window\.NaotaNav\.go\("mcp"\)/.test(SRC),
+    SRC.includes("window.t('ht.mo_ket_noi')") &&
+    /connectBtn\.onclick = function \(\) \{\s*try \{\s*window\.NaotaNav\.go\('mcp'\)/.test(SRC),
 );
 
 // 3. Nut cuoi hang kenh bi bop lai cho vua cho con thua, chu gay lam hai dong ("Mo / Ket noi").

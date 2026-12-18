@@ -438,7 +438,8 @@ check(
 _js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(
     'địa chỉ dò được điền THẲNG vào ô nhập',
-    "st.goi_y_endpoint ? ' value=\"' + esc(st.goi_y_endpoint)" in _js,
+    _re.search(r"(\w+)\.goi_y_endpoint \? ' value=\"' \+ esc\(\1\.goi_y_endpoint\)", _js)
+    is not None,
 )
 # Dò hụt mà để ô trống, im lặng, là đẩy người dùng vào ngõ cụt.
 check('dò không ra thì nói thẳng và đưa lệnh tự tìm', 'ol.dk_khong_do_duoc' in _js)

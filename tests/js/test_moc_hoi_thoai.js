@@ -304,7 +304,7 @@ check(
 );
 check(
   'trang Cộng sự có chỗ cắm nút ở cuối hàng tên, ngoài #wsIdentity (ô đó bị vẽ lại mỗi lần mở chat)',
-  /'<div class="ws-idrow">' \+\s*'<div class="ws-id" id="wsIdentity">' \+ dangTaiHtml\("ws\.loading_chat"\) \+ '<\/div>' \+\s*'<span class="ws-marks-host"><\/span>' \+/.test(
+  /`<div class="ws-idrow"><div class="ws-id" id="wsIdentity">\$\{loadingHtml\('ws\.loading_chat'\)\}<\/div><span class="ws-marks-host"><\/span><\/div>`/.test(
     fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'workspace.js'), 'utf8'),
   ),
 );

@@ -97,7 +97,7 @@ async function napCham() {
   const con = read('dashboard/console.js');
   check(
     "pointing at a rail item starts loading that page's code",
-    /closest\("\.rail-item\[data-page\]"\)/.test(con) &&
+    /closest\(['"]\.rail-item\[data-page\]['"]\)/.test(con) &&
       /:data-page="it\.id"/.test(read('dashboard/index.html')),
   );
 }
@@ -120,14 +120,15 @@ async function chatCache() {
   const answers = {};
   const drawn = [];
   const ctx = {
-    TIN_MOI_LUOT: 30,
-    savedSessionId: null,
-    convo: [],
-    handsFree: false,
-    sessionOpenSeq: 0,
+    MSGS_PER_PAGE: 30,
+    activeSid: null,
+    chatLog: [],
+    talkMode: false,
+    openCounter: 0,
     currentBrainPath: () => 'b',
-    tatRanhTay() {},
-    boViecPhienCu() {},
+    stopHandsFree() {},
+    dropOldSessionWork() {},
+    ignoreError() {},
     Date,
     Map,
     JSON,
@@ -135,9 +136,9 @@ async function chatCache() {
     encodeURIComponent,
     setTimeout,
     clearTimeout,
-    _OPEN_SLOW_MS: 8000,
-    _hideOpenNotice() {},
-    _showOpenNotice() {}, // the slow/failed line: test_chat_open_notice.js
+    OPEN_SLOW_MS: 8000,
+    clearOpenNotice() {},
+    showOpenNoticeLine() {}, // the slow/failed line: test_chat_open_notice.js
     fetch: (url) => {
       fetches++;
       const id = decodeURIComponent(url.split('/')[2].split('?')[0]);
@@ -148,42 +149,42 @@ async function chatCache() {
   };
   vm.createContext(ctx);
   [
-    '_PHIEN_CACHE_MAX',
-    '_PHIEN_CACHE_TTL',
-    '_PREFETCH_TUOI',
-    '_phienCache',
-    '_phienDangTai',
+    'SESSION_CACHE_LIMIT',
+    'SESSION_CACHE_AGE',
+    'PREFETCH_FRESH_MS',
+    'sessionCache',
+    'sessionLoads',
   ].forEach((n) => vm.runInContext(constLine(n), ctx));
-  vm.runInContext('var _phienMoLuc = null; var _keptChatsLoading = null;', ctx);
+  vm.runInContext('var openedSnapshot = null; var keptChatsPromise = null;', ctx);
   [
-    '_urlPhien',
-    '_ghiCachePhien',
-    '_docCachePhien',
-    '_vanTayPhien',
-    '_taiPhien',
-    'prefetchSession',
-    '_quenPhienNeuDoi',
-    'openStoredSession',
+    'sessionUrl',
+    'writeSessionCache',
+    'readSessionCache',
+    'sessionFingerprint',
+    'fetchSession',
+    'warmSession',
+    'forgetSessionIfChanged',
+    'loadSession',
   ].forEach((n) => vm.runInContext(fnSrc(n), ctx));
   // The real drawing is the DOM; here it records what was drawn and plays its bookkeeping.
-  ctx._veLaiPhien = (id, sess, ticket, capNhat) => {
+  ctx.repaintSession = (id, sess, ticket, capNhat) => {
     drawn.push({ id, n: sess.messages.length, capNhat });
-    ctx.savedSessionId = id;
-    ctx.convo = sess.messages.slice();
-    vm.runInContext('_phienMoLuc = { id: savedSessionId, len: convo.length };', ctx);
+    ctx.activeSid = id;
+    ctx.chatLog = sess.messages.slice();
+    vm.runInContext('openedSnapshot = { id: activeSid, len: chatLog.length };', ctx);
   };
   const msg = (id, sha) => ({ id, role: 'assistant', content: 'x', content_sha: sha, ts: id });
   answers.A = { brain: 'b', has_more: false, messages: [msg(1, 'a'), msg(2, 'b')] };
   answers.B = { brain: 'b', has_more: false, messages: [msg(3, 'c')] };
 
-  await ctx.openStoredSession('A');
+  await ctx.loadSession('A');
   check(
     'first open of a chat draws once, from the server',
     drawn.length === 1 && drawn[0].id === 'A' && fetches === 1,
   );
-  await ctx.openStoredSession('B');
+  await ctx.loadSession('B');
   drawn.length = 0;
-  const p = ctx.openStoredSession('A');
+  const p = ctx.loadSession('A');
   check(
     'opening a chat seen before draws it at once, before the server answers',
     drawn.length === 1 && drawn[0].id === 'A',
@@ -192,48 +193,48 @@ async function chatCache() {
   check('a server answer equal to what is on screen redraws nothing', drawn.length === 1);
   answers.B.messages.push(msg(4, 'd'));
   drawn.length = 0;
-  await ctx.openStoredSession('B');
+  await ctx.loadSession('B');
   check(
     'a newer server answer redraws the chat once more',
     drawn.length === 2 && drawn[1].n === 2 && drawn[1].capNhat === true,
   );
   // Leaving a chat that grew (the owner sent a message) asks for its new copy at once (it used to be
   // dropped, so going back to the chat being taught always waited for the server).
-  ctx.convo.push(msg(5, 'e'));
+  ctx.chatLog.push(msg(5, 'e'));
   answers.B.messages.push(msg(5, 'e'));
   fetches = 0;
-  await ctx.openStoredSession('A');
+  await ctx.loadSession('A');
   await tick();
   await tick();
   check(
     'a chat that grew while open is fetched again when left, and its copy kept',
     fetches === 2 &&
-      ctx._phienCache.has('B') &&
-      ctx._phienCache.get('B').sess.messages.length === 3,
+      ctx.sessionCache.has('B') &&
+      ctx.sessionCache.get('B').sess.messages.length === 3,
   );
   // Prefetch: one request, shared by the click that follows.
   answers.C = { brain: 'b', has_more: false, messages: [msg(6, 'f')] };
   fetches = 0;
-  ctx.prefetchSession('C');
-  ctx.prefetchSession('C');
-  await ctx.openStoredSession('C');
+  ctx.warmSession('C');
+  ctx.warmSession('C');
+  await ctx.loadSession('C');
   check('a hover prefetch and the click after it make one request', fetches === 1);
-  check('NaotaSessions exposes prefetch', /prefetch: prefetchSession/.test(APP));
+  check('NaotaSessions exposes prefetch', /prefetch: warmSession/.test(APP));
   // A chat made a moment ago: drawn empty at once, nothing asked.
   fetches = 0;
   drawn.length = 0;
-  await ctx.openStoredSession('NEW', null, { empty: true });
+  await ctx.loadSession('NEW', null, { empty: true });
   check(
     'a just-created chat opens empty without a request',
     fetches === 0 && drawn.length === 1 && drawn[0].id === 'NEW' && drawn[0].n === 0,
   );
   check(
     'NaotaSessions exposes blank (clear the view at the click)',
-    /blank: blankChat/.test(APP) && /function blankChat\(\)/.test(APP),
+    /blank: clearChat/.test(APP) && /function clearChat\(\)/.test(APP),
   );
   check(
     'a switch tells listeners its reason',
-    /notifySessions\("open"\)/.test(APP) && /detail: \{ reason: reason \|\| "" \}/.test(APP),
+    /announceSessions\('open'\)/.test(APP) && /detail: \{ reason: why2 \|\| '' \}/.test(APP),
   );
 }
 
@@ -241,43 +242,43 @@ async function chatCache() {
 async function workspace() {
   const src = read('dashboard/workspace.js');
   const section = src.slice(
-    src.indexOf('  async function moPhien('),
-    src.indexOf('  function veLoi('),
+    src.indexOf('\tasync function openChat('),
+    src.indexOf('\tfunction showError('),
   );
   const order = [];
   let current = null;
   const reqs = [];
   const ctx = {
-    opening: 0,
-    ready: false,
-    active: true,
+    openTicket: 0,
+    chatUsable: false,
+    pageShown: true,
     setTimeout,
     clearTimeout,
-    S: { loai: 'agent', sessionCuaPhien: {} },
-    _phienGanNhat: { 'b|agent:a': 's-old' },
-    khoaGanNhat: (x) => 'b|agent:' + x.slug,
-    chatReady(v) {
-      ctx.ready = v;
+    view: { loai: 'agent', sessionCuaPhien: {} },
+    lastChatBy: { 'b|agent:a': 's-old' },
+    lastChatKey: (x) => 'b|agent:' + x.slug,
+    setChatUsable(v) {
+      ctx.chatUsable = v;
     },
-    veGiua() {},
-    vePhai() {
+    drawHeader() {},
+    drawRight() {
       order.push('vePhai');
     },
-    phaiDaVeCho: () => ctx.drawnFor === 'a',
-    veBuoc() {},
-    luuViTri() {},
+    rightDrawnFor: () => ctx.drawnFor === 'a',
+    drawSteps() {},
+    saveSpot() {},
     daDoc() {},
     coTinChuaDoc: () => false,
-    ganCongHuong() {},
-    brain: () => 'b',
-    kenh: (x) => 'agent:' + x.slug,
-    fd: (x) => x,
+    mountAuto() {},
+    brainKey: () => 'b',
+    channelOf: (x) => 'agent:' + x.slug,
+    formOf: (x) => x,
     t: (k) => k,
-    conDangXem: () => true,
-    dangChon: () => ({ slug: 'a' }),
-    tienDoHienTai: () => ({}),
-    veLoi() {},
-    api: (url) => {
+    stillViewing: () => true,
+    selectedItem: () => ({ slug: 'a' }),
+    progressFor: () => ({}),
+    showError() {},
+    getJson: (url) => {
       order.push('api');
       return new Promise((r) => reqs.push(r));
     },
@@ -299,7 +300,7 @@ async function workspace() {
   };
   vm.createContext(ctx);
   vm.runInContext(section, ctx);
-  const p = ctx.moPhien({ slug: 'a' }, false);
+  const p = ctx.openChat({ slug: 'a' }, false);
   const net = order.filter((x) => x !== 'vePhai');
   check(
     "the remembered chat opens before the 'which chat is newest' answer",
@@ -311,17 +312,17 @@ async function workspace() {
     (await p) === true && order.filter((x) => x.indexOf('open:') === 0).length === 1,
   );
   order.length = 0;
-  const p2 = ctx.moPhien({ slug: 'a' }, false);
+  const p2 = ctx.openChat({ slug: 'a' }, false);
   reqs[1]({ sessions: [{ id: 's-new' }] });
   await p2;
   check(
     'a newer chat on the server wins',
-    current === 's-new' && ctx._phienGanNhat['b|agent:a'] === 's-new',
+    current === 's-new' && ctx.lastChatBy['b|agent:a'] === 's-new',
   );
   // New conversation for the partner whose column is already drawn.
   ctx.drawnFor = 'a';
   order.length = 0;
-  const p3 = ctx.moPhien({ slug: 'a' }, true);
+  const p3 = ctx.openChat({ slug: 'a' }, true);
   check(
     'New conversation clears the chat at the click and does not rebuild the right column',
     order[0] === 'blank' && order.indexOf('vePhai') < 0,
@@ -334,7 +335,7 @@ async function workspace() {
   );
   ctx.drawnFor = '';
   order.length = 0;
-  const p4 = ctx.moPhien({ slug: 'a' }, false);
+  const p4 = ctx.openChat({ slug: 'a' }, false);
   check('another partner still gets its right column drawn', order[0] === 'vePhai');
   reqs[3]({ sessions: [{ id: 's-new' }] });
   await p4;
@@ -345,14 +346,15 @@ function switchListeners() {
   const side = read('dashboard/sessions-ui.js');
   check(
     'the history list only re-lights its row on a switch',
-    /e\.detail\.reason === "open" && chiToDongDangMo\(\)\) return;/.test(side) &&
-      /function chiToDongDangMo\(\)/.test(side),
+    /const justOpened = !!\(evt && evt\.detail && evt\.detail\.reason === 'open'\);\s*if \(!justOpened \|\| !highlightOpenRow\(\)\) scheduleRefresh\(\);/.test(
+      side,
+    ) && /function highlightOpenRow\(\)/.test(side),
   );
   const ws = read('dashboard/workspace.js');
   check(
     'job and unread counts are not reread on a switch',
-    /if \(!laDoiPhien\(e\)\) henDemViec\(\);/.test(ws) &&
-      /if \(!laDoiPhien\(e\)\) henUnread\(\);/.test(ws),
+    /if \(!isPlainSwitch\(evt\)\) scheduleJobCounts\(\);/.test(ws) &&
+      /if \(!isPlainSwitch\(evt\)\) scheduleUnread\(\);/.test(ws),
   );
   check(
     'the Jobs tab does not reload on a switch',
@@ -390,24 +392,24 @@ function pages() {
   const tasks = read('dashboard/tasks.js');
   check(
     'the Tasks page keeps what it showed when it closes',
-    /function unmount\(\) \{\s*if \(!S\) return;\s*keepLast\(\);/.test(tasks),
+    /function unmountPage\(\) \{\s*if \(!state\) return;\s*rememberView\(\);/.test(tasks),
   );
   check(
     'the Tasks page draws that at once on return, then refreshes',
-    /if \(useLast\(\)\) \{[^\n]*render\(\);/.test(tasks) && /await load\(\);/.test(tasks),
+    /if \(restoreView\(\)\) \{\s*try \{\s*fixView\(\);\s*draw\(\);/.test(tasks) && /await refreshData\(\);/.test(tasks),
   );
   check(
     'a load that lands after the page closed writes nothing',
-    /if \(!S \|\| S !== st\) return;/.test(tasks),
+    /if \(!state \|\| state !== asked\) return;/.test(tasks),
   );
   const teams = read('dashboard/teams.js');
   check(
     'a team opened before draws from the cache',
-    /useTeam\(id\);[\s\S]{0,600}?drawAll\(true\);/.test(teams),
+    /applyTeam\(ident\);[\s\S]{0,600}?renderAll\(true\);/.test(teams),
   );
   check(
     "a 'read' event does not refetch the open team",
-    /d\.type !== "team_read" && d\.team_id === S\.activeId/.test(teams),
+    /data\.type !== 'team_read' && data\.team_id === state\.activeId/.test(teams),
   );
 }
 
@@ -416,7 +418,7 @@ function historyDraw() {
   const css = read('dashboard/style.css');
   check(
     'bubbles drawn from history skip the fade-in',
-    /if \(\(_dangDungLoat \|\| _dangChenCu\) && el && el\.classList\) el\.classList\.add\("msg-tinh"\);/.test(
+    /if \(\(buildingBatch \|\| insertingOlder\) && elm && elm\.classList\) elm\.classList\.add\('msg-tinh'\);/.test(
       APP,
     ) && /\.msg\.msg-tinh \{ animation: none; \}/.test(css),
   );
@@ -430,17 +432,17 @@ function historyDraw() {
   );
   check(
     "building a chat or a page of older messages runs outside Alpine's watcher",
-    (APP.match(/ngoaiAlpine\(\(\) => ds\.forEach/g) || []).length === 2,
+    (APP.match(/outsideAlpine\(\(\) =>\s*list\.forEach/g) || []).length === 2,
   );
-  // ngoaiAlpine falls back to a plain call when Alpine is missing, and uses mutateDom when it is there.
+  // outsideAlpine falls back to a plain call when Alpine is missing, and uses mutateDom when it is there.
   const fn = APP.slice(
-    APP.indexOf('function ngoaiAlpine('),
-    APP.indexOf('\n}', APP.indexOf('function ngoaiAlpine(')) + 2,
+    APP.indexOf('function outsideAlpine('),
+    APP.indexOf('\n}', APP.indexOf('function outsideAlpine(')) + 2,
   );
   const seen = [];
   const ctx = vm.createContext({ window: {} });
   vm.runInContext(fn, ctx);
-  check('without Alpine the build still runs', vm.runInContext('ngoaiAlpine(() => 7)', ctx) === 7);
+  check('without Alpine the build still runs', vm.runInContext('outsideAlpine(() => 7)', ctx) === 7);
   ctx.window.Alpine = {
     mutateDom: (f) => {
       seen.push('paused');
@@ -449,23 +451,23 @@ function historyDraw() {
   };
   check(
     'with Alpine the build runs inside mutateDom',
-    vm.runInContext('ngoaiAlpine(() => 8)', ctx) === 8 && seen.length === 1,
+    vm.runInContext('outsideAlpine(() => 8)', ctx) === 8 && seen.length === 1,
   );
   check(
     'the chat view asks for messages without tool calls',
-    /\?limit=\$\{TIN_MOI_LUOT\}&tools=0`/.test(APP) &&
-      /\/messages\?limit=\$\{TIN_MOI_LUOT\}&tools=0`/.test(APP),
+    /\?limit=\$\{MSGS_PER_PAGE\}&tools=0`/.test(APP) &&
+      /\/messages\?limit=\$\{MSGS_PER_PAGE\}&tools=0`/.test(APP),
   );
   const teams = read('dashboard/teams.js');
   check(
     'Teams: the three requests leave before the page is drawn',
-    /var loads = Promise\.all\(\[loadTeam\(\), loadQueue\(\), loadMsgs\(false\)\]\);\s*\n\s*drawAll\(true\);\s*\n\s*loads\.then\(/.test(
+    /var loadCount = Promise\.all\(\[fetchTeam\(\), fetchQueue\(\), fetchMessages\(false\)\]\);\s*\n\s*renderAll\(true\);\s*\n\s*loadCount\.then\(/.test(
       teams,
     ),
   );
   check(
     "Teams: the message list is kept out of Alpine's watcher",
-    /box\._x_ignoreMutationObserver = true;/.test(teams) && /A\.mutateDom\(sync\)/.test(teams),
+    /boxEl\._x_ignoreMutationObserver = true;/.test(teams) && /alpine\.mutateDom\(syncFn\)/.test(teams),
   );
 }
 

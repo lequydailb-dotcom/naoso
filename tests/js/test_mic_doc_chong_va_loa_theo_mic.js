@@ -118,12 +118,12 @@ check(
   'quick-settings phơi window.NaotaTts.set đi qua applyState',
   /window\.NaotaTts = \{ set: applyState/.test(qs),
 );
-check('bấm mic: loa bật/tắt theo handsFree', /window\.NaotaTts\.set\(handsFree\)/.test(app));
+check('bấm mic: loa bật/tắt theo handsFree', /window\.NaotaTts\.set\(talkMode\)/.test(app));
 // phím Space không còn mở mic (bấm mic là gọi), nên không còn đường "giữ Space bật loa".
-check('Space không còn mở mic', !/e\.code === "Space"/.test(app));
+check('Space không còn mở mic', !/\.code === ['"]Space['"]/.test(app));
 check('Esc (thoát rảnh tay): tắt loa', /window\.NaotaTts\.set\(false\)/.test(app));
 // Thả Space là hết một câu, không phải tắt nghe - tắt loa ở đó là câu trả lời bị câm.
-const keyup = (app.match(/addEventListener\("keyup"[\s\S]*?\}\);/) || [''])[0];
+const keyup = (app.match(/addEventListener\(['"]keyup['"][\s\S]*?\}\);/) || [''])[0];
 check('CANARY: thả Space KHÔNG tắt loa', !/NaotaTts/.test(keyup));
 // Không đẻ thêm đường gửi tin (chốt của test_mic_khong_tu_gui).
 // 5: chỗ thứ 5 là sendMessage gọi lại chính nó sau khi file đính kèm tải xong
@@ -207,7 +207,7 @@ check('voice.js đã bump lần nữa cho đường iOS (>= 18)', v('voice.js') 
 console.log();
 check(
   'slash only sends after opening the selected session',
-  /if \(\!opened\) return;[\s\S]{0,150}if \(_slash.message\) sendMessage\(_slash.message\)/.test(
+  /if \(\!didOpen\) return;[\s\S]{0,150}if \(slashInfo.message\) sendMessage\(slashInfo.message\)/.test(
     app,
   ),
 );

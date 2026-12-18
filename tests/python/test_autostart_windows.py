@@ -26,6 +26,7 @@ do ra. Phần đọc/ghi registry chỉ có trên Windows nên không mô phỏn
 from _paths import ROOT, SERVER
 import json  # noqa: E402,F401
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -151,7 +152,7 @@ check(
 # Trang Tổng quan và trang Cài đặt cùng đọc một endpoint. Bản trước trang Cài đặt bỏ qua hẳn cờ
 # `stale`, nên cùng một máy hỏng mà mở hai trang thì đọc được hai câu trả lời khác nhau.
 _JS = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check('CANARY: cả hai trang đều hiện `ly_do`', _JS.count('j.ly_do') >= 2)
+check('CANARY: cả hai trang đều hiện `ly_do`', _JS.count('startup.ly_do') >= 2)
 # Nhãn đã vào từ điển i18n. Kiểm hai vế: console.js gọi khoá ở CẢ HAI trang (Tổng
 # quan và Hệ thống), và cả hai khoá đều còn nói đúng sự thật "bật nhưng không chạy".
 _VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
@@ -170,8 +171,11 @@ check('dashboard KHÔNG tự dựng lại câu lý do (server là nguồn duy nh
 # Câu lý do bảo "bấm bật lại để gỡ chặn" mà nút duy nhất trên thẻ ghi "Tắt tự khởi động" thì
 # người dùng phải tự đoán ra hai cú bấm Tắt rồi Bật. Một máy chủ đã đứng đúng cảnh này gần hai
 # tháng (cờ StartupApproved lật từ, phát hiện).
-check('cả hai thẻ dùng nhãn Bật lại khi hỏng', _JS.count('"cs.ov_auto_btn_fix"') >= 2)
-check('hỏng thì gửi enabled=1 chứ không phải tắt', _JS.count('(on && !hong) ? "0" : "1"') >= 2)
+check(
+    'cả hai thẻ dùng nhãn Bật lại khi hỏng',
+    len(re.findall(r"['\"]cs\.ov_auto_btn_fix['\"]", _JS)) >= 2,
+)
+check('hỏng thì gửi enabled=1 chứ không phải tắt', _JS.count("isOn && !failed ? '0' : '1'") >= 2)
 check('nhãn Bật lại có trong từ điển', 'cs.ov_auto_btn_fix' in _VI)
 
 if _fails:

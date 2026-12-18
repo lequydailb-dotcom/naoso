@@ -48,7 +48,7 @@ check(
 check('màn chính trần 200px (không còn 90px)', /innerHeight \* 0\.4\)\s*:\s*200;/.test(app));
 check(
   'gửi xong ô nhập xẹp về một dòng (reset height)',
-  app.indexOf('chatInput.style.height = "auto"') !== -1,
+  app.indexOf("chatInput.style.height = 'auto'") !== -1,
 );
 check(
   'ô nhập là textarea rows=1 (xẹp được về một dòng)',

@@ -1,9 +1,9 @@
 /* A running turn is drawn again when the socket comes back.
 
    Bug: on a phone, switching to another app closes the dashboard socket. The "connection lost" note takes the chat's
-   activity chip, and when `hello` arrives baoDutMang(false) removes that chip, the running turn's included. Frames sent
+   activity chip, and when `hello` arrives showOffline(false) removes that chip, the running turn's included. Frames sent
    while away never arrive, so the chat showed no sign of life until the answer landed and looked stopped, although
-   the turn kept running on the server. redrawRunningTurn() puts the chip back and shows the text the server has so far.
+   the turn kept running on the server. repaintRunningTurn() puts the chip back and shows the text the server has so far.
 
    node tests/js/test_running_turn_redraw.js
 */
@@ -27,14 +27,14 @@ function makeCtx(turnState, opts = {}) {
   const shown = [],
     appended = [];
   const ctx = {
-    savedSessionId: 's1',
+    activeSid: 's1',
     turns: { s1: turnState },
-    activityEl: opts.chip ? { id: 'chip' } : null,
+    activityNode: opts.chip ? { id: 'chip' } : null,
     window: { t: (k) => 'T(' + k + ')' },
     Icons: { msg: (icon, text) => icon + ':' + text },
-    dangTheoLoi: () => !!opts.voiceFollow,
+    followActive: () => !!opts.voiceFollow,
     markdownToHtml: (md) => '<p>' + md + '</p>',
-    createStreamingBubble() {
+    makeStreamBubble() {
       const inner = { innerHTML: '' };
       const b = { isConnected: true, dataset: { anhV: '1' }, querySelector: () => inner, inner };
       ctx.created = (ctx.created || 0) + 1;
@@ -42,22 +42,22 @@ function makeCtx(turnState, opts = {}) {
     },
     showActivity(html) {
       shown.push(html);
-      ctx.activityEl = { id: 'chip' };
+      ctx.activityNode = { id: 'chip' };
     },
-    chatAppend(el) {
+    appendToChat(el) {
       appended.push(el);
     },
-    scrollBottom() {},
+    stickToBottom() {},
   };
   vm.createContext(ctx);
-  vm.runInContext(fn('redrawRunningTurn'), ctx);
+  vm.runInContext(fn('repaintRunningTurn'), ctx);
   return { ctx, shown, appended };
 }
 
 // 1. Running, nothing written yet, chip gone: the "thinking" chip comes back, no empty bubble.
 {
   const { ctx, shown } = makeCtx({ text: '', bubble: null, running: true });
-  ctx.redrawRunningTurn();
+  ctx.repaintRunningTurn();
   assert.deepEqual(shown, ['T(app.act_thinking)']);
   assert.equal(ctx.created || 0, 0, 'no bubble for a turn that has written nothing');
 }
@@ -66,7 +66,7 @@ function makeCtx(turnState, opts = {}) {
 {
   const t = { text: 'Doan 1. Doan 2.', bubble: null, running: true };
   const { ctx, shown } = makeCtx(t);
-  ctx.redrawRunningTurn();
+  ctx.repaintRunningTurn();
   assert.equal(ctx.created, 1);
   assert.equal(t.bubble.inner.innerHTML, '<p>Doan 1. Doan 2.</p>');
   assert.equal(t.bubble.dataset.md, 'Doan 1. Doan 2.');
@@ -79,7 +79,7 @@ function makeCtx(turnState, opts = {}) {
   const bubble = { isConnected: true, dataset: { anhV: '9' }, querySelector: () => inner };
   const t = { text: 'Doan 1. Doan 2.', bubble, running: true };
   const { ctx, shown, appended } = makeCtx(t, { chip: true });
-  ctx.redrawRunningTurn();
+  ctx.repaintRunningTurn();
   assert.equal(ctx.created || 0, 0, 'an attached bubble is reused');
   assert.equal(inner.innerHTML, '<p>Doan 1. Doan 2.</p>');
   assert.deepEqual(shown, [], 'an existing chip (a tool step) is not overwritten');
@@ -94,7 +94,7 @@ function makeCtx(turnState, opts = {}) {
     running: true,
   };
   const { ctx } = makeCtx(t);
-  ctx.redrawRunningTurn();
+  ctx.repaintRunningTurn();
   assert.equal(ctx.created, 1);
   assert.equal(t.bubble.isConnected, true);
 }
@@ -108,7 +108,7 @@ function makeCtx(turnState, opts = {}) {
     running: true,
   };
   const { ctx } = makeCtx(t, { voiceFollow: true });
-  ctx.redrawRunningTurn();
+  ctx.repaintRunningTurn();
   assert.equal(inner.innerHTML, '<p>da doc</p>');
   assert.equal(t.bubble.dataset.md, 'da doc va chua doc');
 }
@@ -117,19 +117,19 @@ function makeCtx(turnState, opts = {}) {
 {
   for (const t of [undefined, { text: 'x', bubble: null, running: false }]) {
     const { ctx, shown } = makeCtx(t);
-    ctx.redrawRunningTurn();
+    ctx.repaintRunningTurn();
     assert.deepEqual(shown, []);
     assert.equal(ctx.created || 0, 0);
   }
 }
 
-// 7. `hello` redraws AFTER baoDutMang(false), which removes the shared chip.
+// 7. `hello` redraws AFTER showOffline(false), which removes the shared chip.
 {
-  const i = appJs.indexOf('if (data.type === "hello") {');
-  const hello = appJs.slice(i, appJs.indexOf('guiTinDutMang();', i));
-  const a = hello.indexOf('baoDutMang(false);'),
-    b = hello.indexOf('redrawRunningTurn();');
-  assert.ok(a > 0 && b > a, 'hello must call redrawRunningTurn() after baoDutMang(false)');
+  const i = appJs.indexOf("if (pkt.type === 'hello') {");
+  const hello = appJs.slice(i, appJs.indexOf('flushOffline();', i));
+  const a = hello.indexOf('showOffline(false);'),
+    b = hello.indexOf('repaintRunningTurn();');
+  assert.ok(a > 0 && b > a, 'hello must call repaintRunningTurn() after showOffline(false)');
 }
 
 console.log('OK - running turn redrawn after reconnect');

@@ -172,7 +172,7 @@ setTimeout(() => {
   );
   check(
     "Naota's tab comes first and the page opens on it",
-    js.indexOf('data-v="ai"') < js.indexOf('data-v="me"') && /var tab = "ai";/.test(js),
+    js.indexOf('data-v="ai"') < js.indexOf('data-v="me"') && /const tab = 'ai';/.test(js),
   );
   check(
     'the picker, the stats and their CSS load with the Tasks page',

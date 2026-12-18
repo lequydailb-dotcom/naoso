@@ -410,7 +410,7 @@ check('CANARY: nhánh Codex CLI có bóc', 'engine.strip_provider_markers(' in _
 _src_eng = (SERVER / 'engine.py').read_text(encoding='utf-8')
 check(
     'CANARY: đường gọi thẳng của gói ChatGPT cũng bóc',
-    'strip_provider_markers(obj.get("delta")' in _src_eng,
+    "strip_provider_markers(obj.get('delta')" in _src_eng,
 )
 
 

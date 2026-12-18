@@ -324,8 +324,8 @@ check(
 tk = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')
 check(
     'blocked-job batches are kept per recipient AND brain',
-    'chat_id = str(task.get("chat_id") or "") + _BUCKET_SEP + str(task.get("brain_root") or "")'
-    in tk,
+    "[str(task.get('chat_id') or ''), str(task.get('brain_root') or '')]" in tk
+    and 'bucket = _BUCKET_SEP.join(' in tk,
 )
 cl = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
 check(

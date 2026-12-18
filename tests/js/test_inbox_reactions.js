@@ -19,7 +19,7 @@ function check(name, cond) {
 }
 
 const i0 = CV.indexOf('function renderReaction(');
-const i1 = CV.indexOf('\n  }\n', i0);
+const i1 = CV.indexOf('\n\t}\n', i0);
 check('renderReaction exists', i0 !== -1 && i1 !== -1);
 const window = {
   t: (k, v) => {
@@ -36,15 +36,15 @@ const esc = (s) =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-const gio = () => '10:20';
+const timeLabel = () => '10:20';
 const conv = { chat_type: 'private', customer_name: 'Minh Đông Y', title: '' };
 const renderReaction = new Function(
   'window',
   'esc',
-  'gio',
+  'timeLabel',
   '_conv',
   CV.slice(i0, i1 + 4) + '\nreturn renderReaction;',
-)(window, esc, gio, conv);
+)(window, esc, timeLabel, conv);
 
 const tim = renderReaction(
   {
@@ -123,7 +123,9 @@ check(
 );
 check(
   'renderMessage hands reaction rows to renderReaction',
-  /if \(t\.message_type === "reaction"\) return renderReaction\(t, side, who\);/.test(CV),
+  /if \(msg\.message_type === 'reaction'\) return renderReaction\(msg, align, senderLabel\);/.test(
+    CV,
+  ),
 );
 ['ht.react_on', 'ht.react_any', 'ht.react_off', 'ht.react_cust'].forEach((k) =>
   check(

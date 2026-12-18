@@ -48,7 +48,7 @@ check(
 );
 check(
   'main chat keydown uses the shared rules',
-  /if \(window\.NaotaActs\.enterSends\(e, chatInputComposing\(\)\)\) \{ e\.preventDefault\(\); sendMessage\(\); \}/.test(
+  /if \(window\.NaotaActs\.enterSends\(ev, imeState\(\)\)\) \{\s*ev\.preventDefault\(\);\s*sendMessage\(\);\s*\}/.test(
     app,
   ),
 );
@@ -56,27 +56,27 @@ check(
 // ---- 2. Hồi sức sau giấc ngủ nền ----
 check(
   'connect() có chốt chống nối trùng (hai đường gọi: retry 3s + hồi sức)',
-  /readyState === WebSocket\.OPEN \|\| ws\.readyState === WebSocket\.CONNECTING\)\) return;/.test(
+  /readyState === WebSocket\.OPEN \|\| chatSocket\.readyState === WebSocket\.CONNECTING\)\s*\)\s*return;/.test(
     app,
   ),
 );
 check(
   'nghe visibilitychange để biết lúc app dậy',
-  /addEventListener\("visibilitychange"/.test(app),
+  /addEventListener\('visibilitychange'/.test(app),
 );
-check('nghe pageshow bắt ca bfcache trả trang cũ', /addEventListener\("pageshow"/.test(app));
+check('nghe pageshow bắt ca bfcache trả trang cũ', /addEventListener\('pageshow'/.test(app));
 check(
   'dậy là nối lại socket ngay, không đợi retry',
-  /_resumeSauNgu/.test(app) && /try \{ connect\(\); \}/.test(app),
+  /resumeAfterSleep/.test(app) && /try \{\s*dialSocket\(\);\s*\}/.test(app),
 );
 check(
   'kéo lại hội thoại đang xem từ server để bù tin lỡ',
-  /openStoredSession\(savedSessionId\)/.test(app),
+  /loadSession\(activeSid\)/.test(app),
 );
 // Ngủ ngắn (chuyển app qua lại vài giây) thì đừng ồn ào kéo lại - có ngưỡng thời gian.
 check(
   'có ngưỡng ngủ tối thiểu trước khi kéo lại',
-  /_hiddenAt < 20000|20000 > /.test(app) || /_hiddenAt < 20 \* 1000/.test(app),
+  /pageHiddenAt < 20000|20000 > /.test(app) || /pageHiddenAt < 20 \* 1000/.test(app),
 );
 
 // ---- cache-bust ----

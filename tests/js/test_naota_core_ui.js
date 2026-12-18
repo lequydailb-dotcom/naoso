@@ -65,16 +65,17 @@ check(
 // starts with my system prompt, and Auto is on and cannot be turned off".
 check(
   'row: System badge, Auto switch always on and locked, no ... menu',
-  /var he = laAgent && !!x\.system;/.test(src) &&
-    /function cardSubInner\(x, he, max\) \{\s*return \(he \? '<span class="ws-sys">' \+ esc\(t\("ws\.system_badge"\)\)/.test(
+  /var isCore = isAgent && !!member\.system;/.test(src) &&
+    /function cardLineInner\(member, isCore, max\) \{\s*return \(\s*\(isCore \? '<span class="ws-sys">' \+ escapeHtml\(t\('ws\.system_badge'\)\)/.test(
       src,
     ) &&
-    /\(laAgent \? cardSubHtml\(x, he\) : ""\)/.test(src) &&
-    /rowToggleHtml\(he \? coreAutoRow\(x\) : S\.rs\[x\.slug\],\s*\{ saving: !he && !!S\.rsSaving\[x\.slug\], locked: he \}\)/.test(
+    /\(info\.isAgent \? cardLineHtml\(member, info\.isCore\) : ''\)/.test(src) &&
+    /rowToggleHtml\(isCore \? coreAutoEntry\(member\) : view\.rs\[member\.slug\], \{\s*saving: !isCore && !!view\.rsSaving\[member\.slug\],\s*locked: isCore,\s*\}\)/.test(
       src,
     ) &&
-    /function coreAutoRow\(x\) \{[\s\S]{0,200}enabled: true, status: "active"/.test(src) &&
-    /\(he \? "" : '<button type="button" class="ws-item-more"/.test(src),
+    /function coreAutoEntry\(member\) \{[\s\S]{0,200}enabled: true,\s*status: 'active'/.test(src) &&
+    /\(isCore \? '' : rowMoreButton\(member\)\)/.test(src) &&
+    /class="ws-item-more"/.test(src),
 );
 const RA = fs.readFileSync(path.join(root, 'dashboard', 'resonance-agent.js'), 'utf8');
 check(
@@ -84,16 +85,20 @@ check(
 check(
   'right column: the same agent editor as every assistant, without Export and Delete',
   !/ws-core-card|NaotaCoreModel|wsCoreRename/.test(src) &&
-    /if \(S\.loai === "agent"\) \{[\s\S]{0,600}<div class="ws-form" id="wsAgentForm"><\/div><div class="ws-auto-block" id="wsAuto"><\/div>' \+\s*\(item\.system \? "" :/.test(
+    /if \(view\.loai === 'agent'\) drawAgentSettings\(box, entry\);/.test(src) &&
+    /var acts = entry\.system \? '' : `<div class="ws-acts">\$\{exportDeleteHtml\(\)\}<\/div>`;\s*box\.innerHTML =\s*'<div class="ws-form" id="wsAgentForm"><\/div><div class="ws-auto-block" id="wsAuto"><\/div>' \+\s*acts;/.test(
       src,
     ) &&
-    /if \(!item\.system\) \{\s*host\.querySelector\("#wsExport"\)/.test(src),
+    /if \(!entry\.system\) wireExportDelete\(box, entry, 'agent'\);/.test(src),
 );
 check(
   "opening it goes to the brain's default chat (where reports land)",
-  /if \(!id && !moiHan && item\.system\) \{[\s\S]{0,300}api\("\/naota-core\/session", \{ method: "POST"/.test(
+  /pickedSession \|\| forceNew\s*\?[\s\S]{0,120}: await findSession\(entry, isCurrent\)/.test(
     src,
-  ),
+  ) &&
+    /if \(entry\.system\) \{\s*var core = await getJson\('\/naota-core\/session', \{\s*method: 'POST'/.test(
+      src,
+    ),
 );
 // veAuto run for real: cut out of the source and given a fake #wsAuto box plus the rows the server would send.
 const vm = require('vm');
@@ -101,14 +106,14 @@ function autoShown(item, rs) {
   const box = { innerHTML: '', querySelector: () => null };
   const ctx = vm.createContext({
     window: { NaotaResonanceAgent: {} },
-    ganCongHuong() {},
-    autoBat: W.autoBat,
-    autoBlocked: W.autoBlocked,
-    S: { rs: rs, el: { querySelector: (q) => (q === '#wsAuto' ? box : null) } },
+    mountAuto() {},
+    autoIsOn: W.autoBat,
+    autoNeedsConfirm: W.autoBlocked,
+    view: { rs: rs, el: { querySelector: (q) => (q === '#wsAuto' ? box : null) } },
   });
   vm.runInContext(
-    src.slice(src.indexOf('  function veAuto(item) {'), src.indexOf('  function ganCongHuong(')) +
-      '\nveAuto(' +
+    src.slice(src.indexOf('\tfunction drawAuto(entry) {'), src.indexOf('\tfunction mountAuto(')) +
+      '\ndrawAuto(' +
       JSON.stringify(item) +
       ');',
     ctx,
@@ -118,7 +123,7 @@ function autoShown(item, rs) {
 check(
   'its Auto panel always shows',
   autoShown({ slug: 'naota-core', system: true }, {}) &&
-    !/!item \|\| item\.system\) return;/.test(src),
+    !/!entry \|\| entry\.system\) return;/.test(src),
 );
 check(
   'Auto panel: shown while on, hidden while off or unregistered',
@@ -136,22 +141,19 @@ check(
 );
 check(
   'the list asks the server for it (system=1)',
-  /\/agents\?brain=" \+ b \+ "&prompt=0&system=1"/.test(src),
+  /\/agents\?brain=' \+ brainParam \+ '&prompt=0&system=1'/.test(src),
 );
 check('i18n vi/en', vi['ws.system_badge'] === 'Hệ thống' && en['ws.system_badge'] === 'System');
 check('CSS for the badge', css.includes('.ws-sys {') && !css.includes('.ws-core-card {'));
 // The badge leaves the name's row
 // and opens the line under it, before any tag chips.
-const subSrc = src.slice(
-  src.indexOf('  var CHIP_TOI_DA = 3;'),
-  src.indexOf('  // HTML của MỘT hàng.'),
-);
+const subSrc = src.slice(src.indexOf('\tvar MAX_CHIPS = 3;'), src.indexOf('\tfunction rowHtml('));
 const subCtx = vm.createContext({
   t: (k) => k,
-  esc: (s) => String(s),
-  tagsCua: (x) => x.tags || [],
+  escapeHtml: (s) => String(s),
+  tagNames: (x) => x.tags || [],
 });
-vm.runInContext(subSrc + '\nglobalThis.cardSubHtml = cardSubHtml;', subCtx);
+vm.runInContext(subSrc + '\nglobalThis.cardSubHtml = cardLineHtml;', subCtx);
 const coreSub = subCtx.cardSubHtml({ name: 'Naota Core', tags: ['Ops'] }, true);
 check(
   'Naota Core card: System badge on the line under the name, then its tags',
@@ -160,7 +162,7 @@ check(
   ) &&
     coreSub.includes('title="Ops"') &&
     subCtx.cardSubHtml({ name: 'X' }, false) === '' &&
-    !/<\/strong>' \+\s*\(he \? '<span class="ws-sys">/.test(src),
+    !/<\/strong>[^\n]*ws-sys/.test(src),
   coreSub,
 );
 check(

@@ -20,52 +20,52 @@ function check(name, ok) {
 }
 
 const rl = SRC.slice(
-  SRC.indexOf('function renderList(items, hasMore)'),
-  SRC.indexOf('async function doSearch(q)'),
+  SRC.indexOf('function channelBadge(chat)'),
+  SRC.indexOf('async function searchChats(query)'),
 );
-// An assistant's history groups into projects too (projectsOn), a workflow's does not.
+// An assistant's history groups into projects too (usesProjects), a workflow's does not.
 check(
   'row shows the tag in every column with projects and not for the project being filtered',
-  rl.includes(
-    'var pid = (projectsOn() && s.project_id && s.project_id !== curProject()) ? String(s.project_id) : "";',
-  ),
+  rl.includes("return usesProjects() && pid && pid !== pickedProject() ? String(pid) : '';") &&
+    rl.includes('const pid = chat.project_id;'),
 );
 check(
   'tag sits in the meta line with the project id',
-  /'<span class="ci-proj" data-pid="' \+ esc\(pid\) \+ '"'/.test(rl),
+  rl.includes('<span class="ci-proj" data-pid="${escapeHtml(pid)}"${tip}>') &&
+    rl.includes('pid && projectTagSpan(pid),'),
 );
-check('tag content comes from projTagHtml', rl.includes("projTagHtml(pid) + '</span>'"));
+check('tag content comes from projectTagHtml', rl.includes('${projectTagHtml(pid)}</span>`'));
 check(
   'project name is escaped',
-  /projIcon\(p\) \+ '<span class="ci-proj-name">' \+ esc\(p\.name \|\| ""\) \+ '<\/span>'/.test(
-    SRC,
+  SRC.includes(
+    '`${projectIcon(proj)}<span class="ci-proj-name">${escapeHtml(proj.name || \'\')}</span>`',
   ),
 );
 
 const lp = SRC.slice(
-  SRC.indexOf('async function loadProjects()'),
-  SRC.indexOf('function renderProjBar()'),
+  SRC.indexOf('async function fetchProjects()'),
+  SRC.indexOf('function drawProjectBar()'),
 );
 check(
   'loading projects fills the tags drawn before /projects answered',
-  lp.includes('fillProjTags();'),
+  lp.includes('paintProjectTags();'),
 );
 
-// Run fillProjTags for real on a fake list.
-const fStart = SRC.indexOf('  function projTagHtml(pid) {');
-const fEnd = SRC.indexOf('  function renderProjBar() {');
+// Run paintProjectTags for real on a fake list.
+const fStart = SRC.indexOf('\tfunction projectTagHtml(pid) {');
+const fEnd = SRC.indexOf('\tfunction drawProjectBar() {');
 const helpers = SRC.slice(fStart, fEnd);
 const tags = [{ pid: 'p1' }, { pid: 'gone' }].map(function (o) {
   return { innerHTML: 'x', title: 'x', getAttribute: (k) => (k === 'data-pid' ? o.pid : null) };
 });
 const env = {
-  listEl: { querySelectorAll: (q) => (q === '.ci-proj[data-pid]' ? tags : []) },
-  projById: (id) => (id === 'p1' ? { id: 'p1', name: 'Kho <DISON>' } : null),
-  projIcon: () => '<svg></svg>',
-  esc: (s) => String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+  historyList: { querySelectorAll: (q) => (q === '.ci-proj[data-pid]' ? tags : []) },
+  findProject: (id) => (id === 'p1' ? { id: 'p1', name: 'Kho <DISON>' } : null),
+  projectIcon: () => '<svg></svg>',
+  escapeHtml: (s) => String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;'),
   window: { t: (k, v) => k + ':' + (v && v.ten) },
 };
-const run = new Function(...Object.keys(env), helpers + '\nfillProjTags();');
+const run = new Function(...Object.keys(env), helpers + '\npaintProjectTags();');
 run(...Object.values(env));
 check(
   'known project gets icon and escaped name',

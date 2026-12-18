@@ -166,9 +166,12 @@ check('không nhắc với header khác', P.thieuBearer('x-api-key', 'sk') === f
 // ============================================================
 // 3. Form trong console.js
 // ============================================================
-const HAM = (JS.match(/function openMcpForm\(el, server\) \{[\s\S]*?\n  \}\n/) || [''])[0];
+const HAM = (JS.match(/function openMcpForm\((\w+), (\w+)\) \{[\s\S]*?\n\t\}\n/) || [''])[0];
 check('bóc được hàm openMcpForm', HAM.length > 2000, HAM.length);
-check('mượn vỏ hộp .pkm một cột', /\}, 0, true\)/.test(HAM) || /, 0, true\);/.test(HAM));
+check(
+  'mượn vỏ hộp .pkm một cột',
+  /\},\s*0,\s*true,?\s*\)/.test(HAM) || /,\s*0,\s*true,?\s*\);/.test(HAM),
+);
 check('bấm ra ngoài KHÔNG đóng form đang gõ key', /m\.onclick = null/.test(HAM));
 // The value box is masked text (SECRET_ATTRS), not type=password, so no saved password lands in it.
 check(
@@ -182,16 +185,18 @@ check(
 check('lưu xong tự kiểm tra kết nối', /\/connect\/test/.test(HAM));
 check(
   'lưu lần hai sau khi thêm là SỬA, không đẻ bản trùng',
-  /editId = r\.id/.test(HAM) && /\/mcp\/update/.test(HAM),
+  /editingId = \w+\.id/.test(HAM) && /\/mcp\/update/.test(HAM),
 );
-check('sửa gửi prune để xoá được header đã bỏ', /body\.prune = true/.test(HAM));
+check('sửa gửi prune để xoá được header đã bỏ', /(\w+)\.prune = true/.test(HAM));
 check(
   'menu kết nối tự thêm có mục Sửa cấu hình',
-  /data-m="edit"/.test(JS) && /act === "edit"[\s\S]{0,80}openMcpForm\(el, c\)/.test(JS),
+  /data-m="edit"/.test(JS) && /menuAction === 'edit'[\s\S]{0,80}openMcpForm\(node, conn\)/.test(JS),
 );
 check(
   'Kết nối lại trên kết nối tự thêm mở form Sửa',
-  /function reconnectAccount[\s\S]{0,400}=== "custom"[\s\S]{0,120}openMcpForm\(el, c\)/.test(JS),
+  /function reconnectAccount[\s\S]{0,400}=== 'custom'[\s\S]{0,120}openMcpForm\(node, conn\)/.test(
+    JS,
+  ),
 );
 check(
   'mcp-form-parse.js nạp TRƯỚC console.js',
@@ -206,7 +211,7 @@ check(
 
 // Mọi khoá cs.mf_* mà form gọi phải có trong cả hai bản dịch.
 const dung = Array.from(
-  new Set((JS.match(/"cs\.mf_[a-z_]*[a-z]"/g) || []).map((x) => x.slice(1, -1))),
+  new Set((JS.match(/['"]cs\.mf_[a-z_]*[a-z]['"]/g) || []).map((x) => x.slice(1, -1))),
 );
 dung.push('cs.mf_hint_composio');
 const thieu = dung.filter((k) => !VI[k] || !EN[k]);

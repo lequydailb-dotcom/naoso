@@ -28,10 +28,10 @@ function functionSource(src, name) {
     opened = 0;
   const ctx = {
     localStorage: { getItem: (k) => (k === 'naota.session.v1' ? saved : null), setItem() {} },
-    SESSION_KEY: 'naota.session.v1',
-    convo: [],
-    savedSessionId: null,
-    _tinCu: null,
+    LAST_SESSION_KEY: 'naota.session.v1',
+    chatLog: [],
+    activeSid: null,
+    oldestMsgEl: null,
     graphSource: {
       value: 'brain',
       addEventListener: (name, fn) => {
@@ -40,36 +40,36 @@ function functionSource(src, name) {
     },
     currentBrainPath: () => selected,
     window: { NaotaResume: null },
-    datMoiTinCu() {},
-    notifySessions() {},
-    syncActiveUI() {},
-    resetChatView() {
+    showOlderPrompt() {},
+    announceSessions() {},
+    syncBusyUi() {},
+    clearChatView() {
       resets++;
     },
-    openStoredSession() {
+    loadSession() {
       opened++;
     },
-    capNhatManChinh() {},
-    tatRanhTay() {},
-    _trangGiuKhungChat: () => false,
+    refreshMainPane() {},
+    stopHandsFree() {},
+    pageKeepsChat: () => false,
   };
   vm.createContext(ctx);
   const brainBlock = app.slice(
-    app.indexOf('let _lastBrain = currentBrainPath();'),
+    app.indexOf('let prevBrainPath = currentBrainPath();'),
     app.indexOf(
-      '\n// ============================================\n// Realtime graph watch',
-      app.indexOf('let _lastBrain = currentBrainPath();'),
+      '\n// == Realtime graph watch',
+      app.indexOf('let prevBrainPath = currentBrainPath();'),
     ),
   );
-  vm.runInContext(brainBlock + '\n' + functionSource(app, 'restoreSession'), ctx);
-  ctx.restoreSession();
-  assert.equal(ctx.savedSessionId, 'last-viewed');
+  vm.runInContext(brainBlock + '\n' + functionSource(app, 'reloadSession'), ctx);
+  ctx.reloadSession();
+  assert.equal(ctx.activeSid, 'last-viewed');
   selected = 'vault/other';
   ctx.graphSource.value = 'path:vault/other';
   onChange();
   assert.equal(resets, 0, 'late brain restoration erased the last viewed chat');
   assert.equal(opened, 0, 'last viewed chat was already restored locally');
-  assert.equal(ctx.savedSessionId, 'last-viewed');
+  assert.equal(ctx.activeSid, 'last-viewed');
   selected = 'brain';
   ctx.graphSource.value = 'brain';
   onChange();
@@ -77,11 +77,21 @@ function functionSource(src, name) {
 }
 
 // Các nhãn dựng động trước khi vi.json về phải có hook để applyDom() dịch sau.
+// The two side tabs come from one builder: its button carries the hook, and each call passes its own key.
+assert.ok(
+  side.includes("tab('chat', 'message-circle', 'sess.tab_chat')") &&
+    side.includes("tab('files', 'folder-tree', 'sess.tab_files')"),
+  'both side tabs are built with their label key',
+);
+// The search box takes its placeholder key from phKey, set just before it.
+assert.ok(
+  /const phKey = compact \? 'sess\.search_ph_kenh' : 'sess\.search_ph';/.test(side),
+  'the search placeholder key is chosen per column',
+);
 for (const [src, marker, key] of [
-  [side, 'class="cside-tab" data-tab="chat"', 'sess.tab_chat'],
-  [side, 'class="cside-tab" data-tab="files"', 'sess.tab_files'],
+  [side, 'class="cside-tab" data-tab="${key}"', 'data-i18n="${labelKey}"'],
   [side, 'class="cside-new"', 'sess.new_chat'],
-  [side, 'class="cside-search"', 'sess.search_ph'],
+  [side, 'class="cside-search"', 'data-i18n-ph="${phKey}"'],
   [ui, 'class="cp-ico-btn cp-min"', 'cs.cp_min'],
 ]) {
   const start = src.indexOf(marker);

@@ -464,7 +464,7 @@ check('runtime: other levels do not', 'muc_luc' not in t_sugg)
 # A read_docs bot whose pre-search missed is not "stuck": it looks the answer up afterwards. Counting it as stuck
 # would fill the "Bot bí" tab and call the on-duty person for questions the bot answered fine.
 _rt = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
-_bi = _rt[_rt.index('bi = bool(loi_ky_thuat)') :][:400]
+_bi = _rt[_rt.index('def _stuck(') :][:900]
 check(
     'runtime: a pre-search miss does not count as stuck at read_docs',
     'chatbot_doc_tools.MODE' in _bi,

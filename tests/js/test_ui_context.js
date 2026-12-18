@@ -49,8 +49,8 @@ check(
 );
 
 check(
-  'app.js lột khối này khỏi bong bóng (_KHOI_NGU_CANH)',
-  /_KHOI_NGU_CANH = \[[^\]]*"\[NGỮ CẢNH GIAO DIỆN:"/.test(app),
+  'app.js lột khối này khỏi bong bóng (CONTEXT_BLOCKS)',
+  /CONTEXT_BLOCKS = \[[^\]]*'\[NGỮ CẢNH GIAO DIỆN:'/.test(app),
 );
 check(
   'app.js chèn khối trước khi gửi qua NaotaUiContext.build',

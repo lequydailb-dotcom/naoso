@@ -19,8 +19,8 @@ function check(name, cond) {
   if (!cond) fails++;
 }
 
-const start = src.indexOf('  var wkHome = null;');
-const end = src.indexOf('  function openWikilink(');
+const start = src.indexOf('\tvar homeCache = null;');
+const end = src.indexOf('\tconst flashMiss = (');
 check('wkResolve and its helpers are found in chat-render.js', start > 0 && end > start);
 
 const urls = [];
@@ -39,7 +39,11 @@ function fakeFetch(url) {
   return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: items }) });
 }
 
-const make = new Function('fetch', 'brainPath', src.slice(start, end) + '\nreturn wkResolve;');
+const make = new Function(
+  'fetch',
+  'activeBrain',
+  src.slice(start, end) + '\nreturn findWikiTarget;',
+);
 const wkResolve = make(fakeFetch, function () {
   return 'brain';
 });

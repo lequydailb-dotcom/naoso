@@ -19,6 +19,7 @@ kết nối thì xoá luôn thư mục đó, và có nút "Đăng nhập lại" 
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import json
+import re
 import sys
 
 import mcp_catalog
@@ -168,9 +169,18 @@ check('relogin KHÔNG xoá connection (chỉ vứt token)', 'delete_connection' 
 # ---- 6. UI: nút chỉ hiện cho connector có kho token riêng ----
 js = (DASHBOARD / 'console.js').read_text(encoding='utf-8', errors='replace')
 check('dashboard có nút Đăng nhập lại', 'data-m="relogin"' in js)
-check('nút gắn cờ cred_dir nên nguồn khác không mọc nút thừa', 'con.cred_dir ?' in js)
-check('nút gọi đúng endpoint', '"/connect/relogin"' in js)
-check('có hỏi xác nhận trước khi vứt token', 'act === "relogin"' in js and 'confirm(' in js)
+check(
+    'nút gắn cờ cred_dir nên nguồn khác không mọc nút thừa',
+    re.search(
+        r'\((\w+) && \1\.cred_dir\s*\?\s*\'<button class="conn-menu-btn" data-m="relogin">', js
+    )
+    is not None,
+)
+check('nút gọi đúng endpoint', re.search(r"""['"]/connect/relogin['"]""", js) is not None)
+check(
+    'có hỏi xác nhận trước khi vứt token',
+    re.search(r"""\w+ === ['"]relogin['"]\) \{[\s\S]{0,400}if \(!confirm\(""", js) is not None,
+)
 
 # ---- 7. Cờ cred_dir phải ra tới frontend, và chỉ là bool (không lộ tên biến môi trường) ----
 pub = {c['id']: c for c in mcp_catalog.public_catalog()}

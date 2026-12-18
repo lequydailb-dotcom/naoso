@@ -41,10 +41,10 @@ const guiUpload = (fd, on, o) =>
   );
 check(
   'app.js uses the shared upload',
-  /function guiUpload\(fd, onTien, opt\) \{ return window\.NaotaUpload\.send\(fd, onTien, opt\); \}/.test(
+  /function guiUpload\(form, onProgress, optionEl\) \{\n\treturn window\.NaotaUpload\.send\(form, onProgress, optionEl\);\n\}/.test(
     APP,
   ) &&
-    /const TAI_THU_LAI = window\.NaotaUpload\.RETRIES;/.test(APP) &&
+    /const UPLOAD_RETRIES = window\.NaotaUpload\.RETRIES;/.test(APP) &&
     U.RETRIES === 2 &&
     U.STALL_MS === 30000 &&
     U.SERVER_WAIT_MS === 90000,
@@ -277,50 +277,50 @@ const cho = () => new Promise((r) => setImmediate(r));
       loi && loi.kind + ' ' + loi.detail,
     );
   }
-  const thanTai = catHam('_taiLen');
+  const thanTai = catHam('sendUploadRequest');
   check(
     '_taiLen: lỗi phía trình duyệt báo đúng tên, KHÔNG tự thử lại',
-    /kind === "client"/.test(thanTai) &&
+    /noticeKind === 'client'/.test(thanTai) &&
       /app\.att_client_err/.test(thanTai) &&
-      thanTai.indexOf('kind === "client"') < thanTai.indexOf('continue;'),
+      thanTai.indexOf("noticeKind === 'client'") < thanTai.indexOf('continue;'),
   );
   check('i18n có att_client_err', !!VI['app.att_client_err'] && !!EN['app.att_client_err']);
 
   // ============================================================
   // 2. Chỗ gọi
   // ============================================================
-  const than = catHam('_taiLen');
+  const than = catHam('sendUploadRequest');
   check(
     '_taiLen dùng guiUpload (có tiến độ) thay vì fetch trơn',
-    /guiUpload\(fd, onTien\)/.test(than) && !/fetch\("\/upload"/.test(than),
+    /guiUpload\(form, onProgress\)/.test(than) && !/fetch\('\/upload'/.test(than),
   );
   check('không còn trần cứng 3 phút', !/180000/.test(than));
   check(
     'mạng đứng/đứt thì tự thử lại, máy chủ im thì không',
-    /kind !== "server" && lan < TAI_THU_LAI/.test(than) && /continue;/.test(than),
+    /noticeKind !== 'server' && attempt < UPLOAD_RETRIES/.test(than) && /continue;/.test(than),
   );
   check(
     'mỗi lần thử lại dựng FormData MỚI (FormData đã gửi không dùng lại được)',
-    than.indexOf('for (let lan = 0') < than.indexOf('new FormData()'),
+    than.indexOf('for (let attempt = 0') < than.indexOf('new FormData()'),
   );
-  check('hỏng thì đánh dấu att.loi để chip hiện nút tải lại', /att\.loi = true/.test(than));
-  check('uploadFile giữ lại File để tải lại', /att\.file = file;/.test(catHam('uploadFile')));
+  check('hỏng thì đánh dấu att.loi để chip hiện nút tải lại', /attEntry\.loi = true/.test(than));
+  check('uploadFile giữ lại File để tải lại', /attEntry\.file = upFile;/.test(catHam('sendFile')));
   check(
     'uploadFile tải lại vào CHÍNH chip cũ, không đẻ chip mới',
-    /if \(moi\) pendingAttachments\.push\(att\)/.test(catHam('uploadFile')),
+    /if \(isNew\) queuedFiles\.push\(attEntry\)/.test(catHam('sendFile')),
   );
   check(
     'taiLaiDinhKem không chạy chồng khi đang tải',
-    /a\.uploading/.test(catHam('taiLaiDinhKem')),
+    /item\.uploading/.test(catHam('retryAttachment')),
   );
   check(
     'chip lỗi có nút .chip-retry gọi taiLaiDinhKem',
-    /class="chip-retry"/.test(APP) && /taiLaiDinhKem\(\+b\.dataset\.i\)/.test(APP),
+    /class="chip-retry"/.test(APP) && /retryAttachment\(\+node\.dataset\.i\)/.test(APP),
   );
   // forEach(uploadFile) truyền INDEX làm tham số thứ hai -> bị hiểu nhầm thành chip cũ.
   check(
     'không còn forEach(uploadFile) (index lọt vào tham số att)',
-    !/forEach\(uploadFile\)/.test(APP),
+    !/forEach\(sendFile\)/.test(APP),
   );
   check(
     'CSS có kiểu cho chip lỗi và nút tải lại',
