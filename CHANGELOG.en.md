@@ -4,6 +4,11 @@
 
 NAOTA release history. Newest first.
 
+## [1.159.0] - 2026-12-19
+### Fixed
+- **Sending from the "Ask the agent" panel no longer pauses the bot.** Before, pressing "Send to customer" on a message the agent wrote stopped the bot in that chat, as if you had typed it yourself. Now the bot stays on duty, and the Stats tab counts the message as Naota's work.
+- Want to carry on yourself? Tap **I'll reply** on the notice that pops up. A chat you had already taken over stays yours.
+
 ## [1.158.0] - 2026-12-18
 ### Improved
 - **NAOTA source code rewritten in its own house style.** Nothing changes for you: every feature works exactly as before.

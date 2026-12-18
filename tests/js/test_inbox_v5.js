@@ -301,7 +301,7 @@ check(
 );
 check(
   'every change from the chat or Info shows a toast; Undo where it can be put back',
-  /function toast\(message, onUndo\)/.test(CV) &&
+  /function toast\(message, onUndo(, actionLabel)?\)/.test(CV) &&
     /ib\.undo/.test(CV) &&
     /setTimeout\(function \(\) \{\s*if \(toastEl\.parentNode\) toastEl\.parentNode\.removeChild\(toastEl\);\s*\}, 6000\)/.test(
       CV,

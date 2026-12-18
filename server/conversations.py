@@ -3127,9 +3127,10 @@ def _median(values: list) -> float | None:
 # A `human` row Naota itself sent is machine work (a Zalo account nobody types on once showed 82
 # "manual replies"). Such rows carry `metadata.tu_naota` plus a `via` naming the machine path:
 # 'tool' when an engine sent it with `inbox_reply` (routes.conversations.owner_reply) or a Zalo
-# tool (zalo_sent_ledger.MARK). `tu_naota` WITHOUT `via` is the owner pressing Send in the inbox
+# tool (zalo_sent_ledger.MARK); 'agent_card' when the owner sent a message the inbox agent wrote
+# (inbox_agent_chat.SENT_VIA). `tu_naota` WITHOUT `via` is the owner pressing Send in the inbox
 # (maybe on a bot draft): a person, so still a manual reply. A new machine path adds its `via` here.
-NAOTA_SENT_VIA = ('tool',)
+NAOTA_SENT_VIA = ('tool', 'agent_card')
 # The sender as the Stats tab counts it: 'naota' for such a row, else the stored sender. The LIKE
 # test spares every other row the JSON functions (the query may see hundreds of thousands), and
 # `json_valid` stops one odd value from failing the whole query.

@@ -62,6 +62,9 @@ import steer_inbox
 
 CONTEXT_PREFIX = "[CUSTOMER CHAT:"     # listed in share_render.KHOI_NGU_CANH and dashboard/app.js _KHOI_NGU_CANH
 REPLY_FENCE = "customer-reply"
+# `metadata.via` of a message sent from a reply card: counted as Naota's work, not a manual reply
+# (conversations.NAOTA_SENT_VIA), and it leaves the bot on duty in that chat.
+SENT_VIA = 'agent_card'
 RULE_FENCE = "customer-rule"
 CONTEXT_MESSAGES = 30                  # as many as the bot itself reads before a reply
 MESSAGE_CLIP = 600
@@ -833,8 +836,9 @@ def use_reply(conv_id: int, text: str) -> dict:
 
 async def send_reply(conv_id: int, text: str, key: str) -> dict:
     """A reply card's Send (second pass of the panel): the words in the card, as the owner may have edited
-    them, go to the customer exactly as the inbox's own Send would (`Deps.send`: recorded as the owner's message, the
-    chat taken over from its bot like any message the owner writes by hand). The card is then kept as sent, with the
+    them, go to the customer through the inbox's own Send path (`Deps.send`), marked `SENT_VIA`: the bot stays on duty
+    (a chat the owner already took over stays theirs), and `bot_on_duty` tells the panel so it can offer to pause the
+    bot with one tap. The card is then kept as sent, with the
     words that went out, so it reads as done when the discussion is opened again. A card already sent is not sent twice
     (a double click, a second tab)."""
     t = str(text or "").strip()
@@ -871,8 +875,10 @@ async def send_reply(conv_id: int, text: str, key: str) -> dict:
             rs[k] = sent
             cur["replies"] = rs
         _update_state(int(conv_id), mark)
+    after = r.get("conversation") or conversations.chi_tiet(int(conv_id)) or conv
+    on_duty = bool(after.get("bot_id")) and str(after.get("mode") or "ai") == "ai"
     return {"ok": True, "key": k, "state": "sent", "sent_text": t, "sent_at": at, "tiep_quan": bool(r.get("tiep_quan")),
-            "conversation": r.get("conversation")}
+            "bot_on_duty": on_duty, "conversation": r.get("conversation")}
 
 
 _send_locks: Dict[int, asyncio.Lock] = {}

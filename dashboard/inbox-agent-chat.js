@@ -881,7 +881,23 @@
     delete s.edits[d.key];
     paintMsgs(c.id);
     var pub = !!(D.isPublic && D.isPublic(D.conv(c.id) || c));
-    D.toast(t(pub ? "ib.ag_sent_pub" : d.tiep_quan ? "ib.ag_sent_took" : "ib.ag_sent"));
+    if (!pub && d.bot_on_duty) {
+      // The bot keeps answering this chat; one tap pauses it when the owner wants to carry on by hand.
+      D.toast(t("ib.ag_sent_on_duty"), function () { pauseBot(c); }, t("ib.ag_pause_bot"));
+    } else {
+      D.toast(t(pub ? "ib.ag_sent_pub" : d.tiep_quan ? "ib.ag_sent_took" : "ib.ag_sent"));
+    }
+    if (D.onSent) D.onSent(c);
+  }
+
+  async function pauseBot(c) {
+    try {
+      await D.api("/conversations/" + c.id + "/mode", { method: "POST", body: D.fd({ mode: "human" }) });
+    } catch (e) {
+      D.toast(t("ib.ag_err", { err: e.message }));
+      return;
+    }
+    D.toast(t("ib.ag_bot_paused"));
     if (D.onSent) D.onSent(c);
   }
 

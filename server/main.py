@@ -39888,8 +39888,10 @@ inbox_agent_chat.register_routes(app, inbox_agent_chat.Deps(
     sessions=get_store,
     turn_session=lambda chat_key, agent: str((_TG_SESS.get(_agent_sess_key(chat_key, agent)) or {}).get("sid") or ""),
     refuse=lambda text: project_context.blocked_reason(text),
-    # A reply card's Send: the inbox's own Send, so the message goes out and is recorded as when typed in the box.
-    send=lambda conv_id, text: conversations_routes.owner_reply(conv_id, text),
+    # A reply card's Send: the inbox's own Send path, marked as the agent's words (`via`), and the bot
+    # stays on duty: the owner approved one message, they did not take the chat over.
+    send=lambda conv_id, text: conversations_routes.owner_reply(
+        conv_id, text, via=inbox_agent_chat.SENT_VIA, take_over=False),
     staged_file=_inbox_staged_file,
     # Stop: the engine processes of the turn carry the tag Telegram's /stop kills (`telegram:<chat_id>`).
     cancel=lambda chat_key: cancel_all(f"telegram:{chat_key}"),

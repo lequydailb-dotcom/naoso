@@ -153,7 +153,7 @@ except Exception as e:  # noqa: BLE001
     check('odd stored metadata is counted as manual, the query still runs', False, repr(e))
 check(
     'the machine paths the stats know',
-    conversations.NAOTA_SENT_VIA == ('tool',),
+    conversations.NAOTA_SENT_VIA == ('tool', 'agent_card'),
     conversations.NAOTA_SENT_VIA,
 )
 check(

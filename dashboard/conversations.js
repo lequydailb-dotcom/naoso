@@ -3683,7 +3683,7 @@
 			onProfile: function () {
 				refreshChat();
 			},
-			// A reply card was sent to the customer: refresh to show it (and the paused bot).
+			// A reply card was sent to the customer: refresh to show it.
 			onSent: function () {
 				refreshChat();
 			},
@@ -4857,8 +4857,9 @@
 			: '';
 	}
 
-	// Toast at the bottom, with Undo when the change can be reverted.
-	function toast(message, onUndo) {
+	// Toast at the bottom, with Undo when the change can be reverted (or another one-tap action
+	// when `actionLabel` names it).
+	function toast(message, onUndo, actionLabel) {
 		var prevToast = document.getElementById('ibToast');
 		if (prevToast) prevToast.parentNode.removeChild(prevToast);
 		clearTimeout(_toastTimer);
@@ -4870,7 +4871,9 @@
 			'<span>' +
 			esc(message) +
 			'</span>' +
-			(onUndo ? '<button type="button">' + esc(window.t('ib.undo')) + '</button>' : '');
+			(onUndo
+				? '<button type="button">' + esc(actionLabel || window.t('ib.undo')) + '</button>'
+				: '');
 		document.body.appendChild(toastEl);
 		if (onUndo)
 			toastEl.querySelector('button').onclick = function () {
