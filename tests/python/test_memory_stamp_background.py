@@ -109,7 +109,7 @@ for rel, needle in (
     ('server/tasks.py', "memory_control.background_writer(task.get('brain_root')"),
     (
         'server/reminders.py',
-        'memory_control.background_writer(self.deps.brain_root(brain), muc_quyen_cua(rem))',
+        'memory_control.background_writer(root, level)',
     ),
     (
         'server/self_improve.py',
@@ -120,6 +120,11 @@ for rel, needle in (
         f'4. {rel} runs its work inside a writer span',
         needle in (ROOT / rel).read_text(encoding='utf-8'),
     )
+
+check(
+    '4. the reminder span carries that reminder\'s own permission level',
+    'level = muc_quyen_cua(rem)' in (ROOT / 'server/reminders.py').read_text(encoding='utf-8'),
+)
 
 s = (ROOT / 'tests' / 'python' / 'test_memory_stamp_background.py').read_text(encoding='utf-8')
 check('no long dash', chr(0x2014) not in s and chr(0x2013) not in s)

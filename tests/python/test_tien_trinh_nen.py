@@ -238,7 +238,7 @@ i_hua = MAIN.find(
 check('khung chat web nhận theo dõi TRƯỚC khi xét hứa suông', 0 < i_nuoi < i_hua, (i_nuoi, i_hua))
 check(
     'lượt nối tiếp không chặn vòng theo dõi (create_task)',
-    't = asyncio.create_task(runner(' in MAIN,
+    'followup = asyncio.create_task(start_followup(' in MAIN,
 )
 
 if fails:

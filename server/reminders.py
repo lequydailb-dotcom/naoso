@@ -1,292 +1,343 @@
+"""Scheduled reminders and jobs.
+
+Every reminder lives in <brain>/Naota/reminders.json. The background scheduler
+(main._scheduler_loop) calls `RemindersFeature.tick` about every 30 seconds and each reminder
+whose time has come is fired in one of three ways:
+
+- notify: the reminder text is posted to the chat that set it.
+- task:   an engine does the written job and posts its answer. The permission level
+          (`muc_quyen`: suggest, auto or full; full by default) bounds what the run may touch.
+          An answer that opens or closes with [SILENT] is stored but not posted.
+- script: no model. A file the owner placed in <brain>/Naota/scripts runs and its stdout is
+          posted; a non-zero exit posts a warning, empty output or [SILENT] posts nothing.
+
+A reminder fires once (delay_min, at or due_at, all worked out here in the owner's timezone, so
+the engine never needs the current time in its prompt) or repeats (a 5-field cron expression,
+see cron_util.py, or repeat_min). A repeating one computes its next due time after each firing.
+
+notify and task jobs exist to tell somebody something. Creating one while no delivery channel is
+set up raises NotifyNotReady; the endpoint then answers with can_force, and the caller asks the
+owner before trying again with allow_no_channel=true.
+
+A task job is one chat instruction moved to a later time, which is why it gets the same reach as
+chat by default (see MUC_QUYEN_MAC_DINH).
+
+main.py is never imported here (it imports this module); its helpers come in through
+RemindersDeps.
 """
-reminders.py - Nhắc hẹn từ chat cho Naota: "30 phút nữa nhắc anh...", "8h30 sáng mai...".
 
-Vá đúng lỗ hổng người dùng nêu: Naota GỬI được Telegram ngay lúc chat, nhưng CHƯA tự
-hẹn giờ để thức dậy gửi SAU. Module này thêm hàng đợi nhắc hẹn BỀN (JSON trong vault,
-git-backed) + để scheduler nền (main._scheduler_loop, tick 30s) đánh thức đúng giờ:
-  - mode "notify" (mặc định): tới giờ bắn thẳng tin nhắc qua Telegram cho ĐÚNG người đã đặt.
-  - mode "task"            : tới giờ chạy engine làm việc đã hẹn rồi gửi kết quả về Telegram.
-                             Quyền theo `muc_quyen` (suggest | auto | full, mặc định full).
-                             Kết quả MỞ ĐẦU hoặc KẾT THÚC bằng [SILENT] → im lặng, vẫn lưu vào bản ghi.
-  - mode "script"          : job KHÔNG cần LLM (rẻ, để giám sát) - chạy script có sẵn trong
-                             <brain>/Naota/scripts, đẩy stdout về Telegram; exit≠0 → cảnh báo lỗi,
-                             stdout rỗng hoặc có cờ [SILENT] → im lặng (port ý no_agent của Hermes).
-
-Lịch: hẹn 1-lần (delay_min|at|due_at) HOẶC định kỳ bằng biểu thức CRON 5 trường (cron_util.py,
-tự viết, không phụ thuộc lib). Có cron thì mỗi lần fire xong tự tính due_at kế tiếp.
-
-Tạo nhắc: engine (Naota) tự gọi POST /reminders qua Bash curl từ localhost khi user nói
-"nhắc anh ..." (endpoint được khai báo trong channel_context). Dashboard tạo/sửa/huỷ/xoá được
-qua /reminders, /reminders/update, /reminders/cancel (giữ lịch sử), /reminders/delete (mất hẳn).
-
-ĐỦ ĐIỀU KIỆN MỚI TẠO: notify/task tồn tại chỉ để BÁO cho người, mà kênh báo duy nhất là
-Telegram. Chưa đấu Telegram thì _create ném NotifyNotReady kèm lý do, endpoint trả thêm cờ
-can_force để chỗ gọi hỏi lại người dùng (allow_no_channel=true mới tạo tiếp). Trước đây job cứ
-tạo, cứ chạy đúng giờ, rồi kết quả rơi vào hư không - người dùng tưởng Naota quên việc.
-Thời gian do SERVER tính (giờ VN, UTC+7) từ delay_min | at | due_at → engine chỉ cần map câu
-nói của user, KHỎI cần biết "bây giờ" trong prompt (giữ prompt-cache ổn định).
-
-MỨC QUYỀN của mode "task": ba mức như loop (suggest chỉ đọc, auto thêm ghi file, full toàn
-quyền), MẶC ĐỊNH `full`. Nhắc hẹn khác loop ở chỗ căn bản - nó làm ĐÚNG một việc người dùng đã
-viết ra và hẹn giờ, tức là một câu lệnh trong chat được dời sang giờ khác - nên trói nó chặt
-hơn lúc chat là tự mâu thuẫn. Bản trước còn trả kèm một câu cảnh báo `canh_bao` lúc tạo;
-luật "không giao tự động tiền/đơn/đăng bài/nhắn khách" đã bỏ nên câu
-đó đã gỡ. Xem `MUC_QUYEN_MAC_DINH`.
-
-Module KHÔNG import main (tránh vòng lặp import): mọi helper tiêm qua RemindersDeps.
-"""
 from __future__ import annotations
 
-import localefmt
 import asyncio
+import contextlib
 import contextvars
+import inspect
 import json
-import kept
 import os
 import re
 import shutil
 import sys
-import winproc         # lệnh con câm lặng trên Windows
 import time
 import uuid
-from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
 from fastapi import APIRouter, Body, Form, Query
 
+import aux_engine
+import channel_context
 import cron_util
-import channel_context   # bóc khối NAOTA_* trước khi gửi Telegram - kênh chữ, không phải web
-import once_ledger       # outside actions of one firing run once, across retries
-import work_log          # one line per finished run, for the Tasks page stats
+import job_recipes
+import job_scorecard
+import kept
+import localefmt
+import memory_control
+import notice_text
+import once_ledger
 import turn_context
-import memory_control   # background writers are not stamped with a chat source
+import winproc
+import work_log
+from claude_cli import _empty_mcp_file, cancel_all, claude_engine
 
 
-def _nhan_kw(fn, ten: str) -> bool:
-    """Hàm `fn` có nhận tham số từ khoá `ten` không (hoặc **kwargs). Dùng để gửi thêm thông tin
-    thẻ cho khung chat mà không làm vỡ những hàm gửi chỉ nhận (chat_id, text)."""
-    import inspect
+def _nhan_kw(func, keyword: str) -> bool:
+    """Whether `func` takes the keyword argument `keyword`, by name or through **kwargs.
+
+    A delivery adds card data only for senders that understand it, so a sender that takes just
+    (chat_id, text) keeps working."""
     try:
-        ps = inspect.signature(fn).parameters.values()
+        params = inspect.signature(func).parameters.values()
     except (TypeError, ValueError):
         return False
-    return any(p.name == ten or p.kind is p.VAR_KEYWORD for p in ps)
-from claude_cli import claude_engine, cancel_all, _empty_mcp_file
-import aux_engine   # engine viec nen theo model phu nguoi dung chon
-import job_recipes   # a recurring job replays its own read chain before the model starts
-import job_scorecard
-import notice_text      # a short headline for the bell (owner, 2026-11-19)
+    for param in params:
+        if param.kind is param.VAR_KEYWORD or param.name == keyword:
+            return True
+    return False
 
-# Múi giờ để tính giờ nhắc hẹn. Đọc từ cấu hình, KHÔNG còn ghim Việt Nam.
-#
-# Đây là chỗ đổi múi giờ có hệ quả THẤY NGAY: "7h sáng" phải là 7h sáng ở nơi người dùng ngồi,
-# không phải 7h sáng ở Hà Nội. Ghim cứng thì người dùng ở múi giờ khác bị đánh thức lệch vài
-# tiếng mỗi ngày, và không có gì trên màn hình nói cho họ biết vì sao.
-#
-# Giữ tên `VN_TZ` để không phải sửa 9 chỗ gọi, nhưng nó là HÀM chứ không phải hằng - đổi múi
-# giờ ở trang Cài đặt là các lịch chờ tính lại theo múi mới ngay lượt quét sau.
+
 def VN_TZ():
+    """The owner's timezone as set in Settings.
+
+    The name is historical: it is no longer pinned to Vietnam, so "7am" means 7am where the owner
+    lives. It is a function, not a constant, so a timezone change applies on the next tick."""
     return localefmt.tz()
-VALID_MODE = {"notify", "task", "script"}
-PREFETCH_TIMEOUT_S = 120      # a recipe's read calls, all together, before the model starts (job_recipes.py)
-# The recurring job whose recipe `_run_task` may replay; "" for a one-off reminder and for every other caller.
-_RECIPE_JOB: contextvars.ContextVar = contextvars.ContextVar("naota_reminder_recipe_job", default="")
 
-# Mức quyền của nhắc hẹn kiểu "task". Cùng bộ từ với loop để người dùng chỉ phải học một lần.
-VALID_MUC_QUYEN = {"suggest", "auto", "full"}
 
-# Mặc định TOÀN QUYỀN, và đây là một quyết định có chủ ý chứ không phải bỏ sót.
-#
-# Nhắc hẹn khác loop ở chỗ căn bản: loop tự nghĩ ra việc để làm mỗi vòng, còn nhắc hẹn làm ĐÚNG
-# một việc người dùng đã viết ra và hẹn giờ từ trước. Nó là một câu lệnh trong chat được dời
-# sang giờ khác, nên trói nó chặt hơn lúc chat là tự mâu thuẫn: người dùng gõ "10h mai gửi
-# link vào nhóm" rồi tới giờ Naota báo về là nó không được phép gửi.
-#
-# Trước đây mức quyền bị ghim cứng ở chỉ-đọc, nên MỌI nhắc hẹn yêu cầu một hành động ra
-# ngoài (gửi tin, đăng bài, đặt lịch, tạo đơn) đều thức dậy đúng giờ, chạy, rồi báo về là không
-# làm được - trong khi việc thì vẫn chưa ai làm. Ai muốn mức nhẹ hơn thì đặt muc_quyen="suggest"
-# hoặc "auto" cho nhắc hẹn đó.
-MUC_QUYEN_MAC_DINH = "full"
+_MODES = frozenset(('notify', 'task', 'script'))
+_RECIPE_REPLAY_TIMEOUT_S = 120
 
-NHAN_MUC_QUYEN = {"suggest": "chỉ đọc", "auto": "được ghi file", "full": "toàn quyền"}
+# Set only while a RECURRING job runs: the once-only ledger key whose recipe `_run_task` replays.
+# A context variable rather than a parameter, because `_run_task` has other callers and test
+# stand-ins that keep the old signature.
+_RECIPE_JOB = contextvars.ContextVar('naota_reminder_recipe_job', default='')
+
+# Permission levels of a task job, the same words loops use.
+VALID_MUC_QUYEN = {'suggest', 'auto', 'full'}
+
+# Full by default, on purpose. A loop invents its own work each round; a reminder does exactly the
+# one thing the owner wrote and scheduled. Holding it tighter than the chat it came from made every
+# "send the link to the group at 10" wake up on time only to report that it was not allowed to.
+# Lighter levels are still there per reminder (muc_quyen="suggest" or "auto").
+MUC_QUYEN_MAC_DINH = 'full'
+
+LEVEL_LABELS = {'suggest': 'chỉ đọc', 'auto': 'được ghi file', 'full': 'toàn quyền'}
+
+
+def _normalize_level(value) -> str:
+    level = str(value or '').strip().lower()
+    if level in VALID_MUC_QUYEN:
+        return level
+    return MUC_QUYEN_MAC_DINH
 
 
 def muc_quyen_cua(rem: dict) -> str:
-    """Mức quyền một nhắc hẹn SẼ chạy. Bản ghi cũ chưa có trường này thì theo mặc định hiện tại.
+    """The permission level a reminder runs at; a record older than the field gets the default.
 
-    Đọc qua đây thay vì `rem.get("muc_quyen", ...)` rải khắp nơi: chỗ HIỂN THỊ và chỗ CHẠY phải
-    nói cùng một con số, không thì thẻ ghi một đằng mà tới giờ nó làm một nẻo.
-    """
-    mq = str((rem or {}).get("muc_quyen") or "").strip().lower()
-    return mq if mq in VALID_MUC_QUYEN else MUC_QUYEN_MAC_DINH
-MIN_LEAD_S = 3                 # tối thiểu 3s trong tương lai (tránh bắn ngay/quá khứ)
-MAX_DELAY_DAYS = 366           # trần: không hẹn quá ~1 năm (chỉ áp cho hẹn 1-lần, không áp cron)
-MAX_FIRE_PER_TICK = 6          # trần số nhắc bắn mỗi nhịp (chống dồn spam khi server vừa bật lại)
-# The reminder a task run belongs to, so its engine is tagged "reminder:<id>" and POST /reminders/stop
-# can end that one run (a context variable, not a parameter: test stubs replace _run_task).
-_RUN_RID: contextvars.ContextVar = contextvars.ContextVar("reminder_run_id", default="")
+    The card and the run both read it here, so what the page shows is what the run does."""
+    return _normalize_level((rem or {}).get('muc_quyen'))
+
+
+_MIN_LEAD_S = 3  # a one-shot time is pushed at least this far ahead, never into the past
+_MAX_AHEAD_S = 366 * 86400  # one-shot reminders only; cron schedules have no horizon
+_FIRES_PER_TICK = 6  # a server coming back up does not flood the chat with a backlog
+
+# The reminder whose task run is in progress. The engine is tagged "reminder:<id>" from it, so
+# POST /reminders/stop can end that run alone. A context variable: tests replace `_run_task`.
+_RUN_RID = contextvars.ContextVar('reminder_run_id', default='')
 
 
 def _engine_tag() -> str:
-    rid = _RUN_RID.get()
-    return f"reminder:{rid}" if rid else "reminder"
+    current = _RUN_RID.get()
+    if not current:
+        return 'reminder'
+    return 'reminder:' + current
 
 
-# A reminder that still has a schedule: "paused" is skipped by the tick but kept.
-LIVE_STATUSES = ("pending", "paused")
-MAX_KEEP = 500                 # trần số bản ghi giữ lại mỗi brain
-SCRIPT_TIMEOUT_S = 120         # trần thời gian chạy 1 job script
-SCRIPT_OUT_CAP = 3500          # trần ký tự stdout đẩy về Telegram
-# "Remember the last run" (idea from OpenMausBot routines): a task-mode reminder can start from
-# Pictures a `task` run made, sent to the asking chat on channels that need the file itself.
+_LIVE = ('pending', 'paused')  # still scheduled; the tick skips a paused one
+_KEEP_MAX = 500  # stored records per brain
+_SCRIPT_WALL_S = 120
+_SCRIPT_POST_MAX = 3500  # characters of script output posted
+
+# Pictures a task run made, sent on channels that need the file itself.
 RUN_IMAGES_MAX = 4
 RUN_IMAGE_MAX_BYTES = 10 * 1024 * 1024
-RUN_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
-# its previous result, so a watcher knows what it already reported. Capped so one long report
-# cannot eat the next run's context.
+_IMAGE_SUFFIXES = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.gif'))
+_QUIET_SEND_ERRORS = ('no file channel', 'no Telegram chat')
+
+# A reminder that remembers its last run shows the next run at most this much of that result,
+# with a line saying how much was left out.
 PREVIOUS_RESULT_CAP = 2000
-# How much of a run's result is kept on the reminder. It used to be 2,000 characters, the same as what the
-# next run is shown, so a long report was cut on disk too and nobody could read the rest. The next run still gets only
-# PREVIOUS_RESULT_CAP (a long report must not eat the next turn's context), now with a line saying it was cut.
+# How much of a result is stored on the reminder, so a long report can still be read in full.
 RESULT_KEEP = 20000
-# A schedule's text is the whole instruction it runs at its time. It used to be cut at 2,000 characters
-# without a word: a long job lost its last steps and reported "steps 3 and 4 did not run". Up to
-# TEXT_MAX it is now kept whole; past it, creating or editing is refused with the length, so the caller shortens it
-# or splits it into several schedules instead of running half of it.
+# Longest schedule text. Longer is refused with its length rather than silently cut: a cut job
+# used to lose its last steps and run only half of what was asked.
 TEXT_MAX = 20000
 
 
-def text_too_long(text) -> str:
-    """The refusal for a schedule text over TEXT_MAX, "" when it fits."""
-    n = len(str(text or ""))
-    if n <= TEXT_MAX:
-        return ""
-    return localefmt.chu(f"Nội dung lịch dài {n} ký tự, quá giới hạn {TEXT_MAX} ký tự. Rút gọn, hoặc tách thành "
-                         f"nhiều lịch nối nhau.",
-                         f"The schedule text is {n} characters, over the {TEXT_MAX} limit. Shorten it, or split it "
-                         f"into several schedules.")
-# A repeating job that fires late skips the slots that passed meanwhile. Counting them stops at this many,
-# so a reminder paused for a month does not loop over 40,000 one-minute slots.
-MISSED_COUNT_CAP = 10000
-NEXT_RUNS_SHOWN = 3            # upcoming firings listed for a cron schedule
-LATE_NOTE_AFTER_S = 15 * 60    # a firing this late (server off or busy) tells the model so
+def _too_long_refusal(text) -> str:
+    """Why a schedule text is refused for its length, or '' when it fits."""
+    size = len(str(text or ''))
+    if size <= TEXT_MAX:
+        return ''
+    vi = (
+        f'Nội dung lịch dài {size} ký tự, quá giới hạn {TEXT_MAX} ký tự. '
+        'Rút gọn, hoặc tách thành nhiều lịch nối nhau.'
+    )
+    en = (
+        f'The schedule text is {size} characters, over the {TEXT_MAX} limit. '
+        'Shorten it, or split it into several schedules.'
+    )
+    return localefmt.chu(vi, en)
 
-# Retry of a task-mode run that died on a NETWORK error. The typical
-# case: the machine was off at the scheduled time, the catch-up run starts seconds after it wakes,
-# and DNS or Wi-Fi is not back yet ("getaddrinfo failed"). The run used to be recorded "done" with
-# the error and never tried again. Now it waits and tries again, a bounded number of times; the
-# delays are short enough to still be "this morning" and long enough for a network to come back.
+
+# Counting the slots a late repeating job skipped stops here, so a job paused for a month does not
+# walk through tens of thousands of one-minute slots.
+MISSED_COUNT_CAP = 10000
+NEXT_RUNS_SHOWN = 3
+_LATE_NOTICE_S = 15 * 60  # a run at least this late is told so in its prompt
+
+# Waits before retrying a task run that failed because the network was away. Typical case: the
+# machine was off at the scheduled time and the catch-up run starts before DNS or Wi-Fi is back.
 RETRY_DELAYS_S = (5 * 60, 10 * 60, 20 * 60)
-# Errors that say "the network was not there", not "the task is wrong". Deliberately narrow: a
-# plain "timeout" is left out because the background wall-clock cap and long tool calls also
-# time out, and re-running an hour-long task three times is worse than reporting it once.
-_TRANSIENT_NET_RE = re.compile(
-    r"getaddrinfo|name resolution|name or service not known|nodename nor servname|no address associated"
-    r"|temporary failure in name|dns (?:error|lookup|resolution|failure)|ENOTFOUND|EAI_AGAIN"
-    r"|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH"
-    r"|ETIMEDOUT|connect(?:ion)?\s*time(?:d)?\s*out|connecttimeout|connecterror|connectionerror"
-    r"|connection (?:refused|reset|aborted|error|failed)|network (?:is )?unreachable|network error"
-    r"|failed to establish a new connection|cannot connect to host|could not connect|unable to connect"
-    r"|no route to host|socket hang up|server ?disconnected|no internet|mạng lỗi|rớt mạng|mất mạng|lỗi mạng",
-    re.IGNORECASE)
-# Errors a retry cannot fix even when a network word shows up in the same text.
-_NOT_TRANSIENT_RE = re.compile(
-    r"not logged in|unauthori[sz]ed|\b401\b|\b403\b|api[ _-]?key|invalid token|usage limit|limit reached"
-    r"|hit your (?:\w+ )?limit|quota|hết lượt|insufficient|billing|not installed|chưa cài",
-    re.IGNORECASE)
+
+# Error text meaning "the network was not there". A bare "timeout" is deliberately absent: long
+# tool calls and the wall-clock cap time out too, and repeating an hour-long run is worse than
+# reporting it once.
+_NETWORK_ERROR_WORDS = (
+    r'getaddrinfo',
+    r'name resolution',
+    r'name or service not known',
+    r'nodename nor servname',
+    r'no address associated',
+    r'temporary failure in name',
+    r'dns (?:error|lookup|resolution|failure)',
+    r'ENOTFOUND',
+    r'EAI_AGAIN',
+    r'ECONNREFUSED',
+    r'ECONNRESET',
+    r'ENETUNREACH',
+    r'EHOSTUNREACH',
+    r'ETIMEDOUT',
+    r'connect(?:ion)?\s*time(?:d)?\s*out',
+    r'connecttimeout',
+    r'connecterror',
+    r'connectionerror',
+    r'connection (?:refused|reset|aborted|error|failed)',
+    r'network (?:is )?unreachable',
+    r'network error',
+    r'failed to establish a new connection',
+    r'cannot connect to host',
+    r'could not connect',
+    r'unable to connect',
+    r'no route to host',
+    r'socket hang up',
+    r'server ?disconnected',
+    r'no internet',
+    r'mạng lỗi',
+    r'rớt mạng',
+    r'mất mạng',
+    r'lỗi mạng',
+)
+_NETWORK_ERROR = re.compile('|'.join(_NETWORK_ERROR_WORDS), re.IGNORECASE)
+
+# Failures a retry cannot cure, even when a network word appears in the same text.
+_LASTING_ERROR_WORDS = (
+    r'not logged in',
+    r'unauthori[sz]ed',
+    r'\b401\b',
+    r'\b403\b',
+    r'api[ _-]?key',
+    r'invalid token',
+    r'usage limit',
+    r'limit reached',
+    r'hit your (?:\w+ )?limit',
+    r'quota',
+    r'hết lượt',
+    r'insufficient',
+    r'billing',
+    r'not installed',
+    r'chưa cài',
+)
+_LASTING_ERROR = re.compile('|'.join(_LASTING_ERROR_WORDS), re.IGNORECASE)
 
 
 def is_transient_error(err: str) -> bool:
-    """True when a failed run's error looks like the network was briefly away (DNS, refused or
-    reset connection, unreachable host), so trying again a few minutes later can succeed."""
-    text = str(err or "")
-    return bool(_TRANSIENT_NET_RE.search(text)) and not _NOT_TRANSIENT_RE.search(text)
+    """True when a failed run's error reads like a short network outage (DNS, refused or reset
+    connection, unreachable host), so the same run a few minutes later may well succeed."""
+    message = str(err or '')
+    if not _NETWORK_ERROR.search(message):
+        return False
+    return not _LASTING_ERROR.search(message)
 
 
 def ledger_job(rid: str, slot) -> str:
-    """Once-only ledger key of ONE firing of a reminder (once_ledger.py). Every attempt of the same
-    firing (first run, network retries, an incident retry) shares it, so an outside action that
-    already went through is not sent again; the next cron slot is a new firing with a new key."""
-    try:
-        slot_txt = f"{float(slot):.0f}"
-    except (TypeError, ValueError):
-        slot_txt = str(slot or "")
-    return f"reminder:{rid}:{slot_txt}"
+    """The once-only ledger key (once_ledger.py) of one firing of a reminder.
 
-# Đuôi file script → trình chạy. Chỉ chạy script CÓ SẴN trong <brain>/Naota/scripts (chủ tự viết),
-# KHÔNG nhận lệnh tuỳ ý từ chat → chặn prompt-injection tạo job phá hoại.
-_SCRIPT_RUNNERS = {
-    ".py": [sys.executable],
-    ".sh": ["bash"],
-    ".ps1": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
-    ".js": ["node"],
-    ".bat": ["cmd", "/c"],
-    ".cmd": ["cmd", "/c"],
+    The first attempt, its network retries and an incident retry all share it, so an outside action
+    that already went through is not repeated. The next scheduled slot gets a new key."""
+    try:
+        slot_key = format(float(slot), '.0f')
+    except (TypeError, ValueError):
+        slot_key = str(slot or '')
+    return f'reminder:{rid}:{slot_key}'
+
+
+# Runner per script extension. Only files the owner put in <brain>/Naota/scripts are ever run;
+# chat cannot hand in a command line, so an injected prompt cannot schedule something harmful.
+_RUNNERS = {
+    '.py': (sys.executable,),
+    '.sh': ('bash',),
+    '.ps1': ('powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File'),
+    '.js': ('node',),
+    '.bat': ('cmd', '/c'),
+    '.cmd': ('cmd', '/c'),
 }
 
 
-
 class NotifyNotReady(ValueError):
-    """Chưa có đường gửi kết quả (bot Telegram chưa bật / chưa có Chat ID).
+    """No way to deliver a result yet (Telegram bot off, or no token or Chat ID).
 
-    Tách riêng khỏi ValueError thường để endpoint trả thêm cờ can_force: đây KHÔNG phải lỗi cú
-    pháp mà là THIẾU ĐIỀU KIỆN, và người dùng có quyền chọn tạo tiếp (kết quả chỉ lưu trong Naota).
-    """
+    A separate class so the endpoint can add can_force: this is a missing precondition, not bad
+    input, and the owner may still choose to create the job (its result then stays in Naota)."""
 
     def __init__(self, reason: str):
         self.reason = reason
-        super().__init__(localefmt.chu(
-            f"Chưa gửi được kết quả về đâu: {reason}. Vào trang Kênh đấu bot Telegram "
-            "(dán bot token + Chat ID) rồi tạo lại. Nếu vẫn muốn tạo, đặt allow_no_channel=true - "
-            "việc sẽ chạy nhưng không ai được báo.",
-            f"There is nowhere to send the result yet: {reason}. Connect a Telegram bot on the "
-            "Channels page (paste the bot token + Chat ID), then create it again. To create it "
-            "anyway, set allow_no_channel=true - it will run but nobody will be notified."
-        ))
+        vi = (
+            f'Chưa gửi được kết quả về đâu: {reason}. Vào trang Kênh đấu bot Telegram '
+            '(dán bot token + Chat ID) rồi tạo lại. Nếu vẫn muốn tạo, đặt allow_no_channel=true '
+            '- việc sẽ chạy nhưng không ai được báo.'
+        )
+        en = (
+            f'There is nowhere to send the result yet: {reason}. Connect a Telegram bot on the '
+            'Channels page (paste the bot token + Chat ID), then create it again. To create it '
+            'anyway, set allow_no_channel=true - it will run but nobody will be notified.'
+        )
+        super().__init__(localefmt.chu(vi, en))
 
 
-SILENT_MARK = "[SILENT]"
+SILENT_MARK = '[SILENT]'
 
 
-def _bell_notice(outcome: str, name: str, text: str, meta: dict, at: str = "") -> dict:
-    """What the bell shows for one firing of a scheduled job (owner, 2026-11-19: "the notices are hard to read, people
-    skip them, and Naota sends far too many, even when there is nothing to do").
+def _last_line(text) -> str:
+    rows = [row for row in str(text or '').strip().splitlines() if row.strip()]
+    return rows[-1] if rows else ''
 
-    A job that ran fine is a result, not a reminder: it lands in its chat or channel as before and is filed in the
-    bell as already read, without a red dot or a push. It rings only when the run itself says the owner has to act
-    (`act` in its NAOTA_NOTIFY block). A failure the owner has to fix rings; a network error that Naota retries by
-    itself does not. Only a plain reminder (mode notify) keeps the "reminder" group, urgent by default.
 
-    Returns {"title", "summary", "group", "level"} for `_notify_owner` (main.py)."""
-    name = name or localefmt.chu("Việc theo lịch", "Scheduled job")
+def _bell_notice(outcome: str, name: str, text: str, meta: dict, at: str = '') -> dict:
+    """The bell entry for one firing of a scheduled job: {"title", "summary", "group", "level"}
+    for main._notify_owner.
+
+    The owner asked (2026-11-19) for fewer, clearer notices. A job that ran fine is a result: it is
+    filed as already read unless the run itself says the owner must act (`act` in its NAOTA_NOTIFY
+    block). A failure the owner has to fix rings; a network error Naota retries on its own does
+    not. Only a plain notify reminder uses the "reminder" group."""
+    name = name or localefmt.chu('Việc theo lịch', 'Scheduled job')
     meta = meta or {}
-    if outcome == "done":
-        title = meta.get("title") or notice_text.headline(
-            text, localefmt.chu(f"{name}: đã chạy xong", f"{name}: done"))
-        line = meta.get("line") or notice_text.summary(text, title)
-        return {"title": title, "summary": line, "group": "job", "level": "urgent" if meta.get("act") else "info"}
-    if outcome == "retrying":
-        return {"title": localefmt.chu(f"{name}: lỗi mạng, tự thử lại lúc {at}", f"{name}: network error, retrying at {at}"),
-                "summary": notice_text.clean_line(str(text or "").strip().splitlines()[-1] if text else "")[:160],
-                "group": "job", "level": "info"}
-    if outcome == "empty":
-        return {"title": localefmt.chu(f"{name}: chạy xong nhưng không có kết quả", f"{name}: ran but returned nothing"),
-                "summary": "", "group": "job", "level": "important"}
-    last = [ln for ln in str(text or "").strip().splitlines() if ln.strip()]
-    return {"title": localefmt.chu(f"{name}: chưa chạy được", f"{name}: could not run"),
-            "summary": notice_text.clean_line(last[-1] if last else "")[:160], "group": "job", "level": "urgent"}
-
-
-def _is_silent_task_result(body: str) -> bool:
-    """True when a task reminder's answer opens or closes with the [SILENT] flag.
-
-    Script jobs go quiet on [SILENT] anywhere in stdout. A model answer is prose that may
-    mention the flag while explaining something, so a task only counts as silent when the
-    flag OPENS or CLOSES the answer (`channel_context.is_silent_report`).
-    """
-    return channel_context.is_silent_report(body)
+    if outcome == 'done':
+        fallback = localefmt.chu(f'{name}: đã chạy xong', f'{name}: done')
+        title = meta.get('title') or notice_text.headline(text, fallback)
+        return {
+            'title': title,
+            'summary': meta.get('line') or notice_text.summary(text, title),
+            'group': 'job',
+            'level': 'urgent' if meta.get('act') else 'info',
+        }
+    if outcome == 'retrying':
+        title = localefmt.chu(
+            f'{name}: lỗi mạng, tự thử lại lúc {at}', f'{name}: network error, retrying at {at}'
+        )
+        summary, level = notice_text.clean_line(_last_line(text))[:160], 'info'
+    elif outcome == 'empty':
+        title = localefmt.chu(
+            f'{name}: chạy xong nhưng không có kết quả', f'{name}: ran but returned nothing'
+        )
+        summary, level = '', 'important'
+    else:
+        title = localefmt.chu(f'{name}: chưa chạy được', f'{name}: could not run')
+        summary, level = notice_text.clean_line(_last_line(text))[:160], 'urgent'
+    return {'title': title, 'summary': summary, 'group': 'job', 'level': level}
 
 
 def _now() -> float:
@@ -298,1430 +349,1872 @@ def _vnow() -> datetime:
 
 
 def previous_result_text(result: str, cap: int = PREVIOUS_RESULT_CAP) -> str:
-    """The last run's result as the next run sees it: at most `cap` characters, and a line saying how much was cut
-    (it used to be cut silently, so the next run took a partial report for the whole one)."""
-    text = str(result or "")
-    if len(text) <= cap:
-        return text
-    return text[:cap] + f"\n(... cut here: {len(text) - cap} more characters of the previous result are not shown)"
+    """The last result as the next run sees it: at most `cap` characters, plus a line saying how
+    much was cut, so a partial report is never taken for the whole one."""
+    whole = str(result or '')
+    hidden = len(whole) - cap
+    if hidden <= 0:
+        return whole
+    note = f'\n(... cut here: {hidden} more characters of the previous result are not shown)'
+    return whole[:cap] + note
 
 
 def missed_slots(rem: dict, slot: float, now: float) -> int:
-    """How many regular firings of a repeating reminder fell after `slot` (the firing that just ran) and at or before
-    `now`: those are skipped when the next due time is set from now. 0 for a one-shot reminder."""
+    """Regular firings of a repeating reminder that fell after `slot` (the one that just ran) and at
+    or before `now`; they are skipped when the next time is set from now. 0 for a one-shot."""
     if not slot or slot >= now:
         return 0
-    cron = rem.get("cron")
-    n = 0
-    if cron:
-        t = slot
-        try:
-            while n < MISSED_COUNT_CAP:
-                t = float(cron_util.cron_next(cron, t, VN_TZ()))
-                if t > now:
-                    break
-                n += 1
-        except Exception:
+    expr = rem.get('cron')
+    if not expr:
+        minutes = int(rem.get('repeat_min') or 0)
+        if minutes <= 0:
             return 0
-        return n
-    rep = int(rem.get("repeat_min") or 0)
-    if rep <= 0:
-        return 0
-    return min(int((now - slot) // (rep * 60.0)), MISSED_COUNT_CAP)
-
-
-def _fmt_vn(ts, tz=None) -> str:
-    """`tz`: the timezone already looked up by a caller that formats many times in one request. Each `VN_TZ()` reads
-    the settings, which decodes the whole settings file, so a list of reminders passes one in (GET
-    /reminders spent 536 lookups on 500 stored reminders)."""
+        return min(int((now - slot) // (minutes * 60.0)), MISSED_COUNT_CAP)
+    count, moment = 0, slot
     try:
-        return datetime.fromtimestamp(float(ts), tz or VN_TZ()).strftime("%H:%M %d/%m/%Y")
+        while count < MISSED_COUNT_CAP:
+            moment = float(cron_util.cron_next(expr, moment, VN_TZ()))
+            if moment > now:
+                break
+            count += 1
     except Exception:
-        return "?"
+        return 0
+    return count
 
 
-# ---- Chuẩn hoá thời điểm: delay_min | at | due_at → epoch (giây) ----
-_AT_HHMM = re.compile(r"^(\d{1,2})[:h](\d{2})$")     # 8:30 / 8h30
-_AT_HH = re.compile(r"^(\d{1,2})h$")                 # 8h
-_AT_DATE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})[ t](\d{1,2})[:h](\d{2})$")
+def _clock_text(ts, tz=None) -> str:
+    """`ts` as "HH:MM dd/mm/YYYY" in the owner's timezone, "?" when it is not a time.
+
+    Pass `tz` when formatting many times in one request: every VN_TZ() decodes the whole settings
+    file, and a list of 500 reminders once cost 536 lookups."""
+    try:
+        moment = datetime.fromtimestamp(float(ts), tz or VN_TZ())
+    except Exception:
+        return '?'
+    return moment.strftime('%H:%M %d/%m/%Y')
 
 
-def _parse_iso_vn(s: str) -> Optional[datetime]:
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M",
-                "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+# Accepted spellings of `at`, after lower-casing and turning the Vietnamese "8g30" into "8h30".
+_CLOCK_HM = re.compile(r'^(\d{1,2})[:h](\d{2})$')  # 8:30, 8h30
+_CLOCK_H = re.compile(r'^(\d{1,2})h$')  # 8h
+_DATE_CLOCK = re.compile(r'^(\d{4})-(\d{1,2})-(\d{1,2})[ t](\d{1,2})[:h](\d{2})$')
+_EPOCH = re.compile(r'\d{9,}(\.\d+)?')  # seconds since 1970, from about 2001 on
+_LOCAL_FORMATS = ('%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S')
+
+
+def _parse_local_datetime(value: str) -> Optional[datetime]:
+    """A date-time string read in the owner's timezone when it names none; None if unreadable."""
+    for pattern in _LOCAL_FORMATS:
         try:
-            return datetime.strptime(s, fmt).replace(tzinfo=VN_TZ())
+            parsed = datetime.strptime(value, pattern)
         except ValueError:
             continue
+        return parsed.replace(tzinfo=VN_TZ())
     try:
-        dt = datetime.fromisoformat(s)
-        return dt.replace(tzinfo=VN_TZ()) if dt.tzinfo is None else dt
+        parsed = datetime.fromisoformat(value)
     except Exception:
         return None
+    if parsed.tzinfo is not None:
+        return parsed
+    return parsed.replace(tzinfo=VN_TZ())
+
+
+def _blank(value) -> bool:
+    return value in (None, '')
+
+
+def _due_from_delay(delay_min, delay_sec) -> Optional[float]:
+    if not _blank(delay_sec):
+        seconds = float(delay_sec)
+    elif not _blank(delay_min):
+        seconds = float(delay_min) * 60.0
+    else:
+        return None
+    if seconds < 0:
+        raise ValueError(localefmt.chu('delay không được âm', 'delay cannot be negative'))
+    return _now() + max(seconds, _MIN_LEAD_S)
+
+
+def _due_from_absolute(due_at) -> float:
+    raw = str(due_at).strip()
+    if _EPOCH.fullmatch(raw):
+        return float(raw)
+    parsed = _parse_local_datetime(raw)
+    if not parsed:
+        raise ValueError(
+            localefmt.chu(f'due_at không hiểu: {due_at}', f'due_at not understood: {due_at}')
+        )
+    return parsed.timestamp()
+
+
+def _due_from_clock(at) -> float:
+    spoken = str(at).strip().lower().replace('g', 'h')
+    dated = _DATE_CLOCK.match(spoken)
+    if dated:
+        year, month, day, hour, minute = map(int, dated.groups())
+        try:
+            return datetime(year, month, day, hour, minute, tzinfo=VN_TZ()).timestamp()
+        except ValueError as exc:
+            raise ValueError(
+                localefmt.chu(f'ngày giờ sai: {at}', f'invalid date/time: {at}')
+            ) from exc
+    hour = minute = None
+    found = _CLOCK_HM.match(spoken)
+    if found:
+        hour, minute = int(found.group(1)), int(found.group(2))
+    else:
+        found = _CLOCK_H.match(spoken)
+        if found:
+            hour, minute = int(found.group(1)), 0
+    if hour is None or hour > 23 or minute > 59:
+        raise ValueError(
+            localefmt.chu(
+                f'at không hiểu (dùng HH:MM hoặc YYYY-MM-DD HH:MM): {at}',
+                f'at not understood (use HH:MM or YYYY-MM-DD HH:MM): {at}',
+            )
+        )
+    today = _vnow().replace(hour=hour, minute=minute, second=0, microsecond=0)
+    # A time of day already gone (or about to be) means tomorrow.
+    if today.timestamp() <= _now() + _MIN_LEAD_S:
+        today += timedelta(days=1)
+    return today.timestamp()
 
 
 def resolve_due(delay_min=None, delay_sec=None, at=None, due_at=None) -> float:
-    """Trả epoch (giây) của thời điểm nhắc. Ưu tiên: delay_sec/delay_min > due_at > at.
-    Ném ValueError nếu không hiểu / thiếu."""
-    now = _now()
-    # 1) delay tương đối (số phút/giây kể từ bây giờ)
-    d = None
-    if delay_sec not in (None, ""):
-        d = float(delay_sec)
-    elif delay_min not in (None, ""):
-        d = float(delay_min) * 60.0
-    if d is not None:
-        if d < 0:
-            raise ValueError(localefmt.chu("delay không được âm", "delay cannot be negative"))
-        return now + max(d, MIN_LEAD_S)
-    # 2) due_at tuyệt đối: epoch hoặc ISO
-    if due_at not in (None, ""):
-        s = str(due_at).strip()
-        if re.fullmatch(r"\d{9,}(\.\d+)?", s):        # epoch giây (>= ~2001)
-            return float(s)
-        dt = _parse_iso_vn(s)
-        if dt:
-            return dt.timestamp()
-        raise ValueError(localefmt.chu(f"due_at không hiểu: {due_at}", f"due_at not understood: {due_at}"))
-    # 3) at: giờ trong ngày (HH:MM) hoặc ngày-giờ cụ thể
-    if at not in (None, ""):
-        s = str(at).strip().lower().replace("g", "h")   # "8g30" (kiểu VN) → "8h30"
-        m = _AT_DATE.match(s)
-        if m:
-            y, mo, da, hh, mm = (int(x) for x in m.groups())
-            try:
-                return datetime(y, mo, da, hh, mm, tzinfo=VN_TZ()).timestamp()
-            except ValueError as e:
-                raise ValueError(localefmt.chu(f"ngày giờ sai: {at}", f"invalid date/time: {at}")) from e
-        hh = mm = None
-        m = _AT_HHMM.match(s)
-        if m:
-            hh, mm = int(m.group(1)), int(m.group(2))
-        else:
-            m = _AT_HH.match(s)
-            if m:
-                hh, mm = int(m.group(1)), 0
-        if hh is None or not (0 <= hh <= 23 and 0 <= mm <= 59):
-            raise ValueError(localefmt.chu(f"at không hiểu (dùng HH:MM hoặc YYYY-MM-DD HH:MM): {at}",
-                                           f"at not understood (use HH:MM or YYYY-MM-DD HH:MM): {at}"))
-        cand = _vnow().replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if cand.timestamp() <= now + MIN_LEAD_S:      # giờ đã qua trong hôm nay → sang mai
-            cand = cand + timedelta(days=1)
-        return cand.timestamp()
-    raise ValueError(localefmt.chu("Thiếu thời điểm: cần delay_min HOẶC at HOẶC due_at",
-                                   "Missing time: need delay_min OR at OR due_at"))
+    """Epoch seconds of when a reminder is due. A relative delay wins over due_at, which wins over
+    at. Raises ValueError when nothing usable was given."""
+    relative = _due_from_delay(delay_min, delay_sec)
+    if relative is not None:
+        return relative
+    if not _blank(due_at):
+        return _due_from_absolute(due_at)
+    if not _blank(at):
+        return _due_from_clock(at)
+    raise ValueError(
+        localefmt.chu(
+            'Thiếu thời điểm: cần delay_min HOẶC at HOẶC due_at',
+            'Missing time: need delay_min OR at OR due_at',
+        )
+    )
 
 
-_AGENT_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
+def _beyond_horizon(due: float) -> bool:
+    return due > _now() + _MAX_AHEAD_S
+
+
+def _too_far() -> str:
+    return localefmt.chu('Hẹn quá xa (giới hạn ~1 năm)', 'Too far ahead (limit ~1 year)')
+
+
+_SLUG_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}')
+_BOT_ID_RE = re.compile(r'bot_[A-Za-z0-9_-]{1,64}')
 
 
 def agent_slug(value) -> str:
-    """a stored assistant slug (agents/<slug>.md) or "": one file name, never a path."""
-    v = str(value or "").strip()
-    return v if _AGENT_SLUG.fullmatch(v) and ".." not in v else ""
+    """A stored assistant slug (agents/<slug>.md), or '' when `value` is not one. Never a path."""
+    slug = str(value or '').strip()
+    if '..' in slug or not _SLUG_RE.fullmatch(slug):
+        return ''
+    return slug
 
 
-# update(agent=AGENT_CLEAR) takes a job off its assistant, so it runs as Naota again. An empty form field cannot say this:
-# FastAPI turns "" into the field's default (None = keep). "-" can never be a slug (agent_slug needs a letter or digit
-# first), so an assistant cannot be shadowed by it.
-AGENT_CLEAR = "-"
+# update(agent=AGENT_CLEAR) hands a job back to Naota itself. An empty form field cannot mean
+# that (FastAPI reads "" as the default, None, which keeps the assistant), and "-" can never be a
+# slug, so no assistant is ever hidden behind it.
+AGENT_CLEAR = '-'
 
 
 @dataclass
 class RemindersDeps:
     brain_root: Callable[[str], str]
     atomic_write_text: Callable[[Any, str], None]
-    send_telegram: Callable                    # async send_telegram(chat_id, text) -> (ok, err)
+    # async (chat_id, text, **card) -> (ok, error)
+    send_telegram: Callable
     build_system_prompt: Callable[[str], str]
     aux_model: Callable[[], Optional[str]]
     safe_tools: List[str]
     readonly_tools: List[str]
-    scheduler_brains: Callable[[], List[str]]  # () -> danh sách brain scheduler quét
-    apply_mcp: Optional[Callable] = None       # apply_mcp(cli, mode): gắn MCP Naota-quản-lý (đọc thật)
-    mcp_allow_patterns: Optional[Callable] = None  # () -> ["mcp__<server>", ...] cho allowlist
-    # Đổi engine việc nền theo model phụ người dùng chọn (Claude / Codex / API rẻ).
-    # None = giữ nguyên Claude như trước (test dựng deps tối giản không cần tiêm).
+    # () -> the brains the scheduler visits
+    scheduler_brains: Callable[[], List[str]]
+    # apply_mcp(cli, mode=, brain=): attach the MCP servers Naota manages, at that level
+    apply_mcp: Optional[Callable] = None
+    # () -> ["mcp__<server>", ...] for the allowlist of the lighter levels
+    mcp_allow_patterns: Optional[Callable] = None
+    # Puts a background run on the auxiliary model the owner picked; None keeps Claude.
     aux_swap: Optional[Callable] = None
-    # () -> (sẵn_sàng, lý_do): có đường gửi kết quả cho người dùng chưa (bot Telegram bật +
-    # token + Chat ID). None = bỏ qua kiểm tra (test dựng deps tối giản).
+    # () -> (ready, reason): whether a result can reach the owner; None skips the check.
     notify_ready: Optional[Callable[[], tuple]] = None
-    # (source, ref, brain=, title=, error=, request=) -> report a broken run to Naota Core (incident_desk.py).
-    # also chat= (the reminder's chat_id), so the incident is told where the job came from.
+    # (source, ref, brain=, title=, error=, request=, chat=) -> report a broken run to Naota Core.
     incident_hook: Optional[Callable] = None
-    # (brain, agent slug) -> that Partners-page assistant's system prompt for a background run; raises when the
-    # assistant is gone. None = every task reminder runs on the brain's plain Naota prompt, as before.
+    # (brain, slug) -> the system prompt of a Partners-page assistant; raises when it is gone.
+    # None: every task runs on the brain's plain Naota prompt.
     build_agent_prompt: Optional[Callable[[str, str], str]] = None
-    # (brain, agent slug, task, output) -> output without the NAOTA_LESSON lines, written to that assistant's
-    # memory and run log like a workflow step. None = the output is posted as is.
+    # (brain, slug, task, output) -> output without its NAOTA_LESSON lines, which go to that
+    # assistant's memory and run log. None: the output is posted as it is.
     finish_agent_run: Optional[Callable[[str, str, str, str], str]] = None
-    # A reminder run as an assistant runs on that assistant's own model and effort, like a Kanban job given to it
-    # agent_job_spec(brain, slug) -> {provider, model, reasoning}, or None to keep the background
-    # model; aux_swap_spec(cli, mode, tag, spec) -> the background chain with that spec as its first link. Both are
-    # needed; None = the background model, as before.
+    # An assistant's own model for a job run as it. agent_job_spec(brain, slug) gives
+    # {provider, model, reasoning} or None; aux_swap_spec(cli, mode, tag, spec) builds the
+    # background chain with that spec first. Both are needed, otherwise the background model runs.
     agent_job_spec: Optional[Callable[[str, str], Optional[dict]]] = None
     aux_swap_spec: Optional[Callable] = None
-    # async make_voice(brain, text) -> vault-relative mp3 path ("" on failure), and
-    # async send_file(chat_id, abs_path, brain) -> (ok, err) for channels that need the file itself.
+    # async make_voice(brain, text) -> mp3 path inside the vault ('' on failure) and
+    # async send_file(chat_id, abs_path, brain) -> (ok, error) for channels that need the file.
     make_voice: Optional[Callable] = None
     send_file: Optional[Callable] = None
-    # register_brain(brain): remember a brain that now holds a reminder so `scheduler_brains`
-    # keeps returning it (needed for folders outside BRAINS_DIR). None = nothing to register.
+    # register_brain(brain): keep a brain outside BRAINS_DIR in `scheduler_brains` once it holds
+    # a reminder.
     register_brain: Optional[Callable[[str], None]] = None
+
+
+@dataclass
+class _Outcome:
+    """What one firing produced and what is posted about it."""
+
+    body: str = ''  # the run's own output, stored on the reminder
+    error: str = ''
+    message: str = ''  # the text posted to the chat
+    post: bool = True
+    notice: dict = field(default_factory=dict)  # bell entry, see _bell_notice
+    failed: bool = False  # nothing usable came out of the run itself
+    stopped: bool = False  # the owner pressed stop
+    retry_at: float = 0.0  # > 0: the same firing runs again then
+
+
+_TASK_FAILED = ('⚠ Nhắc hẹn chưa chạy được nhiệm vụ: ', '⚠ The reminder could not run its task: ')
+_VOICE_LINK = '\n\n[🔊 Tin thoại]({})'
+
+
+def _first_after(start: float, step: float, now: float) -> float:
+    """The first point of the cycle start, start + step, ... that lies after `now`."""
+    moment = start
+    while moment <= now:
+        moment += step
+    return moment
+
+
+def _whole_minutes(value) -> int:
+    try:
+        return max(0, int(float(value or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+# What each permission level tells the engine, in the job prompt.
+_LEVEL_RULES = {
+    'suggest': (
+        'Permission level of this scheduled job: READ ONLY. You may read real data through MCP and '
+        'read files; do NOT write files and do NOT act outside. Anything that needs an action, '
+        'describe it for the owner to do.'
+    ),
+    'auto': (
+        'Permission level of this scheduled job: MAY WRITE FILES. Read real data through MCP and '
+        'write draft files in the vault, but do NOT create orders, spend money, run ads, publish '
+        'posts or send messages outside.'
+    ),
+    # The owner chose this level when creating the job, so no warning speech. The one thing the
+    # model cannot guess is that nobody is watching this run to answer a question.
+    'full': (
+        'Permission level of this scheduled job: FULL. The owner granted it, so do the job with the '
+        'connected tools, outside actions included. Nobody is there to approve or answer a question '
+        'at this step: if you can do it, do it and report what you did; if you cannot, say plainly '
+        'it was not done and why. Never ask back and wait.'
+    ),
+}
+_ANSWER_STYLE = (
+    ' Do the work below, then WRITE a SHORT answer like a chat message to the owner (in the '
+    'language the job is written in, no tables, no long dashes). Report what came out, not what '
+    'you are about to do. '
+)
+# Added for a repeating job: a watcher with nothing new stays out of the chat.
+_QUIET_RULE = (
+    '\n\nThis job repeats. If its task is to watch or check for something and this run found '
+    'nothing new and nothing that needs the owner, answer only [SILENT]. A job whose task is to '
+    'send a report always reports.'
+)
 
 
 class RemindersFeature:
     def __init__(self, deps: RemindersDeps):
         self.deps = deps
-        self.lock = asyncio.Lock()   # serialize: 1 nhắc mode 'task' chạy engine/lần
-        # Script jobs get their OWN lock. They call no model and finish within SCRIPT_TIMEOUT_S,
-        # but sharing `self.lock` meant every script was skipped while one task-mode reminder
-        # ran (up to an hour): a "follow up after 10 minutes" script with a 10-25 minute window
-        # could miss customers right in business hours. Scripts still
-        # run one at a time among themselves, since two of them may share state files.
+        # One task run at a time (each may run an engine for up to an hour).
+        self.lock = asyncio.Lock()
+        # Scripts queue on their own lock: they call no model and end within the script timeout,
+        # so they should not wait behind an hour-long task. They still run one at a time, since two
+        # scripts may share state files.
         self.script_lock = asyncio.Lock()
-        self._io = asyncio.Lock()    # serialize ghi file reminders.json
-        # Nhắc mode task/script đang chạy NỀN (id) + các task asyncio đang sống, để tick sau
-        # không bắn lại cùng một nhắc và để tắt máy chủ đợi được chúng.
+        self._io = asyncio.Lock()  # one writer of reminders.json at a time
+        # Ids of task/script reminders running in the background, so a tick does not fire them
+        # twice; their start times (the Office page shows them); the asyncio tasks themselves, so
+        # a shutdown can wait for them; and ids the owner stopped mid-run.
         self._dang_chay: set = set()
-        self._bat_dau: dict = {}   # id -> when its current run started (the Office page shows it live)
-        self._viec_nen: set = set()
-        # Ids the owner stopped mid-run (POST /reminders/stop): _fire ends that run quietly.
+        self._started: dict = {}
+        self._background: set = set()
         self._stopped: set = set()
         self.router = self._make_router()
 
-    # ── store (JSON trong brain) ──
+    # ---- storage ----
+
+    def _naota_dir(self, brain: str) -> Path:
+        return Path(self.deps.brain_root(brain)) / 'Naota'
+
     def _path(self, brain: str) -> Path:
-        return Path(self.deps.brain_root(brain)) / "Naota" / "reminders.json"
+        return self._naota_dir(brain) / 'reminders.json'
+
+    def _script_folder(self, brain: str) -> Path:
+        return self._naota_dir(brain) / 'scripts'
 
     def _load(self, brain: str) -> dict:
-        data = {"reminders": [], "updated": 0.0}
-        try:
-            p = self._path(brain)
-            if p.exists():
-                d = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(d, dict) and isinstance(d.get("reminders"), list):
-                    data = d
-        except Exception:
-            pass
-        return data
+        """The brain's store, or an empty one when the file is missing or unreadable."""
+        with contextlib.suppress(Exception):
+            path = self._path(brain)
+            if path.exists():
+                stored = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(stored, dict) and isinstance(stored.get('reminders'), list):
+                    return stored
+        return {'reminders': [], 'updated': 0.0}
 
-    def _save(self, brain: str, data: dict) -> None:
-        data["updated"] = _now()
-        self.deps.atomic_write_text(self._path(brain), json.dumps(data, ensure_ascii=False, indent=2))
+    def _save(self, brain: str, store: dict) -> None:
+        store['updated'] = _now()
+        text = json.dumps(store, ensure_ascii=False, indent=2)
+        self.deps.atomic_write_text(self._path(brain), text)
 
-    def _scripts_dir(self, brain: str) -> Path:
-        return Path(self.deps.brain_root(brain)) / "Naota" / "scripts"
+    def _record(self, store: dict, rid: str):
+        for rem in store.get('reminders', []):
+            if rem.get('id') == rid:
+                return rem
+        return None
 
-    def _resolve_script(self, brain: str, script: str) -> Path:
-        """script CHỈ nhận TÊN FILE nằm trong <brain>/Naota/scripts (không path, không '..').
-        Trả path thật đã kiểm tra tồn tại. Ném ValueError nếu không hợp lệ."""
-        name = str(script or "").strip().replace("\\", "/")
+    def _script_path(self, brain: str, script: str) -> Path:
+        """The real path of a script job's file. Only a bare file name that exists directly in
+        <brain>/Naota/scripts and has a runner (or is executable) is accepted; anything else
+        raises ValueError."""
+        name = str(script or '').strip().replace('\\', '/')
         if not name:
-            raise ValueError(localefmt.chu("mode 'script' cần tên file trong Naota/scripts",
-                                           "mode 'script' needs a file name in Naota/scripts"))
-        if "/" in name or name.startswith("."):
-            raise ValueError(localefmt.chu("script chỉ nhận TÊN FILE trong Naota/scripts (không đường dẫn)",
-                                           "script only takes a FILE NAME in Naota/scripts (no path)"))
-        base = self._scripts_dir(brain)
-        p = base / name
+            raise ValueError(
+                localefmt.chu(
+                    "mode 'script' cần tên file trong Naota/scripts",
+                    "mode 'script' needs a file name in Naota/scripts",
+                )
+            )
+        if name.startswith('.') or '/' in name:
+            raise ValueError(
+                localefmt.chu(
+                    'script chỉ nhận TÊN FILE trong Naota/scripts (không đường dẫn)',
+                    'script only takes a FILE NAME in Naota/scripts (no path)',
+                )
+            )
+        folder = self._script_folder(brain)
         try:
-            rp, rbase = p.resolve(), base.resolve()
+            real = (folder / name).resolve()
+            real_folder = folder.resolve()
         except Exception:
-            raise ValueError(localefmt.chu("đường dẫn script không hợp lệ", "invalid script path"))
-        if rp.parent != rbase or not rp.is_file():
-            raise ValueError(localefmt.chu(f"không thấy script '{name}' trong Naota/scripts",
-                                           f"script '{name}' not found in Naota/scripts"))
-        if rp.suffix.lower() not in _SCRIPT_RUNNERS and not os.access(rp, os.X_OK):
-            raise ValueError(localefmt.chu(f"đuôi '{rp.suffix}' chưa hỗ trợ (dùng .py/.sh/.ps1/.js/.bat)",
-                                           f"extension '{rp.suffix}' is not supported (use .py/.sh/.ps1/.js/.bat)"))
-        return rp
+            raise ValueError(localefmt.chu('đường dẫn script không hợp lệ', 'invalid script path'))
+        if real.parent != real_folder or not real.is_file():
+            raise ValueError(
+                localefmt.chu(
+                    f"không thấy script '{name}' trong Naota/scripts",
+                    f"script '{name}' not found in Naota/scripts",
+                )
+            )
+        suffix = real.suffix
+        if suffix.lower() not in _RUNNERS and not os.access(real, os.X_OK):
+            raise ValueError(
+                localefmt.chu(
+                    f"đuôi '{suffix}' chưa hỗ trợ (dùng .py/.sh/.ps1/.js/.bat)",
+                    f"extension '{suffix}' is not supported (use .py/.sh/.ps1/.js/.bat)",
+                )
+            )
+        return real
 
     def notify_status(self) -> tuple:
-        """(sẵn_sàng, lý_do) - có đường gửi kết quả cho người dùng hay không. Thiếu dep thì coi
-        như sẵn sàng (test/embed tối giản), không tự dựng rào ở nơi không biết cấu hình."""
-        if not self.deps.notify_ready:
-            return True, ""
+        """(ready, reason): whether a result can reach the owner. With no check wired in (tests, a
+        minimal embed) the answer is yes; the check failing is not a reason to block either."""
+        check = self.deps.notify_ready
+        if not check:
+            return True, ''
         try:
-            ok, why = self.deps.notify_ready()
-            return bool(ok), str(why or "")
+            ready, reason = check()
+            return bool(ready), str(reason or '')
         except Exception:
-            return True, ""
+            return True, ''
 
-    # ── tạo (sync; caller async giữ self._io) ──
-    # (hàm module-level `muc_quyen_cua` ở cuối file - dùng chung cho _view và _run_task)
-    def _create(self, brain: str, text: str, *, delay_min=None, at=None, due_at=None,
-                chat_id="", mode="notify", repeat_min=0, label="", cron=None, script="",
-                created_by="user", allow_no_channel=False, muc_quyen=None,
-                remember_last=False, speak=False, call=False, bot_id="", agent="") -> dict:
-        mode = mode if mode in VALID_MODE else "notify"
-        mq = str(muc_quyen or "").strip().lower()
-        mq = mq if mq in VALID_MUC_QUYEN else MUC_QUYEN_MAC_DINH
-        # ĐỦ ĐIỀU KIỆN MỚI TẠO. notify/task tồn tại chỉ để BÁO cho người - chưa đấu Telegram thì
-        # tới giờ nó chạy xong rồi ném kết quả vào hư không, người dùng tưởng Naota quên việc.
-        # Thà chặn ngay lúc tạo và nói thiếu gì. (script = job giám sát, im lặng là bình thường.)
-        if mode in ("notify", "task") and not allow_no_channel:
-            ready, why = self.notify_status()
+    # ---- create, edit, remove (synchronous; async callers hold self._io) ----
+
+    def _create(
+        self,
+        brain: str,
+        text: str,
+        *,
+        delay_min=None,
+        at=None,
+        due_at=None,
+        chat_id='',
+        mode='notify',
+        repeat_min=0,
+        label='',
+        cron=None,
+        script='',
+        created_by='user',
+        allow_no_channel=False,
+        muc_quyen=None,
+        remember_last=False,
+        speak=False,
+        call=False,
+        bot_id='',
+        agent='',
+    ) -> dict:
+        if mode not in _MODES:
+            mode = 'notify'
+        level = _normalize_level(muc_quyen)
+        # notify and task jobs only exist to tell somebody. With no channel they would run on time
+        # and drop the result; better to say now what is missing. A script job is a monitor and
+        # silence is normal for it.
+        if mode != 'script' and not allow_no_channel:
+            ready, reason = self.notify_status()
             if not ready:
-                raise NotifyNotReady(why or localefmt.chu("chưa có kênh gửi", "no delivery channel yet"))
-        text = (text or "").strip()
-        too_long = text_too_long(text)
-        if too_long:
-            raise ValueError(too_long)
-        script_name = ""
-        if mode == "script":
-            rp = self._resolve_script(brain, script)   # xác thực ngay lúc tạo (fail fast)
-            script_name = rp.name
-            if not text:
-                text = f"chạy script {script_name}"
+                raise NotifyNotReady(
+                    reason or localefmt.chu('chưa có kênh gửi', 'no delivery channel yet')
+                )
+        text = (text or '').strip()
+        refusal = _too_long_refusal(text)
+        if refusal:
+            raise ValueError(refusal)
+        script_name = ''
+        if mode == 'script':
+            script_name = self._script_path(brain, script).name  # fail at creation, not later
+            text = text or f'chạy script {script_name}'
         elif not text:
-            raise ValueError(localefmt.chu("Thiếu nội dung nhắc (text)", "Missing reminder content (text)"))
-        cron_expr = (str(cron).strip() if cron not in (None, "") else "")
-        if cron_expr:
-            cron_expr = cron_util.validate_cron(cron_expr)     # chuẩn hoá + bắt lỗi
-            due = cron_util.cron_next(cron_expr, _now(), VN_TZ())
-            rep = 0                                            # cron thay cho repeat_min
+            raise ValueError(
+                localefmt.chu('Thiếu nội dung nhắc (text)', 'Missing reminder content (text)')
+            )
+        expr = '' if _blank(cron) else str(cron).strip()
+        if expr:
+            expr = cron_util.validate_cron(expr)
+            due = cron_util.cron_next(expr, _now(), VN_TZ())
+            every = 0  # cron replaces repeat_min
         else:
             due = resolve_due(delay_min=delay_min, at=at, due_at=due_at)
-            if due > _now() + MAX_DELAY_DAYS * 86400:
-                raise ValueError(localefmt.chu("Hẹn quá xa (giới hạn ~1 năm)", "Too far ahead (limit ~1 year)"))
-            try:
-                rep = max(0, int(float(repeat_min or 0)))
-            except (TypeError, ValueError):
-                rep = 0
-        rem = {
-            "id": "r_" + uuid.uuid4().hex[:10],
-            "text": text, "mode": mode, "due_at": float(due),
-            "chat_id": str(chat_id or ""), "repeat_min": rep, "cron": cron_expr,
-            "script": script_name, "label": (label or "")[:120], "status": "pending",
-            "muc_quyen": mq,
-            "remember_last": bool(remember_last),
-            "speak": bool(speak) and mode != "script",
-            # ring the open dashboard as an incoming call at its time (dashboard/incoming-call.js).
-            "call": bool(call) and mode != "script",
-            "created_by": created_by, "created_at": _now(),
-            "fired_at": 0.0, "result": "", "error": "",
+            if _beyond_horizon(due):
+                raise ValueError(_too_far())
+            every = _whole_minutes(repeat_min)
+        voiced = mode != 'script'
+        record = {
+            'id': f'r_{uuid.uuid4().hex[:10]}',
+            'text': text,
+            'mode': mode,
+            'due_at': float(due),
+            'chat_id': str(chat_id or ''),
+            'repeat_min': every,
+            'cron': expr,
+            'script': script_name,
+            'label': (label or '')[:120],
+            'status': 'pending',
+            'muc_quyen': level,
+            'remember_last': bool(remember_last),
+            'speak': voiced and bool(speak),
+            # rings the open dashboard as an incoming call at its time (dashboard/incoming-call.js)
+            'call': voiced and bool(call),
+            'created_by': created_by,
+            'created_at': _now(),
+            'fired_at': 0.0,
+            'result': '',
+            'error': '',
         }
-        # made in a dedicated chatbot's turn -> the Tasks page shows it under that bot's assistant.
-        bid = str(bot_id or "").strip()
-        if re.fullmatch(r"bot_[A-Za-z0-9_-]{1,64}", bid):
-            rem["bot_id"] = bid
-        # made in a partner chat -> it runs as that assistant and the Tasks page files it under it.
-        ag = agent_slug(agent)
-        if ag:
-            rem["agent"] = ag
-        data = self._load(brain)
-        data.setdefault("reminders", []).append(rem)
-        # Giữ gọn: quá trần thì bỏ bớt bản ghi đã đóng (pending luôn được giữ)
-        rems = data["reminders"]
-        if len(rems) > MAX_KEEP:
-            rems.sort(key=lambda r: (r.get("status") not in LIVE_STATUSES, float(r.get("created_at", 0))))
-            data["reminders"] = ([r for r in rems if r.get("status") in LIVE_STATUSES]
-                                 + [r for r in rems if r.get("status") not in LIVE_STATUSES])[:MAX_KEEP]
-        self._save(brain, data)
+        # Made during a dedicated chatbot's turn: the Tasks page files it under that bot.
+        owner_bot = str(bot_id or '').strip()
+        if _BOT_ID_RE.fullmatch(owner_bot):
+            record['bot_id'] = owner_bot
+        # Made in a partner chat: it runs as that assistant and is filed under it.
+        partner = agent_slug(agent)
+        if partner:
+            record['agent'] = partner
+        store = self._load(brain)
+        store.setdefault('reminders', []).append(record)
+        self._trim(store)
+        self._save(brain, store)
         self._register(brain)
-        return rem
+        return record
 
-    def _view(self, r: dict, tz=None) -> dict:
-        """`tz`: the timezone, looked up once by a caller that renders a whole list (see `_fmt_vn`)."""
-        cron = r.get("cron", "") or ""
-        tz = tz or VN_TZ()
-        return {"id": r.get("id"), "text": r.get("text"), "label": r.get("label"),
-                "mode": r.get("mode"), "status": r.get("status"),
-                "due_at": r.get("due_at"), "due_human": _fmt_vn(r.get("due_at", 0), tz),
-                "chat_id": r.get("chat_id"), "repeat_min": r.get("repeat_min", 0),
-                # cron_human: "0 7 * * *" đọc thành "7:00 mỗi ngày". Thẻ việc chỉ hiện biểu thức
-                # thô thì người dùng không biết lịch chạy lúc nào - đúng lỗi khách báo.
-                "cron": cron, "cron_human": cron_util.describe_cron(cron) if cron else "",
-                "script": r.get("script", ""), "fired_at": r.get("fired_at", 0),
-                # Bản ghi cũ (tạo trước khi có mức quyền) không có trường này → hiện đúng mức
-                # nó SẼ chạy, chứ không phải để trống rồi người dùng tự đoán.
-                "muc_quyen": muc_quyen_cua(r),
-                "remember_last": bool(r.get("remember_last")),
-                "speak": bool(r.get("speak")),
-                "call": bool(r.get("call")),
-                # who made it. bot_id names the chatbot whose turn created it ("" = the owner or Naota Core).
-                "created_by": r.get("created_by", ""), "bot_id": r.get("bot_id", ""),
-                # the Partners-page assistant it runs as ("" = Naota).
-                "agent": r.get("agent", ""),
-                "next_runs": next_runs(cron, tz=tz) if cron and r.get("status") == "pending" else [],
-                "result": (r.get("result") or "")[:500], "error": r.get("error", ""),
-                # Slots skipped because an earlier run was late or long (0 = none so far).
-                "missed_total": int(r.get("missed_total") or 0), "missed_last": int(r.get("missed_last") or 0),
-                # A pending network retry (code 26): which retry the next run is, out of how many.
-                "retry_count": int(r.get("retry_count") or 0), "retry_max": len(RETRY_DELAYS_S),
-                # The Tasks page turns its run button into a stop button while this is true.
-                "running": r.get("id") in self._dang_chay}
+    @staticmethod
+    def _trim(store: dict) -> None:
+        """Keep at most _KEEP_MAX records: live ones always, then finished ones, oldest first."""
+        everything = store['reminders']
+        if len(everything) <= _KEEP_MAX:
+            return
+        everything.sort(key=lambda r: (r.get('status') not in _LIVE, float(r.get('created_at', 0))))
+        live = [r for r in everything if r.get('status') in _LIVE]
+        closed = [r for r in everything if r.get('status') not in _LIVE]
+        store['reminders'] = (live + closed)[:_KEEP_MAX]
 
-    def update(self, brain: str, rid: str, *, text=None, label=None, mode=None, chat_id=None,
-               cron=None, at=None, delay_min=None, due_at=None, muc_quyen=None,
-               remember_last=None, speak=None, call=None, agent=None) -> dict:
-        """Sửa 1 nhắc/lịch ĐANG CHỜ: nội dung, tên, kiểu, và thời điểm. Trả {"ok", "error",
-        "reminder"}. Chỉ nhận tham số được truyền (None = giữ nguyên) nên gọi sửa một phần
-        được. Đổi lịch thì tính lại due_at ngay để người dùng thấy lần chạy kế tiếp mới.
+    def _view(self, rem: dict, tz=None) -> dict:
+        """The public shape of one reminder. A caller rendering a whole list passes `tz` so the
+        timezone is looked up once (see `_clock_text`)."""
+        zone = tz or VN_TZ()
+        expr = rem.get('cron', '') or ''
+        view = {key: rem.get(key) for key in ('id', 'text', 'label', 'mode', 'status', 'due_at')}
+        upcoming = []
+        if expr and rem.get('status') == 'pending':
+            upcoming = next_runs(expr, tz=zone)
+        view.update(
+            due_human=_clock_text(rem.get('due_at', 0), zone),
+            chat_id=rem.get('chat_id'),
+            repeat_min=rem.get('repeat_min', 0),
+            cron=expr,
+            # "0 7 * * *" in words: a bare expression does not tell the owner when it runs.
+            cron_human=cron_util.describe_cron(expr) if expr else '',
+            script=rem.get('script', ''),
+            fired_at=rem.get('fired_at', 0),
+            # A record made before levels existed shows the level it will actually run at.
+            muc_quyen=muc_quyen_cua(rem),
+            remember_last=bool(rem.get('remember_last')),
+            speak=bool(rem.get('speak')),
+            call=bool(rem.get('call')),
+            # bot_id: the chatbot whose turn made it ('' = the owner or Naota Core).
+            created_by=rem.get('created_by', ''),
+            bot_id=rem.get('bot_id', ''),
+            # the Partners-page assistant it runs as ('' = Naota)
+            agent=rem.get('agent', ''),
+            next_runs=upcoming,
+            result=(rem.get('result') or '')[:500],
+            error=rem.get('error', ''),
+            # slots skipped because an earlier run was late or long
+            missed_total=int(rem.get('missed_total') or 0),
+            missed_last=int(rem.get('missed_last') or 0),
+            # a pending network retry: which one comes next, out of how many
+            retry_count=int(rem.get('retry_count') or 0),
+            retry_max=len(RETRY_DELAYS_S),
+            # the Tasks page turns the run button into a stop button while this is true
+            running=rem.get('id') in self._dang_chay,
+        )
+        return view
 
-        `agent` hands the job to another Partners-page assistant (a slug from agents/<slug>.md); AGENT_CLEAR gives it
-        back to Naota itself. Whether the assistant file exists is checked by the caller, which knows the brain layout."""
-        data = self._load(brain)
-        cur = next((r for r in data.get("reminders", []) if r.get("id") == rid), None)
-        if cur is None:
-            return {"ok": False, "error": localefmt.chu("không thấy nhắc hẹn này", "reminder not found")}
-        if cur.get("status") not in LIVE_STATUSES:
-            return {"ok": False, "error": localefmt.chu("chỉ sửa được nhắc đang chờ (mục đã xong/đã huỷ thì tạo mới)",
-                                                        "only pending reminders can be edited (create a new one for done/cancelled items)")}
-        if text not in (None, ""):
-            too_long = text_too_long(text)
-            if too_long:
-                return {"ok": False, "error": too_long}
-            cur["text"] = str(text)
+    def update(
+        self,
+        brain: str,
+        rid: str,
+        *,
+        text=None,
+        label=None,
+        mode=None,
+        chat_id=None,
+        cron=None,
+        at=None,
+        delay_min=None,
+        due_at=None,
+        muc_quyen=None,
+        remember_last=None,
+        speak=None,
+        call=None,
+        agent=None,
+    ) -> dict:
+        """Edit a live reminder; returns {"ok", "error", "reminder"}. Only the fields passed change
+        (None keeps one), so a partial edit works. A new time recomputes due_at at once.
+
+        `agent` hands the job to a Partners-page assistant (a slug); AGENT_CLEAR gives it back to
+        Naota. Whether that assistant exists is checked by the caller, which knows the layout."""
+        store = self._load(brain)
+        rec = self._record(store, rid)
+        if rec is None:
+            return _refused('không thấy nhắc hẹn này', 'reminder not found')
+        if rec.get('status') not in _LIVE:
+            return _refused(
+                'chỉ sửa được nhắc đang chờ (mục đã xong/đã huỷ thì tạo mới)',
+                'only pending reminders can be edited (create a new one for done/cancelled items)',
+            )
+        if not _blank(text):
+            refusal = _too_long_refusal(text)
+            if refusal:
+                return {'ok': False, 'error': refusal}
+            rec['text'] = str(text)
         if label is not None:
-            cur["label"] = str(label)[:120]
-        if mode not in (None, ""):
-            m = str(mode).strip().lower()
-            if m not in VALID_MODE:
-                return {"ok": False, "error": localefmt.chu(f"kiểu không hợp lệ: {mode}", f"invalid type: {mode}")}
-            if cur.get("mode") == "script":
-                pass   # job script GIỮ NGUYÊN kiểu (đổi là mất tên file script) - vẫn sửa được
-                       # tên/nội dung/lịch, nên bỏ qua trường mode thay vì chặn cả lệnh sửa
-            elif m == "script":
-                return {"ok": False, "error": localefmt.chu("đổi sang job script thì tạo mới (cần chọn file script)",
-                                                            "to switch to a script job, create a new one (a script file must be chosen)")}
-            else:
-                cur["mode"] = m
+            rec['label'] = str(label)[:120]
+        if not _blank(mode):
+            wanted = str(mode).strip().lower()
+            if wanted not in _MODES:
+                return _refused(f'kiểu không hợp lệ: {mode}', f'invalid type: {mode}')
+            # A script job keeps its kind (switching would lose its file), but the rest of the
+            # edit still applies; turning another job into a script needs a file, so a new job.
+            if rec.get('mode') != 'script':
+                if wanted == 'script':
+                    return _refused(
+                        'đổi sang job script thì tạo mới (cần chọn file script)',
+                        'to switch to a script job, create a new one (a script file must be chosen)',
+                    )
+                rec['mode'] = wanted
         if chat_id is not None:
-            cur["chat_id"] = str(chat_id)
-        if muc_quyen not in (None, ""):
-            mq = str(muc_quyen).strip().lower()
-            if mq not in VALID_MUC_QUYEN:
-                return {"ok": False, "error": localefmt.chu(f"mức quyền không hợp lệ: {muc_quyen}", f"invalid permission level: {muc_quyen}")}
-            cur["muc_quyen"] = mq
-        if agent not in (None, ""):
-            raw = str(agent).strip()
-            if raw == AGENT_CLEAR:
-                cur.pop("agent", None)
+            rec['chat_id'] = str(chat_id)
+        if not _blank(muc_quyen):
+            level = str(muc_quyen).strip().lower()
+            if level not in VALID_MUC_QUYEN:
+                return _refused(
+                    f'mức quyền không hợp lệ: {muc_quyen}', f'invalid permission level: {muc_quyen}'
+                )
+            rec['muc_quyen'] = level
+        if not _blank(agent):
+            asked = str(agent).strip()
+            if asked == AGENT_CLEAR:
+                rec.pop('agent', None)
+            elif agent_slug(asked):
+                rec['agent'] = agent_slug(asked)
             else:
-                ag = agent_slug(raw)
-                if not ag:
-                    return {"ok": False, "error": localefmt.chu(f"tên trợ lý không hợp lệ: {raw}",
-                                                                f"invalid assistant slug: {raw}")}
-                cur["agent"] = ag
-        if remember_last is not None:
-            cur["remember_last"] = _truthy(remember_last)
-        if speak is not None:
-            cur["speak"] = _truthy(speak) and cur.get("mode") != "script"
-        if call is not None:
-            cur["call"] = _truthy(call) and cur.get("mode") != "script"
-        has_when = any(v not in (None, "") for v in (cron, at, delay_min, due_at))
-        if has_when:
-            try:
-                if cron not in (None, ""):
-                    expr = cron_util.validate_cron(str(cron))
-                    cur["cron"] = expr
-                    cur["repeat_min"] = 0
-                    cur["due_at"] = cron_util.cron_next(expr, _now(), VN_TZ())
-                else:
-                    due = resolve_due(delay_min=delay_min, at=at, due_at=due_at)
-                    if due > _now() + MAX_DELAY_DAYS * 86400:
-                        return {"ok": False, "error": localefmt.chu("Hẹn quá xa (giới hạn ~1 năm)", "Too far ahead (limit ~1 year)")}
-                    cur["cron"] = ""          # chuyển lịch lặp → một lần: bỏ cron kẻo nó tự hồi sinh
-                    cur["due_at"] = float(due)
-            except ValueError as e:
-                return {"ok": False, "error": str(e)}
-        cur["error"] = ""                      # đã sửa thì lỗi lần chạy trước không còn đúng nữa
-        if has_when:
-            # A new time replaces a pending network retry: the next run is a fresh firing.
-            cur.pop("retry_of", None)
-            cur.pop("retry_count", None)
-        self._save(brain, data)
-        return {"ok": True, "error": "", "reminder": self._view(cur)}
+                return _refused(
+                    f'tên trợ lý không hợp lệ: {asked}', f'invalid assistant slug: {asked}'
+                )
+        # Voice and call do not apply to a script job, whatever the form sends.
+        voiced = rec.get('mode') != 'script'
+        switches = {'remember_last': remember_last, 'speak': speak, 'call': call}
+        for key, raw in switches.items():
+            if raw is not None:
+                rec[key] = _truthy(raw) and (voiced or key == 'remember_last')
+        retimed = not all(_blank(value) for value in (cron, at, delay_min, due_at))
+        if retimed:
+            refusal = _retime(rec, cron, at, delay_min, due_at)
+            if refusal:
+                return {'ok': False, 'error': refusal}
+        rec['error'] = ''  # the last run's error no longer describes the edited job
+        if retimed:
+            # a new time replaces a pending network retry: the next run is a fresh firing
+            _drop_retry(rec)
+        self._save(brain, store)
+        return {'ok': True, 'error': '', 'reminder': self._view(rec)}
 
     def delete(self, brain: str, rid: str) -> bool:
-        """Xoá HẲN 1 bản ghi (khác cancel: cancel chỉ đổi trạng thái, mục vẫn nằm trong lịch sử).
-        Trả True nếu có xoá."""
-        data = self._load(brain)
-        rems = data.get("reminders", [])
-        left = [r for r in rems if r.get("id") != rid]
-        if len(left) == len(rems):
+        """Remove a record for good (cancel keeps it in the history). True when one was removed."""
+        store = self._load(brain)
+        before = store.get('reminders', [])
+        kept_records = [r for r in before if r.get('id') != rid]
+        if len(kept_records) == len(before):
             return False
-        data["reminders"] = left
-        self._save(brain, data)
+        store['reminders'] = kept_records
+        self._save(brain, store)
         return True
 
     def cancel(self, brain: str, rid: str) -> bool:
-        """Huỷ 1 nhắc (đồng bộ). Trả True nếu có đổi."""
-        data = self._load(brain)
-        hit = False
-        for r in data.get("reminders", []):
-            if r.get("id") == rid and r.get("status") in LIVE_STATUSES:
-                r["status"] = "cancelled"
-                hit = True
-        if hit:
-            self._save(brain, data)
-        return hit
+        """Mark a live reminder cancelled. True when something changed."""
+        store = self._load(brain)
+        changed = False
+        for rem in store.get('reminders', []):
+            if rem.get('id') == rid and rem.get('status') in _LIVE:
+                rem['status'] = 'cancelled'
+                changed = True
+        if changed:
+            self._save(brain, store)
+        return changed
+
+    def _views_by_due(self, brain: str, statuses) -> list:
+        chosen = [r for r in self._load(brain).get('reminders', []) if r.get('status') in statuses]
+        chosen.sort(key=lambda r: float(r.get('due_at') or 0))
+        zone = VN_TZ()  # once for the list
+        return [self._view(r, zone) for r in chosen]
 
     def live_views(self, brain: str) -> list:
-        """Pending AND paused reminders of one brain, by next run (the Tasks page lists both;
-        a paused one shows its switch off instead of vanishing)."""
-        rems = [r for r in self._load(brain).get("reminders", []) if r.get("status") in LIVE_STATUSES]
-        rems.sort(key=lambda r: float(r.get("due_at") or 0))
-        tz = VN_TZ()                # once for the whole list, not once per reminder
-        return [self._view(r, tz) for r in rems]
-
-    def _find(self, data: dict, rid: str):
-        return next((r for r in data.get("reminders", []) if r.get("id") == rid), None)
-
-    def pause(self, brain: str, rid: str, paused: bool) -> dict:
-        """Pause (status "paused": the tick skips it) or resume a reminder. Resuming moves a due
-        time that went by while paused to the next regular run from now, so it does not fire at
-        once for a slot the user chose to skip; a one-shot whose time passed fires on the next tick."""
-        data = self._load(brain)
-        cur = self._find(data, rid)
-        if cur is None or cur.get("status") not in LIVE_STATUSES:
-            return {"ok": False, "error": localefmt.chu("không thấy nhắc hẹn đang chờ", "no live reminder with that id")}
-        if paused:
-            cur["status"] = "paused"
-        else:
-            cur["status"] = "pending"
-            now = _now()
-            if float(cur.get("due_at") or 0) <= now:
-                nxt = self._next_regular(cur, now)
-                if nxt:
-                    cur["due_at"] = nxt
-        self._save(brain, data)
-        return {"ok": True, "reminder": self._view(cur)}
-
-    def skip(self, brain: str, rid: str) -> dict:
-        """Skip the next run of a repeating reminder: its due time moves to the run after it."""
-        data = self._load(brain)
-        cur = self._find(data, rid)
-        if cur is None or cur.get("status") not in LIVE_STATUSES:
-            return {"ok": False, "error": localefmt.chu("không thấy nhắc hẹn đang chờ", "no live reminder with that id")}
-        due = float(cur.get("due_at") or _now())
-        nxt = self._next_regular(dict(cur, retry_of=None, due_at=due), max(due, _now()))
-        if not nxt:
-            return {"ok": False, "error": localefmt.chu("nhắc một lần không có lần sau để bỏ qua, hãy huỷ", "a one-time reminder has no next run to skip; cancel it instead")}
-        cur["due_at"] = nxt
-        cur.pop("retry_of", None)
-        cur.pop("retry_count", None)
-        self._save(brain, data)
-        return {"ok": True, "reminder": self._view(cur)}
-
-    async def run_now(self, brain: str, rid: str) -> dict:
-        """Fire a live reminder now, outside its schedule. The copy carries `due_at = now` as its
-        slot, so the once-only ledger of the next scheduled run stays untouched and a repeating
-        schedule is recomputed from this run."""
-        async with self._io:
-            cur = self._find(self._load(brain), rid)
-        if cur is None or cur.get("status") not in LIVE_STATUSES:
-            return {"ok": False, "error": localefmt.chu("không thấy nhắc hẹn đang chờ", "no live reminder with that id")}
-        if rid in self._dang_chay:
-            return {"ok": False, "error": localefmt.chu("nhắc này đang chạy", "this reminder is already running")}
-        rem = dict(cur, due_at=_now())
-        rem.pop("retry_of", None)
-        rem.pop("retry_count", None)
-        if rem.get("mode") in ("task", "script"):
-            self._chay_nen(brain, rem)
-        else:
-            await self._fire(brain, rem)
-        return {"ok": True}
-
-    def stop(self, rid: str) -> dict:
-        """Stop the run of one reminder that is going now. That run is not retried and posts
-        nothing; a repeating reminder keeps its schedule, a one-shot one ends as cancelled."""
-        if rid not in self._dang_chay:
-            return {"ok": False, "error": localefmt.chu("nhắc này không đang chạy", "this reminder is not running")}
-        self._stopped.add(rid)
-        return {"ok": True, "cancelled": cancel_all(f"reminder:{rid}")}
-
-    def running_now(self, brain: str) -> dict:
-        """Reminders of this brain running right now: {id: started_at}."""
-        ids = {str(r.get("id")) for r in self._load(brain).get("reminders", [])}
-        return {rid: float(self._bat_dau.get(rid) or 0) for rid in list(self._dang_chay) if str(rid) in ids}
+        """Pending and paused reminders of a brain, soonest first. The Tasks page lists both; a
+        paused one shows its switch off instead of disappearing."""
+        return self._views_by_due(brain, _LIVE)
 
     def pending_views(self, brain: str) -> list:
-        """View các nhắc ĐANG CHỜ của 1 brain, sắp theo giờ tới. Dùng cho trang Việc gộp mọi
-        brain (/viec/all) - tránh main.py thò vào _load/_view riêng tư."""
-        rems = [r for r in self._load(brain).get("reminders", []) if r.get("status") == "pending"]
-        rems.sort(key=lambda r: float(r.get("due_at") or 0))
-        tz = VN_TZ()                # once for the whole list, not once per reminder
-        return [self._view(r, tz) for r in rems]
+        """Pending reminders of a brain, soonest first, for the all-brains Tasks view (/viec/all)
+        without main.py reaching into the private store helpers."""
+        return self._views_by_due(brain, ('pending',))
+
+    def _live_one(self, store: dict, rid: str):
+        rem = self._record(store, rid)
+        if rem is None or rem.get('status') not in _LIVE:
+            return None
+        return rem
+
+    def _change_live(self, brain: str, rid: str, change) -> dict:
+        """Apply `change(rec)` to one live reminder and save. `change` returns a refusal to stop
+        without saving, or None; the answer then carries the updated view."""
+        store = self._load(brain)
+        rec = self._live_one(store, rid)
+        if rec is None:
+            return _refused('không thấy nhắc hẹn đang chờ', 'no live reminder with that id')
+        refusal = change(rec)
+        if refusal:
+            return refusal
+        self._save(brain, store)
+        return {'ok': True, 'reminder': self._view(rec)}
+
+    def pause(self, brain: str, rid: str, paused: bool) -> dict:
+        """Pause a reminder (the tick skips it) or resume it. On resume, a due time that went by
+        meanwhile moves to the next regular run, so a skipped slot does not fire at once; a
+        one-shot whose time passed fires on the next tick."""
+
+        def switch(rec):
+            rec['status'] = 'paused' if paused else 'pending'
+            moment = _now()
+            if not paused and float(rec.get('due_at') or 0) <= moment:
+                rec['due_at'] = self._next_slot(rec, moment) or rec['due_at']
+
+        return self._change_live(brain, rid, switch)
+
+    def skip(self, brain: str, rid: str) -> dict:
+        """Move a repeating reminder's next run to the one after it."""
+
+        def step_over(rec):
+            due = float(rec.get('due_at') or _now())
+            probe = {**rec, 'retry_of': None, 'due_at': due}
+            following = self._next_slot(probe, max(due, _now()))
+            if not following:
+                return _refused(
+                    'nhắc một lần không có lần sau để bỏ qua, hãy huỷ',
+                    'a one-time reminder has no next run to skip; cancel it instead',
+                )
+            rec['due_at'] = following
+            _drop_retry(rec)
+            return None
+
+        return self._change_live(brain, rid, step_over)
+
+    async def run_now(self, brain: str, rid: str) -> dict:
+        """Fire a live reminder now, off its schedule. The copy's slot is now, so the next
+        scheduled run keeps its own once-only key and a repeating schedule counts from here."""
+        async with self._io:
+            rec = self._live_one(self._load(brain), rid)
+        if rec is None:
+            return _refused('không thấy nhắc hẹn đang chờ', 'no live reminder with that id')
+        if rid in self._dang_chay:
+            return _refused('nhắc này đang chạy', 'this reminder is already running')
+        copy = {**rec, 'due_at': _now()}
+        _drop_retry(copy)
+        if copy.get('mode') in ('task', 'script'):
+            self._chay_nen(brain, copy)
+        else:
+            await self._fire(brain, copy)
+        return {'ok': True}
+
+    def stop(self, rid: str) -> dict:
+        """End the run of a reminder going right now. It is not retried and posts nothing; a
+        repeating reminder keeps its schedule, a one-shot ends cancelled."""
+        if rid not in self._dang_chay:
+            return _refused('nhắc này không đang chạy', 'this reminder is not running')
+        self._stopped.add(rid)
+        return {'ok': True, 'cancelled': cancel_all(f'reminder:{rid}')}
+
+    def running_now(self, brain: str) -> dict:
+        """{id: started_at} of this brain's reminders running right now."""
+        mine = {str(r.get('id')) for r in self._load(brain).get('reminders', [])}
+        return {
+            rid: float(self._started.get(rid) or 0)
+            for rid in list(self._dang_chay)
+            if str(rid) in mine
+        }
 
     def move(self, from_brain: str, to_brain: str, rid: str) -> dict:
-        """Dời 1 nhắc hẹn sang brain khác, giữ nguyên id + mọi field (cron/due_at/chat_id...).
-        Trả {"ok":bool, "error":str}. Ghi ĐÍCH trước rồi mới xoá nguồn: sự cố giữa chừng để lại
-        bản trùng (khôi phục được) chứ không mất record."""
+        """Move a reminder to another brain with its id and every field. The target is written
+        before the source is cleaned, so a crash in between leaves a duplicate, never a loss."""
         try:
-            src_root = str(Path(self.deps.brain_root(from_brain)).resolve())
-            dst_root = str(Path(self.deps.brain_root(to_brain)).resolve())
+            source_root = Path(self.deps.brain_root(from_brain)).resolve()
+            target_root = Path(self.deps.brain_root(to_brain)).resolve()
         except Exception:
-            return {"ok": False, "error": localefmt.chu("brain không hợp lệ", "invalid brain")}
-        if src_root == dst_root:
-            return {"ok": False, "error": localefmt.chu("brain nguồn và đích trùng nhau", "source and target brain are the same")}
-        src = self._load(from_brain)
-        rec = next((r for r in src.get("reminders", []) if r.get("id") == rid), None)
-        if rec is None:
-            return {"ok": False, "error": localefmt.chu("không thấy nhắc hẹn ở brain nguồn", "reminder not found in the source brain")}
-        dst = self._load(to_brain)
-        dst.setdefault("reminders", []).append(rec)
-        self._save(to_brain, dst)
-        src["reminders"] = [r for r in src.get("reminders", []) if r.get("id") != rid]
-        self._save(from_brain, src)
+            return _refused('brain không hợp lệ', 'invalid brain')
+        if str(source_root) == str(target_root):
+            return _refused(
+                'brain nguồn và đích trùng nhau', 'source and target brain are the same'
+            )
+        source = self._load(from_brain)
+        record = self._record(source, rid)
+        if record is None:
+            return _refused(
+                'không thấy nhắc hẹn ở brain nguồn', 'reminder not found in the source brain'
+            )
+        target = self._load(to_brain)
+        target.setdefault('reminders', []).append(record)
+        self._save(to_brain, target)
+        source['reminders'] = [r for r in source.get('reminders', []) if r.get('id') != rid]
+        self._save(from_brain, source)
         self._register(to_brain)
-        return {"ok": True}
+        return {'ok': True}
 
     def _register(self, brain: str) -> None:
-        if self.deps.register_brain:
-            try:
-                self.deps.register_brain(brain)
-            except Exception as e:
-                print(f"[reminders] register brain {brain}: {type(e).__name__}: {e}", file=sys.stderr)
+        hook = self.deps.register_brain
+        if not hook:
+            return
+        try:
+            hook(brain)
+        except Exception as exc:
+            print(
+                f'[reminders] register brain {brain}: {type(exc).__name__}: {exc}', file=sys.stderr
+            )
+
+    # ---- scheduler ----
 
     def _tick_brains(self) -> list:
-        """The brains one tick visits, deduplicated by resolved root: "brain" and the default
-        brain's path name the same folder, and visiting it twice would read its store twice."""
+        """The brains one tick visits, one per real folder: "brain" and the default brain's path
+        are the same place, and visiting it twice would read its store twice."""
         try:
-            cands = list(self.deps.scheduler_brains() or []) + ["brain"]
+            names = [*(self.deps.scheduler_brains() or []), 'brain']
         except Exception:
-            cands = ["brain"]
-        out, seen = [], set()
-        for b in cands:
+            names = ['brain']
+        roots, chosen = set(), []
+        for name in names:
             try:
-                root = kept.resolved(self.deps.brain_root(b))   # from memory on the event loop (kept.py)
+                root = kept.resolved(self.deps.brain_root(name))  # cached, safe on the event loop
             except Exception:
                 continue
-            if root in seen:
-                continue
-            seen.add(root)
-            out.append(b)
-        return out
+            if root not in roots:
+                roots.add(root)
+                chosen.append(name)
+        return chosen
 
-    # ── scheduler gọi mỗi nhịp ──
     async def tick(self) -> None:
         for brain in self._tick_brains():
             try:
                 await self._tick_brain(brain)
-            except Exception as e:
-                print(f"[reminders tick {brain}] {type(e).__name__}: {e}", file=sys.stderr)
+            except Exception as exc:
+                print(f'[reminders tick {brain}] {type(exc).__name__}: {exc}', file=sys.stderr)
 
     async def _tick_brain(self, brain: str) -> None:
         now = _now()
         async with self._io:
-            due = [r for r in self._load(brain).get("reminders", [])
-                   if r.get("status") == "pending" and float(r.get("due_at", 0)) <= now]
-        if not due:
-            return
-        due.sort(key=lambda r: float(r.get("due_at", 0)))
-        fired = 0
+            stored = self._load(brain).get('reminders', [])
+        due = [
+            r for r in stored if r.get('status') == 'pending' and float(r.get('due_at', 0)) <= now
+        ]
+        due.sort(key=lambda r: float(r.get('due_at', 0)))
+        started = 0
         for rem in due:
-            if fired >= MAX_FIRE_PER_TICK:
+            if started >= _FIRES_PER_TICK:
                 break
-            if rem.get("mode") in ("task", "script"):
-                if self._khoa(rem.get("mode")).locked() or rem.get("id") in self._dang_chay:
-                    continue   # đang có 1 job chạy → để nhịp sau, không xếp hàng chờ trong tick
-                # Chạy NỀN chứ không await ngay trong tick: một nhắc mode task có thể chạy tới
-                # 1 giờ, await ở đây là mọi nhắc "notify" đến hạn sau nó (và cả loop, Kanban
-                # trong cùng vòng scheduler) bị dời theo. Khoá `self.lock` bên trong _fire vẫn
-                # giữ đúng một job engine một lúc.
-                self._chay_nen(brain, rem)
-            else:
+            if rem.get('mode') not in ('task', 'script'):
                 await self._fire(brain, rem)
-            fired += 1
+            elif rem.get('id') in self._dang_chay or self._khoa(rem.get('mode')).locked():
+                continue  # its lane is busy; the next tick picks it up (not counted)
+            else:
+                # In the background: a task can run for an hour, and awaiting it here would hold
+                # back every notify reminder after it, plus the loops and Kanban of the same pass.
+                self._chay_nen(brain, rem)
+            started += 1
 
     def _khoa(self, mode) -> asyncio.Lock:
-        """The lock a background reminder of this mode waits on (see `script_lock`)."""
-        return self.script_lock if mode == "script" else self.lock
+        """The lock a background reminder of this mode queues on (see `script_lock`)."""
+        if mode == 'script':
+            return self.script_lock
+        return self.lock
 
     def _chay_nen(self, brain: str, rem: dict) -> None:
-        rid = rem.get("id")
+        """Start firing `rem` as a background asyncio task and keep track of it."""
+        rid = rem.get('id')
         self._dang_chay.add(rid)
-        self._bat_dau[rid] = time.time()
+        self._started[rid] = time.time()
 
-        async def _run():
+        async def runner():
             try:
                 await self._fire(brain, rem)
-            except Exception as e:
-                print(f"[reminders] nhắc {rid} chạy nền lỗi: {type(e).__name__}: {e}", file=sys.stderr)
+            except Exception as exc:
+                print(
+                    f'[reminders] nhắc {rid} chạy nền lỗi: {type(exc).__name__}: {exc}',
+                    file=sys.stderr,
+                )
             finally:
                 self._dang_chay.discard(rid)
-                self._bat_dau.pop(rid, None)
+                self._started.pop(rid, None)
 
-        t = asyncio.get_running_loop().create_task(_run())
-        self._viec_nen.add(t)
-        t.add_done_callback(self._viec_nen.discard)
+        job = asyncio.get_running_loop().create_task(runner())
+        self._background.add(job)
+        job.add_done_callback(self._background.discard)
 
     async def cho_viec_nen(self) -> None:
-        """Đợi các nhắc đang chạy nền xong (test và lúc tắt máy chủ)."""
-        while self._viec_nen:
-            await asyncio.gather(*list(self._viec_nen), return_exceptions=True)
+        """Wait until every background reminder has finished (tests, server shutdown)."""
+        while self._background:
+            await asyncio.gather(*tuple(self._background), return_exceptions=True)
+
+    # ---- one firing ----
 
     async def _fire(self, brain: str, rem: dict) -> None:
-        mode = rem.get("mode", "notify")
-        text = rem.get("text", "")
-        head = rem.get("label") or text
-        body, err = "", ""
-        deliver, msg = True, ""
-        # Which firing this is: a network retry keeps the slot of the run it repeats (`retry_of`).
-        slot = rem.get("retry_of") or rem.get("due_at") or ""
-        attempt = int(rem.get("retry_count") or 0)
-        retry_at = 0.0           # > 0: this failed run is tried again at that time
-        run_failed = False       # the run itself produced nothing usable (set per mode below)
-        stopped = False          # the owner stopped this run (POST /reminders/stop)
-        t0 = _now()
-        meta = {}
-        # What the bell shows for this firing (owner, 2026-11-19): set per outcome below, see `_bell_notice`.
-        notice = {}
-        name = notice_text.short_name(rem.get("label") or text)
-        if mode == "task":
-            previous = ""
-            if rem.get("remember_last") and rem.get("result") and float(rem.get("fired_at") or 0) > 0:
-                previous = (f"[{_fmt_vn(rem.get('fired_at'))}] "
-                            + previous_result_text(str(rem.get("result") or "")))
-            late_s = _now() - float(rem.get("due_at") or _now())
-            extra = {}
-            if previous:
-                extra["previous"] = previous
-            if late_s >= LATE_NOTE_AFTER_S:
-                extra["late_s"] = late_s
-            if agent_slug(rem.get("agent")):
-                extra["agent"] = agent_slug(rem.get("agent"))   # runs as the partner it was made with
-            job = ledger_job(str(rem.get("id") or ""), slot)
-            async with self.lock:
-                # Same once-only protection as a Kanban job (once_ledger.py): an outside action
-                # (send, post, order) that went through in an earlier attempt of THIS firing is
-                # not repeated by a retry, and one whose outcome is unknown is not repeated either.
-                tok = turn_context.bind(turn_context.make(
-                    "reminder", chat_id=str(rem.get("chat_id") or ""), job=job))
-                try:
-                    rid_tok = _RUN_RID.set(str(rem.get("id") or ""))
-                    try:
-                        # memories this reminder writes are not stamped with a chat open at the same time.
-                        # The scorecard (job_scorecard.py): this reminder finds, from its own runs, the lightest
-                        # model that gets it done. "Ran and returned nothing" counts against the model; an engine or
-                        # connection error does not; a run the owner stopped says nothing either way.
-                        with memory_control.background_writer(self.deps.brain_root(brain), muc_quyen_cua(rem)), \
-                                job_scorecard.run(f"reminder:{rem.get('id') or ''}", "reminder",
-                                                  " ".join(str(text or "").split())[:80]) as _score:
-                            # A RECURRING job learns its read chain and replays it before the model starts
-                            # (job_recipes.py). A one-off reminder has nothing to learn from.
-                            recurring = bool(rem.get("cron") or float(rem.get("repeat_min") or 0) > 0)
-                            # Passed through the context, not as an argument: `_run_task` has other callers and
-                            # stand-ins with the old signature, and none of them must learn a new keyword.
-                            recipe_tok = _RECIPE_JOB.set(job if recurring else "")
-                            try:
-                                body, err = await self._run_task(brain, text, muc_quyen_cua(rem), **extra)
-                            finally:
-                                _RECIPE_JOB.reset(recipe_tok)
-                            if recurring:
-                                try:
-                                    learned = await asyncio.to_thread(
-                                        job_recipes.finish, self.deps.brain_root(brain), job,
-                                        ok=bool((body or "").strip()) and rem.get("id") not in self._stopped,
-                                        task=text, mode=muc_quyen_cua(rem))
-                                    if learned:
-                                        print(f"[recipes] {job_recipes.base_job(job)}: {learned}", file=sys.stderr)
-                                except Exception as e:  # noqa: BLE001 - a recipe is an optimisation, never a failure
-                                    print(f"[recipes] finish failed: {type(e).__name__}: {e}", file=sys.stderr)
-                            if rem.get("id") in self._stopped:
-                                pass
-                            elif (body or "").strip():
-                                _score.ok()
-                            elif err:
-                                _score.fail(job_scorecard.CAUSE_OTHER, str(err)[:120])
-                            else:
-                                _score.fail(job_scorecard.CAUSE_MODEL, "chạy xong mà không trả gì")
-                    finally:
-                        _RUN_RID.reset(rid_tok)
-                finally:
-                    turn_context.reset(tok)
-            body, meta = notice_text.split_block(body)
-            run_failed = not (body or "").strip()
-            if rem.get("id") in self._stopped:
-                # The owner pressed stop on the Tasks page: no retry, nothing posted.
-                self._stopped.discard(rem.get("id"))
-                stopped = True
-                err = localefmt.chu("đã dừng theo lệnh của bạn", "stopped by you")
-            elif err and run_failed:
-                retry_at, why_not = self._retry_plan(rem, err, attempt, job)
-                if why_not:
-                    err = f"{why_not} | {err}"
-            if body and _is_silent_task_result(body):
-                # Same quiet rule as script jobs: a watcher that found nothing to do answers
-                # "[SILENT] ..." and must not post to the channel. The result is still saved
-                # on the reminder below so the run can be reviewed.
-                deliver = False
-            elif body:
-                # `text`/`head` là prompt nội bộ để agent làm việc, có thể dài và chứa đường dẫn,
-                # vai trò, quy trình. Telegram chỉ cần KẾT QUẢ cuối; ghép prompt vào đây vừa rối
-                # vừa làm lộ chỉ dẫn máy như một ca từng gặp.
-                msg = body.strip()
-                notice = _bell_notice("done", name, body, meta)
-            elif err and retry_at:
-                # The network will likely be back in a few minutes: say so once, on the first
-                # failure, and stay quiet on the retries in between. The final outcome (an answer,
-                # or the last error) is always posted.
-                if attempt == 0:
-                    luc = _fmt_vn(retry_at)[:5]
-                    msg = (localefmt.chu("⚠ Nhắc hẹn chưa chạy được nhiệm vụ: ", "⚠ The reminder could not run its task: ")
-                           + err[:300] + "\n\n"
-                           + localefmt.chu(f"Có vẻ là lỗi mạng. Naota tự thử lại lúc {luc} "
-                                           f"(lần 1/{len(RETRY_DELAYS_S)}), việc đã gửi đi rồi thì không gửi lại.",
-                                           f"This looks like a network error. Naota will try again at {luc} "
-                                           f"(attempt 1 of {len(RETRY_DELAYS_S)}); anything already sent is not sent again."))
-                    notice = _bell_notice("retrying", name, err, meta, at=luc)
-                else:
-                    deliver = False
-            elif err:
-                msg = localefmt.chu("⚠ Nhắc hẹn chưa chạy được nhiệm vụ: ", "⚠ The reminder could not run its task: ") + err[:300]
-                notice = _bell_notice("failed", name, err, meta)
-                if 0 < attempt <= len(RETRY_DELAYS_S):
-                    msg += "\n\n" + localefmt.chu(f"Đã thử lại {attempt} lần vẫn lỗi.",
-                                                  f"Still failing after {attempt} retries.")
-                if self.deps.incident_hook:
-                    try:
-                        self.deps.incident_hook("reminder", str(rem.get("id") or ""), brain=brain,
-                                                title=str(head or "")[:160], error=err, request=text[:1500],
-                                                chat=str(rem.get("chat_id") or ""))
-                    except Exception:
-                        pass
-            else:
-                msg = localefmt.chu("⚠ Nhắc hẹn đã chạy nhưng không trả về nội dung.", "⚠ The reminder ran but returned nothing.")
-                notice = _bell_notice("empty", name, "", meta)
-        elif mode == "script":
-            async with self.script_lock:
-                out, serr, code = await self._run_script(brain, rem.get("script", ""))
-            body = out
-            run_failed = code != 0
-            if code != 0:
-                err = (serr or out or "").strip()
-                tail = err[-1500:]
-                notice = _bell_notice("failed", notice_text.short_name(rem.get("label") or rem.get("script")), tail, {})
-                msg = localefmt.chu(f"⚠ Job script '{rem.get('script')}' lỗi (exit {code})",
-                                    f"⚠ Script job '{rem.get('script')}' failed (exit {code})") + (":\n" + tail if tail else "")
-            else:
-                clean = (out or "").strip()
-                if clean == "" or "[SILENT]" in out:
-                    deliver = False       # stdout rỗng / cờ [SILENT] → im lặng (giống Hermes)
-                else:
-                    msg = clean[:SCRIPT_OUT_CAP]
-                    msg, meta = notice_text.split_block(msg)
-                    notice = _bell_notice("done", notice_text.short_name(rem.get("label") or rem.get("script")), msg, meta)
-        else:   # notify
-            msg = localefmt.chu("⏰ Nhắc bạn: ", "⏰ Reminder: ") + text
-            notice = {"title": notice_text.clean_line(msg)[:notice_text.TITLE_MAX], "group": "reminder"}
-
-        ok, send_err = True, ""
-        voice_rel = ""
-        if stopped:
-            deliver = False
-        if deliver and rem.get("speak") and msg and not msg.startswith("⚠") and self.deps.make_voice:
-            # "read it to me": the same text as a voice note, linked under the message (a player on the web)
-            # and sent as an audio file where the channel needs the file itself (Telegram).
-            try:
-                voice_rel = await self.deps.make_voice(brain, text if mode == "notify" else msg) or ""
-            except Exception as e:
-                print(f"[reminders] voice note failed: {type(e).__name__}: {e}", file=sys.stderr)
-            if voice_rel:
-                msg = msg + f"\n\n[🔊 Tin thoại]({voice_rel})"
-        if deliver:
-            # Thẻ nhắc hẹn cho khung chat web (dashboard/chat-viec.js): khung chat vẽ
-            # dòng đầu có icon, nhãn và tên, nên bản web bỏ emoji và câu dẫn "Nhắc bạn:".
-            loi = bool(err) or msg.startswith("⚠")
-            viec = {"kind": "reminder", "status": "failed" if loi else "done",
-                    "title": str(head or "")[:160], "id": str(rem.get("id") or "")}
-            if rem.get("call") and not loi:
-                # the open dashboard rings with this message as an incoming call (dashboard/incoming-call.js).
-                viec["call"] = "1"
-            web = msg
-            if mode == "notify":
-                web = text + (f"\n\n[🔊 Tin thoại]({voice_rel})" if voice_rel else "")
-            elif msg.startswith("⚠ "):
-                web = msg[2:]
-            try:
-                # Telegram là kênh chữ thuần: mode "task" chạy chung system prompt/CLAUDE.md với
-                # chat nên body có thể mang khối NAOTA_METRICS/NAOTA_ASK - lọc trước khi gửi, kẻo
-                # lộ nguyên cụm "<!-- NAOTA_...: ... -->".
-                kw = {}
-                if _nhan_kw(self.deps.send_telegram, "viec"):
-                    kw = {"viec": viec, "web": channel_context.strip_control_blocks(web)}
-                if _nhan_kw(self.deps.send_telegram, "brain"):
-                    # the reminder's own brain (an empty chat_id lands in its Naota Core) and one key per
-                    # firing, so a send repeated after a crash is filed once.
-                    kw["brain"] = brain
-                    # A network retry is a new message about the same firing: its own key, or the
-                    # inbox would drop the answer as a duplicate of the error posted before it.
-                    kw["dedup"] = f"rem:{rem.get('id', '')}:{slot}" + (f":r{attempt}" if attempt else "")
-                if notice and _nhan_kw(self.deps.send_telegram, "notice"):
-                    kw["notice"] = notice
-                # A NAOTA_ASK / NAOTA_CARD buttons block becomes tap buttons on the owner's Telegram.
-                btns = channel_context.reply_buttons(msg)
-                if btns and _nhan_kw(self.deps.send_telegram, "buttons"):
-                    kw["buttons"] = btns
-                ok, send_err = await self.deps.send_telegram(
-                    rem.get("chat_id", ""), channel_context.strip_control_blocks(msg), **kw)
-            except Exception as e:
-                ok, send_err = False, f"{type(e).__name__}: {e}"
-            if voice_rel and self.deps.send_file:
-                try:
-                    await self.deps.send_file(rem.get("chat_id", ""),
-                                              str(Path(self.deps.brain_root(brain)) / voice_rel), brain)
-                except Exception as e:
-                    print(f"[reminders] voice note not sent: {type(e).__name__}: {e}", file=sys.stderr)
-            if mode == "task" and ok and not loi and self.deps.send_file:
-                await self._send_run_images(brain, rem, body, t0)
-
-        work_log.append(str(self.deps.brain_root(brain)), "reminder", str(rem.get("id") or ""), head,
-                        "stopped" if stopped else "retry" if retry_at else "fail" if (run_failed or not ok) else "ok",
-                        seconds=_now() - t0, mode=mode)
-        # Cập nhật trạng thái: cron → lần kế · repeat_min → dời hạn · else done/failed.
+        mode = rem.get('mode', 'notify')
+        # A network retry keeps the slot of the firing it repeats.
+        slot = rem.get('retry_of') or rem.get('due_at') or ''
+        attempt = int(rem.get('retry_count') or 0)
+        started = _now()
+        if mode == 'task':
+            outcome = await self._fire_task(brain, rem, slot, attempt)
+        elif mode == 'script':
+            outcome = await self._fire_script(brain, rem)
+        else:
+            message = localefmt.chu('⏰ Nhắc bạn: ', '⏰ Reminder: ') + rem.get('text', '')
+            outcome = _Outcome(
+                message=message,
+                notice={
+                    'title': notice_text.clean_line(message)[: notice_text.TITLE_MAX],
+                    'group': 'reminder',
+                },
+            )
+        if outcome.stopped:
+            outcome.post = False
+        delivered, send_err = True, ''
+        if outcome.post:
+            delivered, send_err = await self._deliver(brain, rem, outcome, slot, attempt, started)
+        if outcome.stopped:
+            state = 'stopped'
+        elif outcome.retry_at:
+            state = 'retry'
+        elif outcome.failed or not delivered:
+            state = 'fail'
+        else:
+            state = 'ok'
+        title = rem.get('label') or rem.get('text', '')
+        work_log.append(
+            str(self.deps.brain_root(brain)),
+            'reminder',
+            str(rem.get('id') or ''),
+            title,
+            state,
+            seconds=_now() - started,
+            mode=mode,
+        )
         async with self._io:
-            data = self._load(brain)
-            cur = next((r for r in data.get("reminders", []) if r.get("id") == rem.get("id")), None)
-            if cur is not None and cur.get("status") != "pending":
-                # Người dùng đã HUỶ/tạm dừng nhắc này trong lúc nó đang chạy (mode task chạy
-                # tới cả giờ): chỉ ghi kết quả, KHÔNG dựng lại lịch cron/repeat - bản trước ghi
-                # đè status về "pending" nên nhắc đã huỷ sống lại.
-                cur["fired_at"] = _now()
-                cur["result"] = (body or "")[:RESULT_KEEP]
-                cur["error"] = (err or ("" if ok else send_err) or "")[:400]
-                if cur.get("status") == "failed" and rem.get("retry_of") and ok and not run_failed:
-                    cur["status"] = "done"   # a retry of the failed firing (Naota Core) worked
-            elif cur is not None:
-                cur["fired_at"] = _now()
-                cur["result"] = (body or "")[:RESULT_KEEP]
-                cur["error"] = (err or ("" if ok else send_err) or "")[:400]
-                cron = cur.get("cron")
-                rep = int(cur.get("repeat_min") or 0)
-                if retry_at:
-                    # Network retry of THIS firing: stays pending, remembers which slot it repeats
-                    # (same once-only ledger key) and how many retries it has used.
-                    cur["retry_of"] = slot
-                    cur["retry_count"] = attempt + 1
-                    cur["due_at"] = float(retry_at)
-                    cur["status"] = "pending"
-                    self._save(brain, data)
-                    return
-                cur.pop("retry_of", None)
-                cur.pop("retry_count", None)
-                cur["last_slot"] = slot      # an incident retry reuses this firing's ledger key
-                # Slots that passed while this firing waited or ran: they are skipped, as before, but now
-                # counted on the reminder and logged, so "every minute" turning into every few minutes is visible.
-                missed = missed_slots(cur, float(slot or 0), _now())
-                if missed:
-                    cur["missed_last"] = missed
-                    cur["missed_total"] = int(cur.get("missed_total") or 0) + missed
-                    cur["missed_at"] = _now()
-                    print(f"[reminders] {cur.get('id')}: {missed} lần chạy bị lỡ vì lượt trước trễ/chạy lâu",
-                          file=sys.stderr)
-                if cron:
-                    try:
-                        cur["due_at"] = cron_util.cron_next(cron, _now(), VN_TZ())
-                        cur["status"] = "pending"
-                    except Exception as ce:
-                        cur["status"] = "failed"
-                        cur["error"] = (cur.get("error", "") + f" | cron lỗi: {ce}")[:400]
-                elif rep > 0:
-                    step = rep * 60.0
-                    # From the firing's own slot, not a retry's time, so retries do not shift the cycle.
-                    nxt = float(slot or cur.get("due_at") or _now())
-                    while nxt <= _now():
-                        nxt += step
-                    cur["due_at"] = nxt
-                    cur["status"] = "pending"
-                else:
-                    # A run that produced no answer (engine error, nothing returned, script exit
-                    # code) is "failed" even when the warning about it was delivered fine. Only the
-                    # delivery used to count, so a dead run showed "done".
-                    cur["status"] = ("cancelled" if stopped
-                                     else "done" if ok and not run_failed else "failed")
-            self._save(brain, data)
+            store = self._load(brain)
+            rec = self._record(store, rem.get('id'))
+            if rec is not None:
+                rec['fired_at'] = _now()
+                rec['result'] = (outcome.body or '')[:RESULT_KEEP]
+                rec['error'] = (outcome.error or ('' if delivered else send_err) or '')[:400]
+                status = rec.get('status')
+                if status == 'pending':
+                    self._reschedule(rec, outcome, slot, attempt, delivered)
+                elif (
+                    status == 'failed' and rem.get('retry_of') and delivered and not outcome.failed
+                ):
+                    # a retry of a failed firing (from Naota Core) worked
+                    rec['status'] = 'done'
+                # Any other status: the owner cancelled or paused it while it ran (a task can run
+                # for an hour). Only the result is recorded; rebuilding the schedule would bring
+                # a cancelled reminder back to life.
+            self._save(brain, store)
 
-    def _next_regular(self, rem: dict, now: float) -> float:
-        """Next regular firing of a repeating reminder after `now` (0 for a one-shot one)."""
-        cron = rem.get("cron")
-        if cron:
+    async def _fire_task(self, brain: str, rem: dict, slot, attempt: int) -> _Outcome:
+        rid = str(rem.get('id') or '')
+        text = rem.get('text', '')
+        level = muc_quyen_cua(rem)
+        options = {}
+        if rem.get('remember_last') and rem.get('result') and float(rem.get('fired_at') or 0) > 0:
+            stamp = _clock_text(rem.get('fired_at'))
+            options['previous'] = f'[{stamp}] ' + previous_result_text(str(rem.get('result') or ''))
+        lateness = _now() - float(rem.get('due_at') or _now())
+        if lateness >= _LATE_NOTICE_S:
+            options['late_s'] = lateness
+        partner = agent_slug(rem.get('agent'))
+        if partner:
+            options['agent'] = partner  # runs as the assistant it was made with
+        job = ledger_job(rid, slot)
+        body, err = '', ''
+        async with self.lock:
+            # Same once-only guard as a Kanban job (once_ledger.py): an outside action that went
+            # through, or whose outcome is unknown, in an earlier attempt of THIS firing is not
+            # repeated by a retry.
+            turn = turn_context.bind(
+                turn_context.make('reminder', chat_id=str(rem.get('chat_id') or ''), job=job)
+            )
+            run_token = _RUN_RID.set(rid)
             try:
-                return float(cron_util.cron_next(cron, now, VN_TZ()))
+                body, err = await self._scored_task_run(brain, rem, text, level, job, options)
+            finally:
+                _RUN_RID.reset(run_token)
+                turn_context.reset(turn)
+        body, meta = notice_text.split_block(body)
+        outcome = _Outcome(body=body, error=err, failed=not (body or '').strip())
+        if rid in self._stopped:
+            # stopped from the Tasks page: no retry, nothing posted
+            self._stopped.discard(rid)
+            outcome.stopped = True
+            outcome.error = localefmt.chu('đã dừng theo lệnh của bạn', 'stopped by you')
+        elif err and outcome.failed:
+            outcome.retry_at, reason = self._plan_retry(rem, err, attempt, job)
+            if reason:
+                outcome.error = f'{reason} | {err}'
+        self._compose_task_message(brain, rem, outcome, meta, attempt)
+        return outcome
+
+    async def _scored_task_run(self, brain, rem, text, level, job, options) -> tuple:
+        """Run the task inside a memory-writer span and the job scorecard, and let a repeating
+        job learn its read recipe afterwards. Returns (body, error)."""
+        rid = rem.get('id')
+        root = self.deps.brain_root(brain)
+        repeating = bool(rem.get('cron') or float(rem.get('repeat_min') or 0) > 0)
+        short_text = ' '.join(str(text or '').split())[:80]
+        # Memories written here are not stamped with whatever chat is open at the same time. The
+        # scorecard (job_scorecard.py) finds the lightest model that does this job: an empty answer
+        # counts against the model, an engine error does not, a stopped run counts for nothing.
+        writer = memory_control.background_writer(root, level)
+        with writer, job_scorecard.run(f"reminder:{rid or ''}", 'reminder', short_text) as score:
+            recipe_token = _RECIPE_JOB.set(job if repeating else '')
+            try:
+                body, err = await self._run_task(brain, text, level, **options)
+            finally:
+                _RECIPE_JOB.reset(recipe_token)
+            if repeating:
+                await self._learn_recipe(root, job, rem, text, level, body)
+            if rid in self._stopped:
+                pass
+            elif (body or '').strip():
+                score.ok()
+            elif err:
+                score.fail(job_scorecard.CAUSE_OTHER, str(err)[:120])
+            else:
+                score.fail(job_scorecard.CAUSE_MODEL, 'chạy xong mà không trả gì')
+        return body, err
+
+    async def _learn_recipe(self, root, job, rem, text, level, body) -> None:
+        """A repeating job records the read calls it made, to replay them next time
+        (job_recipes.py). Only an optimisation: any trouble here is logged, never fatal."""
+        worked = bool((body or '').strip()) and rem.get('id') not in self._stopped
+        try:
+            recipe_note = await asyncio.to_thread(
+                job_recipes.finish, root, job, ok=worked, task=text, mode=level
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f'[recipes] finish failed: {type(exc).__name__}: {exc}', file=sys.stderr)
+            return
+        if recipe_note:
+            print(f'[recipes] {job_recipes.base_job(job)}: {recipe_note}', file=sys.stderr)
+
+    def _compose_task_message(self, brain, rem, outcome: _Outcome, meta: dict, attempt: int):
+        """Decide what a task firing posts and what the bell shows."""
+        text = rem.get('text', '')
+        name = notice_text.short_name(rem.get('label') or text)
+        body, err = outcome.body, outcome.error
+        if body and channel_context.is_silent_report(body):
+            # A watcher with nothing to report: stored for review, not posted (same rule as
+            # scripts, but only when the flag opens or closes the answer, since prose may quote it).
+            outcome.post = False
+            return
+        if body:
+            # Only the result is posted. The job text is an internal prompt (paths, roles,
+            # procedure) and does not belong in the chat.
+            outcome.message = body.strip()
+            outcome.notice = _bell_notice('done', name, body, meta)
+            return
+        failed_lead = localefmt.chu(*_TASK_FAILED)
+        retries = len(RETRY_DELAYS_S)
+        if err and outcome.retry_at:
+            # Likely back in a few minutes: say so on the first failure only, stay quiet on the
+            # retries in between. The final outcome is always posted.
+            if attempt:
+                outcome.post = False
+                return
+            clock = _clock_text(outcome.retry_at)[:5]
+            outcome.message = (
+                failed_lead
+                + err[:300]
+                + '\n\n'
+                + localefmt.chu(
+                    f'Có vẻ là lỗi mạng. Naota tự thử lại lúc {clock} (lần 1/{retries}), '
+                    'việc đã gửi đi rồi thì không gửi lại.',
+                    f'This looks like a network error. Naota will try again at {clock} '
+                    f'(attempt 1 of {retries}); anything already sent is not sent again.',
+                )
+            )
+            outcome.notice = _bell_notice('retrying', name, err, meta, at=clock)
+            return
+        if not err:
+            outcome.message = localefmt.chu(
+                '⚠ Nhắc hẹn đã chạy nhưng không trả về nội dung.',
+                '⚠ The reminder ran but returned nothing.',
+            )
+            outcome.notice = _bell_notice('empty', name, '', meta)
+            return
+        outcome.message = failed_lead + err[:300]
+        outcome.notice = _bell_notice('failed', name, err, meta)
+        if 0 < attempt <= retries:
+            outcome.message += '\n\n' + localefmt.chu(
+                f'Đã thử lại {attempt} lần vẫn lỗi.', f'Still failing after {attempt} retries.'
+            )
+        report = self.deps.incident_hook
+        if report:
+            with contextlib.suppress(Exception):
+                report(
+                    'reminder',
+                    str(rem.get('id') or ''),
+                    brain=brain,
+                    title=str(rem.get('label') or text or '')[:160],
+                    error=err,
+                    request=text[:1500],
+                    chat=str(rem.get('chat_id') or ''),
+                )
+
+    async def _fire_script(self, brain: str, rem: dict) -> _Outcome:
+        script = rem.get('script', '')
+        async with self.script_lock:
+            stdout, stderr, code = await self._run_script(brain, script)
+        name = notice_text.short_name(rem.get('label') or rem.get('script'))
+        outcome = _Outcome(body=stdout, failed=code != 0)
+        if code != 0:
+            outcome.error = (stderr or stdout or '').strip()
+            tail = outcome.error[-1500:]
+            headline = localefmt.chu(
+                f"⚠ Job script '{rem.get('script')}' lỗi (exit {code})",
+                f"⚠ Script job '{rem.get('script')}' failed (exit {code})",
+            )
+            outcome.message = headline + (':\n' + tail if tail else '')
+            outcome.notice = _bell_notice('failed', name, tail, {})
+            return outcome
+        printed = (stdout or '').strip()
+        if not printed or SILENT_MARK in stdout:
+            outcome.post = False  # nothing printed, or asked for silence
+            return outcome
+        outcome.message, meta = notice_text.split_block(printed[:_SCRIPT_POST_MAX])
+        outcome.notice = _bell_notice('done', name, outcome.message, meta)
+        return outcome
+
+    async def _deliver(self, brain, rem, outcome: _Outcome, slot, attempt, started) -> tuple:
+        """Post a firing's message (with an optional voice note) and, for a task, the pictures it
+        made. Returns (sent, error)."""
+        mode = rem.get('mode', 'notify')
+        text = rem.get('text', '')
+        chat = rem.get('chat_id', '')
+        message = outcome.message
+        voice = ''
+        if rem.get('speak') and message and not message.startswith('⚠') and self.deps.make_voice:
+            # "read it to me": the same words as a voice note, linked under the message (a player
+            # on the web) and sent as a file where the channel needs one (Telegram).
+            try:
+                voice = (
+                    await self.deps.make_voice(brain, text if mode == 'notify' else message) or ''
+                )
+            except Exception as exc:
+                print(
+                    f'[reminders] voice note failed: {type(exc).__name__}: {exc}', file=sys.stderr
+                )
+            if voice:
+                message += _VOICE_LINK.format(voice)
+        is_warning = bool(outcome.error) or message.startswith('⚠')
+        # The card the web chat draws (dashboard/chat-viec.js). It has its own icon and title row,
+        # so the web copy drops the emoji and the "Reminder:" lead.
+        card = {
+            'kind': 'reminder',
+            'status': 'failed' if is_warning else 'done',
+            'title': str(rem.get('label') or text or '')[:160],
+            'id': str(rem.get('id') or ''),
+        }
+        if rem.get('call') and not is_warning:
+            card['call'] = '1'  # rings the open dashboard (dashboard/incoming-call.js)
+        if mode == 'notify':
+            web = text + (_VOICE_LINK.format(voice) if voice else '')
+        elif message.startswith('⚠ '):
+            web = message[2:]
+        else:
+            web = message
+        send = self.deps.send_telegram
+        try:
+            extras = self._send_extras(send, brain, rem, card, web, message, outcome, slot, attempt)
+            # Telegram is plain text: a task answer may carry NAOTA_* control blocks from the
+            # shared system prompt, which must not show up raw.
+            delivered, send_err = await send(
+                chat, channel_context.strip_control_blocks(message), **extras
+            )
+        except Exception as exc:
+            delivered, send_err = False, f'{type(exc).__name__}: {exc}'
+        if voice and self.deps.send_file:
+            try:
+                path = str(Path(self.deps.brain_root(brain)) / voice)
+                await self.deps.send_file(chat, path, brain)
+            except Exception as exc:
+                print(
+                    f'[reminders] voice note not sent: {type(exc).__name__}: {exc}', file=sys.stderr
+                )
+        if mode == 'task' and delivered and not is_warning and self.deps.send_file:
+            await self._post_run_pictures(brain, rem, outcome.body, started)
+        return delivered, send_err
+
+    @staticmethod
+    def _send_extras(send, brain, rem, card, web, message, outcome, slot, attempt) -> dict:
+        """The keyword arguments this sender understands, out of card, brain, dedup key, bell
+        notice and reply buttons."""
+        extras = {}
+        if _nhan_kw(send, 'viec'):
+            extras.update(viec=card, web=channel_context.strip_control_blocks(web))
+        if _nhan_kw(send, 'brain'):
+            # The reminder's own brain (an empty chat_id lands in its Naota Core) and one key per
+            # firing, so a send repeated after a crash is filed once. A network retry posts a new
+            # message about the same firing, so it gets its own key: otherwise the inbox would drop
+            # the answer as a duplicate of the error posted before it.
+            extras['brain'] = brain
+            extras['dedup'] = f"rem:{rem.get('id', '')}:{slot}" + (
+                f':r{attempt}' if attempt else ''
+            )
+        if outcome.notice and _nhan_kw(send, 'notice'):
+            extras['notice'] = outcome.notice
+        # NAOTA_ASK / NAOTA_CARD buttons become tap buttons on the owner's Telegram.
+        buttons = channel_context.reply_buttons(message)
+        if buttons and _nhan_kw(send, 'buttons'):
+            extras['buttons'] = buttons
+        return extras
+
+    def _reschedule(
+        self, rec: dict, outcome: _Outcome, slot, attempt: int, delivered: bool
+    ) -> None:
+        """Set what comes next for a pending reminder that just fired: a network retry of the
+        same firing, the next cron or repeat slot, or the end of a one-shot."""
+        expr = rec.get('cron')
+        every = int(rec.get('repeat_min') or 0)
+        if outcome.retry_at:
+            # Same slot (and so the same once-only key) as the firing it repeats.
+            rec.update(
+                retry_of=slot,
+                retry_count=attempt + 1,
+                due_at=float(outcome.retry_at),
+                status='pending',
+            )
+            return
+        _drop_retry(rec)
+        rec['last_slot'] = slot  # an incident retry reruns this firing under the same key
+        # Slots that went by while this firing waited or ran are skipped, as always, but counted
+        # and logged, so "every minute" quietly becoming every few minutes shows up.
+        skipped = missed_slots(rec, float(slot or 0), _now())
+        if skipped:
+            rec['missed_last'] = skipped
+            rec['missed_total'] = int(rec.get('missed_total') or 0) + skipped
+            rec['missed_at'] = _now()
+            print(
+                f"[reminders] {rec.get('id')}: {skipped} lần chạy bị lỡ vì lượt trước trễ/chạy lâu",
+                file=sys.stderr,
+            )
+        if expr:
+            try:
+                rec['due_at'] = cron_util.cron_next(expr, _now(), VN_TZ())
+                rec['status'] = 'pending'
+            except Exception as exc:
+                rec['status'] = 'failed'
+                rec['error'] = (rec.get('error', '') + f' | cron lỗi: {exc}')[:400]
+        elif every > 0:
+            # From the firing's own slot, not a retry's time, so retries do not shift the cycle.
+            start = float(slot or rec.get('due_at') or _now())
+            rec['due_at'] = _first_after(start, every * 60.0, _now())
+            rec['status'] = 'pending'
+        elif outcome.stopped:
+            rec['status'] = 'cancelled'
+        else:
+            # A run with no usable answer is failed even when the warning about it went out.
+            rec['status'] = 'done' if delivered and not outcome.failed else 'failed'
+
+    def _next_slot(self, rem: dict, now: float) -> float:
+        """The next regular firing of a repeating reminder after `now`; 0 for a one-shot."""
+        expr = rem.get('cron')
+        if expr:
+            try:
+                return float(cron_util.cron_next(expr, now, VN_TZ()))
             except Exception:
                 return 0.0
-        rep = int(rem.get("repeat_min") or 0)
-        if rep > 0:
-            step = rep * 60.0
-            nxt = float(rem.get("retry_of") or rem.get("due_at") or now)
-            while nxt <= now:
-                nxt += step
-            return nxt
-        return 0.0
+        every = int(rem.get('repeat_min') or 0)
+        if every <= 0:
+            return 0.0
+        start = float(rem.get('retry_of') or rem.get('due_at') or now)
+        return _first_after(start, every * 60.0, now)
 
-    def _retry_plan(self, rem: dict, err: str, attempt: int, job: str) -> tuple:
-        """(retry_at, note) for a task run that failed with `err` and no answer.
+    def _plan_retry(self, rem: dict, err: str, attempt: int, job: str) -> tuple:
+        """(retry_at, note) for a task run that failed with `err` and gave no answer.
 
-        retry_at > 0 schedules the next attempt of the same firing. No retry when the error is not
-        a network one, the retries are used up, the next regular firing comes first anyway, or an
-        outside action of this firing has an unknown outcome (the ledger could not tell whether it
-        went through; nobody is there to ask, so the owner checks). `note` explains that last case.
-        """
-        if rem.get("mode") != "task" or attempt >= len(RETRY_DELAYS_S) or not is_transient_error(err):
-            return 0.0, ""
+        retry_at > 0 schedules another attempt of the same firing. There is none when the error
+        is not a network one, the retries are used up, the next regular run comes about as soon,
+        or an outside action of this firing has an unknown outcome; nobody is there to ask, so
+        the owner checks, and `note` says why."""
+        if rem.get('mode') != 'task' or attempt >= len(RETRY_DELAYS_S):
+            return 0.0, ''
+        if not is_transient_error(err):
+            return 0.0, ''
         try:
-            unsure = once_ledger.unknowns(job)
-        except Exception as e:
-            print(f"[reminders] once ledger unreadable: {type(e).__name__}: {e}", file=sys.stderr)
-            unsure = []
-        if unsure:
-            what = "; ".join(str(u.get("target") or u.get("tool") or "") for u in unsure)[:300]
+            uncertain = once_ledger.unknowns(job)
+        except Exception as exc:
+            print(
+                f'[reminders] once ledger unreadable: {type(exc).__name__}: {exc}', file=sys.stderr
+            )
+            uncertain = []
+        if uncertain:
+            targets = '; '.join(str(u.get('target') or u.get('tool') or '') for u in uncertain)[
+                :300
+            ]
             return 0.0, localefmt.chu(
-                f"Không tự thử lại vì một thao tác ra ngoài có thể đã chạy ({what}). Kiểm tra rồi chạy lại bằng tay",
-                f"Not retried automatically: an outside action may already have gone through ({what}). "
-                "Check it, then run it again by hand")
+                'Không tự thử lại vì một thao tác ra ngoài có thể đã chạy '
+                f'({targets}). Kiểm tra rồi chạy lại bằng tay',
+                'Not retried automatically: an outside action may already have gone through '
+                f'({targets}). Check it, then run it again by hand',
+            )
         now = _now()
-        at = now + RETRY_DELAYS_S[attempt]
-        nxt = self._next_regular(rem, now)
-        if nxt and nxt <= at + 60:
-            return 0.0, ""       # the next scheduled run is about as soon: let it do the work
-        return at, ""
+        retry_at = now + RETRY_DELAYS_S[attempt]
+        upcoming = self._next_slot(rem, now)
+        if upcoming and upcoming <= retry_at + 60:
+            return 0.0, ''  # the scheduled run is about as close: it does the work
+        return retry_at, ''
 
     async def _run_script(self, brain: str, script: str):
-        """Job không-LLM: chạy script CÓ SẴN trong Naota/scripts, trả (stdout, stderr, exit_code).
-        exit_code=-1 nếu không chạy được (thiếu trình chạy / timeout / lỗi khởi tạo)."""
+        """Run a no-model job: a file from Naota/scripts. Returns (stdout, stderr, exit_code), with
+        exit_code -1 when it could not run (bad name, missing runner, start error, timeout)."""
         try:
-            rp = self._resolve_script(brain, script)
-        except ValueError as e:
-            return "", str(e), -1
-        runner = list(_SCRIPT_RUNNERS.get(rp.suffix.lower(), []))
+            path = self._script_path(brain, script)
+        except ValueError as exc:
+            return '', str(exc), -1
+        runner = _RUNNERS.get(path.suffix.lower())
         if runner:
-            exe = shutil.which(runner[0]) or runner[0]
-            if not (shutil.which(runner[0]) or Path(runner[0]).exists()):
-                return "", localefmt.chu(f"thiếu trình chạy '{runner[0]}' cho {rp.suffix}",
-                                         f"missing runner '{runner[0]}' for {rp.suffix}"), -1
-            argv = [exe] + runner[1:] + [str(rp)]
+            program = runner[0]
+            located = shutil.which(program)
+            if not located and not Path(program).exists():
+                return (
+                    '',
+                    localefmt.chu(
+                        f"thiếu trình chạy '{program}' cho {path.suffix}",
+                        f"missing runner '{program}' for {path.suffix}",
+                    ),
+                    -1,
+                )
+            argv = [located or program, *runner[1:], str(path)]
         else:
-            argv = [str(rp)]   # file thực thi có shebang (đã kiểm tra os.X_OK lúc tạo)
-        env = dict(os.environ)
-        env["NAOTA_BRAIN_ROOT"] = str(self.deps.brain_root(brain))
+            argv = [str(path)]  # an executable with a shebang, checked when the job was made
+        root = self.deps.brain_root(brain)
+        env = {**os.environ, 'NAOTA_BRAIN_ROOT': str(root)}
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv, cwd=self.deps.brain_root(brain), env=env,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                **winproc.kwargs_no_window())
-        except Exception as e:
-            return "", localefmt.chu(f"không chạy được script: {type(e).__name__}: {e}",
-                                     f"could not run the script: {type(e).__name__}: {e}"), -1
+            child = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=root,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **winproc.kwargs_no_window(),
+            )
+        except Exception as exc:
+            reason = f'{type(exc).__name__}: {exc}'
+            return (
+                '',
+                localefmt.chu(
+                    f'không chạy được script: {reason}', f'could not run the script: {reason}'
+                ),
+                -1,
+            )
         try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=SCRIPT_TIMEOUT_S)
+            raw_out, raw_err = await asyncio.wait_for(child.communicate(), timeout=_SCRIPT_WALL_S)
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            return "", localefmt.chu(f"script quá {SCRIPT_TIMEOUT_S}s → đã kill",
-                                     f"script exceeded {SCRIPT_TIMEOUT_S}s → killed"), -1
-        out = (out_b or b"").decode("utf-8", "replace")
-        err = (err_b or b"").decode("utf-8", "replace")
-        return out, err, (proc.returncode if proc.returncode is not None else -1)
+            with contextlib.suppress(Exception):
+                child.kill()
+            return (
+                '',
+                localefmt.chu(
+                    f'script quá {_SCRIPT_WALL_S}s → đã kill',
+                    f'script exceeded {_SCRIPT_WALL_S}s → killed',
+                ),
+                -1,
+            )
+        code = -1 if child.returncode is None else child.returncode
+        return _decode(raw_out), _decode(raw_err), code
 
-    async def _send_run_images(self, brain: str, rem: dict, body: str, t0: float) -> int:
-        """Send the pictures a `task` run made to the chat that asked, where the channel needs the file itself
-        (a scheduled ads report drawn as an image reached Zalo as text only, the picture stayed in the brain).
+    async def _post_run_pictures(self, brain: str, rem: dict, body: str, t0: float) -> int:
+        """Send the pictures a task run made to the chat that asked, on channels that need the
+        file (a scheduled ads report drawn as an image once reached Zalo as text only).
 
-        Only images the answer itself names and that were written during THIS run, so an old picture mentioned in
-        passing is not sent again; at most RUN_IMAGES_MAX of them, each under RUN_IMAGE_MAX_BYTES. The web chat shows
-        the embedded image already and `send_file` answers "no file channel" for it. A failed image never fails the
-        reminder: the text has gone out, the reason goes to the log. Returns how many were sent."""
+        Only images the answer names AND that were written during this run, at most
+        RUN_IMAGES_MAX, each under RUN_IMAGE_MAX_BYTES. The web chat already shows embedded images
+        and its send_file answers "no file channel". A picture that fails never fails the
+        reminder: the text is out, the reason is logged. Returns how many were sent."""
         try:
             root = str(self.deps.brain_root(brain))
-            files = channel_context.collect_turn_files(body or "", [], t0, cwd=root, vault_root=root)
-        except Exception as e:  # noqa: BLE001
-            print(f"[reminders] collecting run images failed: {type(e).__name__}: {e}", file=sys.stderr)
+            found = channel_context.collect_turn_files(
+                body or '', [], t0, cwd=root, vault_root=root
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f'[reminders] collecting run images failed: {type(exc).__name__}: {exc}',
+                file=sys.stderr,
+            )
             return 0
-        sent = 0
-        for f in files:
-            path = str((f.get("path") if isinstance(f, dict) else f) or "")
-            if sent >= RUN_IMAGES_MAX or Path(path).suffix.lower() not in RUN_IMAGE_EXTS:
+        delivered = 0
+        for item in found:
+            path = str((item.get('path') if isinstance(item, dict) else item) or '')
+            picture = Path(path)
+            if delivered >= RUN_IMAGES_MAX or picture.suffix.lower() not in _IMAGE_SUFFIXES:
                 continue
             try:
-                if Path(path).stat().st_size > RUN_IMAGE_MAX_BYTES:
+                if picture.stat().st_size > RUN_IMAGE_MAX_BYTES:
                     continue
-                res = await self.deps.send_file(rem.get("chat_id", ""), path, brain)
-                if isinstance(res, tuple) and res and res[0]:
-                    sent += 1
-                elif isinstance(res, tuple) and len(res) > 1 and res[1] not in ("no file channel", "no Telegram chat"):
-                    print(f"[reminders] image {Path(path).name} not sent: {res[1]}", file=sys.stderr)
-            except Exception as e:  # noqa: BLE001
-                print(f"[reminders] image {Path(path).name} not sent: {type(e).__name__}: {e}", file=sys.stderr)
-        return sent
+                answer = await self.deps.send_file(rem.get('chat_id', ''), path, brain)
+                if not isinstance(answer, tuple):
+                    continue
+                if answer and answer[0]:
+                    delivered += 1
+                elif len(answer) > 1 and answer[1] not in _QUIET_SEND_ERRORS:
+                    print(
+                        f'[reminders] image {picture.name} not sent: {answer[1]}', file=sys.stderr
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f'[reminders] image {picture.name} not sent: {type(exc).__name__}: {exc}',
+                    file=sys.stderr,
+                )
+        return delivered
 
-    async def _prefetch(self, brain: str, text: str, mq: str, job: str) -> str:
-        """Replay the recipe of a recurring job (job_recipes.py). Returns the block to add to the prompt, "" when
-        there is no usable recipe today or any step failed (the run then goes the normal way, recorded afresh)."""
+    async def _replay_recipe(self, brain: str, text: str, mq: str, job: str) -> str:
+        """Replay a repeating job's recipe of read calls (job_recipes.py) before the model starts.
+        Returns the prompt block with the results, or '' when there is no usable recipe today or
+        a step failed (the run then goes the normal way and is recorded afresh)."""
         try:
             root = self.deps.brain_root(brain)
             job_recipes.begin(job)
-            steps = job_recipes.plan(await asyncio.to_thread(job_recipes.load, root, job), text, mq)
+            recipe = await asyncio.to_thread(job_recipes.load, root, job)
+            steps = job_recipes.plan(recipe, text, mq)
             if not steps:
-                return ""
+                return ''
             import mcp_hub
-            job_recipes.pause(job)
-            results, reason = None, "failed"
-            try:
-                _tools, route = await mcp_hub.discover_all(mq, vault_root=root)
-                results, reason = await asyncio.wait_for(job_recipes.replay(steps, route), timeout=PREFETCH_TIMEOUT_S)
-            except Exception as e:  # noqa: BLE001 - any trouble: run the normal way
-                print(f"[recipes] replay failed for {job_recipes.base_job(job)}: {type(e).__name__}: {e}",
-                      file=sys.stderr)
-            await asyncio.to_thread(job_recipes.replay_done, root, job, bool(results), reason, steps)
-            return job_recipes.prompt_block(results) if results else ""
-        except Exception as e:  # noqa: BLE001 - a recipe is an optimisation, never a reason to fail the job
-            print(f"[recipes] prefetch skipped: {type(e).__name__}: {e}", file=sys.stderr)
-            return ""
 
-    async def _agent_model(self, brain: str, agent: str) -> Optional[dict]:
-        """{provider, model, reasoning} of the assistant a reminder runs as, None to keep the background model."""
-        if not (agent and self.deps.agent_job_spec and self.deps.aux_swap_spec):
+            job_recipes.pause(job)
+            results, reason = None, 'failed'
+            try:
+                _specs, route = await mcp_hub.discover_all(mq, vault_root=root)
+                results, reason = await asyncio.wait_for(
+                    job_recipes.replay(steps, route), timeout=_RECIPE_REPLAY_TIMEOUT_S
+                )
+            except Exception as exc:  # noqa: BLE001 - fall back to the normal run
+                print(
+                    f'[recipes] replay failed for {job_recipes.base_job(job)}: '
+                    f'{type(exc).__name__}: {exc}',
+                    file=sys.stderr,
+                )
+            await asyncio.to_thread(
+                job_recipes.replay_done, root, job, bool(results), reason, steps
+            )
+            if not results:
+                return ''
+            return job_recipes.prompt_block(results)
+        except Exception as exc:  # noqa: BLE001 - an optimisation never fails the job
+            print(f'[recipes] prefetch skipped: {type(exc).__name__}: {exc}', file=sys.stderr)
+            return ''
+
+    async def _assistant_model(self, brain: str, agent: str) -> Optional[dict]:
+        """{provider, model, reasoning} of the assistant a job runs as; None keeps the background
+        model."""
+        if not agent or not self.deps.agent_job_spec or not self.deps.aux_swap_spec:
             return None
         try:
-            # Worker thread: it reads the assistant's file, like build_agent_prompt.
-            spec = await asyncio.to_thread(self.deps.agent_job_spec, brain, agent)
-        except Exception as e:  # noqa: BLE001 - the job still runs, on the background model
-            print(f"[reminders] assistant '{agent}' model unreadable, background model: {type(e).__name__}: {e}",
-                  file=sys.stderr)
+            # on a worker thread: it reads the assistant's file
+            model_spec = await asyncio.to_thread(self.deps.agent_job_spec, brain, agent)
+        except Exception as exc:  # noqa: BLE001 - the job still runs on the background model
+            print(
+                f"[reminders] assistant '{agent}' model unreadable, background model: "
+                f'{type(exc).__name__}: {exc}',
+                file=sys.stderr,
+            )
             return None
-        return spec if isinstance(spec, dict) and spec.get("provider") else None
+        if isinstance(model_spec, dict) and model_spec.get('provider'):
+            return model_spec
+        return None
 
-    async def _run_task(self, brain: str, text: str, muc_quyen: str = "", previous: str = "",
-                        late_s: float = 0.0, intro: str = "", agent: str = ""):
-        """mode 'task': tới giờ chạy engine làm việc user đã hẹn. Trả (kết_quả, lỗi).
+    async def _system_prompt(self, brain: str, agent: str) -> tuple:
+        """(prompt, as_agent). A job made in a partner chat works as that assistant (role, body,
+        memory, owner rules); if the assistant is gone it runs as plain Naota. Both prompts are
+        built on a worker thread: building reads every skill, agent and plugin of the brain, and on
+        the event loop that froze the whole server for seconds."""
+        system, as_partner = None, False
+        if agent and self.deps.build_agent_prompt:
+            try:
+                system = await asyncio.to_thread(self.deps.build_agent_prompt, brain, agent)
+                as_partner = True
+            except Exception as exc:
+                print(
+                    f"[reminders] assistant '{agent}' unavailable, running as Naota: "
+                    f'{type(exc).__name__}: {exc}',
+                    file=sys.stderr,
+                )
+                system = None
+        if system is None:
+            try:
+                system = await asyncio.to_thread(self.deps.build_system_prompt, brain)
+            except Exception:
+                system = ''
+        return system, as_partner
 
-        Mức quyền quyết định nó được chạm tới đâu, khớp với ba mức của loop:
-          suggest - chỉ đọc (đọc file, đọc kết nối trong trang Kết nối của Naota), không ghi gì. Connector gắn
-                    vào tài khoản Claude (mcp__claude_ai_*) chỉ dùng được ở Toàn quyền
-          auto    - thêm quyền ghi file trong vault, hub vẫn chặn nhóm tool nguy hiểm
-          full    - toàn quyền: mọi tool, mọi MCP đã đấu, gồm cả nhóm hành động ra ngoài
-        """
+    def _allowed_tools(self, level: str) -> list:
+        """File tools for the level plus the MCP name patterns. Bash, Web and Task are not in it,
+        so a lighter run cannot reach them."""
+        tools = list(self.deps.safe_tools if level == 'auto' else self.deps.readonly_tools)
+        if self.deps.mcp_allow_patterns:
+            with contextlib.suppress(Exception):
+                tools.extend(self.deps.mcp_allow_patterns() or [])
+        return tools
+
+    async def _run_task(
+        self,
+        brain: str,
+        text: str,
+        muc_quyen: str = '',
+        previous: str = '',
+        late_s: float = 0.0,
+        intro: str = '',
+        agent: str = '',
+    ):
+        """Run the job of a task reminder now. Returns (result, error).
+
+        The level bounds its reach, as for loops: suggest reads (files, and the connections on
+        Naota's Connections page; connectors tied to the Claude account need full), auto may
+        also write files in the vault while the hub still blocks risky tools, full may use every
+        tool and connected MCP, outside actions included."""
         if turn_context.current() is None:
-            # A webhook event (and any other caller with no turn of its own) runs as a background job, never as the
-            # owner's chat: owner-only tools such as the Mine tab tell the two apart by the turn.
-            tok = turn_context.bind(turn_context.make("background"))
+            # Callers without a turn of their own (a webhook event, for one) run as background
+            # work, never as the owner's chat: owner-only tools tell the two apart by the turn.
+            token = turn_context.bind(turn_context.make('background'))
             try:
                 return await self._run_task(brain, text, muc_quyen, previous, late_s, intro, agent)
             finally:
-                turn_context.reset(tok)
-        mq = str(muc_quyen or "").strip().lower()
-        if mq not in VALID_MUC_QUYEN:
-            mq = MUC_QUYEN_MAC_DINH
-        sysprompt = None
-        as_agent = False
-        if agent and self.deps.build_agent_prompt:
-            # a reminder made in a partner chat does its job as that assistant (role, file body, memory,
-            # owner rules). The assistant deleted since -> plain Naota, so the job still runs.
-            try:
-                # Worker thread, like build_system_prompt below.
-                sysprompt = await asyncio.to_thread(self.deps.build_agent_prompt, brain, agent)
-                as_agent = True
-            except Exception as e:
-                print(f"[reminders] assistant '{agent}' unavailable, running as Naota: {type(e).__name__}: {e}",
-                      file=sys.stderr)
-                sysprompt = None
-        if sysprompt is None:
-            try:
-                # built on a worker thread. It reads every skill, agent and plugin of the brain; on the event loop it
-                # froze the whole server for 2 to 5 s on the owner's VPS (GET /health/loop).
-                sysprompt = await asyncio.to_thread(self.deps.build_system_prompt, brain)
-            except Exception:
-                sysprompt = ""
-        if mq == "full":
-            # TOÀN QUYỀN: không allowlist → mọi tool + mọi MCP đã đấu (mirror nhánh full của
-            # loop). Đây là mức DUY NHẤT làm được việc user hẹn kiểu "tới giờ thì gửi/đăng/đặt":
-            # nhóm tool hành động ra ngoài bị hub xếp loại nguy hiểm nên hai mức dưới không
-            # những gọi không được mà còn KHÔNG NHÌN THẤY nó.
-            cli = claude_engine(system_prompt=sysprompt, cwd=self.deps.brain_root(brain),
-                                tag=_engine_tag(), allowed_tools=None)
-            if self.deps.apply_mcp:
-                try:
-                    # brain BẮT BUỘC ở nhánh ungated: plugin in-process nạp ở đây và cần biết
-                    # vault nào, thiếu thì nó rơi về brain mặc định.
-                    self.deps.apply_mcp(cli, mode="full", brain=brain)
-                except TypeError:
-                    self.deps.apply_mcp(cli)
-        else:
-            # allowlist = file tools + pattern MCP. Bash/Web/Task KHÔNG có trong list → tự bị
-            # chặn (mirror nhánh suggest/auto của loop).
-            base = self.deps.safe_tools if mq == "auto" else self.deps.readonly_tools
-            tools = list(base)
-            if self.deps.mcp_allow_patterns:
-                try:
-                    tools += list(self.deps.mcp_allow_patterns() or [])
-                except Exception:
-                    pass
-            cli = claude_engine(system_prompt=sysprompt, cwd=self.deps.brain_root(brain),
-                                tag=_engine_tag(), allowed_tools=tools)
-            if self.deps.apply_mcp:
-                try:
-                    self.deps.apply_mcp(cli, mode=mq, brain=brain)   # hub ENFORCE theo mức
-                except TypeError:
-                    self.deps.apply_mcp(cli)
-            else:
-                mcpf = _empty_mcp_file()
-                if mcpf:
-                    cli.mcp_config = mcpf
-                    cli.mcp_strict = True
-        spec = await self._agent_model(brain, agent) if as_agent else None
-        if spec:
-            # The assistant's own model at its own effort first, then the usage order's fallbacks at their own settings.
-            cli = self.deps.aux_swap_spec(cli, mq, "reminder", spec)
-        else:
-            cli = aux_engine.apply(self.deps, cli, mode=mq, tag="reminder")
-        # Trần chung cho fork nền (mặc định không giới hạn, env NAOTA_BG_MAX_WALL_S). Số cứng 300s cũ
-        # từng giết việc lịch thật đang chạy dở - xem doc tại aux_engine.bg_max_wall_s.
-        cli.max_wall_s = aux_engine.bg_max_wall_s()
-        if not cli.is_available():
-            return "", localefmt.chu("Claude CLI chưa cài", "Claude CLI is not installed")
-        limits = {
-            "suggest": ("Permission level of this scheduled job: READ ONLY. You may read real data through MCP "
-                        "and read files; do NOT write files and do NOT act outside. Anything that needs an "
-                        "action, describe it for the owner to do."),
-            "auto": ("Permission level of this scheduled job: MAY WRITE FILES. Read real data through MCP and "
-                     "write draft files in the vault, but do NOT create orders, spend money, run ads, publish "
-                     "posts or send messages outside."),
-            # No "be careful" speech: the owner was warned when creating it and chose this level. Say the one thing the
-            # model cannot infer: nobody sits next to this run, so asking back is asking into the void.
-            "full": ("Permission level of this scheduled job: FULL. The owner granted it, so do the job with the "
-                     "connected tools, outside actions included. Nobody is there to approve or answer a question "
-                     "at this step: if you can do it, do it and report what you did; if you cannot, say plainly "
-                     "it was not done and why. Never ask back and wait."),
-        }[mq]
-        # Owner, 2026-11-19 (bell redesign): the bell reads the headline this run writes, and a run that repeats and
-        # found nothing new stays out of the chat (`[SILENT]`, same rule as script jobs).
-        recurring = bool(_RECIPE_JOB.get())
-        silent = ("\n\nThis job repeats. If its task is to watch or check for something and this run found "
-                  "nothing new and nothing that needs the owner, answer only [SILENT]. A job whose task is to "
-                  "send a report always reports.") if recurring else ""
-        # `intro`: another caller of this runner, such as a webhook, says what woke it.
-        prompt = (
-            (intro or "SCHEDULED JOB - the time the owner set has come.")
-            + " Do the work below, then WRITE a SHORT answer like a chat message to the owner "
-            "(in the language the job is written in, no tables, no long dashes). Report what came out, "
-            "not what you are about to do. "
-            + limits + silent + "\n\n" + notice_text.PROMPT + "\n\n"
-            "Job:\n" + text
-            + task_context_note(previous, late_s)
+                turn_context.reset(token)
+        level = _normalize_level(muc_quyen)
+        system, as_partner = await self._system_prompt(brain, agent)
+        # Full has no allowlist: every tool and connected MCP. It is the only level that can do
+        # "at that time, send / post / book", because the hub ranks outside actions as risky and
+        # the lighter levels neither call nor even see them.
+        tools = None if level == 'full' else self._allowed_tools(level)
+        engine = claude_engine(
+            system_prompt=system,
+            cwd=self.deps.brain_root(brain),
+            tag=_engine_tag(),
+            allowed_tools=tools,
         )
-        recipe_job = _RECIPE_JOB.get()
-        if recipe_job:
-            prompt += await self._prefetch(brain, text, mq, recipe_job)
-        out, err = "", ""
-        try:
-            async for ev in cli.query(prompt):
-                if ev["type"] == "final":
-                    out = ev.get("content", "") or out
-                elif ev["type"] == "error":
-                    err = ev.get("content", "") or err
-        except Exception as e:
-            err = f"{type(e).__name__}: {e}"
-        if as_agent and out and self.deps.finish_agent_run:
+        if self.deps.apply_mcp:
+            try:
+                # The brain is required: in-process plugins load here and need to know which
+                # vault, or they fall back to the default brain. The hub enforces the level.
+                self.deps.apply_mcp(engine, mode=level, brain=brain)
+            except TypeError:
+                self.deps.apply_mcp(engine)
+        elif tools is not None:
+            empty_config = _empty_mcp_file()
+            if empty_config:
+                engine.mcp_config = empty_config
+                engine.mcp_strict = True
+        model_spec = await self._assistant_model(brain, agent) if as_partner else None
+        if model_spec:
+            # the assistant's own model and effort first, then the usual fallbacks
+            engine = self.deps.aux_swap_spec(engine, level, 'reminder', model_spec)
+        else:
+            engine = aux_engine.apply(self.deps, engine, mode=level, tag='reminder')
+        # Shared cap for background forks (none by default, NAOTA_BG_MAX_WALL_S); see
+        # aux_engine.bg_max_wall_s for why the old fixed limit went.
+        engine.max_wall_s = aux_engine.bg_max_wall_s()
+        if not engine.is_available():
+            return '', localefmt.chu('Claude CLI chưa cài', 'Claude CLI is not installed')
+        replay_key = _RECIPE_JOB.get()
+        # The bell reads the headline this run writes; a repeating run with nothing new stays quiet.
+        opening = intro or 'SCHEDULED JOB - the time the owner set has come.'
+        parts = [
+            opening,
+            _ANSWER_STYLE,
+            _LEVEL_RULES[level],
+            _QUIET_RULE if replay_key else '',
+            '\n\n',
+            notice_text.PROMPT,
+            '\n\nJob:\n',
+            text,
+            task_context_note(previous, late_s),
+        ]
+        if replay_key:
+            parts.append(await self._replay_recipe(brain, text, level, replay_key))
+        out, err = await _collect(engine, ''.join(parts))
+        if as_partner and out and self.deps.finish_agent_run:
             try:
                 out = self.deps.finish_agent_run(brain, agent, text, out)
-            except Exception as e:
-                print(f"[reminders] assistant run log failed: {type(e).__name__}: {e}", file=sys.stderr)
+            except Exception as exc:
+                print(
+                    f'[reminders] assistant run log failed: {type(exc).__name__}: {exc}',
+                    file=sys.stderr,
+                )
         return out, err
 
-    # ── router ──
+    # ---- HTTP ----
+
+    async def _locked(self, action, *args, **kwargs):
+        """Run a synchronous store action while holding the store lock."""
+        async with self._io:
+            return action(*args, **kwargs)
+
     def _make_router(self) -> APIRouter:
         router = APIRouter()
 
-        @router.get("/reminders")
-        def reminders_list(brain: str = Query("brain")):
-            rems = sorted(self._load(brain).get("reminders", []),
-                          key=lambda r: float(r.get("due_at", 0)))
-            tz = VN_TZ()            # once for the whole request, not once per reminder
-            pending = [self._view(r, tz) for r in rems if r.get("status") == "pending"]
-            paused = [self._view(r, tz) for r in rems if r.get("status") == "paused"]
-            # Cut to the 30 that are returned BEFORE rendering: the store keeps hundreds of finished reminders.
-            history = [self._view(r, tz) for r in [r for r in rems if r.get("status") not in LIVE_STATUSES][-30:]]
-            ready, why = self.notify_status()
-            return {"pending": pending, "paused": paused, "history": history,
-                    "counts": {"pending": len(pending)},
-                    "notify": {"ok": ready, "error": why}}
+        @router.get('/reminders')
+        def reminders_list(brain: str = Query('brain')):
+            ordered = sorted(
+                self._load(brain).get('reminders', []), key=lambda r: float(r.get('due_at', 0))
+            )
+            zone = VN_TZ()  # once per request
+            groups = {'pending': [], 'paused': [], 'closed': []}
+            for rem in ordered:
+                status = rem.get('status')
+                groups[status if status in _LIVE else 'closed'].append(rem)
+            # Only the 30 returned are rendered; the store keeps hundreds of finished ones.
+            groups['closed'] = groups['closed'][-30:]
+            shown = {key: [self._view(r, zone) for r in group] for key, group in groups.items()}
+            ready, reason = self.notify_status()
+            return {
+                'pending': shown['pending'],
+                'paused': shown['paused'],
+                'history': shown['closed'],
+                'counts': {'pending': len(shown['pending'])},
+                'notify': {'ok': ready, 'error': reason},
+            }
 
-        @router.post("/reminders")
+        @router.post('/reminders')
         async def reminders_add(payload: dict = Body(None)):
-            """Tạo nhắc hẹn / job. Agent gọi bằng curl JSON từ localhost (miễn đăng nhập qua
-            _AUTH_LOCAL_EXACT). Body: {"text", (một trong) "delay_min"|"at"|"due_at"|"cron",
-            ["chat_id","mode"(notify|task|script),"script","repeat_min","label","brain"]}."""
-            p = payload or {}
-            brain = str(p.get("brain") or "brain")
-            # Body thiếu 'brain' → rơi Brain Default. Sau khi recipe curl (channel_context) và tool
-            # naota_schedule đều gắn brain, thiếu brain là BẤT THƯỜNG (model quên) → log để soi chứ
-            # KHÔNG chặn (giữ tương thích caller cũ/thủ công cố ý dùng default). Đây từng là bug câm
-            # "chat brain khác nhưng nhắc hẹn vẫn vào default".
-            if not str(p.get("brain") or "").strip():
-                print(f"[reminders] POST thiếu 'brain' → Brain Default (created_by="
-                      f"{p.get('created_by') or 'user'}, text={str(p.get('text'))[:40]!r})", file=sys.stderr)
+            """Create a reminder or job. The engine calls it with curl from localhost (no sign-in,
+            see _AUTH_LOCAL_EXACT). Body: {"text", one of "delay_min" | "at" | "due_at" | "cron",
+            and optionally "chat_id", "mode" (notify|task|script), "script", "repeat_min",
+            "label", "brain"}."""
+            body = payload or {}
+            if not str(body.get('brain') or '').strip():
+                # Lands in the default brain, as it always did, but logged: every caller now
+                # sends its brain, so a missing one means a model forgot it (this used to put
+                # reminders from another brain's chat into the default one without a trace).
+                print(
+                    "[reminders] POST thiếu 'brain' → Brain Default (created_by="
+                    f"{body.get('created_by') or 'user'}, text={str(body.get('text'))[:40]!r})",
+                    file=sys.stderr,
+                )
+            fields = {
+                key: body.get(key, fallback)
+                for key, fallback in (
+                    ('delay_min', None),
+                    ('at', None),
+                    ('due_at', None),
+                    ('cron', None),
+                    ('script', ''),
+                    ('chat_id', ''),
+                    ('mode', 'notify'),
+                    ('repeat_min', 0),
+                    ('label', ''),
+                    ('muc_quyen', None),
+                )
+            }
+            for flag in ('remember_last', 'speak', 'call'):
+                fields[flag] = _truthy(body.get(flag))
             try:
-                async with self._io:
-                    rem = self._create(
-                        brain, p.get("text"),
-                        delay_min=p.get("delay_min"), at=p.get("at"), due_at=p.get("due_at"),
-                        cron=p.get("cron"), script=p.get("script", ""),
-                        chat_id=p.get("chat_id", ""), mode=p.get("mode", "notify"),
-                        repeat_min=p.get("repeat_min", 0), label=p.get("label", ""),
-                        created_by=str(p.get("created_by") or "user"),
-                        allow_no_channel=bool(p.get("allow_no_channel") or False),
-                        muc_quyen=p.get("muc_quyen"),
-                        remember_last=_truthy(p.get("remember_last")),
-                        speak=_truthy(p.get("speak")),
-                        call=_truthy(p.get("call")),
-                        bot_id=str(p.get("bot_id") or ""),
-                        agent=str(p.get("agent") or ""),
-                    )
-            except NotifyNotReady as e:
-                # can_force: chỗ gọi (dashboard/chat) hỏi lại người dùng rồi tạo tiếp với
-                # allow_no_channel=true. KHÔNG tự bỏ qua hộ - thiếu kênh là điều người dùng cần biết.
-                return {"ok": False, "error": str(e), "need": "telegram", "can_force": True}
-            except ValueError as e:
-                return {"ok": False, "error": str(e)}
-            except Exception as e:
-                return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            return {"ok": True, "id": rem["id"], "mode": rem["mode"],
-                    "due_at": rem["due_at"], "due_human": _fmt_vn(rem["due_at"]),
-                    "cron": rem["cron"], "repeat_min": rem["repeat_min"],
-                    "muc_quyen": rem.get("muc_quyen"),
-                    "remember_last": rem.get("remember_last", False),
-                    "speak": rem.get("speak", False),
-                    "call": rem.get("call", False),
-                    "next_runs": next_runs(rem["cron"]) if rem["cron"] else [],
-                    # Kèm lời đọc để chỗ gọi (chat) nhắc lại lịch bằng tiếng Việt, khỏi bắt user
-                    # tự dịch "0 7 * * *".
-                    "cron_human": cron_util.describe_cron(rem["cron"]) if rem["cron"] else ""}
+                rem = await self._locked(
+                    self._create,
+                    str(body.get('brain') or 'brain'),
+                    body.get('text'),
+                    created_by=str(body.get('created_by') or 'user'),
+                    allow_no_channel=bool(body.get('allow_no_channel') or False),
+                    bot_id=str(body.get('bot_id') or ''),
+                    agent=str(body.get('agent') or ''),
+                    **fields,
+                )
+            except NotifyNotReady as exc:
+                # The caller asks the owner, then retries with allow_no_channel=true. Never
+                # skipped on the owner's behalf: a missing channel is something they must know.
+                return {'ok': False, 'error': str(exc), 'need': 'telegram', 'can_force': True}
+            except ValueError as exc:
+                return {'ok': False, 'error': str(exc)}
+            except Exception as exc:
+                return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+            expr = rem['cron']
+            answer = {'ok': True}
+            answer.update((key, rem[key]) for key in ('id', 'mode', 'due_at'))
+            answer['due_human'] = _clock_text(rem['due_at'])
+            answer.update(cron=expr, repeat_min=rem['repeat_min'], muc_quyen=rem.get('muc_quyen'))
+            for flag in ('remember_last', 'speak', 'call'):
+                answer[flag] = rem.get(flag, False)
+            answer['next_runs'] = next_runs(expr) if expr else []
+            # the schedule in words, so the chat can read it back instead of "0 7 * * *"
+            answer['cron_human'] = cron_util.describe_cron(expr) if expr else ''
+            return answer
 
-        @router.get("/reminders/scripts")
-        def reminders_scripts(brain: str = Query("brain")):
-            """Liệt kê script chạy được (job không-LLM) đặt trong <brain>/Naota/scripts.
-            Tự tạo thư mục nếu chưa có để user biết chỗ bỏ file vào."""
-            d = self._scripts_dir(brain)
-            try:
-                d.mkdir(parents=True, exist_ok=True)
-            except Exception:
-                pass
-            out = []
-            try:
-                for f in sorted(d.iterdir()):
-                    if f.is_file() and (f.suffix.lower() in _SCRIPT_RUNNERS or os.access(f, os.X_OK)):
-                        out.append({"name": f.name, "size": f.stat().st_size,
-                                    "runner": f.suffix.lower().lstrip(".") or "exec"})
-            except Exception:
-                pass
-            return {"dir": str(d), "scripts": out}
+        @router.get('/reminders/scripts')
+        def reminders_scripts(brain: str = Query('brain')):
+            """The runnable files in <brain>/Naota/scripts. The folder is created when missing, so
+            the owner can see where to put them."""
+            folder = self._script_folder(brain)
+            with contextlib.suppress(Exception):
+                folder.mkdir(parents=True, exist_ok=True)
+            listed = []
+            with contextlib.suppress(Exception):
+                for entry in sorted(folder.iterdir()):
+                    suffix = entry.suffix.lower()
+                    runnable = suffix in _RUNNERS or os.access(entry, os.X_OK)
+                    if entry.is_file() and runnable:
+                        size = entry.stat().st_size
+                        kind = suffix.lstrip('.') or 'exec'
+                        listed.append({'name': entry.name, 'size': size, 'runner': kind})
+            return {'dir': str(folder), 'scripts': listed}
 
-        @router.post("/reminders/cancel")
-        async def reminders_cancel(id: str = Form(...), brain: str = Form("brain")):
-            async with self._io:
-                hit = self.cancel(brain, id)
-            return {"ok": hit, "error": ("" if hit else "not found")}
+        @router.post('/reminders/cancel')
+        async def reminders_cancel(id: str = Form(...), brain: str = Form('brain')):
+            return _hit(await self._locked(self.cancel, brain, id))
 
-        @router.post("/reminders/update")
-        async def reminders_update(id: str = Form(...), brain: str = Form("brain"),
-                                   text: str = Form(None), label: str = Form(None),
-                                   mode: str = Form(None), chat_id: str = Form(None),
-                                   cron: str = Form(None), at: str = Form(None),
-                                   delay_min: str = Form(None), due_at: str = Form(None),
-                                   muc_quyen: str = Form(None), remember_last: str = Form(None),
-                                   speak: str = Form(None), call: str = Form(None),
-                                   agent: str = Form(None)):
-            """Sửa nhắc/lịch đang chờ (trang Việc định kỳ: nút Sửa). Bỏ trống trường nào thì giữ
-            nguyên trường đó; truyền cron HOẶC at/delay_min/due_at để đổi thời điểm."""
-            async with self._io:
-                return self.update(brain, id, text=text, label=label, mode=mode, chat_id=chat_id,
-                                   cron=cron, at=at, delay_min=delay_min, due_at=due_at,
-                                   muc_quyen=muc_quyen, remember_last=remember_last, speak=speak, call=call,
-                                   agent=agent)
+        @router.post('/reminders/update')
+        async def reminders_update(
+            id: str = Form(...),
+            brain: str = Form('brain'),
+            text: str = Form(None),
+            label: str = Form(None),
+            mode: str = Form(None),
+            chat_id: str = Form(None),
+            cron: str = Form(None),
+            at: str = Form(None),
+            delay_min: str = Form(None),
+            due_at: str = Form(None),
+            muc_quyen: str = Form(None),
+            remember_last: str = Form(None),
+            speak: str = Form(None),
+            call: str = Form(None),
+            agent: str = Form(None),
+        ):
+            """Edit a live reminder (Tasks page, Edit). A field left empty stays as it is; send
+            cron, or at / delay_min / due_at, to change the time."""
+            return await self._locked(
+                self.update,
+                brain,
+                id,
+                text=text,
+                label=label,
+                mode=mode,
+                chat_id=chat_id,
+                cron=cron,
+                at=at,
+                delay_min=delay_min,
+                due_at=due_at,
+                muc_quyen=muc_quyen,
+                remember_last=remember_last,
+                speak=speak,
+                call=call,
+                agent=agent,
+            )
 
-        @router.post("/reminders/pause")
-        async def reminders_pause(id: str = Form(...), brain: str = Form("brain"), paused: str = Form("1")):
-            """Pause (paused=1) or resume (paused=0) a live reminder (Tasks page switch)."""
-            async with self._io:
-                return self.pause(brain, id, _truthy(paused))
+        @router.post('/reminders/pause')
+        async def reminders_pause(
+            id: str = Form(...), brain: str = Form('brain'), paused: str = Form('1')
+        ):
+            """paused=1 pauses, paused=0 resumes (the Tasks page switch)."""
+            return await self._locked(self.pause, brain, id, _truthy(paused))
 
-        @router.post("/reminders/skip")
-        async def reminders_skip(id: str = Form(...), brain: str = Form("brain")):
-            """Skip the next run of a repeating reminder (Tasks page menu)."""
-            async with self._io:
-                return self.skip(brain, id)
+        @router.post('/reminders/skip')
+        async def reminders_skip(id: str = Form(...), brain: str = Form('brain')):
+            """Move a repeating reminder past its next run (Tasks page menu)."""
+            return await self._locked(self.skip, brain, id)
 
-        @router.post("/reminders/run-now")
-        async def reminders_run_now(id: str = Form(...), brain: str = Form("brain")):
-            """Run a reminder now, outside its schedule (Tasks page run button)."""
+        @router.post('/reminders/run-now')
+        async def reminders_run_now(id: str = Form(...), brain: str = Form('brain')):
+            """Run it now, off schedule (Tasks page run button)."""
             return await self.run_now(brain, id)
 
-        @router.post("/reminders/stop")
+        @router.post('/reminders/stop')
         async def reminders_stop(id: str = Form(...)):
-            """Stop the run of one reminder that is going now (Tasks page stop button)."""
+            """End the run going now (Tasks page stop button)."""
             return self.stop(id)
 
-        @router.post("/reminders/delete")
-        async def reminders_delete(id: str = Form(...), brain: str = Form("brain")):
-            """Xoá HẲN một mục (khác /reminders/cancel: cancel giữ lại trong lịch sử)."""
-            async with self._io:
-                hit = self.delete(brain, id)
-            return {"ok": hit, "error": ("" if hit else "not found")}
+        @router.post('/reminders/delete')
+        async def reminders_delete(id: str = Form(...), brain: str = Form('brain')):
+            """Remove a record for good (/reminders/cancel keeps it in the history)."""
+            return _hit(await self._locked(self.delete, brain, id))
 
-        @router.post("/reminders/move")
-        async def reminders_move(id: str = Form(...), from_brain: str = Form(...),
-                                 to_brain: str = Form(...)):
-            async with self._io:
-                return self.move(from_brain, to_brain, id)
+        @router.post('/reminders/move')
+        async def reminders_move(
+            id: str = Form(...), from_brain: str = Form(...), to_brain: str = Form(...)
+        ):
+            return await self._locked(self.move, from_brain, to_brain, id)
 
-        @router.post("/reminders/clear")
-        async def reminders_clear(brain: str = Form("brain")):
-            """Dọn lịch sử (giữ lại các nhắc đang chờ)."""
-            async with self._io:
-                data = self._load(brain)
-                data["reminders"] = [r for r in data.get("reminders", [])
-                                     if r.get("status") in LIVE_STATUSES]
-                self._save(brain, data)
-            return {"ok": True}
+        @router.post('/reminders/clear')
+        async def reminders_clear(brain: str = Form('brain')):
+            """Clear the history; live reminders stay."""
+            await self._locked(self._clear_history, brain)
+            return {'ok': True}
 
         return router
 
-
-def _truthy(v) -> bool:
-    """Form fields arrive as strings ("true", "1", "on"); JSON as booleans."""
-    if isinstance(v, bool):
-        return v
-    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+    def _clear_history(self, brain: str) -> None:
+        store = self._load(brain)
+        store['reminders'] = [r for r in store.get('reminders', []) if r.get('status') in _LIVE]
+        self._save(brain, store)
 
 
-def next_runs(cron: str, count: int = NEXT_RUNS_SHOWN, after: Optional[float] = None, tz=None) -> list:
-    """The next `count` firings of a cron schedule as [{"at", "human"}], so a person confirms a
-    schedule by its dates instead of decoding "0 9 1 * *". Empty on a bad expression.
-    `tz`: a timezone the caller already looked up (see `_fmt_vn`); looked up once here otherwise."""
-    out = []
-    t = _now() if after is None else float(after)
+def _retime(rec: dict, cron, at, delay_min, due_at) -> str:
+    """Give `cur` a new time from the edit form; returns the refusal, '' once applied."""
     try:
-        tz = tz or VN_TZ()
+        if _blank(cron):
+            due = resolve_due(delay_min=delay_min, at=at, due_at=due_at)
+            if _beyond_horizon(due):
+                return _too_far()
+            # Now a one-shot: the cron goes, or the old schedule would come back.
+            rec.update(cron='', due_at=float(due))
+        else:
+            expr = cron_util.validate_cron(str(cron))
+            first = cron_util.cron_next(expr, _now(), VN_TZ())
+            rec.update(cron=expr, repeat_min=0, due_at=first)
+    except ValueError as exc:
+        return str(exc)
+    return ''
+
+
+def _refused(vi: str, en: str) -> dict:
+    return {'ok': False, 'error': localefmt.chu(vi, en)}
+
+
+def _hit(done: bool) -> dict:
+    return {'ok': done, 'error': '' if done else 'not found'}
+
+
+def _drop_retry(rem: dict) -> None:
+    rem.pop('retry_of', None)
+    rem.pop('retry_count', None)
+
+
+def _decode(raw) -> str:
+    return (raw or b'').decode('utf-8', 'replace')
+
+
+async def _collect(engine, prompt: str) -> tuple:
+    """Stream one engine query and keep its last final answer and last error."""
+    out, err = '', ''
+    try:
+        async for event in engine.query(prompt):
+            kind = event['type']
+            if kind == 'final':
+                out = event.get('content', '') or out
+            elif kind == 'error':
+                err = event.get('content', '') or err
+    except Exception as exc:
+        err = f'{type(exc).__name__}: {exc}'
+    return out, err
+
+
+def _truthy(value) -> bool:
+    """Form fields come as text ("true", "1", "on"), JSON as booleans."""
+    if isinstance(value, bool):
+        return value
+    return str(value or '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def next_runs(
+    cron: str, count: int = NEXT_RUNS_SHOWN, after: Optional[float] = None, tz=None
+) -> list:
+    """The next `count` firings of a cron schedule as [{"at", "human"}], so a schedule is checked by
+    its dates rather than by decoding "0 9 1 * *". Empty for a bad expression. `tz`: a timezone the
+    caller already has (see `_clock_text`); otherwise looked up once here."""
+    moment = _now() if after is None else float(after)
+    upcoming = []
+    try:
+        zone = tz or VN_TZ()
         for _ in range(max(0, int(count))):
-            t = cron_util.cron_next(cron, t, tz)
-            out.append({"at": t, "human": _fmt_vn(t, tz)})
+            moment = cron_util.cron_next(cron, moment, zone)
+            upcoming.append({'at': moment, 'human': _clock_text(moment, zone)})
     except Exception:
         return []
-    return out
+    return upcoming
 
 
 def task_context_note(previous: str, late_s: float) -> str:
-    """Extra context appended to a task-mode prompt: the previous run's report (when the reminder
-    remembers it) and a line saying this run fired late. Prompt text, so Vietnamese (see
-    them-mot-ngon-ngu)."""
-    parts = []
-    if late_s >= LATE_NOTE_AFTER_S:
-        mins = int(late_s // 60)
-        parts.append(f"Lưu ý: lần chạy này TRỄ khoảng {mins} phút so với giờ hẹn (máy chủ tắt hoặc "
-                     "đang bận). Nếu việc phụ thuộc giờ giấc thì tính theo thời điểm hiện tại.")
+    """What a task prompt gets appended: a line when this run fired late, and the previous run's
+    report when the reminder remembers it. Prompt text, kept in Vietnamese."""
+    notes = []
+    if late_s >= _LATE_NOTICE_S:
+        notes.append(
+            f'Lưu ý: lần chạy này TRỄ khoảng {int(late_s // 60)} phút so với giờ hẹn (máy chủ tắt '
+            'hoặc đang bận). Nếu việc phụ thuộc giờ giấc thì tính theo thời điểm hiện tại.'
+        )
     if previous:
-        parts.append("Kết quả LẦN CHẠY TRƯỚC của chính việc này (để biết đã báo gì, chỉ báo cái "
-                     "mới hoặc cái thay đổi, đừng lặp lại y nguyên):\n<<<\n"
-                     + previous.replace(">>>", "> > >") + "\n>>>")
-    return ("\n\n" + "\n\n".join(parts)) if parts else ""
+        fenced = previous.replace('>>>', '> > >')
+        notes.append(
+            'Kết quả LẦN CHẠY TRƯỚC của chính việc này (để biết đã báo gì, chỉ báo cái mới hoặc '
+            f'cái thay đổi, đừng lặp lại y nguyên):\n<<<\n{fenced}\n>>>'
+        )
+    if not notes:
+        return ''
+    return '\n\n' + '\n\n'.join(notes)
 
 
 def register(app, deps: RemindersDeps) -> RemindersFeature:
-    feat = RemindersFeature(deps)
-    app.include_router(feat.router)
-    return feat
+    feature = RemindersFeature(deps)
+    app.include_router(feature.router)
+    return feature

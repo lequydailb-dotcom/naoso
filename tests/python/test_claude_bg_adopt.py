@@ -55,7 +55,7 @@ check('a long answer is cut for the bell', len(N.notice_text('a' * 5000)) <= N.M
 src_main = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'the follow-up turn opens with the shared head',
-    'turn_done_notice.FOLLOWUP_HEAD} {mo_ta}' in src_main,
+    'turn_done_notice.FOLLOWUP_HEAD} {what}' in src_main,
 )
 check(
     'run_turn rings the bell for a long turn',

@@ -94,7 +94,7 @@ check('POST /settings nhận ô loc_tap_am', '"loc_tap_am" in patch' in MAIN)
 check('settings accepts focus_mode', '"focus_mode" in patch' in MAIN)
 check(
     'focus defaults on independently of retired text filtering',
-    'focus_mode=v.get("focus_mode") is not False' in MAIN,
+    'focus_mode=voice_cfg.get("focus_mode") is not False' in MAIN,
 )
 # Deletion prohibition is exercised against production handler/SQLite in test_voice_turn_integrity.
 check('guard sent on every turn', 'voice_brain.GHI_CHU_TAT_LOC' in MAIN)

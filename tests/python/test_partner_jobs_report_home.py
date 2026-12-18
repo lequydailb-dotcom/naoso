@@ -391,7 +391,7 @@ check(
 )
 check(
     "incident post routes to the job's chat",
-    'await _notify_owner(chat, text, kind="report", source="incident"' in main_src,
+    'await _notify_owner(chat, text, source="incident", kind="report"' in main_src,
 )
 check(
     'reminders and loops get the assistant prompt',

@@ -178,7 +178,7 @@ try:
     )
     check(
         'the lookup falls back to it last, after PATH and the remembered path',
-        '_binary_da_nho("claude") or packaged_app_claude()' in src_cc,
+        "_binary_da_nho('claude') or packaged_app_claude()" in src_cc,
     )
     cc._is_windows = lambda: False
     check('never looked for outside Windows', cc.packaged_app_claude() is None)
@@ -191,6 +191,7 @@ finally:
 check(
     "không còn chỗ nào trả câu trần 'Claude CLI chưa cài'",
     '"Claude CLI chưa cài"' not in src_cc
+    and "'Claude CLI chưa cài'" not in src_cc
     and '"Claude CLI chưa cài"' not in (SERVER / 'main.py').read_text(encoding='utf-8'),
 )
 

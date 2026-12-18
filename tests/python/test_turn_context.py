@@ -1,24 +1,27 @@
-"""`turn` in pre/post_tool_call: hooks know WHO is talking, on both engine paths.
+"""The `turn` passed to pre/post_tool_call tells a hook WHO is speaking, whichever engine path runs the tool.
 
     python tests/run.py turn_context
 
-What is pinned, and why each matters (a wrong `turn` means one person's tool call runs with
-another person's identity, with no error anywhere):
-  1. turn shape from a channel message: in a group the sender is the person, chat_id the group
-  2. two bot turns of two people interleaved: each hook sees ITS turn, never the other one
-  3. in-process path (API engines): the hook reads the bound turn; no turn -> None
+A wrong `turn` silently runs one person's tool call under someone else's identity, so each of
+these is pinned:
+  1. the turn built from a channel message: in a group the sender is the person and chat_id is
+     the group
+  2. two bot turns from two people running interleaved: each hook sees ITS OWN turn only
+  3. in-process path (API engines): the hook reads the bound turn; with none bound it gets None
   4. HTTP hub path (Claude Code / Codex): only a key issued by a live turn resolves; no header,
-     a forged key or a key of a finished turn -> None, even if the server context has a turn
-  5. the Claude SDK and Codex engines put the key on the hub entry per query, the shared
-     config stays clean
-  6. `_tg_answer`: a dedicated bot turn is never the owner; an admin channel turn is
-  7. an old-style hook (`**kwargs`) keeps running
+     a forged key or the key of a finished turn all give None, even when the server's own
+     context holds a turn
+  5. the Claude SDK and Codex engines attach the key to the hub entry per query and leave the
+     shared config untouched
+  6. `_tg_answer`: a dedicated bot turn is never the owner, an admin channel turn is
+  7. an old-style hook taking `**kwargs` still runs
 
-No network, no engine run. STATE_DIR and BRAINS_DIR are temp dirs.
+No network, no engine actually runs. STATE_DIR and BRAINS_DIR are temp dirs.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import contextlib
 import contextvars
 import json
 import os
@@ -34,67 +37,100 @@ import mcp_hub  # noqa: E402
 import claude_sdk_engine  # noqa: E402
 import claude_cli  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if (extra and not cond) else ''))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    print(
+        ('ok   ' if passed else 'FAIL ')
+        + label
+        + (f'  [{detail}]' if (detail and not passed) else '')
+    )
+    if not passed:
+        failures.append(label)
 
 
-# Hooks are injected straight into the loader cache shape, so the test does not depend on
-# which plugins happen to be enabled on this machine.
-SEEN = []  # (event, tool_name, turn)
-OLD_STYLE = []  # calls received by an old-style hook
+MODEL_GUESS = {'maZalo': 'made-up-by-model'}
+
+# The hooks go straight into the shape the plugin loader caches, so the outcome does not depend
+# on which plugins happen to be switched on for this machine.
+hook_log = []  # (event, tool_name, turn)
+old_style_calls = []  # tool names an old-style **kwargs hook received
 
 
-async def _pre(tool_name='', args=None, turn=None, **_):
-    SEEN.append(('pre', tool_name, turn))
-    await asyncio.sleep(0.01)  # yield, so interleaved turns really interleave
-    # What the ari-work plugin will do: write the caller's id over whatever the model sent.
-    out = dict(args or {})
+async def pre_hook(tool_name='', args=None, turn=None, **_):
+    hook_log.append(('pre', tool_name, turn))
+    await asyncio.sleep(0.01)  # give the other turn a chance to run in between
+    # The ari-work plugin's plan: overwrite whatever id the model sent with the real caller's.
+    rewritten = dict(args or {})
     if turn and turn.get('sender_id'):
-        out['maZalo'] = turn['sender_id']
+        rewritten['maZalo'] = turn['sender_id']
     else:
-        out.pop('maZalo', None)
-    return {'args': out}
+        rewritten.pop('maZalo', None)
+    return {'args': rewritten}
 
 
-def _post(tool_name='', turn=None, **_):
-    SEEN.append(('post', tool_name, turn))
+def post_hook(tool_name='', turn=None, **_):
+    hook_log.append(('post', tool_name, turn))
 
 
-def _old_style(tool_name='', args=None, mode='', vault_root=None, **kwargs):
-    OLD_STYLE.append(tool_name)
+def old_style_hook(tool_name='', args=None, mode='', vault_root=None, **kwargs):
+    old_style_calls.append(tool_name)
 
 
 plugins_host._load_all = lambda vault_root=None, scope_vault=True: {
-    'hooks': {'pre_tool_call': [_pre, _old_style], 'post_tool_call': [_post]}
+    'hooks': {'pre_tool_call': [pre_hook, old_style_hook], 'post_tool_call': [post_hook]}
 }
 
 
-async def _base(args):
+async def echo_tool(args):
     await asyncio.sleep(0.01)
     return 'maZalo=' + str((args or {}).get('maZalo', '<none>'))
 
 
-WRAPPED = plugins_host.wrap_with_hooks('tim_viec', _base, 'full', None)
+hooked_tool = plugins_host.wrap_with_hooks('tim_viec', echo_tool, 'full', None)
 
 
-async def part_shape():
-    m_group = {'user_id': 'U-an', 'chat_id': 'G-shop', 'chat_type': 'group', 'user_name': 'An'}
-    t = turn_context.from_meta('zalo_personal', m_group, la_chu=False)
-    check('1 group: sender_id is the person', t['sender_id'] == 'U-an', t)
+def turns_seen(event):
+    return [turn for logged_event, _, turn in hook_log if logged_event == event]
+
+
+@contextlib.contextmanager
+def bound_turn(turn):
+    """Bind `turn` for the body of a with-block and always reset it afterwards."""
+    token = turn_context.bind(turn)
+    try:
+        yield turn
+    finally:
+        turn_context.reset(token)
+
+
+def zalo_turn(sender, chat_type, chat):
+    return turn_context.make('zalo_personal', sender, chat_type, chat, False)
+
+
+async def part1_turn_shape():
+    group_message = {
+        'user_id': 'U-an',
+        'chat_id': 'G-shop',
+        'chat_type': 'group',
+        'user_name': 'An',
+    }
+    group_turn = turn_context.from_meta('zalo_personal', group_message, la_chu=False)
+    check('1 group: sender_id is the person', group_turn['sender_id'] == 'U-an', group_turn)
     check(
-        '1 group: chat_id is the group', t['chat_id'] == 'G-shop' and t['chat_type'] == 'group', t
+        '1 group: chat_id is the group',
+        group_turn['chat_id'] == 'G-shop' and group_turn['chat_type'] == 'group',
+        group_turn,
     )
-    check('1 group: bot turn is not the owner', t['la_chu'] is False)
-    tg = turn_context.from_meta(
+    check('1 group: bot turn is not the owner', group_turn['la_chu'] is False)
+    supergroup = turn_context.from_meta(
         'telegram', {'user_id': 7, 'chat_id': -100, 'chat_type': 'supergroup'}, True
     )
     check(
-        '1 telegram supergroup -> group', tg['chat_type'] == 'group' and tg['sender_id'] == '7', tg
+        '1 telegram supergroup -> group',
+        supergroup['chat_type'] == 'group' and supergroup['sender_id'] == '7',
+        supergroup,
     )
     check(
         '1 unknown chat_type -> private',
@@ -102,290 +138,292 @@ async def part_shape():
     )
     check('1 no binding -> current() is None', turn_context.current() is None)
     check('1 no binding -> no key', turn_context.issue_key() is None)
-    tok = turn_context.bind(t)
-    cur = turn_context.current()
-    cur['sender_id'] = 'tampered'
-    check('1 current() returns a copy', turn_context.current()['sender_id'] == 'U-an')
-    turn_context.reset(tok)
+    with bound_turn(group_turn):
+        turn_context.current()['sender_id'] = 'tampered'
+        check('1 current() returns a copy', turn_context.current()['sender_id'] == 'U-an')
     check('1 reset -> None again', turn_context.current() is None)
-    mj = dict(m_group, member_join=True)
-    tj = turn_context.from_meta('zalo_personal', mj, la_chu=False)
-    check('1 member_join names nobody (the newcomer sent nothing)', tj['sender_id'] == '', tj)
+    join_turn = turn_context.from_meta(
+        'zalo_personal', dict(group_message, member_join=True), la_chu=False
+    )
+    check(
+        '1 member_join names nobody (the newcomer sent nothing)',
+        join_turn['sender_id'] == '',
+        join_turn,
+    )
     check(
         '1 member_join keeps the group',
-        tj['chat_id'] == 'G-shop' and tj['chat_type'] == 'group',
-        tj,
+        join_turn['chat_id'] == 'G-shop' and join_turn['chat_type'] == 'group',
+        join_turn,
     )
 
-    # A task spawned during the turn copies the context; after the turn ends it must not still
-    # see the turn, nor mint a new live key for it.
-    tok = turn_context.bind(t)
-    late = asyncio.Event()
-    seen_late = {}
+    # A task started during the turn inherits a copy of the context. Once the turn is over it
+    # must neither see that turn nor be able to mint a fresh live key for it.
+    release_child = asyncio.Event()
+    child_view = {}
 
-    async def child():
-        await late.wait()
-        seen_late['cur'] = turn_context.current()
-        seen_late['key'] = turn_context.issue_key()
+    async def late_child():
+        await release_child.wait()
+        child_view['cur'] = turn_context.current()
+        child_view['key'] = turn_context.issue_key()
 
-    task = asyncio.create_task(child())
-    await asyncio.sleep(0)
-    turn_context.reset(tok)
-    late.set()
-    await task
-    check('1 child task after reset: current() None', seen_late['cur'] is None, seen_late)
-    check('1 child task after reset: no new key', seen_late['key'] is None, seen_late)
-
-
-async def _bot_turn(sender, chat):
-    tok = turn_context.bind(turn_context.make('zalo_personal', sender, 'group', chat, False))
-    try:
-        res = []
-        for _ in range(3):  # several tool calls in one turn, interleaved with the other turn
-            res.append(await WRAPPED({'maZalo': 'made-up-by-model'}))
-        return res
-    finally:
-        turn_context.reset(tok)
+    with bound_turn(group_turn):
+        child = asyncio.create_task(late_child())
+        await asyncio.sleep(0)
+    release_child.set()
+    await child
+    check('1 child task after reset: current() None', child_view['cur'] is None, child_view)
+    check('1 child task after reset: no new key', child_view['key'] is None, child_view)
 
 
-async def part_interleaved_in_process():
-    SEEN.clear()
-    OLD_STYLE.clear()
-    a, b = await asyncio.gather(_bot_turn('U-an', 'G-shop'), _bot_turn('U-binh', 'G-shop'))
-    check("2 turn A tool calls carry A's id only", a == ['maZalo=U-an'] * 3, a)
-    check("2 turn B tool calls carry B's id only", b == ['maZalo=U-binh'] * 3, b)
-    pre = [t for ev, _, t in SEEN if ev == 'pre']
-    post = [t for ev, _, t in SEEN if ev == 'post']
-    check('2 every pre hook saw a turn', len(pre) == 6 and all(pre), pre)
-    check('2 every post hook saw a turn', len(post) == 6 and all(post), post)
-    senders = sorted(t['sender_id'] for t in pre)
+async def three_tool_calls_as(sender, chat):
+    """One bot turn that makes three tool calls, so it interleaves with a parallel turn."""
+    with bound_turn(zalo_turn(sender, 'group', chat)):
+        return [await hooked_tool(dict(MODEL_GUESS)) for _ in range(3)]
+
+
+async def part2_and_3_in_process():
+    hook_log.clear()
+    old_style_calls.clear()
+    from_an, from_binh = await asyncio.gather(
+        three_tool_calls_as('U-an', 'G-shop'), three_tool_calls_as('U-binh', 'G-shop')
+    )
+    check("2 turn A tool calls carry A's id only", from_an == ['maZalo=U-an'] * 3, from_an)
+    check("2 turn B tool calls carry B's id only", from_binh == ['maZalo=U-binh'] * 3, from_binh)
+    pre_turns = turns_seen('pre')
+    post_turns = turns_seen('post')
+    check('2 every pre hook saw a turn', len(pre_turns) == 6 and all(pre_turns), pre_turns)
+    check('2 every post hook saw a turn', len(post_turns) == 6 and all(post_turns), post_turns)
+    senders = sorted(turn['sender_id'] for turn in pre_turns)
     check('2 3 calls each, no leak', senders == ['U-an'] * 3 + ['U-binh'] * 3, senders)
-    check('2 group chat_id stays the group in the hook', all(t['chat_id'] == 'G-shop' for t in pre))
-    check('7 old-style **kwargs hook still runs', OLD_STYLE == ['tim_viec'] * 6, OLD_STYLE)
+    check(
+        '2 group chat_id stays the group in the hook',
+        all(turn['chat_id'] == 'G-shop' for turn in pre_turns),
+    )
+    check(
+        '7 old-style **kwargs hook still runs', old_style_calls == ['tim_viec'] * 6, old_style_calls
+    )
 
-    SEEN.clear()
-    out = await WRAPPED({'maZalo': 'made-up-by-model'})
-    check('3 no turn -> hook gets turn None', SEEN and SEEN[0][2] is None, SEEN[:1])
-    check("3 no turn -> model's id removed, not trusted", out == 'maZalo=<none>', out)
+    hook_log.clear()
+    unbound_result = await hooked_tool(dict(MODEL_GUESS))
+    check('3 no turn -> hook gets turn None', hook_log and hook_log[0][2] is None, hook_log[:1])
+    check(
+        "3 no turn -> model's id removed, not trusted",
+        unbound_result == 'maZalo=<none>',
+        unbound_result,
+    )
 
-    tok = turn_context.bind(turn_context.make('dashboard', chat_id='sid-1', la_chu=True))
-    SEEN.clear()
-    await WRAPPED({})
-    turn_context.reset(tok)
-    t = SEEN[0][2]
+    with bound_turn(turn_context.make('dashboard', chat_id='sid-1', la_chu=True)):
+        hook_log.clear()
+        await hooked_tool({})
+    owner_turn = hook_log[0][2]
     check(
         "3 owner session -> la_chu True, sender ''",
-        t and t['la_chu'] is True and t['sender_id'] == '',
-        t,
+        owner_turn and owner_turn['la_chu'] is True and owner_turn['sender_id'] == '',
+        owner_turn,
     )
 
 
-class _Req:
-    """The part of a Starlette Request that `handle_http` reads."""
+class FakeRequest:
+    """Just the bits of a Starlette Request that `handle_http` touches."""
 
     def __init__(self, headers, body):
-        self.headers = {k.lower(): v for k, v in headers.items()}
+        self.headers = {name.lower(): value for name, value in headers.items()}
         self._body = body
 
     async def json(self):
         return self._body
 
 
-async def _hub_call(key=None, i=1, child=True):
-    h = {'Authorization': 'Bearer T'}
-    if key is not None:
-        h[turn_context.HEADER] = key
+async def call_hub(turn_key=None, request_id=1, from_child_process=True):
+    headers = {'Authorization': 'Bearer T'}
+    if turn_key is not None:
+        headers[turn_context.HEADER] = turn_key
     body = {
         'jsonrpc': '2.0',
-        'id': i,
+        'id': request_id,
         'method': 'tools/call',
-        'params': {'name': 'tim_viec', 'arguments': {'maZalo': 'made-up-by-model'}},
+        'params': {'name': 'tim_viec', 'arguments': dict(MODEL_GUESS)},
     }
-    # child=True: a CLI engine reaches the hub from a CHILD PROCESS, nothing of the turn's context
-    # comes along, so run the request in an empty context and only the header can carry the turn.
-    # child=False: an in-process client whose context DOES hold a turn; the hub must ignore it.
-    req = mcp_hub.handle_http(_Req(h, body))
-    resp = await (asyncio.create_task(req, context=contextvars.Context()) if child else req)
-    return json.loads(resp.body)['result']['content'][0]['text']
+    # A CLI engine calls the hub from a CHILD PROCESS and brings none of the turn's context, so
+    # by default the request runs in an empty context where only the header can carry the turn.
+    # from_child_process=False models an in-process caller whose context DOES hold a turn,
+    # which the hub has to ignore.
+    pending = mcp_hub.handle_http(FakeRequest(headers, body))
+    if from_child_process:
+        pending = asyncio.create_task(pending, context=contextvars.Context())
+    response = await pending
+    return json.loads(response.body)['result']['content'][0]['text']
 
 
-async def part_hub_http():
+async def part4_hub_over_http():
     mcp_hub.hub_token = lambda: 'T'
 
-    async def _fake_discover(*a, **kw):
-        return [], {'tim_viec': {'call': WRAPPED}}
+    async def discover_only_our_tool(*args, **kwargs):
+        return [], {'tim_viec': {'call': hooked_tool}}
 
-    mcp_hub.discover_all = _fake_discover
+    mcp_hub.discover_all = discover_only_our_tool
 
-    # The engine side: a live turn issues a key (what Claude SDK / Codex send as the header).
-    holder = {}
+    # Engine side: a live turn issues the key that Claude SDK / Codex send as the header.
+    issued_keys = {}
 
-    async def _turn_with_key(sender):
-        tok = turn_context.bind(
-            turn_context.make('zalo_personal', sender, 'private', sender, False)
-        )
-        try:
+    async def turn_calling_hub(sender):
+        with bound_turn(zalo_turn(sender, 'private', sender)):
             key = turn_context.issue_key()
-            holder[sender] = key
+            issued_keys[sender] = key
             check(f'4 one key per turn ({sender})', turn_context.issue_key() == key)
-            return await _hub_call(key)
-        finally:
-            turn_context.reset(tok)
+            return await call_hub(key)
 
-    r1, r2 = await asyncio.gather(_turn_with_key('U-an'), _turn_with_key('U-binh'))
-    check("4 HTTP: key of A -> A's id", r1.startswith('maZalo=U-an'), r1)
-    check("4 HTTP: key of B -> B's id", r2.startswith('maZalo=U-binh'), r2)
+    reply_an, reply_binh = await asyncio.gather(
+        turn_calling_hub('U-an'), turn_calling_hub('U-binh')
+    )
+    check("4 HTTP: key of A -> A's id", reply_an.startswith('maZalo=U-an'), reply_an)
+    check("4 HTTP: key of B -> B's id", reply_binh.startswith('maZalo=U-binh'), reply_binh)
 
-    # The server context has a turn (as an in-process test client would): the hub must not use it.
-    tok = turn_context.bind(turn_context.make('dashboard', la_chu=True))
-    try:
-        SEEN.clear()
-        r = await _hub_call(None, child=False)
-        check('4 HTTP no header -> turn None (no ambient leak)', SEEN[0][2] is None, SEEN[:1])
-        check('4 HTTP no header -> model id removed', r.startswith('maZalo=<none>'), r)
-        SEEN.clear()
-        r = await _hub_call('forged-' + 'x' * 30, child=False)
+    # The server's own context holds a turn here (as an in-process test client's would); the
+    # hub must not borrow it.
+    with bound_turn(turn_context.make('dashboard', la_chu=True)):
+        hook_log.clear()
+        reply = await call_hub(None, from_child_process=False)
+        check(
+            '4 HTTP no header -> turn None (no ambient leak)', hook_log[0][2] is None, hook_log[:1]
+        )
+        check('4 HTTP no header -> model id removed', reply.startswith('maZalo=<none>'), reply)
+        hook_log.clear()
+        reply = await call_hub('forged-' + 'x' * 30, from_child_process=False)
         check(
             '4 HTTP forged key -> turn None',
-            SEEN[0][2] is None and r.startswith('maZalo=<none>'),
-            r,
+            hook_log[0][2] is None and reply.startswith('maZalo=<none>'),
+            reply,
         )
-        SEEN.clear()
-        r = await _hub_call(holder['U-an'], child=False)
+        hook_log.clear()
+        reply = await call_hub(issued_keys['U-an'], from_child_process=False)
         check(
             '4 HTTP key of a FINISHED turn -> None',
-            SEEN[0][2] is None and r.startswith('maZalo=<none>'),
-            r,
+            hook_log[0][2] is None and reply.startswith('maZalo=<none>'),
+            reply,
         )
         check("4 hub left the caller's turn alone", turn_context.current()['kenh'] == 'dashboard')
-    finally:
-        turn_context.reset(tok)
     check(
         "4 resolve_key(None/'') -> None",
         turn_context.resolve_key(None) is None and turn_context.resolve_key('  ') is None,
     )
 
 
-async def part_engines():
-    shared = {
+def codex_overrides(codex):
+    return [arg for arg in codex._build_args() if turn_context.HEADER in str(arg)]
+
+
+async def part5_engines_attach_the_key():
+    shared_config = {
         'naota': {
             'type': 'http',
             'url': 'http://127.0.0.1:7777/hub/mcp',
             'headers': {'Authorization': 'Bearer T', 'X-Naota-Bot': '1'},
         }
     }
-    snapshot = json.dumps(shared, sort_keys=True)
+    config_before = json.dumps(shared_config, sort_keys=True)
 
-    out = claude_sdk_engine.ClaudeSDK._gan_khoa_luot(shared)
-    check('5 Claude: no turn -> no header', turn_context.HEADER not in out['naota']['headers'])
+    unbound = claude_sdk_engine.ClaudeSDK._gan_khoa_luot(shared_config)
+    check('5 Claude: no turn -> no header', turn_context.HEADER not in unbound['naota']['headers'])
 
-    tok = turn_context.bind(turn_context.make('zalo_personal', 'U-an', 'private', 'U-an', False))
-    try:
-        out = claude_sdk_engine.ClaudeSDK._gan_khoa_luot(shared)
-        key = out['naota']['headers'].get(turn_context.HEADER)
+    with bound_turn(zalo_turn('U-an', 'private', 'U-an')):
+        keyed = claude_sdk_engine.ClaudeSDK._gan_khoa_luot(shared_config)
+        key = keyed['naota']['headers'].get(turn_context.HEADER)
         check(
             '5 Claude: header carries a key of this turn',
             bool(key) and turn_context.resolve_key(key)['sender_id'] == 'U-an',
-            out,
+            keyed,
         )
-        check('5 Claude: other headers kept', out['naota']['headers']['X-Naota-Bot'] == '1')
+        check('5 Claude: other headers kept', keyed['naota']['headers']['X-Naota-Bot'] == '1')
         check(
             '5 Claude: shared config dict not mutated',
-            json.dumps(shared, sort_keys=True) == snapshot,
+            json.dumps(shared_config, sort_keys=True) == config_before,
         )
 
-        # The real bot path: config file + allowed_tools (the early-return branch of _mcp_servers).
-        cfg = os.path.join(tempfile.mkdtemp(), 'hub.json')
-        with open(cfg, 'w', encoding='utf-8') as f:
-            json.dump({'mcpServers': shared}, f)
-        eng = claude_sdk_engine.ClaudeSDK(allowed_tools=['mcp__naota'])
-        eng.mcp_config = cfg
-        servers, _ = eng._mcp_servers()
+        # The real bot path: a config file plus allowed_tools (the early return in _mcp_servers).
+        config_path = os.path.join(tempfile.mkdtemp(), 'hub.json')
+        with open(config_path, 'w', encoding='utf-8') as handle:
+            json.dump({'mcpServers': shared_config}, handle)
+        claude = claude_sdk_engine.ClaudeSDK(allowed_tools=['mcp__naota'])
+        claude.mcp_config = config_path
+        servers, _ = claude._mcp_servers()
         check(
             '5 Claude bot path (_mcp_servers) carries the key',
             servers['naota']['headers'].get(turn_context.HEADER) == key,
             servers,
         )
-        with open(cfg, encoding='utf-8') as f:
-            check('5 Claude: config FILE never gets the key', turn_context.HEADER not in f.read())
+        with open(config_path, encoding='utf-8') as handle:
+            check(
+                '5 Claude: config FILE never gets the key', turn_context.HEADER not in handle.read()
+            )
 
-        cx = claude_cli.CodexCLI()
-        args = cx._build_args()
-        check(
-            '5 Codex hub_turn off -> no override',
-            not any(turn_context.HEADER in str(a) for a in args),
-        )
-        cx.hub_turn = True
-        args = cx._build_args()
-        over = [a for a in args if str(a).startswith(turn_context.CODEX_HEADER_KEY + '=')]
-        check('5 Codex hub_turn on -> one override', len(over) == 1, args)
-        val = over[0].split('=', 1)[1].strip('"') if over else ''
-        check('5 Codex override resolves to this turn', val == key, over)
+        codex = claude_cli.CodexCLI()
+        check('5 Codex hub_turn off -> no override', not codex_overrides(codex))
+        codex.hub_turn = True
+        args = codex._build_args()
+        overrides = [
+            arg for arg in args if str(arg).startswith(turn_context.CODEX_HEADER_KEY + '=')
+        ]
+        check('5 Codex hub_turn on -> one override', len(overrides) == 1, args)
+        override_value = overrides[0].split('=', 1)[1].strip('"') if overrides else ''
+        check('5 Codex override resolves to this turn', override_value == key, overrides)
         check(
             '5 Codex override sits before the subcommand',
-            over and args.index(over[0]) < args.index('exec'),
+            overrides and args.index(overrides[0]) < args.index('exec'),
         )
-        check('5 Codex extra_config untouched', cx.extra_config == [])
-    finally:
-        turn_context.reset(tok)
-    cx2 = claude_cli.CodexCLI()
-    cx2.hub_turn = True
-    check(
-        '5 Codex no turn -> no override',
-        not any(turn_context.HEADER in str(a) for a in cx2._build_args()),
-    )
+        check('5 Codex extra_config untouched', codex.extra_config == [])
+    codex_without_turn = claude_cli.CodexCLI()
+    codex_without_turn.hub_turn = True
+    check('5 Codex no turn -> no override', not codex_overrides(codex_without_turn))
 
 
-async def part_tg_answer():
+async def part6_tg_answer():
     import main
 
-    seen = []
+    engine_calls = []
 
-    async def _fake_engine(text, meta, progress, **kw):
-        seen.append((kw.get('channel'), turn_context.current()))
+    async def record_engine_call(text, meta, progress, **kw):
+        engine_calls.append((kw.get('channel'), turn_context.current()))
         return {'text': 'ok', 'files': []}
 
-    main._tg_answer_engine = _fake_engine
+    main._tg_answer_engine = record_engine_call
 
-    bot = {'id': 'b1', 'slug': 'shop', 'brain': 'brain', 'name': 'Shop'}
-    meta = {'chat_id': 'G-shop', 'user_id': 'U-an', 'chat_type': 'group', 'user_name': 'An'}
-    await main._tg_answer('hi', meta, None, channel='zalo_personal', bot=bot, ghi_kho=False)
-    ch, t = seen[-1]
-    check('6 bot turn: engine sees channel bot:<slug>', ch == 'bot:shop', ch)
-    check('6 bot turn: turn keeps the REAL channel', t and t['kenh'] == 'zalo_personal', t)
+    shop_bot = {'id': 'b1', 'slug': 'shop', 'brain': 'brain', 'name': 'Shop'}
+    group_meta = {'chat_id': 'G-shop', 'user_id': 'U-an', 'chat_type': 'group', 'user_name': 'An'}
+    await main._tg_answer(
+        'hi', group_meta, None, channel='zalo_personal', bot=shop_bot, ghi_kho=False
+    )
+    channel, turn = engine_calls[-1]
+    check('6 bot turn: engine sees channel bot:<slug>', channel == 'bot:shop', channel)
+    check('6 bot turn: turn keeps the REAL channel', turn and turn['kenh'] == 'zalo_personal', turn)
     check(
         '6 bot turn: sender is the person, not the group',
-        t and t['sender_id'] == 'U-an' and t['chat_id'] == 'G-shop',
-        t,
+        turn and turn['sender_id'] == 'U-an' and turn['chat_id'] == 'G-shop',
+        turn,
     )
-    check('6 bot turn: never the owner', t and t['la_chu'] is False, t)
+    check('6 bot turn: never the owner', turn and turn['la_chu'] is False, turn)
 
-    await main._tg_answer(
-        'hi',
-        {'chat_id': '123', 'user_id': '123', 'chat_type': 'private'},
-        None,
-        channel='telegram',
-        ghi_kho=False,
-    )
-    t = seen[-1][1]
+    admin_meta = {'chat_id': '123', 'user_id': '123', 'chat_type': 'private'}
+    await main._tg_answer('hi', admin_meta, None, channel='telegram', ghi_kho=False)
+    turn = engine_calls[-1][1]
     check(
         '6 admin channel turn: la_chu True',
-        t and t['la_chu'] is True and t['kenh'] == 'telegram',
-        t,
+        turn and turn['la_chu'] is True and turn['kenh'] == 'telegram',
+        turn,
     )
     check('6 turn released after _tg_answer', turn_context.current() is None)
 
 
-async def main_():
-    await part_shape()
-    await part_interleaved_in_process()
-    await part_hub_http()
-    await part_engines()
-    await part_tg_answer()
+async def run_all_parts():
+    await part1_turn_shape()
+    await part2_and_3_in_process()
+    await part4_hub_over_http()
+    await part5_engines_attach_the_key()
+    await part6_tg_answer()
 
 
-asyncio.run(main_())
-if fails:
-    print(f'\n{len(fails)} FAIL: {fails}')
+asyncio.run(run_all_parts())
+if failures:
+    print(f'\n{len(failures)} FAIL: {failures}')
     sys.exit(1)
 print('\nOK - test_turn_context: tất cả assertion pass')

@@ -53,7 +53,7 @@ check(
 )
 check(
     'sổ tự dọn khi task xong, không giữ ref chết',
-    re.search(r'task\.add_done_callback\(_xong\)', src) is not None,
+    re.search(r'task\.add_done_callback\(forget\)', src) is not None,
 )
 
 # ---- 2. Mọi đường ra đều báo về khung chat ----
@@ -248,7 +248,7 @@ check('SYSTEM_PROMPT cấm giao việc để đi dừng việc', 'KHÔNG giao vi
 # Sổ việc nền theo PHIÊN: huỷ đúng phiên đang nói, không đụng phiên khác.
 import asyncio  # noqa: E402
 
-reg = re.search(r'def _nho_viec_nen_giong\([\s\S]*?\n    return n\n', src)
+reg = re.search(r'def _nho_viec_nen_giong\([\s\S]*?\n    return cancelled\n', src)
 check('nhấc được cặp hàm sổ việc nền theo phiên', reg is not None)
 ns = {'_VOICE_BG_TASKS': {}}
 exec(compile(reg.group(0) if reg else '', '<reg>', 'exec'), ns)

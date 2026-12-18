@@ -206,7 +206,7 @@ if fn is not None:
 # ---- 5. wiring
 check(
     'startup wires the Zalo helpers',
-    re.search(r'zalo_target=_owner_zalo_target,\s*zalo_send=_zalo_send_to\)', main_src) is not None,
+    re.search(r'zalo_target=_owner_zalo_target,\s*zalo_send=_zalo_send_to,?\s*\)', main_src) is not None,
 )
 routes = src('server/routes/conversations.py')
 check(

@@ -153,7 +153,9 @@ check('và cấm thẳng chuyện đổ cho quyền', 'không mô tả chuyện 
 # Nhắc hẹn và loop vốn ĐÃ đúng; canary ở đây để không ai vô tình bịt lại như tasks.py từng bị.
 _src_rem = (SERVER / 'reminders.py').read_text(encoding='utf-8')
 check(
-    'nhắc hẹn mức full -> allowed_tools=None', 'tag=_engine_tag(), allowed_tools=None' in _src_rem
+    'nhắc hẹn mức full -> allowed_tools=None',
+    "tools = None if level == 'full' else" in _src_rem
+    and 'tag=_engine_tag(),\n            allowed_tools=tools,' in _src_rem,
 )  # per-reminder tag since then
 _src_loop = (SERVER / 'self_improve.py').read_text(encoding='utf-8')
 check('loop mức full -> allowed_tools=None', 'tag="loop", allowed_tools=None' in _src_loop)

@@ -115,18 +115,18 @@ with tempfile.TemporaryDirectory() as td:
 # ---- 4. Dây nối endpoint + UI ----
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check('/export nhận slug CSV (chọn nhiều)', 'str(slug or "").split(",")' in src)
-check('/export có trần số lượng', 'len(slugs) > 200' in src)
+check('/export có trần số lượng', '1 <= len(slugs) <= 200' in src)
 
 sj = (ROOT / 'dashboard' / 'studio.js').read_text(encoding='utf-8')
 check(
     'UI có Chọn tất cả + Tải đã chọn dùng chung cho 3 trang',
-    'chonTatCa' in sj and 'taiDaChon' in sj,
+    'function togglePickAll(kind' in sj and 'function downloadPicked(kind)' in sj,
 )
 for cls, trang in (('wf-sel', 'workflow'), ('sk2-sel', 'skill'), ('ag-sel', 'agent')):
     check(f'trang {trang} có ô tick từng thẻ ({cls})', f'class="{cls}"' in sj)
 check(
     'skill hệ thống không vào diện chọn (không xuất được, brain nào cũng sẵn)',
-    'filter(s => !s.system)' in sj,
+    'skills.filter((skill) => !skill.system)' in sj,
 )
 
 if _fails:

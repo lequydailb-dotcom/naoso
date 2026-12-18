@@ -159,11 +159,12 @@ with tempfile.TemporaryDirectory() as td:
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'CANARY: _run_workflow_step nhận log_run (đường graph + resume hết mù)',
-    'log_run=None' in src and src.count('log_run=log_run, learn=learn') >= 2,
+    'log_run=None' in src and 'log_run=log_run, learn=learn' in src
+    and src.count('= _graph_node_runner(helpers, sink,') >= 2,
 )
-check('runner cũ cũng bóc bài học trước khi out thành {{prev}}', '_learn(agent_slug, out)' in src)
+check('runner cũ cũng bóc bài học trước khi out thành {{prev}}', 'output = learn(agent_slug, output)' in src)
 check('agent kiểm chứng cũng được ghi nhật ký (cả 2 đường)', src.count('[kiểm chứng bước của') >= 2)
-check('runner cũ vẫn ghi nhật ký qua cùng closure', '_log(agent_slug, task_f, out)' in src)
+check('runner cũ vẫn ghi nhật ký qua cùng closure', 'log_run(agent_slug, task_text, output)' in src)
 
 # ---- 4. Nhật ký thô không vào git của brain ----
 import git_brain  # noqa: E402

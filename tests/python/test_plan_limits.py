@@ -529,11 +529,11 @@ check(
 cli = (ROOT / 'server' / 'claude_cli.py').read_text(encoding='utf-8')
 check(
     'tên gói Claude lấy riêng subscriptionType, không lẫn authMethod',
-    'goi = d.get("subscriptionType", "") or ""' in cli and '"goi": goi,' in cli,
+    "goi = info.get('subscriptionType', '') or ''" in cli and "state['goi'] = goi" in cli,
 )
 check(
     'thẻ Models và vòng tròn dùng tên Anthropic đặt (goi_ten), không phải bảng tên tự điền',
-    '"goi_ten": _ten_goi_dong(' in cli and 'cl.get("goi_ten") or plan_limits.ten_goi(' in _ten_cl,
+    "state['goi_ten'] = _ten_goi_dong(" in cli and 'cl.get("goi_ten") or plan_limits.ten_goi(' in _ten_cl,
 )
 check(
     'không còn bảng tên gói điền tay',

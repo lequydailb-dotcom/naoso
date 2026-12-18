@@ -152,7 +152,7 @@ try:
     src = (SERVER / 'main.py').read_text(encoding='utf-8')
     check(
         'only gated Ollama steps take the new branch',
-        'if prov in ("ollama", "ollama-local") and tools is not None:' in src,
+        'if gated and prov in ("ollama", "ollama-local"):' in src,
     )
 finally:
     for obj, name, value in saved.values():

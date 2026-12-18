@@ -1,80 +1,86 @@
-"""File VERSION phải khớp mục mới nhất trong CHANGELOG.md.
+"""The VERSION file must match the newest entry in CHANGELOG.md.
 
     python tests/run.py version_khop
 
-Lỗi thật: ba bản liên tiếp đều được ghi vào nhật ký mà quên bump `VERSION`.
-Trang Cập nhật đọc HAI nguồn khác nhau - khung trên so `VERSION` trên nhánh main, huy hiệu
-dưới đọc `CHANGELOG.md` - nên nó hiện đúng hai dòng ngược nhau trên cùng một màn hình:
-"Đang dùng bản mới nhất (vX)" và "Có bản mới: vY".
+Real incident: three releases in a row were written into the changelog while `VERSION` stayed
+behind. The Update page reads two separate sources (the top panel compares `VERSION` on main,
+the badge below reads `CHANGELOG.md`), so one screen showed two contradicting lines:
+"you are on the latest (vX)" next to "new version available: vY".
 
-Hậu quả nặng hơn vẻ ngoài. `update_available` tính bằng `VERSION`, nên nó là FALSE: người
-dùng Docker không có nút bấm, cũng không có cả hướng dẫn Redeploy. Ba bản vá nằm đó mà
-không ai lấy được, và không có một dòng lỗi nào. Bộ test cũ chạy xanh cả ba lần.
+It was worse than it looked. `update_available` is computed from `VERSION`, so it came out
+FALSE: Docker users got neither the button nor the Redeploy hint. Three patches sat there
+that nobody could install, with no error anywhere, and the old suite stayed green all three
+times.
 
-Đây là loại lỗi test phải bắt chứ không phải người phải nhớ: nó không làm hỏng chức năng
-nào, chỉ làm đường phát hành đứt, nên chạy thử trên máy dev không đời nào lộ ra.
+Nothing breaks at runtime, only the release path, so a dev machine never shows it. That makes
+it a job for a test rather than for someone's memory.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import re
 import sys
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-_VER_RE = re.compile(r'^(\d+)\.(\d+)\.(\d+)$')
-_MUC_RE = re.compile(r'^## \[(.+?)\](?:\s*-\s*(\S+))?', re.M)
+SEMVER = re.compile(r'^(\d+)\.(\d+)\.(\d+)$')
+CHANGELOG_HEADING = re.compile(r'^## \[(.+?)\](?:\s*-\s*(\S+))?', re.M)
 
-_ver_path = ROOT / 'VERSION'
-_cl_path = ROOT / 'CHANGELOG.md'
 
-check('có file VERSION', _ver_path.is_file())
-check('có file CHANGELOG.md', _cl_path.is_file())
+def as_tuple(version):
+    """Numeric sort key; anything malformed sorts as 0.0.0."""
+    match = SEMVER.match(version)
+    return tuple(int(part) for part in match.groups()) if match else (0, 0, 0)
 
-_ver = _ver_path.read_text(encoding='utf-8').strip()
-_cl = _cl_path.read_text(encoding='utf-8')
-_muc = _MUC_RE.findall(_cl)
 
-check("VERSION đúng dạng x.y.z (không có 'v', không xuống dòng thừa)", bool(_VER_RE.match(_ver)))
-check('CHANGELOG có ít nhất một mục phiên bản', len(_muc) >= 1)
+version_file = ROOT / 'VERSION'
+changelog_file = ROOT / 'CHANGELOG.md'
 
-_moi_nhat = _muc[0][0] if _muc else ''
-# ĐÂY là bài kiểm chính. Lệch một nhịp là trang Cập nhật nói ngược nhau và người dùng
-# Docker mất sạch đường lên bản mới.
+check('có file VERSION', version_file.is_file())
+check('có file CHANGELOG.md', changelog_file.is_file())
+
+current_version = version_file.read_text(encoding='utf-8').strip()
+entries = CHANGELOG_HEADING.findall(changelog_file.read_text(encoding='utf-8'))
+entry_versions = [version for version, _date in entries]
+
 check(
-    f'CANARY: VERSION ({_ver}) khớp mục mới nhất trong CHANGELOG ({_moi_nhat})', _ver == _moi_nhat
+    "VERSION đúng dạng x.y.z (không có 'v', không xuống dòng thừa)",
+    bool(SEMVER.match(current_version)),
+)
+check('CHANGELOG có ít nhất một mục phiên bản', len(entries) >= 1)
+
+# The main check. One release out of step and the Update page contradicts itself while
+# Docker users lose every way to upgrade.
+newest_entry = entry_versions[0] if entries else ''
+check(
+    f'CANARY: VERSION ({current_version}) khớp mục mới nhất trong CHANGELOG ({newest_entry})',
+    current_version == newest_entry,
 )
 
-# Mọi số hiệu trong nhật ký phải đúng dạng, nếu không thì phần so sánh phiên bản của trang
-# Cập nhật đọc phải rác và im lặng coi như 0.0.0.
-_xau = [v for v, _d in _muc if not _VER_RE.match(v)]
-check(f'mọi mục trong nhật ký đều đúng dạng x.y.z (sai: {_xau})', not _xau)
+# A malformed heading would be parsed as garbage by the Update page and silently treated as
+# 0.0.0, so every heading has to be a clean x.y.z.
+malformed = [version for version in entry_versions if not SEMVER.match(version)]
+check(f'mọi mục trong nhật ký đều đúng dạng x.y.z (sai: {malformed})', not malformed)
 
+# The Update page takes the first heading as the newest and never re-sorts, so the file
+# itself has to be newest-first, with no release listed twice.
+ordered = [as_tuple(version) for version in entry_versions if SEMVER.match(version)]
+check('nhật ký xếp mới nhất trên cùng', ordered == sorted(ordered, reverse=True))
+check('không có phiên bản trùng trong nhật ký', len(ordered) == len(set(ordered)))
 
-# Mới nhất phải nằm TRÊN CÙNG - trang Cập nhật lấy mục đầu tiên làm bản mới nhất, chứ không
-# tự sắp xếp lại.
-def _bo(v):
-    m = _VER_RE.match(v)
-    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
-
-
-_ds = [_bo(v) for v, _d in _muc if _VER_RE.match(v)]
-check('nhật ký xếp mới nhất trên cùng', _ds == sorted(_ds, reverse=True))
-check('không có phiên bản trùng trong nhật ký', len(_ds) == len(set(_ds)))
-
-# Và endpoint phải đọc ĐÚNG file đó, chứ không phải một hằng số chép tay ở đâu đó.
+# Finally the endpoint must read that very file, not a constant copied somewhere by hand.
 import main  # noqa: E402
 
-check('máy chủ báo đúng phiên bản trong file VERSION', main._read_version() == _ver)
+check('máy chủ báo đúng phiên bản trong file VERSION', main._read_version() == current_version)
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_version_khop_changelog: tất cả pass')

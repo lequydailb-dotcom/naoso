@@ -98,7 +98,7 @@ finally:
 src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'the ungated branch attaches the hub',
-    '_apply_mcp(c, mode=ungated_mode, brain=vault_root)' in src,
+    '_apply_mcp(claude, mode=ungated_mode, brain=vault_root)' in src,
 )
 
 if fails:

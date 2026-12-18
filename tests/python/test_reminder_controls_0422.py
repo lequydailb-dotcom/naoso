@@ -217,7 +217,10 @@ async def run():
 
     # ── engine tag ──
     src = (Path(SERVER) / 'reminders.py').read_text(encoding='utf-8')
-    check('the reminder engine is tagged per id', src.count('tag=_engine_tag()') == 2)
+    check(
+        'the reminder engine is tagged per id',
+        src.count('tag=_engine_tag()') == src.count('claude_engine(') >= 1,
+    )
     import aux_engine
 
     check(

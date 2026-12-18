@@ -404,7 +404,8 @@ const keepAtOnce = { onDialog: (b) => b.press('ok') };
   );
   const studio = read('dashboard/studio.js');
   assert(
-    /\{title: \(\) => box\.querySelector\("#agName"\)\.value\}/.test(studio),
+    /const nameNow = \{ title: \(\) => box\.querySelector\('#agName'\)\.value \};/.test(studio) &&
+      /window\.NaotaAvatar\.picker\([\s\S]{0,80}?, nameNow\);/.test(studio),
     'the agent panel passes its name',
   );
   const teams = read('dashboard/teams.js');

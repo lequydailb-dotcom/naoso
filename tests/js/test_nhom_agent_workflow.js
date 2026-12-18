@@ -37,11 +37,11 @@ const check = (name, cond, extra) => {
 // ============================================================
 // Bóc đúng khối dùng chung rồi chạy nó với vài hàm giả (t/ic/LOC), để test bắt được lỗi
 // hành vi chứ không chỉ lỗi thiếu chữ.
-const i0 = SRC.indexOf('  const NHOM_MD =');
+const i0 = SRC.indexOf('\tconst DEFAULT_GROUP =');
 // Mốc cuối khối là tiêu đề phần Workflows. Trước đây lấy `function switchTab(`, nhưng hàm đó
 // đã bỏ cùng lúc Studio ba-tab tan thành các trang riêng của rail, và mốc biến mất thì cả khối
 // bóc ra rỗng - test đỏ vì lý do chẳng liên quan gì tới khung nhóm.
-const i1 = SRC.indexOf('  // ===== Workflows =====');
+const i1 = SRC.indexOf('\t// ---------- Workflows ----------');
 check('tìm thấy khối khung nhóm dùng chung', i0 !== -1 && i1 > i0);
 
 const esc = (s) =>
@@ -52,18 +52,27 @@ const esc = (s) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 const KHOI = SRC.slice(i0, i1);
-const M = new Function(
-  'esc',
+const B = new Function(
+  'escHtml',
   't',
   'ic',
-  'LOC',
-  KHOI + '\n return { NHOM_MD, nhomCua, demNhom, locTheoNhom, khungNhomHtml, nhomDatalist };',
+  'uiLocale',
+  KHOI +
+    '\n return { DEFAULT_GROUP, groupOf, countGroups, filterByGroup, groupFrameHtml, groupDatalist };',
 )(
   esc,
   (k) => k,
   () => '',
   () => 'vi-VN',
 );
+const M = {
+  NHOM_MD: B.DEFAULT_GROUP,
+  nhomCua: B.groupOf,
+  demNhom: B.countGroups,
+  locTheoNhom: B.filterByGroup,
+  khungNhomHtml: B.groupFrameHtml,
+  nhomDatalist: B.groupDatalist,
+};
 
 check('nhóm mặc định là Chung', M.NHOM_MD === 'Chung');
 check('thiếu group → Chung', M.nhomCua({ name: 'a' }) === 'Chung');
@@ -143,7 +152,10 @@ const htmlSel = M.khungNhomHtml(
 check('the dropdown marks the chosen group', /<option value="Bán hàng" selected>/.test(htmlSel));
 check(
   'choosing in the dropdown redraws like a tap on a chip',
-  /sel\.onchange = \(\) => \{ state\.cat = sel\.value; o\.veLai\(\); \}/.test(SRC),
+  /dropdown\.onchange = \(\) => \{\s*state\.cat = dropdown\.value;\s*o\.redraw\(\);\s*\}/.test(
+    SRC,
+  ) &&
+    /cat\.onclick = \(\) => \{\s*state\.cat = cat\.dataset\.cat;\s*o\.redraw\(\);\s*\}/.test(SRC),
 );
 check(
   'phone CSS hides the chips and shows the dropdown at 16px',
@@ -168,23 +180,24 @@ check(
 // ============================================================
 // B. CẢ BA trang dùng đúng MỘT khung đó
 // ============================================================
-check('khung nhóm chỉ có MỘT bản', (SRC.match(/function khungNhomHtml\(/g) || []).length === 1);
+check('khung nhóm chỉ có MỘT bản', (SRC.match(/function groupFrameHtml\(/g) || []).length === 1);
 for (const [trang, state, oId] of [
-  ['Workflows', '_wfState', 'wfSearch'],
-  ['Agents', '_agState', 'agSearch'],
-  ['Skills', '_skState', 'skSearch'],
+  ['Workflows', 'workflowView', 'wfSearch'],
+  ['Agents', 'agentView', 'agSearch'],
+  ['Skills', 'skillView', 'skSearch'],
 ]) {
   check(
     `trang ${trang} có trạng thái nhóm + ô tìm riêng`,
-    SRC.includes(`const ${state} = { cat: "ALL", q: ""`) && SRC.includes(`searchId: "${oId}"`),
+    new RegExp(`const ${state} = \\{\\s*cat: 'ALL',\\s*q: ''`).test(SRC) &&
+      SRC.includes(`searchId: '${oId}'`),
   );
   check(
     `trang ${trang} vẽ bằng khung chung`,
-    new RegExp(`khungNhomHtml\\(all, ${state},`).test(SRC),
+    new RegExp(`groupFrameHtml\\(all, ${state},`).test(SRC),
   );
   check(
     `trang ${trang} nối sự kiện bằng hàm chung`,
-    new RegExp(`ganKhungNhom\\(panel, ${state},`).test(SRC),
+    new RegExp(`wireGroupFrame\\(panel, ${state},`).test(SRC),
   );
 }
 // Không còn khung riêng của trang Skills (lớp .sk2 cũ) sống song song với khung chung.
@@ -194,7 +207,8 @@ check('thẻ agent hiện nhóm của nó', SRC.includes('class="ag-group"'));
 check('hàng workflow hiện nhóm của nó', SRC.includes('class="wf-group"'));
 check(
   'bấm Chọn tất cả chỉ lấy mục ĐANG HIỆN (đúng nhóm + đúng ô tìm)',
-  SRC.includes('_wfFiltered().map(w => w.slug)') && SRC.includes('_agFiltered().map(a => a.slug)'),
+  SRC.includes('visibleWorkflows().map((wf) => wf.slug)') &&
+    SRC.includes('visibleAgents().map((agent) => agent.slug)'),
 );
 
 // ============================================================
@@ -204,10 +218,10 @@ for (const [ten, oId, list] of [['Workflow', 'wfGroup', 'wfGroupList']]) {
   check(`form ${ten} có ô nhập nhóm`, SRC.includes(`id="${oId}"`));
   check(
     `form ${ten} gợi ý nhóm đang có (khỏi đẻ Marketing và marketing song song)`,
-    SRC.includes(`nhomDatalist(`) && SRC.includes(`"${list}"`),
+    SRC.includes(`groupDatalist(`) && SRC.includes(`'${list}'`),
   );
 }
-check('lưu Workflow gửi kèm group', /group: nhom\.trim\(\) \|\| NHOM_MD/.test(SRC));
+check('lưu Workflow gửi kèm group', /group: fields\.group\.trim\(\) \|\| DEFAULT_GROUP/.test(SRC));
 
 // ---- Trình sửa TRỢ LÝ không còn ô nhóm ----
 // Ghi nhận: "xoá nhóm ở đây vì đã có phần gom nhóm rồi". Hai chỗ cùng đặt một field thì
@@ -218,7 +232,12 @@ check(
   'form Agent KHÔNG còn ô nhóm',
   !SRC.includes('id="agGroupSel"') && !SRC.includes('id="agGroup"'),
 );
-check('lưu Agent KHÔNG gửi group (server giữ nguyên nhóm đang có)', !/group: nhomLuu\(/.test(SRC));
+check(
+  'lưu Agent KHÔNG gửi group (server giữ nguyên nhóm đang có)',
+  !/group:/.test(
+    SRC.slice(SRC.indexOf('function agentSaveFields('), SRC.indexOf('function showLoadError(')),
+  ),
+);
 check(
   'trang Cộng sự bỏ luôn miếng vá đồng bộ nhóm vào form',
   !WS.includes('function dongBoNhomForm'),
@@ -232,20 +251,22 @@ check(
 // render() chạy lại mỗi lần thêm/xoá/đảo bước. Ô nào đọc value từ `w` sẽ bị vẽ đè về giá trị
 // cũ: gõ tên workflow rồi bấm "+ Bước" là mất tên, không một thông báo nào.
 const iw = SRC.indexOf('async function editWorkflow(');
-const FNW = SRC.slice(iw, SRC.indexOf('\n  // ===== Agents =====', iw));
+const FNW = SRC.slice(iw, SRC.indexOf('\n\t// ---------- Agents ----------', iw));
 check(
   'form Workflow giữ tên/mô tả/nhóm trong biến, không đọc lại từ w mỗi lần vẽ',
-  /let ten = w \? \(w\.name \|\| ""\) : "";/.test(FNW) &&
-    /let nhom = w \? nhomCua\(w\) : NHOM_MD;/.test(FNW),
+  /const fields = \{\s*name: wf \? wf\.name \|\| '' : '',/.test(FNW) &&
+    /group: wf \? groupOf\(wf\) : DEFAULT_GROUP,/.test(FNW) &&
+    /value="\$\{escHtml\(fields\.name\)\}"/.test(FNW),
 );
 check(
   'captureSteps() hứng cả ba ô trước khi vẽ lại',
-  /if \(oNe\) ten = oNe\.value;/.test(FNW) && /if \(oNh\) nhom = oNh\.value;/.test(FNW),
+  /if \(nameInput\) fields\.name = nameInput\.value;/.test(FNW) &&
+    /if \(groupInput\) fields\.group = groupInput\.value;/.test(FNW) &&
+    /const change = \(mutate\) => \{\s*readForm\(\);/.test(FNW),
 );
 check(
   'CANARY: ô tên/mô tả không còn lấy giá trị thẳng từ w',
-  !FNW.includes('value="${esc(w ? w.name : "")}"') &&
-    !FNW.includes('value="${esc(w ? w.description : "")}"'),
+  !/value="\$\{escHtml\(wf \?/.test(FNW),
 );
 
 if (fails.length) {

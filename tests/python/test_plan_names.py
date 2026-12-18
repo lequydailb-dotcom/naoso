@@ -145,7 +145,7 @@ check(
 check(
     'Claude: tên Anthropic gửi vẫn đứng trước danh bạ',
     'plan_limits.ten_goi_claude(folder, email)' in cli_src
-    and 'plan_limits.ten_goi(goi, "claude")' in cli_src,
+    and "plan_limits.ten_goi(goi, 'claude')" in cli_src,
 )
 check(
     'luật tên trùng luật của Claude Code',

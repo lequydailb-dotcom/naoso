@@ -127,8 +127,8 @@ def test_meta_without_limit_is_ignored():
 def test_workflow_step_error_carries_the_reset_point():
     src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
     assert 'def _step_subscription_limit(' in src
-    assert 'step_limit = _step_subscription_limit(out, loi_engine, agent_prov)' in src
-    assert 'err_ev["limit"] = step_limit' in src
+    assert 'plan_reset = _step_subscription_limit(output, engine_error, provider)' in src
+    assert 'closing["limit"] = plan_reset' in src
 
 
 if __name__ == '__main__':

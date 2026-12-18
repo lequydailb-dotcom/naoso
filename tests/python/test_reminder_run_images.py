@@ -150,14 +150,15 @@ src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 fn = src[src.index('async def _send_voice_file(') : src.index('import my_tasks as my_tasks_mod')]
 check(
     'a zalo: chat goes to the Zalo bot, not to Telegram',
-    'if cid.startswith("zalo:"):' in fn and '_zalo_send_file_to(cid[len("zalo:"):], path)' in fn,
+    'if target.startswith("zalo:"):' in fn and '_zalo_send_file_to(target[len("zalo:"):], path)' in fn,
 )
 check(
     "the Zalo path keeps the bot's allow-list",
-    'if not cid or (ids and cid not in ids):' in fn and 'z.get("enabled") and z.get("token")' in fn,
+    'if not target or (allowed and target not in allowed):' in fn
+    and 'if not zcfg.get("enabled") or not zcfg.get("token"):' in fn,
 )
 check(
-    'the web chat still gets no file (it shows the embedded image)', 'cid.startswith("web:")' in fn
+    'the web chat still gets no file (it shows the embedded image)', 'target.startswith("web:")' in fn
 )
 
 print()

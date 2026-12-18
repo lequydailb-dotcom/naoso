@@ -241,7 +241,7 @@ src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 check('the probe hook is the combined one', 'connect_health.on_probe = _claude_probe_checks' in src)
 check(
     "the card's status says whether it chains the two",
-    'd["auth_login_first"] = claude_auth.login_then_token()' in src,
+    'status["auth_login_first"] = claude_auth.login_then_token()' in src,
 )
 
 print()

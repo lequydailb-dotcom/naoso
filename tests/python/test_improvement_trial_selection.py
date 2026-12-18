@@ -612,8 +612,8 @@ class SDKResolverTests(unittest.TestCase):
             raw, identity = original(path, limit, **kwargs)
             if Path(path).name == 'claude_cli.py':
                 raw = raw.replace(
-                    b'p = shutil.which(ten) or shutil.which(ten, path=_duong_dan_tim_binary())',
-                    b'p = shutil.which(ten, path=_duong_dan_tim_binary()) or shutil.which(ten)',
+                    b'hit = shutil.which(ten) or shutil.which(ten, path=_duong_dan_tim_binary())',
+                    b'hit = shutil.which(ten, path=_duong_dan_tim_binary()) or shutil.which(ten)',
                 )
             return raw, identity
 
@@ -644,7 +644,7 @@ class SDKResolverTests(unittest.TestCase):
             raw, identity = original(path, limit, **kwargs)
             if Path(path).name == 'claude_cli.py':
                 raw = raw.replace(
-                    b'_BIN_NHO_FILE = "bin_paths.json"', b'# absent discovery constant'
+                    b"_BIN_NHO_FILE = 'bin_paths.json'", b'# absent discovery constant'
                 )
             return raw, identity
 

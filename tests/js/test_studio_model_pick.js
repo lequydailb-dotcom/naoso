@@ -16,20 +16,20 @@ function check(name, ok) {
   if (!ok) fails++;
 }
 
-const start = SRC.indexOf('const ngoaiKhung = (e) => {');
-const body = start >= 0 ? SRC.slice(start, SRC.indexOf('\n    };', start)) : '';
+const start = SRC.indexOf('const onOutsideClick = (click) => {');
+const body = start >= 0 ? SRC.slice(start, SRC.indexOf('\n\t\t};', start)) : '';
 check('the click-outside listener of the Model list exists', !!body);
 check(
   "it follows the click's path (composedPath), which survives the redraw",
-  /e\.composedPath\(\)/.test(body),
+  /click\.composedPath\(\)/.test(body) && /path\.includes\(pickArea\)/.test(body),
 );
 check(
   'it no longer decides with contains(e.target), which a redraw breaks',
-  !/contains\(e\.target\)/.test(body),
+  !/contains\((e|click)\.target\)/.test(body),
 );
 check(
   'a provider click still redraws the list (the reason the path is needed)',
-  /const pr = e\.target\.closest\("\.mb-prov"\);[\s\S]{0,200}veModelPop\(\)/.test(SRC),
+  /const providerRow = click\.target\.closest\('\.mb-prov'\);[\s\S]{0,300}drawPop\(\)/.test(SRC),
 );
 
 if (fails) {

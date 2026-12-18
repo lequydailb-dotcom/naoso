@@ -584,7 +584,7 @@ asyncio.run(main())
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     "P3: a brain folder that is gone looks up no brain's vault plugins (not the default brain's)",
-    'else None), slug, name)' in src,
+    'vault = str(_brain_root(brain)) if _webhook_brain_visible(brain) else None' in src,
 )
 
 if fails:

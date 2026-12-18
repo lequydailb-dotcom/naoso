@@ -167,7 +167,7 @@ finally:
 src = open(os.path.join(SERVER, 'main.py'), encoding='utf-8').read()
 check(
     'the start endpoint passes the connection on',
-    'conn_id=(data.get("conn_id") or "").strip() or None' in src,
+    'conn_id=_blank_to_none(data.get("conn_id"))' in src,
 )
 
 # ---- 4. restart after the running call -----------------------------------------------------------------

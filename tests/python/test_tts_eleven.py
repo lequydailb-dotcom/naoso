@@ -198,7 +198,7 @@ check(
 )
 check(
     '/voice/options carries the saved model and the model list',
-    '"elevenlabs_model": v.get("elevenlabs_model") or "",' in src
+    '"elevenlabs_model": voice_cfg.get("elevenlabs_model") or "",' in src
     and '"elevenlabs_models": _eleven_models(),' in src,
 )
 

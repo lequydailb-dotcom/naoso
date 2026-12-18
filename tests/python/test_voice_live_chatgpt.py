@@ -1,18 +1,22 @@
-"""Nhà cung cấp ChatGPT Live (voice_live.ChatGPTLive).
+"""The ChatGPT Live provider (voice_live.ChatGPTLive).
 
     python tests/run.py voice_live_chatgpt
 
-Không chạy Codex thật: AppServer giả ghi lại request và cho đẩy thông báo vào hàng đợi.
-Khoá:
-  - thread/start: ephemeral, sandbox read-only, không duyệt quyền, thư mục tạm rỗng;
-  - realtime/start: v3, webrtc, includeStartupContext=false (không cho Codex soi máy), giọng
-    mặc định juniper, handoff do client lo, lịch sử chat vào initialItems, bộ nhớ vào prompt;
-  - answer SDP về qua thông báo thread/realtime/sdp;
-  - dịch thông báo: lời người dùng nháp/chốt, lời Naota, turn_done, handoff thành ask_naota
-    (yêu cầu quá ngắn ghép câu vừa nói), lượt Codex tự mở bị interrupt;
-  - kết quả bộ não đi appendSpeech đã lột markdown, ngắn; chữ gõ đi appendText;
-  - make_provider chọn chatgpt không cần key, chưa nối ChatGPT thì báo lỗi dễ hiểu;
-  - nhãn hiện ra là "ChatGPT Live", không có chữ "song công".
+No real Codex: a fake AppServer records every request and lets the test push notifications
+into the subscription queue. Pinned:
+  - thread/start: ephemeral, read-only sandbox, never asks for approval, empty temp folder;
+  - realtime/start: v3, webrtc, includeStartupContext=false (Codex may not look around the
+    machine), juniper as default voice, handoffs managed by the client, chat history in
+    initialItems, memory in the prompt;
+  - the SDP answer comes back through the thread/realtime/sdp notification;
+  - notification translation: draft and final user speech, Naota's speech, turn_done, handoff
+    into ask_naota (a too-short request is joined with what was just said), a turn Codex opens
+    on its own gets interrupted;
+  - the brain's result goes out through appendSpeech, markdown stripped and short; typed text
+    through appendText;
+  - make_provider picks chatgpt without any key, and explains plainly when ChatGPT is not
+    connected;
+  - the label shown is "ChatGPT Live", without the words "song công".
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -25,16 +29,21 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-chatgptl
 import codex_realtime  # noqa: E402
 import voice_live  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-class FakeServer:
+THREAD_ID = 'th-9'
+
+
+class FakeAppServer:
+    """Records requests, answers thread/start, and feeds notifications to one subscriber."""
+
     def __init__(self):
         self.calls = []
         self.queue = None
@@ -43,7 +52,7 @@ class FakeServer:
     async def request(self, method, params=None, timeout=30.0):
         self.calls.append((method, params or {}))
         if method == 'thread/start':
-            return {'thread': {'id': 'th-9'}}
+            return {'thread': {'id': THREAD_ID}}
         return {}
 
     def subscribe(self, thread_id):
@@ -54,54 +63,59 @@ class FakeServer:
         self.unsubscribed.append(thread_id)
 
     def push(self, method, **params):
-        params.setdefault('threadId', 'th-9')
+        params.setdefault('threadId', THREAD_ID)
         self.queue.put_nowait({'method': method, 'params': params})
 
-
-def call(fake, method):
-    return [p for m, p in fake.calls if m == method]
-
-
-async def collect(prov, n, timeout=2.0):
-    out = []
-    agen = prov.events()
-    try:
-        while len(out) < n:
-            out.append(await asyncio.wait_for(agen.__anext__(), timeout))
-    except (asyncio.TimeoutError, StopAsyncIteration):
-        pass
-    return out
+    def params_of(self, method):
+        return [params for name, params in self.calls if name == method]
 
 
-async def main():
-    fake = FakeServer()
+def notification(method, **params):
+    return {'method': method, 'params': params}
 
-    async def getter():
-        return fake
 
-    prov = voice_live.ChatGPTLive(
-        memory_index='- Chủ dự án xưng anh, gọi Naota là em.', app_server_getter=getter
-    )
-    check('transport của ChatGPT Live là webrtc', prov.transport == 'webrtc')
-    check('giọng mặc định juniper', prov.voice == 'juniper')
-    await prov.connect()
-    ts = call(fake, 'thread/start')[0]
+def provider_on(server, **options):
+    async def get_server():
+        return server
+
+    return voice_live.ChatGPTLive(app_server_getter=get_server, **options)
+
+
+async def next_event(events, timeout=2):
+    return await asyncio.wait_for(events.__anext__(), timeout)
+
+
+async def wait_for_request(server, method, attempts=100):
+    for _ in range(attempts):
+        if server.params_of(method):
+            return
+        await asyncio.sleep(0.02)
+
+
+async def provider_round_trip():
+    server = FakeAppServer()
+    live = provider_on(server, memory_index='- Chủ dự án xưng anh, gọi Naota là em.')
+    check('transport của ChatGPT Live là webrtc', live.transport == 'webrtc')
+    check('giọng mặc định juniper', live.voice == 'juniper')
+    await live.connect()
+
+    thread_start = server.params_of('thread/start')[0]
     check(
         'thread/start: ephemeral, read-only, không duyệt quyền',
-        ts.get('ephemeral') is True
-        and ts.get('sandbox') == 'read-only'
-        and ts.get('approvalPolicy') == 'never',
+        thread_start.get('ephemeral') is True
+        and thread_start.get('sandbox') == 'read-only'
+        and thread_start.get('approvalPolicy') == 'never',
     )
     check(
         'thread/start: thư mục làm việc tạm và rỗng',
-        os.path.isdir(ts.get('cwd', '')) and not os.listdir(ts['cwd']),
+        os.path.isdir(thread_start.get('cwd', '')) and not os.listdir(thread_start['cwd']),
     )
     check(
         'thread/start: lượt Codex lỡ chạy chỉ được trả [FINAL]',
-        '[FINAL]' in str(ts.get('developerInstructions')),
+        '[FINAL]' in str(thread_start.get('developerInstructions')),
     )
 
-    await prov.restore_history(
+    await live.restore_history(
         [
             {'role': 'user', 'content': 'Doanh thu hôm qua bao nhiêu?'},
             {'role': 'assistant', 'content': 'Hôm qua 11 triệu.'},
@@ -109,299 +123,291 @@ async def main():
         ]
     )
 
-    events_task = asyncio.ensure_future(collect(prov, 0, timeout=0.01))
-    await events_task
-
-    # start_webrtc chờ answer từ thông báo sdp; events() phải đang chạy để nhận nó
-    agen = prov.events()
-    reader = asyncio.ensure_future(agen.__anext__())
-    starter = asyncio.ensure_future(prov.start_webrtc('v=0 offer'))
+    # start_webrtc waits for the answer carried by the sdp notification, so events() has to be
+    # running already to pick it up.
+    events = live.events()
+    first_event = asyncio.ensure_future(events.__anext__())
+    handshake = asyncio.ensure_future(live.start_webrtc('v=0 offer'))
     await asyncio.sleep(0.05)
-    fake.push('thread/realtime/started', version='v3')
-    fake.push('thread/realtime/sdp', sdp='v=0 answer')
-    answer = await asyncio.wait_for(starter, 2)
-    check('answer SDP lấy từ thông báo thread/realtime/sdp', answer == 'v=0 answer')
-    rs = call(fake, 'thread/realtime/start')[0]
+    server.push('thread/realtime/started', version='v3')
+    server.push('thread/realtime/sdp', sdp='v=0 answer')
+    sdp_answer = await asyncio.wait_for(handshake, 2)
+    check('answer SDP lấy từ thông báo thread/realtime/sdp', sdp_answer == 'v=0 answer')
+
+    realtime_start = server.params_of('thread/realtime/start')[0]
     check(
         'realtime/start: v3, audio, webrtc mang offer',
-        rs.get('version') == 'v3'
-        and rs.get('outputModality') == 'audio'
-        and rs.get('transport') == {'type': 'webrtc', 'sdp': 'v=0 offer'},
+        realtime_start.get('version') == 'v3'
+        and realtime_start.get('outputModality') == 'audio'
+        and realtime_start.get('transport') == {'type': 'webrtc', 'sdp': 'v=0 offer'},
     )
     check(
         'realtime/start: KHÔNG cho Codex soi máy (includeStartupContext=false)',
-        rs.get('includeStartupContext') is False,
+        realtime_start.get('includeStartupContext') is False,
     )
-    check('realtime/start: handoff do Naota lo', rs.get('clientManagedHandoffs') is True)
-    check('realtime/start: giọng juniper', rs.get('voice') == 'juniper')
+    check(
+        'realtime/start: handoff do Naota lo', realtime_start.get('clientManagedHandoffs') is True
+    )
+    check('realtime/start: giọng juniper', realtime_start.get('voice') == 'juniper')
     check(
         'realtime/start: lịch sử chat vào initialItems (bỏ tin system)',
-        rs.get('initialItems')
+        realtime_start.get('initialItems')
         == [
             {'role': 'user', 'text': 'Doanh thu hôm qua bao nhiêu?'},
             {'role': 'assistant', 'text': 'Hôm qua 11 triệu.'},
         ],
     )
-    check('realtime/start: bộ nhớ vào prompt', 'xưng anh' in rs.get('prompt', ''))
-    # the saved address form and language bind the call, they are not "context only".
-    rs_prompt = rs.get('prompt', '')
+    prompt = realtime_start.get('prompt', '')
+    check('realtime/start: bộ nhớ vào prompt', 'xưng anh' in prompt)
+    # A saved form of address and language bind the whole call; they are not "context only".
     check(
         'realtime/start: memory label makes address form and language binding',
-        'binding for the whole call' in rs_prompt
-        and 'chỉ làm ngữ cảnh' not in rs_prompt
-        and rs_prompt.index('binding for the whole call') < rs_prompt.index('xưng anh'),
+        'binding for the whole call' in prompt
+        and 'chỉ làm ngữ cảnh' not in prompt
+        and prompt.index('binding for the whole call') < prompt.index('xưng anh'),
     )
     check(
         'realtime/start: fixed locale does not switch language on a greeting',
-        'never switch because of a greeting' in rs_prompt
-        and 'clearly speaks another language' not in rs_prompt,
+        'never switch because of a greeting' in prompt
+        and 'clearly speaks another language' not in prompt,
     )
-    auto_prov = voice_live.ChatGPTLive(recognition_lang='auto', app_server_getter=getter)
+    auto_live = provider_on(server, recognition_lang='auto')
     check(
         'auto locale keeps detecting the spoken language',
-        "Detect the user's spoken language and reply in that language." in auto_prov.system
-        and 'never switch because of a greeting' not in auto_prov.system,
+        "Detect the user's spoken language and reply in that language." in auto_live.system
+        and 'never switch because of a greeting' not in auto_live.system,
     )
 
-    # dịch thông báo
-    fake.push('thread/realtime/transcript/delta', role='user', delta='Doanh thu')
-    fake.push('thread/realtime/transcript/delta', role='user', delta=' hôm nay')
-    fake.push('thread/realtime/transcript/done', role='user', text='Doanh thu hôm nay')
-    fake.push('thread/realtime/transcript/delta', role='assistant', delta='Để em xem nhé.')
-    fake.push('thread/realtime/transcript/done', role='assistant', text='Để em xem nhé.')
-    evs = [await asyncio.wait_for(reader, 2)]
+    # Translating the notification stream.
+    server.push('thread/realtime/transcript/delta', role='user', delta='Doanh thu')
+    server.push('thread/realtime/transcript/delta', role='user', delta=' hôm nay')
+    server.push('thread/realtime/transcript/done', role='user', text='Doanh thu hôm nay')
+    server.push('thread/realtime/transcript/delta', role='assistant', delta='Để em xem nhé.')
+    server.push('thread/realtime/transcript/done', role='assistant', text='Để em xem nhé.')
+    translated = [await asyncio.wait_for(first_event, 2)]
     for _ in range(4):
-        evs.append(await asyncio.wait_for(agen.__anext__(), 2))
+        translated.append(await next_event(events))
     check(
         'lời người dùng nháp rồi chốt',
-        evs[0] == {'type': 'transcript', 'role': 'user', 'text': 'Doanh thu', 'final': False}
-        and evs[1]['text'] == 'Doanh thu hôm nay'
-        and evs[1]['final'] is False
-        and evs[2]
+        translated[0] == {'type': 'transcript', 'role': 'user', 'text': 'Doanh thu', 'final': False}
+        and translated[1]['text'] == 'Doanh thu hôm nay'
+        and translated[1]['final'] is False
+        and translated[2]
         == {'type': 'transcript', 'role': 'user', 'text': 'Doanh thu hôm nay', 'final': True},
     )
     check(
         'lời Naota rồi turn_done',
-        evs[3]['role'] == 'assistant'
-        and evs[3]['text'] == 'Để em xem nhé.'
-        and evs[4] == {'type': 'turn_done'},
+        translated[3]['role'] == 'assistant'
+        and translated[3]['text'] == 'Để em xem nhé.'
+        and translated[4] == {'type': 'turn_done'},
     )
 
-    fake.push(
+    full_request = 'Doanh thu hôm nay của cửa hàng là bao nhiêu'
+    server.push(
         'thread/realtime/itemAdded',
-        item={
-            'type': 'handoff_request',
-            'handoff_id': 'h1',
-            'input_transcript': 'Doanh thu hôm nay của cửa hàng là bao nhiêu',
-        },
+        item={'type': 'handoff_request', 'handoff_id': 'h1', 'input_transcript': full_request},
     )
-    ev = await asyncio.wait_for(agen.__anext__(), 2)
+    handoff = await next_event(events)
     check(
         'handoff thành tool_call ask_naota mang yêu cầu',
-        ev['type'] == 'tool_call'
-        and ev['name'] == 'ask_naota'
-        and ev['id'] == 'h1'
-        and ev['args']['request'] == 'Doanh thu hôm nay của cửa hàng là bao nhiêu',
+        handoff['type'] == 'tool_call'
+        and handoff['name'] == 'ask_naota'
+        and handoff['id'] == 'h1'
+        and handoff['args']['request'] == full_request,
     )
 
-    fake.push(
+    server.push(
         'thread/realtime/transcript/done', role='user', text='Mở dashboard Facebook Ads cho anh'
     )
-    await asyncio.wait_for(agen.__anext__(), 2)
-    fake.push(
+    await next_event(events)
+    server.push(
         'thread/realtime/itemAdded',
         item={'type': 'handoff_request', 'handoff_id': 'h2', 'input_transcript': 'cho anh'},
     )
-    ev = await asyncio.wait_for(agen.__anext__(), 2)
+    short_handoff = await next_event(events)
     check(
         'handoff quá ngắn ghép câu người dùng vừa nói',
-        'Mở dashboard Facebook Ads' in ev['args']['request'],
+        'Mở dashboard Facebook Ads' in short_handoff['args']['request'],
     )
 
-    fake.push('turn/started', turn={'id': 'turn-7'})
-    fake.push('thread/realtime/transcript/delta', role='assistant', delta='x')
-    await asyncio.wait_for(agen.__anext__(), 2)
+    server.push('turn/started', turn={'id': 'turn-7'})
+    server.push('thread/realtime/transcript/delta', role='assistant', delta='x')
+    await next_event(events)
     await asyncio.sleep(0.05)
     check(
         'lượt Codex tự mở bị turn/interrupt ngay',
-        call(fake, 'turn/interrupt') == [{'threadId': 'th-9', 'turnId': 'turn-7'}],
+        server.params_of('turn/interrupt') == [{'threadId': THREAD_ID, 'turnId': 'turn-7'}],
     )
 
-    # kết quả chỉ được đẩy khi model đã nói xong lượt đang nói (hàng chờ lời đọc, xem
-    # test_voice_live_speech_queue.py); ở đây cho lượt "x" khép lại trước.
-    fake.push('thread/realtime/transcript/done', role='assistant', text='x')
-    await asyncio.wait_for(agen.__anext__(), 2)
-    prov.SPEECH_GAP = 0
-    await prov.send_tool_result(
-        'h1',
-        'ask_naota',
-        '## Doanh thu\n\n| Ngày | Tiền |\n|---|---|\n| Hôm nay | **12.500.000** |\n\nTăng [8%](http://x) so với hôm qua. '
-        + 'Rất dài. ' * 200,
+    # A result is only spoken once the model has finished its current utterance (the speech
+    # queue, see test_voice_live_speech_queue.py), so the "x" turn is closed first.
+    server.push('thread/realtime/transcript/done', role='assistant', text='x')
+    await next_event(events)
+    live.SPEECH_GAP = 0
+    markdown_result = (
+        '## Doanh thu\n\n| Ngày | Tiền |\n|---|---|\n| Hôm nay | **12.500.000** |\n\n'
+        'Tăng [8%](http://x) so với hôm qua. ' + 'Rất dài. ' * 200
     )
-    for _ in range(100):
-        if call(fake, 'thread/realtime/appendSpeech'):
-            break
-        await asyncio.sleep(0.02)
-    sp = call(fake, 'thread/realtime/appendSpeech')[0]
+    await live.send_tool_result('h1', 'ask_naota', markdown_result)
+    await wait_for_request(server, 'thread/realtime/appendSpeech')
+    spoken = server.params_of('thread/realtime/appendSpeech')[0]['text']
     check(
         'kết quả đi appendSpeech, đã lột markdown',
-        '##' not in sp['text']
-        and '**' not in sp['text']
-        and '](' not in sp['text']
-        and '12.500.000' in sp['text'],
+        '##' not in spoken and '**' not in spoken and '](' not in spoken and '12.500.000' in spoken,
     )
-    check('kết quả nói ra không quá 600 ký tự', len(sp['text']) <= 600)
+    check('kết quả nói ra không quá 600 ký tự', len(spoken) <= 600)
 
-    await prov.send_text('Mở trang kết nối')
+    await live.send_text('Mở trang kết nối')
     check(
         'chữ gõ đi appendText',
-        call(fake, 'thread/realtime/appendText')
-        == [{'threadId': 'th-9', 'text': 'Mở trang kết nối'}],
+        server.params_of('thread/realtime/appendText')
+        == [{'threadId': THREAD_ID, 'text': 'Mở trang kết nối'}],
     )
 
-    fake.push('thread/realtime/closed', reason='server_error')
-    ev = await asyncio.wait_for(agen.__anext__(), 2)
-    check('phiên bị ngắt ngoài ý muốn thì báo lỗi', ev['type'] == 'error')
+    server.push('thread/realtime/closed', reason='server_error')
+    closed = await next_event(events)
+    check('phiên bị ngắt ngoài ý muốn thì báo lỗi', closed['type'] == 'error')
 
-    await prov.close()
+    await live.close()
     check(
         'đóng: realtime/stop và huỷ đăng ký',
-        bool(call(fake, 'thread/realtime/stop')) and fake.unsubscribed == ['th-9'],
+        bool(server.params_of('thread/realtime/stop')) and server.unsubscribed == [THREAD_ID],
     )
 
-    # lỗi realtime trước khi có answer
-    fake2 = FakeServer()
-
-    async def getter2():
-        return fake2
-
-    p2 = voice_live.ChatGPTLive(app_server_getter=getter2)
-    await p2.connect()
-    g2 = p2.events()
-    r2 = asyncio.ensure_future(g2.__anext__())
-    st2 = asyncio.ensure_future(p2.start_webrtc('offer'))
+    # A realtime error that arrives before any answer.
+    failing_server = FakeAppServer()
+    failing_live = provider_on(failing_server)
+    await failing_live.connect()
+    pending_event = asyncio.ensure_future(failing_live.events().__anext__())
+    failing_handshake = asyncio.ensure_future(failing_live.start_webrtc('offer'))
     await asyncio.sleep(0.05)
-    fake2.push('thread/realtime/error', message='thread does not support realtime conversation')
+    failing_server.push(
+        'thread/realtime/error', message='thread does not support realtime conversation'
+    )
     try:
-        await asyncio.wait_for(st2, 2)
+        await asyncio.wait_for(failing_handshake, 2)
         check('lỗi realtime trước answer làm start_webrtc ném lỗi', False)
-    except Exception as e:
-        check('lỗi realtime trước answer làm start_webrtc ném lỗi', 'realtime' in str(e))
-    r2.cancel()
-    await p2.close()
+    except Exception as exc:
+        check('lỗi realtime trước answer làm start_webrtc ném lỗi', 'realtime' in str(exc))
+    pending_event.cancel()
+    await failing_live.close()
 
 
-asyncio.run(main())
+asyncio.run(provider_round_trip())
 
 
-# Thứ tự thật đo trên dashboard 01/10: model trả lời TRƯỚC khi chữ cuối của người dùng về, và
-# handoff tới TRƯỚC done. Bản đầu chốt sớm theo các mốc đó nên sinh "Chào em... khỏe" cụt, bong bóng
-# "không" lẻ và câu hỏi doanh thu hiện hai lần.
-def _n(method, **params):
-    return {'method': method, 'params': params}
+def translate_all(messages):
+    translator = voice_live.ChatGPTLive(app_server_getter=lambda: None)
+    return [event for message in messages for event in translator.translate(message)]
 
 
-tp = voice_live.ChatGPTLive(app_server_getter=lambda: None)
-seq = [
-    _n('thread/realtime/transcript/delta', role='user', delta='Chào em. Hôm nay em có khỏe'),
-    _n('thread/realtime/transcript/delta', role='assistant', delta='Dạ,'),
-    _n('thread/realtime/transcript/delta', role='user', delta=' không'),
-    _n('thread/realtime/transcript/done', role='user', text='Chào em. Hôm nay em có khỏe không'),
-    _n('thread/realtime/transcript/delta', role='assistant', delta=' em khỏe ạ.'),
-    _n('thread/realtime/transcript/done', role='assistant', text='Dạ, em khỏe ạ.'),
-]
-evs = [e for m in seq for e in tp.translate(m)]
-finals = [e['text'] for e in evs if e.get('role') == 'user' and e.get('final')]
+def final_user_lines(events):
+    return [e['text'] for e in events if e.get('role') == 'user' and e.get('final')]
+
+
+# The real order measured on the dashboard (01/10): the model answers BEFORE the user's last
+# words arrive, and the handoff comes BEFORE done. The first version committed early on those
+# signals and produced a clipped "Chào em... khỏe", a stray "không" bubble, and the revenue
+# question shown twice.
+interleaved = translate_all(
+    [
+        notification(
+            'thread/realtime/transcript/delta', role='user', delta='Chào em. Hôm nay em có khỏe'
+        ),
+        notification('thread/realtime/transcript/delta', role='assistant', delta='Dạ,'),
+        notification('thread/realtime/transcript/delta', role='user', delta=' không'),
+        notification(
+            'thread/realtime/transcript/done', role='user', text='Chào em. Hôm nay em có khỏe không'
+        ),
+        notification('thread/realtime/transcript/delta', role='assistant', delta=' em khỏe ạ.'),
+        notification('thread/realtime/transcript/done', role='assistant', text='Dạ, em khỏe ạ.'),
+    ]
+)
 check(
     'lời Naota chen trước chữ cuối: chỉ MỘT bong bóng người dùng, đủ câu',
-    finals == ['Chào em. Hôm nay em có khỏe không'],
+    final_user_lines(interleaved) == ['Chào em. Hôm nay em có khỏe không'],
 )
-order = [
+bubble_order = [
     (e.get('role'), e.get('final'))
-    for e in evs
+    for e in interleaved
     if e['type'] == 'transcript' and (e.get('final') or e.get('role') == 'assistant')
 ]
 check(
     'câu người dùng chốt đứng TRƯỚC lời Naota đã giữ lại',
-    order[:2] == [('user', True), ('assistant', False)] and evs[-1] == {'type': 'turn_done'},
+    bubble_order[:2] == [('user', True), ('assistant', False)]
+    and interleaved[-1] == {'type': 'turn_done'},
 )
 
-tp2 = voice_live.ChatGPTLive(app_server_getter=lambda: None)
-seq2 = [
-    _n(
-        'thread/realtime/transcript/delta',
-        role='user',
-        delta='Doanh thu hôm nay của cửa hàng là bao nhiêu em',
-    ),
-    _n(
-        'thread/realtime/itemAdded',
-        item={'type': 'handoff_request', 'handoff_id': 'h9', 'input_transcript': 'là bao nhiêu em'},
-    ),
-    _n(
-        'thread/realtime/transcript/done',
-        role='user',
-        text='Doanh thu hôm nay của cửa hàng là bao nhiêu em',
-    ),
-]
-evs2 = [e for m in seq2 for e in tp2.translate(m)]
-finals2 = [e['text'] for e in evs2 if e.get('role') == 'user' and e.get('final')]
+REVENUE_QUESTION = 'Doanh thu hôm nay của cửa hàng là bao nhiêu em'
+early_handoff = translate_all(
+    [
+        notification('thread/realtime/transcript/delta', role='user', delta=REVENUE_QUESTION),
+        notification(
+            'thread/realtime/itemAdded',
+            item={
+                'type': 'handoff_request',
+                'handoff_id': 'h9',
+                'input_transcript': 'là bao nhiêu em',
+            },
+        ),
+        notification('thread/realtime/transcript/done', role='user', text=REVENUE_QUESTION),
+    ]
+)
 check(
     'handoff tới trước done: câu hỏi chỉ hiện MỘT lần',
-    finals2 == ['Doanh thu hôm nay của cửa hàng là bao nhiêu em'],
+    final_user_lines(early_handoff) == [REVENUE_QUESTION],
 )
-call2 = next(e for e in evs2 if e['type'] == 'tool_call')
+early_call = next(e for e in early_handoff if e['type'] == 'tool_call')
 check(
     'handoff tới trước done: yêu cầu lấy câu đang nghe dở cho đủ ý',
-    call2['args']['request'] == 'Doanh thu hôm nay của cửa hàng là bao nhiêu em',
+    early_call['args']['request'] == REVENUE_QUESTION,
 )
 
-# make_provider và nhãn
+# make_provider and the labels.
 codex_realtime._find_cli = lambda: 'codex-fake'
-p = voice_live.make_provider(
-    {
-        'voice': {'live_provider': 'chatgpt', 'chatgpt_voice': 'maple'},
-        'model': {'openai_oauth': {'refresh_token': 'r'}},
-    },
+SIGNED_IN = {'openai_oauth': {'refresh_token': 'r'}}
+built = voice_live.make_provider(
+    {'voice': {'live_provider': 'chatgpt', 'chatgpt_voice': 'maple'}, 'model': SIGNED_IN},
     memory_index='mem',
 )
 check(
     'make_provider: chatgpt không cần API key',
-    isinstance(p, voice_live.ChatGPTLive) and p.voice == 'maple',
+    isinstance(built, voice_live.ChatGPTLive) and built.voice == 'maple',
 )
-p = voice_live.make_provider(
-    {
-        'voice': {'live_provider': 'chatgpt', 'chatgpt_voice': 'marin'},
-        'model': {'openai_oauth': {'refresh_token': 'r'}},
-    }
+built = voice_live.make_provider(
+    {'voice': {'live_provider': 'chatgpt', 'chatgpt_voice': 'marin'}, 'model': SIGNED_IN}
 )
-check('make_provider: giọng không hợp lệ cho v3 thì về juniper', p.voice == 'juniper')
+check('make_provider: giọng không hợp lệ cho v3 thì về juniper', built.voice == 'juniper')
 codex_realtime._codex_logged_in = lambda: False
 try:
     voice_live.make_provider({'voice': {'live_provider': 'chatgpt'}, 'model': {}})
     check('chưa nối ChatGPT thì báo lỗi dễ hiểu', False)
-except RuntimeError as e:
-    check('chưa nối ChatGPT thì báo lỗi dễ hiểu', 'ChatGPT' in str(e) and 'Models' in str(e))
-cat = voice_live.catalog()
+except RuntimeError as exc:
+    check('chưa nối ChatGPT thì báo lỗi dễ hiểu', 'ChatGPT' in str(exc) and 'Models' in str(exc))
+
+catalog = voice_live.catalog()
 check(
     'catalog có ChatGPT Live, transport webrtc, 9 giọng',
-    cat['chatgpt']['label'].startswith('ChatGPT Live')
-    and cat['chatgpt']['transport'] == 'webrtc'
-    and len(cat['chatgpt']['voices']) == 9
-    and cat['gemini']['transport'] == 'pcm',
+    catalog['chatgpt']['label'].startswith('ChatGPT Live')
+    and catalog['chatgpt']['transport'] == 'webrtc'
+    and len(catalog['chatgpt']['voices']) == 9
+    and catalog['gemini']['transport'] == 'pcm',
 )
 check(
     "không nhãn nhà cung cấp nào ghi 'song công'",
-    not any('song công' in v['label'].lower() for v in cat.values()),
+    not any('song công' in entry['label'].lower() for entry in catalog.values()),
 )
-missing = [
-    v
-    for v in voice_live.CHATGPT_VOICES
-    if not (ROOT / 'dashboard' / 'voices' / f'{v}.mp3').exists()
-    or (ROOT / 'dashboard' / 'voices' / f'{v}.mp3').stat().st_size < 5000
-]
-check('đủ mẫu nghe thử cho 9 giọng ChatGPT Live (dashboard/voices)', not missing)
 
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+
+def has_real_sample(voice):
+    sample = ROOT / 'dashboard' / 'voices' / f'{voice}.mp3'
+    return sample.exists() and sample.stat().st_size >= 5000
+
+
+missing_samples = [voice for voice in voice_live.CHATGPT_VOICES if not has_real_sample(voice)]
+check('đủ mẫu nghe thử cho 9 giọng ChatGPT Live (dashboard/voices)', not missing_samples)
+
+if failures:
+    print('\nFAIL:', len(failures), failures)
     raise SystemExit(1)
 print('\nOK - ChatGPT Live provider')

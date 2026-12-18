@@ -141,7 +141,7 @@ check(
 // ---- 4. Server không tự nhập liệu: việc nền luôn là tin của Naota ----
 check(
   'push_to_chat ghi vai assistant, không bao giờ là user',
-  /def push_to_chat[\s\S]{0,1900}append_message\(sid, "assistant", clean\)/.test(server),
+  /def push_to_chat[\s\S]{0,1900}append_message\(target, "assistant", body, \*\*extra\)/.test(server),
 );
 // Năm chỗ ghi vai "user": bốn đường nhập liệu và một thao tác duyệt quy trình.
 // Bốn đường nhập liệu là: WebSocket của dashboard,

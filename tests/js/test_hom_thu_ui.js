@@ -136,7 +136,7 @@ check(
 check('ô công tắc nói số thiết bị đang nhận', /NaotaPush\.thietBi\(\)/.test(noti));
 check(
   'server trả danh sách thiết bị kèm lỗi lần gửi gần nhất',
-  main.indexOf('"loi_lan_cuoi"') !== -1 && main.indexOf('"devices": chi_tiet') !== -1,
+  main.indexOf('"loi_lan_cuoi"') !== -1 && main.indexOf('"devices": per_device') !== -1,
 );
 
 // ---- 6. Service worker phục vụ từ GỐC site ----
@@ -182,8 +182,8 @@ check('xoá tham số khỏi URL để F5 không mở lại', /history\.replaceS
 const ws = read('dashboard/workspace.js');
 check(
   'server ghi KÊNH của hội thoại vào mẩu thư',
-  /kenh = str\(\(get_store\(\)\.get_session\(sid\) or \{\}\)\.get\("channel"\)/.test(main) &&
-    /channel=kenh/.test(main),
+  /session = get_store\(\)\.get_session\(sid\) or \{\}\s*\n\s*session_channel = str\(session\.get\("channel"\)/.test(main) &&
+    /channel=session_channel/.test(main),
 );
 check('client nhận ra thư của cộng sự qua kênh', /\^\(agent\|workflow\):\(\.\+\)\$/.test(noti));
 check(

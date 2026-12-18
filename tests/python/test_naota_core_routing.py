@@ -319,7 +319,7 @@ check(
 rem = (ROOT / 'server' / 'reminders.py').read_text(encoding='utf-8')
 check(
     'reminders pass their brain and a per-firing key',
-    'kw["brain"] = brain' in rem and "rem:{rem.get('id', '')}" in rem,
+    "extras['brain'] = brain" in rem and "rem:{rem.get('id', '')}" in rem,
 )
 tk = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')
 check(

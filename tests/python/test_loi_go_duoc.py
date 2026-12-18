@@ -240,7 +240,12 @@ check(
     'CANARY: nhánh xem trước nằm TRƯỚC lệnh ghi sổ',
     than_ep.index('"plan": True') < than_ep.index('core_off.dat('),
 )
-check('và làm mới cache hub sau khi đổi', 'mcp_hub.invalidate_cache()' in than_ep)
+check(
+    'và làm mới cache hub sau khi đổi',
+    '_after_mcp_registry_change()' in than_ep
+    and 'mcp_hub.invalidate_cache()'
+    in src_main.split('def _after_mcp_registry_change(', 1)[1].split('\n\n\n', 1)[0],
+)
 check(
     '/connect/catalog trả cả danh sách đã gỡ và mồ côi',
     '"removed"' in src_main and '"orphans": mcp_store.orphans()' in src_main,

@@ -264,14 +264,14 @@ _src_cli = (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
 # Nhánh except cũ trả bản nhớ cũ nhưng không dời mốc, nên claude hỏng = mỗi lượt mở trang
 # Models lại đẻ tiến trình và chờ đủ timeout, lặp mãi.
 check('có cache ÂM cho ca hỏi hỏng', '_AUTH_LOI' in _src_cli and '_AUTH_TTL_LOI' in _src_cli)
-check('nhánh except ghi mốc lỗi', '_AUTH_LOI["ts"] = now' in _src_cli)
+check('nhánh except ghi mốc lỗi', "_AUTH_LOI['ts'] = now" in _src_cli)
 check(
     'đường vẽ trang có timeout ngắn hơn nút Kiểm tra lại',
     'timeout=25 if bo_qua_cache else 8' in _src_cli,
 )
 # Vừa đăng nhập xong mà cổng nghỉ-vì-lỗi còn hiệu lực là thẻ bày trạng thái cũ thêm 30 giây,
 # đúng lúc người dùng đang nhìn xem đăng nhập có ăn không.
-check('quên cache thì quên CẢ cache âm', '_AUTH_LOI["ts"] = 0.0' in _src_cli)
+check('quên cache thì quên CẢ cache âm', "_AUTH_LOI['ts'] = 0.0" in _src_cli)
 
 # ============================================================
 # 7. (B) Trang Models không chặn màn hình

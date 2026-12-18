@@ -118,37 +118,47 @@ const code = src.slice(
   // ---- studio.js: lưu quy trình phải hành xử y như lưu trợ lý ----
   const studio = fs.readFileSync(path.join(root, 'dashboard/studio.js'), 'utf8');
   const saveWf = studio.slice(
-    studio.indexOf('box.querySelector("#saveWf").onclick'),
-    studio.indexOf('    function captureSteps()'),
+    studio.indexOf('\t\tasync function save() {', studio.indexOf('async function editWorkflow(')),
+    studio.indexOf('\t\tfunction draw() {', studio.indexOf('async function editWorkflow(')),
   );
-  assert.ok(/nutLuu\.disabled = true/.test(saveWf), 'saving must lock the button');
+  assert.ok(
+    /box\.querySelector\('#saveWf'\)\.onclick = save;/.test(studio),
+    'the Save button runs this function',
+  );
+  assert.ok(
+    /const saveButton = box\.querySelector\('#saveWf'\);\s*saveButton\.disabled = true/.test(
+      saveWf,
+    ),
+    'saving must lock the button',
+  );
   assert.ok(/if \(!saved\.ok\)/.test(saveWf), 'a failed save must not look like a success');
   assert.ok(
-    /alert\(loiLuu\(saved\.error\)\)/.test(saveWf),
+    /alert\(saveErrorText\(saved\.error\)\)/.test(saveWf),
     'server codes go through the dictionary',
   );
   assert.ok(
-    /catch \(err\) \{ alert\(t\("ws\.save_failed"\)\)/.test(saveWf),
+    /catch \(err\) \{\s*alert\(t\('ws\.save_failed'\)\)/.test(saveWf),
     'a thrown save must be reported',
   );
   assert.ok(
-    /tuyChon\.onSaved\(saved\)/.test(saveWf),
+    /settings\.onSaved\(saved\)/.test(saveWf),
     'onSaved needs the response to select the new workflow',
   );
   assert.ok(
-    saveWf.indexOf('editor.classList.remove("open")') > saveWf.indexOf('if (!saved.ok)'),
+    saveWf.indexOf("editor.classList.remove('open')") > saveWf.indexOf('if (!saved.ok)') &&
+      saveWf.indexOf('if (!saved.ok)') !== -1,
     'the editor closes only after the save is confirmed',
   );
   // Mã máy của server ("avatar_shape") KHÔNG được rơi thẳng vào alert.
   assert.ok(!/alert\(saved\.error \|\|/.test(studio), 'no raw server token in an alert');
   const bang = studio.slice(
-    studio.indexOf('  const _MA_LOI_LUU'),
-    studio.indexOf('  // Bỏ dấu để gõ'),
+    studio.indexOf('\tconst SAVE_ERROR_KEYS'),
+    studio.indexOf('\t// ---------- Group frame shared'),
   );
   const cd = { t: (k) => k };
   vm.createContext(cd);
   // `const` trong vm là biến lexical, không thành thuộc tính của context - phải tự phơi ra.
-  vm.runInContext(bang + '\nglobalThis.loiLuu = loiLuu;', cd);
+  vm.runInContext(bang + '\nglobalThis.loiLuu = saveErrorText;', cd);
   assert.equal(cd.loiLuu('avatar_shape'), 'ws.err_avatar_shape');
   assert.equal(cd.loiLuu('avatar_palette'), 'ws.err_avatar_palette');
   for (const la of ['', undefined, null, 'boom', '__proto__', 'toString'])

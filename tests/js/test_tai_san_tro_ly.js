@@ -90,6 +90,18 @@ check(
     check(fn + ' ghi qua postAsset', /postAsset\(/.test(than), than.slice(0, 80));
   },
 );
+[
+  'attachFile',
+  'detachFromResults',
+  'toggleFilePin',
+  'detachFile',
+  'attachLink',
+  'toggleLinkPin',
+  'detachLink',
+].forEach((fn) => {
+  const than = (SU.match(new RegExp('async function ' + fn + '\\([\\s\\S]*?\\n\\t\\}')) || [''])[0];
+  check(fn + ' ghi qua postAsset', /postAsset\(/.test(than), than.slice(0, 80));
+});
 
 // ============================================================
 // 3. Chữ trên màn hình nói ĐÚNG thứ đang thao tác
@@ -165,11 +177,16 @@ check('trang Cộng sự gọi được ngăn kéo của trợ lý', /moKhungAge
 check('trình sửa trợ lý có nút mở khung tài liệu', /id="agAssets"/.test(ST));
 check(
   'nút gọi đúng cầu nối, không dựng khung riêng',
-  /window\.NaotaChatSide\.moKhungAgent\(a\.slug, a\.name \|\| a\.slug\)/.test(ST),
+  /const side = window\.NaotaChatSide;\s*const title = agent\.name \|\| agent\.slug;/.test(ST) &&
+    /side\.moKhungAgent\(agent\.slug, title\)/.test(ST),
 );
 // Trợ lý chưa lưu thì chưa có slug để gắn vào. Ẩn nút đi thì người dùng tưởng không có chức
 // năng; để nút bấm được thì bấm vào không có gì xảy ra. Đứng im kèm một câu là đường thứ ba.
-check('trợ lý chưa lưu thì nút đứng im', /a && a\.slug \? "" : " disabled"/.test(ST));
+check(
+  'trợ lý chưa lưu thì nút đứng im',
+  /const saved = !!\(agent && agent\.slug\);/.test(ST) &&
+    /id="agAssets"\$\{saved \? '' : ' disabled'\}/.test(ST),
+);
 check('và nói rõ vì sao', /Lưu trợ lý/.test(VI['studio.assets_new'] || ''));
 check('có kiểu cho hàng tài liệu trong form', /\.agent-editor \.ag-assets \{/.test(CSS));
 

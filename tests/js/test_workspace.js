@@ -1029,21 +1029,22 @@ check(
 const studio = fs.readFileSync(path.join(root, 'dashboard', 'studio.js'), 'utf8');
 check(
   'studio.js editAgent nhan host + onSaved',
-  /function editAgent\(a, opts\)/.test(studio) &&
-    /opts\.host/.test(studio) &&
-    /opts\.onSaved/.test(studio),
+  /function editAgent\(agent, options\)/.test(studio) &&
+    /const settings = options \|\| \{\};/.test(studio) &&
+    /settings\.host/.test(studio) &&
+    /settings\.onSaved/.test(studio),
 );
 // Bảng chạy của Studio: bước đã báo lỗi thì TẮT vòng quay của chính nó. Trước đây chỉ
 // `step_done` mới thay được .rs-spin, mà bước hỏng thì không bao giờ có step_done nữa (server
 // dừng ngay), nên bước ấy quay mãi trong khi cả lần chạy đã kết thúc.
 {
   const nhanh = studio.slice(
-    studio.indexOf('d.type === "step_error"'),
-    studio.indexOf('d.type === "step_model"'),
+    studio.indexOf('\t\t\tstep_error(event) {'),
+    studio.indexOf('\t\t\tstep_model(event) {'),
   );
   check(
     'studio.js: step_error thay .rs-spin bang dau bao loi',
-    /querySelector\("\.rs-spin"\)/.test(nhanh) && /rs-fail/.test(nhanh),
+    /querySelector\('\.rs-spin'\)/.test(nhanh) && /rs-fail/.test(nhanh),
   );
   const css = fs.readFileSync(path.join(root, 'dashboard', 'style.css'), 'utf8');
   check('co kieu cho dau bao loi cua buoc', /\.rs-fail \{/.test(css));

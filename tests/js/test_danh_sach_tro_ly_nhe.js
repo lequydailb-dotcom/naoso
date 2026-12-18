@@ -34,13 +34,11 @@ check(
 ); // + Naota Core first
 check(
   'studio.js loadAgents (lưới thẻ) xin prompt=0',
-  /\/agents\?brain=\$\{encodeURIComponent\(brain\(\)\)\}&prompt=0`\);\s*\n\s*_agState\.agents/.test(
-    ST,
-  ),
+  /\/agents\?\$\{brainQuery\(\)\}&prompt=0`\);\s*\n\s*agentView\.agents/.test(ST),
 );
 check(
   'studio.js editWorkflow (ô chọn agent của từng bước) xin prompt=0',
-  /\/agents\?brain=\$\{encodeURIComponent\(brain\(\)\)\}&prompt=0`\);\s*\n\s*agentsCache/.test(ST),
+  /\/agents\?\$\{brainQuery\(\)\}&prompt=0`\);\s*\n\s*const agents = listing\.agents/.test(ST),
 );
 check(
   'chatbots.js (ô chọn agent của bot) xin prompt=0',
@@ -55,13 +53,20 @@ const sot = [
   ['chatbots.js', CB],
 ].flatMap(([f, src]) => {
   const ra = [];
-  let at = src.indexOf('/agents?brain=');
+  // studio.js builds the brain part with brainQuery(), so `/agents?${` is a list call too.
+  const nextCall = (from) => {
+    const hits = ['/agents?brain=', '/agents?${']
+      .map((s) => src.indexOf(s, from))
+      .filter((n) => n !== -1);
+    return hits.length ? Math.min(...hits) : -1;
+  };
+  let at = nextCall(0);
   while (at !== -1) {
     const cauGoi = src.slice(at, at + 160).split('\n')[0];
     // `/resonance/agents?brain=` (T0 nhóm chat team) là endpoint KHÁC: trạng thái Cộng hưởng, không kèm system prompt.
     const laResonance = src.slice(Math.max(0, at - 10), at) === '/resonance';
     if (!laResonance && cauGoi.indexOf('prompt=0') === -1) ra.push(f + ': ' + cauGoi.slice(0, 90));
-    at = src.indexOf('/agents?brain=', at + 1);
+    at = nextCall(at + 1);
   }
   return ra;
 });
@@ -71,50 +76,57 @@ check(
 );
 
 // ---- 2. Trình sửa tự lấy prompt, và hỏng thì KHÔNG mở form ----
-const k = ST.indexOf('async function layAgentDay(');
-const LAY = ST.slice(k, ST.indexOf('\n  }', k));
-check('có layAgentDay()', k !== -1);
+const k = ST.indexOf('async function fetchFullAgent(');
+const LAY = ST.slice(k, ST.indexOf('\n\t}', k));
+check('có fetchFullAgent()', k !== -1);
 check(
   'layAgentDay gọi /agents/get theo đúng slug + brain',
-  /\/agents\/get\?slug=\$\{encodeURIComponent\(a\.slug\)\}&brain=\$\{encodeURIComponent\(brain\(\)\)\}/.test(
-    LAY,
-  ),
+  /\/agents\/get\?slug=\$\{encodeURIComponent\(agent\.slug\)\}&\$\{brainQuery\(\)\}/.test(LAY) &&
+    /const brainQuery = \(\) => `brain=\$\{encodeURIComponent\(currentBrain\(\)\)\}`;/.test(ST),
 );
 check(
   'tạo mới (chưa có slug) thì không gọi mạng',
-  /if \(!a \|\| !a\.slug\) return null;/.test(LAY),
+  /if \(!agent \|\| !agent\.slug\) return null;/.test(LAY),
 );
 check(
   'người gọi đã cầm bản đầy đủ thì dùng luôn, không gọi lại',
-  /if \(typeof a\.prompt === "string"\) return a;/.test(LAY),
+  /if \(typeof agent\.prompt === 'string'\) return agent;/.test(LAY),
 );
 check(
   'CANARY: hỏng thì trả false, KHÔNG rơi về chuỗi rỗng (đó là đường mất prompt)',
-  /return false;/.test(LAY) && LAY.indexOf('prompt: ""') === -1 && LAY.indexOf('|| ""') === -1,
+  /return false;/.test(LAY) &&
+    LAY.indexOf("prompt: ''") === -1 &&
+    LAY.indexOf("|| ''") === -1 &&
+    LAY.indexOf('|| ""') === -1,
 );
 
 const i = ST.indexOf('async function editAgent(');
-const FN = ST.slice(i, ST.indexOf('\n  function ', i));
+const FN = ST.slice(i, ST.indexOf('\n\tfunction ', i));
+const ERR = ST.slice(ST.indexOf('function showLoadError('), i);
 check(
   'editAgent lấy form và prompt SONG SONG (không nối đuôi thêm một nhịp mạng)',
-  /Promise\.all\(\[duLieuForm\(\), layAgentDay\(a\)\]\)/.test(FN),
+  /Promise\.all\(\[loadFormSources\(\), fetchFullAgent\(agent\)\]\)/.test(FN),
 );
 check(
   'CANARY: lấy hỏng thì dừng hẳn, không dựng form',
-  /if \(day === false\) \{/.test(FN) &&
-    FN.slice(FN.indexOf('if (day === false) {'), FN.indexOf('if (day) a = day;')).indexOf(
-      'return;',
-    ) !== -1,
+  /if \(full === false\) \{\s*showLoadError\(agent, settings, showModal\);\s*return;\s*\}/.test(
+    FN,
+  ) &&
+    FN.indexOf('if (full === false) {') < FN.indexOf('if (full) agent = full;') &&
+    FN.indexOf('if (full) agent = full;') < FN.indexOf('agentFormHtml('),
 );
-check('có nút thử lại để người dùng không kẹt', /editAgent\(a, opts\)/.test(FN));
-check('dùng bản đầy đủ để dựng form', /if \(day\) a = day;/.test(FN));
+check(
+  'có nút thử lại để người dùng không kẹt',
+  /#agRetry'\)\.onclick = \(\) => editAgent\(agent, options\)/.test(ERR),
+);
+check('dùng bản đầy đủ để dựng form', /if \(full\) agent = full;/.test(FN));
 
 // ---- 3. Câu báo lỗi lấy từ từ điển, đủ cả hai thứ tiếng ----
 check(
   'có khoá studio.ag_load_err ở vi.json và en.json',
   !!VI['studio.ag_load_err'] && !!EN['studio.ag_load_err'],
 );
-check('editAgent dùng khoá đó chứ không gõ cứng chữ', /t\("studio\.ag_load_err"\)/.test(FN));
+check('editAgent dùng khoá đó chứ không gõ cứng chữ', /t\('studio\.ag_load_err'\)/.test(ERR));
 
 console.log();
 if (fails.length) {

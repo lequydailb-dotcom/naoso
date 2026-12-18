@@ -345,7 +345,7 @@ check(
     return (
       /def _browse_sync\(path: str, dem_md: bool = True\)/.test(MAIN) &&
       /def _la_repo\(/.test(MAIN) &&
-      /"git": _la_repo\(full\)/.test(MAIN)
+      /"git": _la_repo\(child\)/.test(MAIN)
     );
   })(),
 );
@@ -398,7 +398,7 @@ check(
   (() => {
     const MAIN = fs.readFileSync(path.join(ROOT, 'server', 'main.py'), 'utf8');
     const kh = (MAIN.match(/def browse_starts[\s\S]*?return await asyncio/) || [''])[0];
-    return /os\.path\.isdir\(p\)/.test(kh) && /normcase/.test(kh);
+    return /os\.path\.isdir\(folder\)/.test(kh) && /normcase/.test(kh);
   })(),
 );
 check(

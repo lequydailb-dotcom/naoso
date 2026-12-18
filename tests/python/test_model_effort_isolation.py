@@ -332,7 +332,8 @@ check(
 src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     "a workflow step on an API model carries the assistant's level (was always 'off')",
-    '"reasoning": reasoning if reasoning in engine.REASONING_LEVELS else "off"})' in src,
+    '"reasoning": effort(reasoning)})' in src
+    and 'return reasoning if reasoning in engine.REASONING_LEVELS else "off"' in src,
 )
 
 # Dedicated bot: the Agent's level on the Agent's model, the stand-in card's on a fallback.

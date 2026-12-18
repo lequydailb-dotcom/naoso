@@ -202,14 +202,20 @@ check(
 sj = (ROOT / 'dashboard' / 'studio.js').read_text(encoding='utf-8')
 check(
     'UI: có khung nhóm dùng chung',
-    'function khungNhomHtml(' in sj and 'function locTheoNhom(' in sj,
+    'function groupFrameHtml(' in sj and 'function filterByGroup(' in sj,
 )
 for trang, oId in (('workflows', 'wfSearch'), ('agents', 'agSearch'), ('skills', 'skSearch')):
-    check(f'UI: trang {trang} dùng khung nhóm chung', f'searchId: "{oId}"' in sj)
+    check(f'UI: trang {trang} dùng khung nhóm chung', f"searchId: '{oId}'" in sj)
 # Form Agent KHÔNG còn ô nhóm (gom nhóm chỉ còn ở thanh nhóm cột trái trang Cộng
 # sự). Nó cũng không gửi `group` nữa, và server phải GIỮ nhóm đang có - xem mục 3b bên dưới.
-check('UI: form Agent không còn ô nhóm', '#agGroupSel' not in sj and '#agGroup"' not in sj)
-check('UI: form Workflow gửi kèm nhóm', 'box.querySelector("#wfGroup")' in sj)
+check(
+    'UI: form Agent không còn ô nhóm',
+    '#agGroupSel' not in sj and '#agGroup"' not in sj and "#agGroup'" not in sj,
+)
+check(
+    'UI: form Workflow gửi kèm nhóm',
+    "box.querySelector('#wfGroup')" in sj and 'group: fields.group.trim() || DEFAULT_GROUP' in sj,
+)
 
 if _fails:
     print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))

@@ -88,16 +88,19 @@ for ten in ('list_agents', 'agent_get', 'list_skills', 'settings_get'):
 _st = (ROOT / 'dashboard' / 'studio.js').read_text(encoding='utf-8')
 check(
     'trình sửa trợ lý thử lại một lần khi lượt đầu hết giờ, trước khi báo lỗi',
-    'if (r && !r.error && typeof r.prompt !== "string") r = await api(url);' in _st,
+    "if (full && !full.error && typeof full.prompt !== 'string') full = await requestJson(url);"
+    in _st,
 )
 check(
     'và nói Đang tải thay vì để khung trống',
-    't("common.loading")' in _st.split('async function editAgent', 1)[1][:1500],
+    'host.innerHTML = loadingHtml();' in _st.split('async function editAgent', 1)[1][:1500]
+    and 'const loadingHtml = () => `<div class="empty pg-loading">${escHtml(t(\'common.loading\'))}</div>`;'
+    in _st,
 )
 _vo = inspect.getsource(main.voice_options)
 check(
     '/voice/options hỏi `agy models` ở luồng phụ',
-    'asyncio.to_thread(_agy_models, m)' in _vo
+    'asyncio.to_thread(_agy_models, model_cfg)' in _vo
     and 'antigravity_cli.list_models' in inspect.getsource(main._agy_models),
 )
 

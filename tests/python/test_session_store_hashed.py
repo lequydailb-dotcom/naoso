@@ -172,7 +172,7 @@ check('the push filter matches sessions by key prefix', 'cfgmod.live_session_key
 push = src[src.index('def _phien_bam(') : src.index('def _phien_con_hieu_luc(')]
 check(
     'and that prefix is the hash a push subscription keeps',
-    'hashlib.sha256(str(token).encode()).hexdigest()[:_PUSH_SESSION_HASH_LEN]' in push,
+    'hashlib.sha256(str(token).encode()).hexdigest()' in push and 'digest[:_PUSH_SESSION_HASH_LEN]' in push,
 )
 
 if _fails:

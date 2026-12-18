@@ -211,7 +211,7 @@ check(
 )
 check(
     'startup wires notify and starts',
-    re.search(r'morning_report\.wire\(notify=', src('server/main.py'))
+    re.search(r'morning_report\.wire\(\s*notify=', src('server/main.py'))
     and 'morning_report.start()' in src('server/main.py'),
 )
 js = src('dashboard/inbox-stats.js')

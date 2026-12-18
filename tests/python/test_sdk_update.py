@@ -246,7 +246,7 @@ check(
     'sdk_update.enabled() and sdk_update.due()' in main_src,
 )
 check('it runs on a worker thread', 'asyncio.to_thread(sdk_update.update' in main_src)
-check('the Models card gets its status', 'd["sdk"] = sdk_update.status()' in main_src)
+check('the Models card gets its status', 'status["sdk"] = sdk_update.status()' in main_src)
 js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 vi = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 en = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))

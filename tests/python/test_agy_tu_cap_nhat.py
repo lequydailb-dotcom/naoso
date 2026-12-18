@@ -148,7 +148,7 @@ try:
     )
     check(
         'trang Models đọc được lần cập nhật gần nhất',
-        '"cap_nhat"] = agy_update.doc_trang_thai()' in src,
+        'cap_nhat=agy_update.doc_trang_thai()' in src,
     )
 finally:
     claude_update._chay, antigravity_cli.find_antigravity_cli, deploy_info.deploy_mode = _goc

@@ -1,19 +1,19 @@
-"""Cuộc gọi giọng nói giữ đúng thứ tiếng người dùng nói, kể cả khi câu giao việc là tiếng Anh.
+"""A voice call stays in the language the person speaks, even when the handoff sentence is English.
 
-    python tests/run.py voice_giu_ngon_ngu      (KHÔNG mạng)
+    python tests/run.py voice_giu_ngon_ngu      (no network)
 
-Lỗi thật: đang gọi ChatGPT Live bằng tiếng Việt ("Anh vừa mới gửi
-em cái link Drive ở trên đó, kiểm tra lại phần tin nhắn đi"), câu trả lời của bộ não chính lại ra
-tiếng Anh ("The contract does not match a 2-week trial..."), rồi Live đọc to câu tiếng Anh nên
-nghe như đổi giọng giữa cuộc gọi.
+Real bug: during a ChatGPT Live call in Vietnamese ("Anh vừa mới gửi em cái link Drive ở trên
+đó, kiểm tra lại phần tin nhắn đi"), the main brain answered in English ("The contract does not
+match a 2-week trial...") and Live read that English sentence aloud, so the call sounded like
+it switched voices halfway.
 
-Gốc: câu giao việc cho bộ não chính (`input_transcript` của handoff) là câu model giọng nói TỰ
-DIỄN ĐẠT LẠI, có lúc bằng tiếng Anh. Bộ não chính để model tự bám theo thứ tiếng của tin nhắn
-cuối, mà tin nhắn cuối chính là câu tiếng Anh đó.
+Cause: the request handed to the main brain (`input_transcript` of the handoff) is the voice
+model's OWN rewording, sometimes in English. The main brain lets the model follow the language
+of the last message, and the last message was exactly that English sentence.
 
-Sửa: lượt từ cuộc gọi ghim ngôn ngữ trả lời theo câu người dùng VỪA NÓI (dò ra thì theo đó,
-không dò ra thì theo ngôn ngữ nhận dạng của mic), ở bậc "mặc định của kênh". Người dùng ra lệnh
-thẳng trong câu, hoặc đã ghim ngôn ngữ ở Cài đặt, thì vẫn thắng.
+Fix: a turn coming from a call pins its reply language to what the person JUST SAID (detected
+language if any, otherwise the mic's recognition language), at the "channel default" level. An
+explicit instruction in the sentence, or a language pinned in Settings, still wins.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -30,108 +30,112 @@ try:
 except Exception:
     pass
 
-VI = 'Anh vừa mới gửi em cái link Drive ở trên đó, kiểm tra lại phần tin nhắn đi'
-EN_HANDOFF = 'Check the Google Drive link the user sent earlier in the chat and review the contract'
+SPOKEN_VI = 'Anh vừa mới gửi em cái link Drive ở trên đó, kiểm tra lại phần tin nhắn đi'
+HANDOFF_EN = 'Check the Google Drive link the user sent earlier in the chat and review the contract'
 
 
-def _n(method, **params):
+def notification(method, **params):
     return {'method': method, 'params': params}
 
 
-class CallLanguage(unittest.TestCase):
-    def test_follows_what_the_person_said(self):
-        self.assertEqual(lang.call_language(VI, 'vi-VN'), 'vi')
+def final_user_transcript(text):
+    return {'type': 'transcript', 'role': 'user', 'text': text, 'final': True}
+
+
+def ask_naota_call(**extra):
+    return {
+        'type': 'tool_call',
+        'id': 'h1',
+        'name': 'ask_naota',
+        'args': {'request': HANDOFF_EN},
+        **extra,
+    }
+
+
+class CallLanguageTests(unittest.TestCase):
+    def test_speech_decides_the_language(self):
+        self.assertEqual(lang.call_language(SPOKEN_VI, 'vi-VN'), 'vi')
         self.assertEqual(
             lang.call_language('Can you check the revenue for this week', 'vi-VN'),
             'en',
             'người dùng nói tiếng Anh thật thì trả lời tiếng Anh',
         )
 
-    def test_falls_back_to_the_mic_language(self):
+    def test_mic_language_is_the_fallback(self):
         self.assertEqual(lang.call_language('', 'vi-VN'), 'vi')
         self.assertEqual(lang.call_language('ok', 'en-US'), 'en')
         self.assertEqual(
             lang.call_language('', 'auto'), '', 'mic để auto mà không nghe ra thì không ghim'
         )
 
-    def test_pin_beats_the_english_handoff_but_not_the_owner(self):
-        # Đúng như bộ não chính thấy: tin nhắn cuối là câu handoff tiếng Anh.
-        qd = lang.resolve(turn_text=EN_HANDOFF, channel_default=lang.call_language(VI, 'vi-VN'))
-        self.assertEqual(qd.lang, 'vi')
-        self.assertFalse(qd.theo_nguoi_dung, 'không để model bám theo câu handoff tiếng Anh')
-        self.assertIn('Reply language: Vietnamese (Tiếng Việt, vi)', lang.khoi_ngon_ngu(qd))
-        owner = lang.resolve(turn_text=EN_HANDOFF, reply_pref='en', channel_default='vi')
-        self.assertEqual(owner.lang, 'en', 'ngôn ngữ ghim ở Cài đặt vẫn thắng')
-        asked = lang.resolve(turn_text='trả lời bằng tiếng Anh nhé', channel_default='vi')
-        self.assertEqual(asked.lang, 'en', 'lệnh thẳng trong câu vẫn thắng')
+    def test_call_pin_beats_english_handoff_but_not_owner_choices(self):
+        # Exactly what the main brain sees: the English handoff is the last message.
+        decision = lang.resolve(
+            turn_text=HANDOFF_EN, channel_default=lang.call_language(SPOKEN_VI, 'vi-VN')
+        )
+        self.assertEqual(decision.lang, 'vi')
+        self.assertFalse(decision.theo_nguoi_dung, 'không để model bám theo câu handoff tiếng Anh')
+        self.assertIn('Reply language: Vietnamese (Tiếng Việt, vi)', lang.khoi_ngon_ngu(decision))
+        settings_pin = lang.resolve(turn_text=HANDOFF_EN, reply_pref='en', channel_default='vi')
+        self.assertEqual(settings_pin.lang, 'en', 'ngôn ngữ ghim ở Cài đặt vẫn thắng')
+        spoken_order = lang.resolve(turn_text='trả lời bằng tiếng Anh nhé', channel_default='vi')
+        self.assertEqual(spoken_order.lang, 'en', 'lệnh thẳng trong câu vẫn thắng')
 
-    def test_engine_reads_the_pin_from_meta(self):
-        src = (SERVER / 'main.py').read_text(encoding='utf-8')
-        self.assertIn('channel_default=_ngon_ngu_cuoc_goi(meta),', src)
-        # 2026-11-15 (owner): Zalo owner chats no longer default to Vietnamese; they follow whoever writes.
-        self.assertNotIn('"vi" if channel == "zalo"', src)
-        self.assertIn('meta={"chat_id": key, "call_lang": call_lang}', src)
+    def test_main_passes_the_call_language_through_meta(self):
+        main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+        self.assertIn('channel_default=_ngon_ngu_cuoc_goi(meta),', main_source)
+        # Since 2026-11-15 (owner) Zalo owner chats follow whoever writes instead of forcing Vietnamese.
+        self.assertNotIn('"vi" if channel == "zalo"', main_source)
+        self.assertIn('meta={"chat_id": circuit, "call_lang": call_lang}', main_source)
 
 
-class HandoffCarriesSpeech(unittest.TestCase):
-    def test_handoff_keeps_what_the_person_said(self):
-        tp = voice_live.ChatGPTLive(app_server_getter=lambda: None)
-        evs = []
-        for m in (
-            _n('thread/realtime/transcript/delta', role='user', delta=VI),
-            _n(
-                'thread/realtime/itemAdded',
-                item={
-                    'type': 'handoff_request',
-                    'handoff_id': 'h1',
-                    'input_transcript': EN_HANDOFF,
-                },
-            ),
+class HandoffKeepsTheSpokenWordsTests(unittest.TestCase):
+    def test_tool_call_carries_both_request_and_speech(self):
+        provider = voice_live.ChatGPTLive(app_server_getter=lambda: None)
+        handoff_item = {
+            'type': 'handoff_request',
+            'handoff_id': 'h1',
+            'input_transcript': HANDOFF_EN,
+        }
+        events = []
+        for message in (
+            notification('thread/realtime/transcript/delta', role='user', delta=SPOKEN_VI),
+            notification('thread/realtime/itemAdded', item=handoff_item),
         ):
-            evs += tp.translate(m)
-        call = next(e for e in evs if e['type'] == 'tool_call')
-        self.assertEqual(call['args']['request'], EN_HANDOFF, 'yêu cầu vẫn là câu model giao')
-        self.assertEqual(call['said'], VI, 'kèm câu người dùng thật sự nói')
+            events += provider.translate(message)
+        tool_call = next(event for event in events if event['type'] == 'tool_call')
+        self.assertEqual(tool_call['args']['request'], HANDOFF_EN, 'yêu cầu vẫn là câu model giao')
+        self.assertEqual(tool_call['said'], SPOKEN_VI, 'kèm câu người dùng thật sự nói')
 
 
-class RoutePinsTheSpokenLanguage(LiveRouteMixin, unittest.IsolatedAsyncioTestCase):
-    async def test_vietnamese_speech_english_handoff(self):
+class RouteUsesTheSpokenLanguage(LiveRouteMixin, unittest.IsolatedAsyncioTestCase):
+    async def _expect_pinned(self, spoken, call, expected_langs, answer, message=None):
         async def script(prov, h):
-            await prov.q.put({'type': 'transcript', 'role': 'user', 'text': VI, 'final': True})
-            await prov.q.put(
-                {
-                    'type': 'tool_call',
-                    'id': 'h1',
-                    'name': 'ask_naota',
-                    'args': {'request': EN_HANDOFF},
-                    'said': VI,
-                }
-            )
+            await prov.q.put(final_user_transcript(spoken))
+            await prov.q.put(call)
             await h.until(lambda: len(h.asks) == 1, 'bộ não chính được gọi')
-            self.assertEqual(h.langs, ['vi'])
+            self.assertEqual(h.langs, expected_langs, message)
             h.release(0)
             await h.until(lambda: len(prov.results) == 1, 'kết quả')
 
-        await self.run_route(script, ['Hợp đồng không khớp gói thử 2 tuần.'])
+        await self.run_route(script, [answer])
 
-    async def test_english_speech_stays_english(self):
-        async def script(prov, h):
-            said = 'Can you check the contract in the Drive link I sent'
-            await prov.q.put({'type': 'transcript', 'role': 'user', 'text': said, 'final': True})
-            await prov.q.put(
-                {
-                    'type': 'tool_call',
-                    'id': 'h1',
-                    'name': 'ask_naota',
-                    'args': {'request': EN_HANDOFF},
-                }
-            )
-            await h.until(lambda: len(h.asks) == 1, 'bộ não chính được gọi')
-            self.assertEqual(h.langs, ['en'], 'không có `said` thì lấy câu đã chốt gần nhất')
-            h.release(0)
-            await h.until(lambda: len(prov.results) == 1, 'kết quả')
+    async def test_vietnamese_speech_with_english_handoff(self):
+        await self._expect_pinned(
+            SPOKEN_VI,
+            ask_naota_call(said=SPOKEN_VI),
+            ['vi'],
+            'Hợp đồng không khớp gói thử 2 tuần.',
+        )
 
-        await self.run_route(script, ['The contract runs 18 months.'])
+    async def test_english_speech_keeps_english(self):
+        await self._expect_pinned(
+            'Can you check the contract in the Drive link I sent',
+            ask_naota_call(),
+            ['en'],
+            'The contract runs 18 months.',
+            'không có `said` thì lấy câu đã chốt gần nhất',
+        )
 
 
 if __name__ == '__main__':

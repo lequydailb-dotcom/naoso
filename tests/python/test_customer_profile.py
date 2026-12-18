@@ -723,7 +723,8 @@ main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'the writer runs on the BACKGROUND model, text only',
     'async def _customer_profile_ask' in main_src
-    and '_aux_swap(cli, mode="suggest", tag="customer-profile")' in main_src
+    and 'prompt, customer_profile.SYSTEM_PROMPT, "customer-profile", "customer_profile_cwd"' in main_src
+    and '_aux_swap(sandboxed, mode="suggest", tag=tag)' in main_src
     and 'customer_profile.start()' in main_src,
 )
 

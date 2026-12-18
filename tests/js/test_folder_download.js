@@ -528,7 +528,7 @@ function page(opt) {
   const srv = read('server/main.py');
   check(
     'the server answers the question from the same route',
-    /progress: int = Query\(0\)/.test(srv) && /return \{"done": _ZIP_DONE\.get\(t\)/.test(srv),
+    /progress: int = Query\(0\)/.test(srv) && /done = _ZIP_DONE\.get\(t\)[^\n]*\n\s*return \{"done": done\}/.test(srv),
   );
 
   console.log(fails ? '\n' + fails + ' FAILED' : '\nALL PASS');

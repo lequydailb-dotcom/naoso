@@ -86,7 +86,8 @@ check(
 src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'lệnh cũ không bị báo đường dẫn cũ (vẫn chạy được, chỉ chưa mở trình duyệt)',
-    'val.strip() not in (expected, _autostart_legacy_command())' in src,
+    'known = (expected, _autostart_legacy_command())' in src
+    and 'command.strip() not in known' in src,
 )
 ps1 = doc('naota-autostart.ps1')
 check(

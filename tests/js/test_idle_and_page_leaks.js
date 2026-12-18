@@ -56,15 +56,12 @@ check(
 );
 
 // The agent form's two document listeners leave together.
-const drop = (studio.match(/function dropPopListeners\(\) \{[\s\S]*?\n    \}/) || [''])[0];
+const drop = (studio.match(/function detachListeners\(\) \{[\s\S]*?\n\t\t\}/) || [''])[0];
 check(
   'the agent form drops its click and keydown listeners together',
-  /removeEventListener\("click", ngoaiKhung\)/.test(drop) &&
-    /removeEventListener\("keydown", escKhung\)/.test(drop) &&
-    (
-      studio.match(/if \(!mPop \|\| !mPop\.isConnected\) \{ dropPopListeners\(\); return; \}/g) ||
-      []
-    ).length === 2,
+  /removeEventListener\('click', onOutsideClick\)/.test(drop) &&
+    /removeEventListener\('keydown', onEscape\)/.test(drop) &&
+    (studio.match(/if \(!pop\.isConnected\) return detachListeners\(\);/g) || []).length === 2,
 );
 
 // ───────── no frame is asked for while nothing moves ─────────

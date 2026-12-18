@@ -237,7 +237,9 @@ write_login()
 src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 check(
     'the status the card reads says which one runs',
-    'd["auth_runs_on"] = claude_auth.runs_on()' in src and 'd["auth_connectors"]' in src,
+    'runs_on = claude_auth.runs_on()' in src
+    and 'status["auth_runs_on"] = runs_on' in src
+    and 'status["auth_connectors"]' in src,
 )
 js = (Path(ROOT) / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(

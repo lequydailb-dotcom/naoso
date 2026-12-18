@@ -189,7 +189,7 @@ def test_hard_filters_cover_health_effect_and_source_type(tmp_path):
 
 def test_shadow_refresh_is_off_hot_path_and_resolver_latency_is_bounded(tmp_path):
     main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
-    assert '_track_shadow_task(_job())' in main_source
+    assert '_track_shadow_task(observe())' in main_source
     assert 'await asyncio.to_thread(' in main_source
 
     registry = CapabilityRegistry(tmp_path)

@@ -72,8 +72,8 @@ check(
 )
 check(
     'startup bật trả connector rồi xoá cấu hình listener cũ',
-    '_legacy_cfg.pop("zalo_listener", None)' in main_src
-    and 'mcp_store.update_connection(_legacy_conn, {"enabled": True})' in main_src,
+    'listener = settings.pop("zalo_listener", None)' in main_src
+    and 'mcp_store.update_connection(connector_id, {"enabled": True})' in main_src,
 )
 
 check(

@@ -94,7 +94,7 @@ with (
 
 SRC = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 assert (
-    'return _step_engine(cc, "openai-oauth")   # the ChatGPT account with quota' in SRC
+    'return _step_engine(codex, "openai-oauth")' in SRC
 ), 'the restricted ChatGPT step lost its account rotation'
 
 for allowed in [['Bash'], ['Task']]:

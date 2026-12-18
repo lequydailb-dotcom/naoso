@@ -283,8 +283,8 @@ check(
 );
 check(
   'workflow steps enhance both agent selects',
-  STUDIO.includes('enhance(row.querySelector(".st-agent")') &&
-    STUDIO.includes('enhance(row.querySelector(".st-verify-agent")'),
+  STUDIO.includes("picker.enhance(row.querySelector('.st-agent')") &&
+    STUDIO.includes("picker.enhance(row.querySelector('.st-verify-agent')"),
 );
 // Only the picker's own rules (selectors with .ap-): slicing to the end of the file also measured every block
 // written after it, such as the GitHub picker, which follows its own type sizes.

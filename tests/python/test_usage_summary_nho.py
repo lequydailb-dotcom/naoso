@@ -1,20 +1,21 @@
-"""usage_index.summary() nhớ đệm theo vân tay chỉ số.
+"""usage_index.summary() is cached against a fingerprint of the index.
 
-    python tests/run.py usage_summary_nho     (KHÔNG mạng)
+    python tests/run.py usage_summary_nho     (no network)
 
-Bối cảnh: mở trang Mức dùng là ba lượt cùng tính summary(this_month): /usage/summary,
-/usage/insights (gọi summary bên trong) và /usage/tong-quan, ba luồng song song giành nhau
-một nhân Python. Đo trên 15 nghìn dòng: mỗi lượt 0,05 s khi chạy riêng, cả trang
-0,7-1,7 s khi chạy chung. Nay summary() nhớ kết quả theo kỳ + vân tay file chỉ số.
+Background: opening the Usage page computes summary(this_month) three times over:
+/usage/summary, /usage/insights (which calls summary inside) and /usage/tong-quan, three
+threads fighting over one Python core. Measured on 15 thousand rows: 0.05 s per call alone,
+0.7-1.7 s for the whole page together. summary() now remembers its result per period plus
+index-file fingerprint.
 
-Rủi ro của nhớ đệm là im lặng trả số CŨ, nên file này khoá đúng mấy điều:
-  - gọi lại khi chỉ số không đổi: không tính lại, kết quả y hệt bản tính thẳng;
-  - có dòng mới ghi vào chỉ số: tính lại ngay, không chờ hết hạn;
-  - bên gọi sửa kết quả thì lần sau không bị dính;
-  - nhiều luồng cùng hỏi một kỳ: chỉ tính một lần.
+A cache that goes wrong quietly serves OLD numbers, so this file pins exactly these points:
+  - asking again with an unchanged index does not recompute and matches a direct computation;
+  - new rows in the index trigger a recompute at once, without waiting for expiry;
+  - a caller editing the returned result does not taint the next call;
+  - several threads asking for the same period compute it only once.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import os
 import sys
 import tempfile
@@ -29,110 +30,114 @@ except Exception:
 
 import usage_index as u  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-HOM_NAY = u._today_local().isoformat()
+TODAY = u._today_local().isoformat()
+INSERT_ROW = (
+    'INSERT INTO file_daily(path,day,provider,source,activity,model,project,'
+    'input,output,cache_read,cache_create) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
+)
 
 
-def chen(n, path='/p/a'):
-    w = u._connect()
-    for i in range(n):
-        w.execute(
-            'INSERT INTO file_daily(path,day,provider,source,activity,model,project,'
-            'input,output,cache_read,cache_create) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-            (
-                f'{path}/{i}',
-                HOM_NAY,
-                'claude',
-                'naota',
-                'chat',
-                'claude-opus-5',
-                'prj',
-                100,
-                50,
-                0,
-                0,
-            ),
-        )
-    w.commit()
-    w.close()
+def add_usage_rows(count, path_prefix='/p/a'):
+    """Write `count` rows for today, each worth 100 input + 50 output tokens."""
+    conn = u._connect()
+    for i in range(count):
+        row = (f'{path_prefix}/{i}', TODAY, 'claude', 'naota', 'chat')
+        row += ('claude-opus-5', 'prj', 100, 50, 0, 0)
+        conn.execute(INSERT_ROW, row)
+    conn.commit()
+    conn.close()
+
+
+class ComputeCounter:
+    """Wraps the uncached summary so the test can see how often it really ran."""
+
+    def __init__(self, real):
+        self.real = real
+        self.calls = 0
+
+    def __call__(self, *args, **kwargs):
+        self.calls += 1
+        return self.real(*args, **kwargs)
 
 
 u.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-chen(5)
+add_usage_rows(5)
 
-dem = {'n': 0}
-_goc = u._summary_that
+uncached_summary = u._summary_that
+computed = ComputeCounter(uncached_summary)
+u._summary_that = computed
 
+# 1. Asking twice with an unchanged index.
+first = u.summary(period='this_month')
+second = u.summary(period='this_month')
+check(f'gọi hai lần, chỉ số không đổi: tính một lần (đếm {computed.calls})', computed.calls == 1)
+check('kết quả nhớ y hệt bản tính thẳng', second == uncached_summary(period='this_month'))
+check('có số thật (5 dòng x 150 token)', first['kpi']['tokens'] == 750)
 
-def _dem(*a, **k):
-    dem['n'] += 1
-    return _goc(*a, **k)
-
-
-u._summary_that = _dem
-
-# ---- 1. Gọi lại khi chỉ số không đổi ----
-a = u.summary(period='this_month')
-b = u.summary(period='this_month')
-check(f"gọi hai lần, chỉ số không đổi: tính một lần (đếm {dem['n']})", dem['n'] == 1)
-check('kết quả nhớ y hệt bản tính thẳng', b == _goc(period='this_month'))
-check('có số thật (5 dòng x 150 token)', a['kpi']['tokens'] == 750)
-
-# ---- 2. Bên gọi sửa kết quả không làm hỏng bản nhớ ----
-a['kpi']['tokens'] = 0
-a['timeseries'].clear()
-c = u.summary(period='this_month')
+# 2. Mutating what came back must not damage the cached copy.
+first['kpi']['tokens'] = 0
+first['timeseries'].clear()
+third = u.summary(period='this_month')
 check(
     'sửa kết quả trả về không dính sang lần sau',
-    c['kpi']['tokens'] == 750 and len(c['timeseries']) > 0,
+    third['kpi']['tokens'] == 750 and len(third['timeseries']) > 0,
 )
 
-# ---- 3. Có dòng mới: tính lại ngay ----
-dem['n'] = 0
-chen(3, '/p/b')
-d = u.summary(period='this_month')
-check(f"ghi thêm dòng vào chỉ số: tính lại (đếm {dem['n']})", dem['n'] == 1)
-check(f"và ra số mới (đang là {d['kpi']['tokens']})", d['kpi']['tokens'] == 8 * 150)
+# 3. New rows land: recompute right away.
+computed.calls = 0
+add_usage_rows(3, '/p/b')
+after_insert = u.summary(period='this_month')
+check(f'ghi thêm dòng vào chỉ số: tính lại (đếm {computed.calls})', computed.calls == 1)
+check(
+    f'và ra số mới (đang là {after_insert["kpi"]["tokens"]})',
+    after_insert['kpi']['tokens'] == 8 * 150,
+)
 
-# ---- 4. Kỳ khác, nhánh khác là khoá khác ----
-dem['n'] = 0
+# 4. Another period or another provider is a separate cache key.
+computed.calls = 0
 u.summary(period='last_month')
 u.summary(period='this_month', provider='codex')
-check(f"kỳ khác và nhánh khác tính riêng (đếm {dem['n']})", dem['n'] == 2)
+check(f'kỳ khác và nhánh khác tính riêng (đếm {computed.calls})', computed.calls == 2)
 check(
     'nhánh codex không lẫn số claude',
     u.summary(period='this_month', provider='codex')['kpi']['tokens'] == 0,
 )
 
-# ---- 5. Nhiều luồng cùng hỏi một kỳ: một lần tính ----
-dem['n'] = 0
+# 5. Six threads asking for the same period at once: one computation.
+computed.calls = 0
 u._NHO_SUMMARY.clear()
-kq = []
-ts = [threading.Thread(target=lambda: kq.append(u.summary(period='this_week'))) for _ in range(6)]
-for t in ts:
-    t.start()
-for t in ts:
-    t.join()
-check(f"6 luồng cùng lúc: tính một lần (đếm {dem['n']})", dem['n'] == 1)
-check('cả 6 luồng nhận cùng một kết quả', len(kq) == 6 and all(x == kq[0] for x in kq))
+results = []
+threads = [
+    threading.Thread(target=lambda: results.append(u.summary(period='this_week'))) for _ in range(6)
+]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+check(f'6 luồng cùng lúc: tính một lần (đếm {computed.calls})', computed.calls == 1)
+check(
+    'cả 6 luồng nhận cùng một kết quả',
+    len(results) == 6 and all(result == results[0] for result in results),
+)
 
-# ---- 6. Hết hạn thì tính lại dù vân tay chưa đổi ----
-dem['n'] = 0
-song = u._NHO_SONG
+# 6. Past its lifetime the entry is recomputed even with the same fingerprint.
+computed.calls = 0
+saved_lifetime = u._NHO_SONG
 u._NHO_SONG = 0.0
 u.summary(period='this_month')
-u._NHO_SONG = song
-check(f"quá hạn sống: tính lại (đếm {dem['n']})", dem['n'] == 1)
+u._NHO_SONG = saved_lifetime
+check(f'quá hạn sống: tính lại (đếm {computed.calls})', computed.calls == 1)
 
-# ---- 7. Kỳ sai vẫn báo lỗi như cũ (main.py bắt ValueError thành 400) ----
+# 7. A bad period still raises ValueError (main.py turns that into a 400).
 try:
     u.summary(period='month')
     check('kỳ sai báo ValueError', False)
@@ -140,7 +145,7 @@ except ValueError:
     check('kỳ sai báo ValueError', True)
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: ' + ', '.join(_fails))
+if failures:
+    print(f'THẤT BẠI {len(failures)}: ' + ', '.join(failures))
     sys.exit(1)
 print('TẤT CẢ PASS')

@@ -354,9 +354,13 @@ def test_main_wires_the_chat_branch():
     stored_only_when_answered = 'if getattr(acli, "resumable", False) and acli.session_id:'
     assert stored_only_when_answered in branch, 'only a thread that answered is stored'
     assert 'compaction.nen_mach_thue_bao(' in branch, "a long thread rotates like Grok's"
-    assert (
-        src.count('warm_pool.POOL.drop_kind(agy_warm.KIND)') >= 2
-    ), 'sign-out and reconnect drop warm agy'
+    forget = src[src.index('def _forget_agy_session()') :]
+    forget = forget[: forget.index('\n\n\n')]
+    assert 'warm_pool.POOL.drop_kind(agy_warm.KIND)' in forget, 'the shared reset drops warm agy'
+    for route in ('async def antigravity_logout(', 'async def antigravity_reconnect('):
+        body = src[src.index(route) :]
+        body = body[: body.index('\n\n\n')]
+        assert '_forget_agy_session()' in body, 'sign-out and reconnect drop warm agy'
 
 
 if __name__ == '__main__':

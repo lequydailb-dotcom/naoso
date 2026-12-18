@@ -1,2691 +1,3041 @@
+"""Plumbing shared by the CLI engines.
+
+- `claude_engine()` builds the Claude engine, which always runs through claude_sdk_engine (the old
+  Popen-based ClaudeCLI is gone, see the agent-sdk plan).
+- `CodexCLI` drives `codex exec` for a ChatGPT plan, with Popen plus a reader thread so it works on
+  every Windows event loop.
+- Claude Code sign-in helpers, binary discovery, and a registry that stops child processes by tag.
 """
-Hạ tầng engine CLI: factory claude_engine() (engine Claude - chạy qua claude_sdk_engine),
-CodexCLI (ChatGPT subscription, spawn `codex exec` bằng Popen + thread cho tương thích mọi
-event loop Windows), auth Claude Code, registry ngắt tiến trình theo tag.
-Nhánh ClaudeCLI Popen cũ đã gỡ (engine Claude giờ luôn đi qua Agent SDK -
-kế hoạch + nhật ký: ke-hoach-agent-sdk).
-"""
-import asyncio
-import json
-import os
-import re
-import sys
-import shutil
-import subprocess
-import threading
-import time
-import traceback
+
+from __future__ import annotations
+
+import asyncio, contextlib, functools, json, os, re  # noqa: E401
+import shutil, subprocess, sys, threading, time, traceback  # noqa: E401
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator
 
 import child_env
-# Chỉ để dùng strip_provider_markers. engine KHÔNG import ngược claude_cli nên không có vòng.
+
+# Imported for strip_provider_markers only; engine never imports this module back.
 import engine
 import localefmt
 
+# Live child processes, so a turn can be stopped midway: process -> tag ("chat", "chat:<id>",
+# "metrics", "workflow", "loop"...). Stopping by tag only touches the matching family.
+_ACTIVE_PROCS: dict[subprocess.Popen, str] = {}
+_PROC_LOCK: threading.Lock = threading.Lock()
 
-# Registry các tiến trình Claude đang chạy - để ngắt giữa chừng.
-# Map proc -> tag ("chat" | "metrics" | "workflow" | "loop" | ...) để ngắt CÓ CHỌN LỌC.
-_ACTIVE_PROCS = {}
-_PROC_LOCK = threading.Lock()
+
+def _fallback(on_error, catch=Exception):
+    """Decorator: an exception of type `catch` raised by the call is answered by `on_error(exc)`."""
+
+    def decorate(fn):
+        @functools.wraps(fn)
+        def guarded(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except catch as exc:  # noqa: BLE001 - turned into the caller's answer
+                return on_error(exc)
+
+        return guarded
+
+    return decorate
 
 
-def _looks_like_codex_resume_error(message: str) -> bool:
-    """Nhận diện lỗi rollout/thread không còn để caller bootstrap từ SQLite đúng một lần.
+def _error_reply(**fields):
+    """For the actions the dashboard calls: an exception comes back as the reply `fields` plus
+    'error' ('Type: message') rather than a 500."""
+    return _fallback(lambda exc: {**fields, 'error': f'{type(exc).__name__}: {exc}'})
 
-    Codex 0.161 báo `thread/resume failed: no rollout found for thread id ... (code -32600)` khi
-    chuyển máy hay VPS mà rollout cục bộ không đi theo. Câu đó không có "not found"
-    hay "failed to resume", nên trước đây chat cũ cứ báo lỗi mãi thay vì dựng lại ngữ cảnh.
-    Lỗi đăng nhập, hạn mức, mạng thì KHÔNG tính, kẻo bootstrap lại một lượt chắc chắn hỏng tiếp."""
-    s = (message or "").lower()
-    if any(x in s for x in ("unauthorized", "401", "403", "log in", "login", "sign in", "usage limit",
-                            "rate limit", "quota", "network", "timed out", "connection")):
+
+def _or_default(make, catch=Exception):
+    """For lookups where a failure only means "nothing found": an exception of type `catch` returns
+    a fresh `make()` (False, [], {} or None)."""
+    return _fallback(lambda _exc: make(), catch)
+
+
+# Words that mean the failure is about access, quota or the network, never a lost thread.
+_NOT_A_LOST_THREAD = (
+    'unauthorized',
+    '401',
+    '403',
+    'log in',
+    'login',
+    'sign in',
+    'usage limit',
+    'rate limit',
+    'quota',
+    'network',
+    'timed out',
+    'connection',
+)
+_THREAD_WORDS = ('resume', 'session', 'thread', 'rollout')
+_MISSING_WORDS = (
+    'not found',
+    'does not exist',
+    'could not find',
+    'failed to load',
+    'failed to resume',
+    'unable to resume',
+    'invalid session',
+    'no session',
+    'resume failed',
+    'no rollout',
+    'no thread',
+)
+
+
+def _looks_like_codex_resume_error(message: object) -> bool:
+    """True when Codex could not reopen a thread, so the caller may rebuild it from SQLite once.
+
+    Codex 0.161 says `thread/resume failed: no rollout found for thread id ... (code -32600)` after a
+    move to another machine or VPS that left the local rollout behind. That wording has neither "not
+    found" nor "failed to resume", so old chats used to fail forever instead of rebuilding context.
+    Sign-in, quota and network errors are excluded: a rebuilt turn would fail the same way."""
+    text = (message or '').lower()
+
+    def mentions(words: tuple) -> bool:
+        return any(word in text for word in words)
+
+    if mentions(_NOT_A_LOST_THREAD):
         return False
-    subject = any(x in s for x in ("resume", "session", "thread", "rollout"))
-    failure = any(x in s for x in (
-        "not found", "does not exist", "could not find", "failed to load",
-        "failed to resume", "unable to resume", "invalid session", "no session",
-        "resume failed", "no rollout", "no thread",
-    ))
-    return subject and failure
+    return mentions(_THREAD_WORDS) and mentions(_MISSING_WORDS)
 
 
-def cancel_all(tag=None):
-    """Ngắt tiến trình Claude. tag=None → tất cả; có tag → ngắt nhóm khớp.
-    Khớp theo HỌ tag: 'chat' ngắt cả 'chat:abc' (tag đa phiên per-kết-nối/per-chat_id);
-    'chat:abc' chỉ ngắt đúng phiên đó. Tương tự 'telegram' vs 'telegram:<chat_id>'.
-    Ngắt CẢ hai engine: subprocess CLI (Popen) lẫn phiên Agent SDK đang chạy."""
-    with _PROC_LOCK:
-        procs = [p for p, t in _ACTIVE_PROCS.items()
-                 if tag is None or t == tag or str(t).startswith(str(tag) + ":")]
-    for p in procs:
-        try:
-            if os.name == "nt":
-                # Kill cả cây tiến trình (claude spawn node con)
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                               capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-            else:
-                # Every registrant starts its child with start_new_session, so the child leads its own process group:
-                # signal the whole group so a CLI's own children (agy, codex tools) do not outlive Stop. Checked first,
-                # because a child sharing Naota's group would take Naota down with it.
-                import signal as _signal
-                if os.getpgid(p.pid) == p.pid:
-                    os.killpg(p.pid, _signal.SIGTERM)
-                else:
-                    p.terminate()
-        except Exception:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-    n = len(procs)
-    try:
-        import claude_sdk_engine
-        n += claude_sdk_engine.cancel_all(tag)
-    except Exception:
-        pass
-    return n
+def _taskkill(pid: int) -> None:
+    """Windows: kill a process together with its children (claude starts node children)."""
+    command = ['taskkill', '/F', '/T', '/PID', str(pid)]
+    subprocess.run(command, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def _kill_tree(p, grace_s: float = 2.0):
-    """Giết 1 tiến trình claude/codex VÀ TOÀN BỘ cây con (node) - dùng cho watchdog idle-timeout.
-    Tiến trình treo (kẹt auth / flail trên path không tồn tại) nếu không giết sẽ sống mãi, ngốn
-    RAM/CPU và làm treo server một-tiến-trình. POSIX dùng killpg (cần start_new_session=True).
-
-    TERM trước, KILL sau: SIGKILL thẳng tay có thể rơi đúng lúc CLI đang GHI
-    ~/.claude/.credentials.json (refresh token OAuth) - file cụt nửa chừng là "tự nhiên bị
-    đăng xuất", đúng triệu chứng đã gặp. Cho `grace_s` giây để nó kịp đóng file; vẫn lì
-    thì KILL như cũ. Hàm chạy trong THREAD watchdog nên chờ 2 giây không chặn event loop."""
-    try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-            return
-        import signal as _signal
-        try:
-            pgid = os.getpgid(p.pid)
-        except Exception:
-            pgid = None
-        try:
-            if pgid is not None:
-                os.killpg(pgid, _signal.SIGTERM)
-            else:
-                p.terminate()
-        except Exception:
-            pass
-        het = time.time() + max(0.0, grace_s)
-        while time.time() < het:
-            if p.poll() is not None:
-                return
-            time.sleep(0.1)
-        try:
-            if pgid is not None:
-                os.killpg(pgid, _signal.SIGKILL)
-            else:
-                p.kill()
-        except Exception:
-            try:
-                p.kill()
-            except Exception:
-                pass
-    except Exception:
-        pass
+def _quiet(action, *args) -> bool:
+    """Run `action(*args)`, swallowing any error. False when it raised."""
+    with contextlib.suppress(Exception):
+        action(*args)
+        return True
+    return False
 
 
-# Thư mục cài binary hay gặp mà PATH của TIẾN TRÌNH NỀN thường không có. macOS đau nhất:
-# tiến trình chạy qua launchd (hoặc `nohup` do install.sh đẻ ra, hoặc app bật từ Finder) nhận
-# PATH tối giản `/usr/bin:/bin:/usr/sbin:/sbin`, nên `claude`/`codex` cài bằng Homebrew - Apple
-# Silicon để ở /opt/homebrew/bin - hay bằng nvm đều "không tìm thấy", dù gõ trong Terminal vẫn
-# chạy ngon. Triệu chứng ở tầng trên là danh sách model rỗng mà không lý do.
-_THU_MUC_BIN_THEM = (
-    "/opt/homebrew/bin",          # Homebrew trên Apple Silicon
-    "/usr/local/bin",             # Homebrew trên Intel + npm global mặc định
-    "/opt/homebrew/opt/node/bin",
-    "~/.local/bin",
-    "~/.npm-global/bin",
-    "~/.bun/bin",
-    "~/.volta/bin",
-    "~/Library/pnpm",             # pnpm global trên macOS
-    "~/.yarn/bin",
-)
-
-# WINDOWS: y hệt câu chuyện trên nhưng đau hơn một bậc, vì PATH trên Windows nằm trong
-# REGISTRY và bị ghi bởi mọi installer. Ba đường hỏng thật, đã gặp đủ cả ba khi cài
-# mới trên Windows:
-#   1. Server chạy nền (start-naota.vbs / NAOTA.bat) giữ PATH của LÚC NÓ BẬT. Cài CLI sau
-#      đó thì tiến trình đang chạy không thấy, dù gõ trong terminal mới vẫn chạy ngon.
-#   2. `setx PATH ...` CẮT ở 1024 ký tự. Một installer dùng setx trên máy có PATH dài là
-#      PATH người dùng bị cắt cụt vĩnh viễn - đúng lúc cài Antigravity CLI xong thì
-#      `%APPDATA%\npm` bay khỏi PATH và Naota báo cau_thieu_cli("claude", "Claude") cho một CLI vẫn
-#      đang nằm nguyên trên ổ đĩa.
-#   3. npm global, nvm-windows, volta, scoop, bun, pnpm mỗi thứ một thư mục khác nhau.
-# Nên: soi thêm các thư mục dưới đây, VÀ ghi nhớ chỗ đã từng thấy (xem _nho_binary).
-_THU_MUC_BIN_WINDOWS = (
-    r"%APPDATA%\npm",                         # npm install -g (mặc định)
-    r"%LOCALAPPDATA%\npm",
-    r"%ProgramFiles%\nodejs",
-    r"%ProgramFiles(x86)%\nodejs",
-    r"%USERPROFILE%\.local\bin",              # installer chính chủ của claude / grok / agy
-    r"%LOCALAPPDATA%\Programs\antigravity",
-    r"%LOCALAPPDATA%\Programs\grok",
-    # Where the official Windows installers really put them (seen on a clean windows-latest
-    # runner): agy.exe under %LOCALAPPDATA%\agy\bin, grok.exe under ~\.grok\bin. Both
-    # only add themselves to the USER PATH in the registry, which a Naota started right after
-    # the install (setup wizard, "Open now") does not have yet.
-    r"%LOCALAPPDATA%\agy\bin",
-    r"%USERPROFILE%\.grok\bin",
-    r"%LOCALAPPDATA%\Volta\bin",
-    r"%USERPROFILE%\.bun\bin",
-    r"%LOCALAPPDATA%\pnpm",
-    r"%USERPROFILE%\scoop\shims",
-    r"%ProgramData%\chocolatey\bin",
-    r"%NVM_SYMLINK%",                          # nvm-windows: thư mục nối tới bản Node đang dùng
-    r"%NVM_HOME%",
-)
-
-
-_RX_BIEN_WIN = re.compile(r"%([^%]+)%")
-
-
-def _thu_muc_bin_windows() -> list:
-    """Các thư mục cài binary trên Windows, đã bung biến môi trường. Bỏ cái nào không có.
-
-    Tự bung `%TEN%` thay vì gọi `os.path.expandvars`: hàm đó chỉ hiểu cú pháp `%TEN%` khi
-    CHẠY TRÊN Windows (ntpath), nên trên Linux/mac nó trả về nguyên chuỗi và cả danh sách này
-    thành vô dụng - tức là phần code chỉ Windows mới dùng lại là phần không test được ở CI.
-    Tự bung thì hành vi giống nhau ở mọi hệ, và test chạy được.
-    """
-    ra = []
-    for mau in _THU_MUC_BIN_WINDOWS:
-        try:
-            thieu = []
-
-            def _the(m):
-                v = os.environ.get(m.group(1), "")
-                if not v:
-                    thieu.append(m.group(1))
-                return v
-
-            d = _RX_BIEN_WIN.sub(_the, mau)
-            if thieu or not d:
-                continue
-            d = d.replace("\\", os.sep) if os.sep != "\\" else d
-            if os.path.isdir(d):
-                ra.append(d)
-        except Exception:
-            pass
-    return ra
-
-
-def _duong_dan_tim_binary() -> str:
-    """PATH hiện tại CỘNG các thư mục cài quen thuộc. PATH thật đứng trước để không đổi ưu tiên."""
-    parts = [os.environ.get("PATH", "")]
-    if os.name == "nt":
-        parts += _thu_muc_bin_windows()
-    for d in _THU_MUC_BIN_THEM:
-        try:
-            parts.append(str(Path(d).expanduser()))
-        except Exception:
-            pass
-    try:
-        # nvm: mỗi bản Node một thư mục bin riêng. Bản mới nhất trước (sort ngược theo tên).
-        nvm = sorted((_home_dir() / ".nvm" / "versions" / "node").glob("*/bin"), reverse=True)
-        parts += [str(p) for p in nvm[:5]]
-    except Exception:
-        pass
-    if os.name == "nt":
-        try:
-            # nvm-windows: mỗi bản Node một thư mục riêng dưới %NVM_HOME%\vX.Y.Z.
-            nvm_home = os.path.expandvars(r"%NVM_HOME%")
-            if "%" not in nvm_home and os.path.isdir(nvm_home):
-                ban = sorted(Path(nvm_home).glob("v*"), reverse=True)
-                parts += [str(p) for p in ban[:5]]
-        except Exception:
-            pass
-    return os.pathsep.join(p for p in parts if p)
-
-
-# ---- GHI NHỚ chỗ đã từng thấy binary ----
-# Đây là hàng rào cho ca số 2 ở trên: PATH bị cắt cụt hay bị một installer khác ghi đè thì
-# binary VẪN nằm nguyên trên ổ đĩa, chỉ là không ai chỉ đường tới nó nữa. Ghi nhớ đường dẫn
-# TUYỆT ĐỐI lúc tìm được, rồi lần sau PATH hỏng vẫn còn một chỗ để hỏi lại.
-#
-# Hai điều kiện cố ý: chỉ dùng bản nhớ khi PATH đã TRƯỢT (không bao giờ đè lên thứ PATH đang
-# chỉ tới), và luôn kiểm file còn tồn tại (gỡ CLI thật thì phải báo là chưa cài, không được
-# giữ một đường dẫn chết).
-_BIN_NHO_FILE = "bin_paths.json"
-_BIN_NHO = {"data": None}
-
-
-def _state_dir() -> Path:
-    """Thư mục state của Naota. Đọc env trực tiếp để claude_cli không phải import config."""
-    d = os.getenv("NAOTA_STATE_DIR", "").strip()
-    return Path(d) if d else Path(__file__).resolve().parent
-
-
-def _doc_bin_nho() -> dict:
-    if _BIN_NHO["data"] is None:
-        try:
-            f = _state_dir() / _BIN_NHO_FILE
-            _BIN_NHO["data"] = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
-        except Exception:
-            _BIN_NHO["data"] = {}
-    return _BIN_NHO["data"] if isinstance(_BIN_NHO["data"], dict) else {}
-
-
-def _nho_binary(ten: str, duong_dan: str) -> None:
-    cu = _doc_bin_nho()
-    if cu.get(ten) == duong_dan:
+def _stop_one(proc) -> None:
+    if os.name == 'nt':
+        _taskkill(proc.pid)
         return
-    cu[ten] = duong_dan
-    _BIN_NHO["data"] = cu
-    try:
-        d = _state_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        (d / _BIN_NHO_FILE).write_text(json.dumps(cu, ensure_ascii=False, indent=2),
-                                       encoding="utf-8")
-    except Exception:
-        pass          # không ghi được thì thôi, bản nhớ chỉ là tiện ích
+    import signal
+
+    # Every registrant starts its child with start_new_session, so the child leads its own group and
+    # the whole group gets the signal (agy and codex tools must not outlive Stop). The check comes
+    # first because a child sharing Naota's own group would take Naota down with it.
+    if os.getpgid(proc.pid) == proc.pid:
+        os.killpg(proc.pid, signal.SIGTERM)
+    else:
+        proc.terminate()
 
 
-def _binary_da_nho(ten: str) -> Optional[str]:
-    p = str(_doc_bin_nho().get(ten) or "")
-    if not p:
-        return None
-    try:
-        if not os.path.isfile(p):
-            return None
-    except Exception:
-        return None
-    print(f"[tim_binary] PATH không còn '{ten}', dùng lại chỗ đã nhớ: {p}", file=sys.stderr)
-    return p
+def cancel_all(tag: str | None = None) -> int:
+    """Stop running engine processes: every one when `tag` is None, else the tag's family.
+
+    A family match means 'chat' also stops 'chat:abc' (one session per connection or chat_id) while
+    'chat:abc' stops only that session; same for 'telegram' and 'telegram:<chat_id>'. Both engines
+    are covered: Popen children here and live Agent SDK sessions in claude_sdk_engine."""
+    family = None if tag is None else str(tag)
+    with _PROC_LOCK:
+        chosen = [
+            proc
+            for proc, owner in _ACTIVE_PROCS.items()
+            if family is None or owner == tag or str(owner).startswith(family + ':')
+        ]
+    for proc in chosen:
+        if not _quiet(_stop_one, proc):
+            _quiet(proc.terminate)
+    stopped = len(chosen)
+    with contextlib.suppress(Exception):
+        import claude_sdk_engine
+
+        stopped += claude_sdk_engine.cancel_all(tag)
+    return stopped
 
 
-def tim_binary(ten: str) -> Optional[str]:
-    """`shutil.which` nhưng soi thêm thư mục cài quen thuộc, và nhớ chỗ đã từng thấy."""
-    p = shutil.which(ten) or shutil.which(ten, path=_duong_dan_tim_binary())
-    if p:
-        _nho_binary(ten, p)
-        return p
+def _kill_tree(p: subprocess.Popen, grace_s: float = 2.0) -> None:
+    """Kill one claude/codex process AND all of its children, for the idle watchdog.
+
+    A hung process (stuck on sign-in, flailing on a missing path) otherwise lives forever, eating
+    RAM and CPU and stalling the single-process server. POSIX signals the process group, which needs
+    start_new_session=True. TERM goes first and KILL only after `grace_s` seconds: a bare SIGKILL
+    can land while the CLI is writing ~/.claude/.credentials.json (an OAuth refresh) and a half
+    written file looks exactly like being signed out at random. This runs on the watchdog THREAD,
+    so the wait never blocks the event loop."""
+    if os.name == 'nt':
+        _quiet(_taskkill, p.pid)
+        return
+    with contextlib.suppress(Exception):
+        import signal
+
+        group = None
+        with contextlib.suppress(Exception):
+            group = os.getpgid(p.pid)
+        polite = (p.terminate,) if group is None else (os.killpg, group, signal.SIGTERM)
+        _quiet(*polite)
+        deadline = time.time() + max(0.0, grace_s)
+        while p.poll() is None and time.time() < deadline:
+            time.sleep(0.1)  # ten checks a second
+        if p.poll() is None:
+            hard = (p.kill,) if group is None else (os.killpg, group, signal.SIGKILL)
+            _quiet(*hard) or _quiet(p.kill)
+
+
+# Install folders that a BACKGROUND process often lacks on PATH. macOS is the worst: launchd,
+# `nohup` from install.sh, or an app started from Finder all get `/usr/bin:/bin:/usr/sbin:/sbin`,
+# so a Homebrew (/opt/homebrew/bin on Apple Silicon) or nvm install of `claude`/`codex` is "not
+# found" while a Terminal runs it fine. Upstream that shows as an empty model list with no reason.
+_THU_MUC_BIN_THEM = (
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/opt/homebrew/opt/node/bin',
+    '~/.local/bin',
+    '~/.npm-global/bin',
+    '~/.bun/bin',
+    '~/.volta/bin',
+    '~/Library/pnpm',
+    '~/.yarn/bin',
+)
+
+# Windows has the same problem and worse, since PATH lives in the registry where every installer
+# writes. All three failures below were seen on fresh Windows installs:
+#   1. A server started in the background (start-naota.vbs / NAOTA.bat) keeps the PATH it started
+#      with, so a CLI installed later stays invisible even though a new terminal finds it.
+#   2. `setx PATH ...` truncates at 1024 characters. One installer using setx on a long PATH cut
+#      `%APPDATA%\npm` off for good, right after Antigravity CLI was installed, and Naota reported
+#      Claude missing while it sat untouched on disk.
+#   3. npm global, nvm-windows, volta, scoop, bun and pnpm each use their own folder.
+# Hence these extra folders, plus a memory of where each binary was last seen (_nho_binary). The
+# official installers really put agy.exe in %LOCALAPPDATA%\agy\bin and grok.exe in ~\.grok\bin
+# (seen on a clean windows-latest runner) and only add them to the USER PATH in the registry, which
+# a Naota started right after the install does not have yet.
+_THU_MUC_BIN_WINDOWS = (
+    r'%APPDATA%\npm',
+    r'%LOCALAPPDATA%\npm',
+    r'%ProgramFiles%\nodejs',
+    r'%ProgramFiles(x86)%\nodejs',
+    r'%USERPROFILE%\.local\bin',
+    r'%LOCALAPPDATA%\Programs\antigravity',
+    r'%LOCALAPPDATA%\Programs\grok',
+    r'%LOCALAPPDATA%\agy\bin',
+    r'%USERPROFILE%\.grok\bin',
+    r'%LOCALAPPDATA%\Volta\bin',
+    r'%USERPROFILE%\.bun\bin',
+    r'%LOCALAPPDATA%\pnpm',
+    r'%USERPROFILE%\scoop\shims',
+    r'%ProgramData%\chocolatey\bin',
+    r'%NVM_SYMLINK%',
+    r'%NVM_HOME%',
+)
+
+
+_RX_BIEN_WIN = re.compile(r'%([^%]+)%')
+
+
+def _thu_muc_bin_windows() -> list[str]:
+    """The Windows install folders above with their variables filled in; missing ones are dropped.
+
+    `%NAME%` is expanded here rather than with `os.path.expandvars`, which only understands that
+    syntax when RUNNING on Windows (ntpath). Elsewhere it returns the text unchanged, so the
+    Windows-only code would be the one part CI could not test. Expanding by hand behaves the same on
+    every system."""
+    found = []
+    for template in _THU_MUC_BIN_WINDOWS:
+        unset = []
+
+        def fill(match):
+            value = os.environ.get(match.group(1), '')
+            if not value:
+                unset.append(match.group(1))
+            return value
+
+        with contextlib.suppress(Exception):
+            folder = _RX_BIEN_WIN.sub(fill, template)
+            if unset or not folder:
+                continue
+            if os.sep != '\\':
+                folder = folder.replace('\\', os.sep)
+            if os.path.isdir(folder):
+                found.append(folder)
+    return found
+
+
+def _duong_dan_tim_binary() -> str:  # os.pathsep-joined
+    """The current PATH PLUS the usual install folders. The real PATH stays first, so the
+    precedence a user set up is kept."""
+    search = [os.environ.get('PATH', '')]
+    on_windows = os.name == 'nt'
+    if on_windows:
+        search.extend(_thu_muc_bin_windows())
+    for folder in _THU_MUC_BIN_THEM:
+        with contextlib.suppress(Exception):
+            search.append(str(Path(folder).expanduser()))
+    with contextlib.suppress(Exception):
+        # nvm keeps one bin folder per Node version; the newest (reverse name order) goes first.
+        node_root = _home_dir() / '.nvm' / 'versions' / 'node'
+        newest = sorted(node_root.glob('*/bin'), reverse=True)[:5]
+        search.extend(str(folder) for folder in newest)
+    if on_windows:
+        with contextlib.suppress(Exception):
+            # nvm-windows: one folder per Node version under %NVM_HOME%\vX.Y.Z.
+            nvm_root = os.path.expandvars(r'%NVM_HOME%')
+            if '%' not in nvm_root and os.path.isdir(nvm_root):
+                newest = sorted(Path(nvm_root).glob('v*'), reverse=True)[:5]
+                search.extend(str(folder) for folder in newest)
+    return os.pathsep.join(entry for entry in search if entry)
+
+
+# Remembered binary locations. This is the fence for failure 2 above: when PATH is truncated or
+# overwritten the binary is still on disk, only nothing points at it any more, so the ABSOLUTE path
+# is saved whenever it is found. Two rules on purpose: the memory is used only after PATH missed
+# (never over what PATH points to), and the file must still exist (an uninstalled CLI has to be
+# reported as missing, not kept as a dead path).
+_BIN_NHO_FILE = 'bin_paths.json'
+_BIN_NHO = {'data': None}
+
+
+def _state_dir() -> Path:  # NAOTA_STATE_DIR or this folder
+    """Naota's state folder, read from the environment so this module needs no config import."""
+    configured = os.getenv('NAOTA_STATE_DIR', '').strip()
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parent
+
+
+def _doc_bin_nho() -> dict[str, str]:
+    if _BIN_NHO['data'] is None:
+        loaded = {}
+        with contextlib.suppress(Exception):  # unreadable memory = empty memory
+            saved = _state_dir() / _BIN_NHO_FILE
+            if saved.exists():
+                loaded = json.loads(saved.read_text(encoding='utf-8'))
+        _BIN_NHO['data'] = loaded
+    memory = _BIN_NHO['data']
+    return memory if isinstance(memory, dict) else {}
+
+
+def _nho_binary(ten: str, duong_dan: str | Path) -> None:
+    memory = _doc_bin_nho()
+    if memory.get(ten) == duong_dan:
+        return
+    memory[ten] = duong_dan
+    _BIN_NHO['data'] = memory
+    # The memory is a convenience; failing to save it changes nothing else.
+    with contextlib.suppress(Exception):
+        folder = _state_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(memory, ensure_ascii=False, indent=2)
+        (folder / _BIN_NHO_FILE).write_text(text, encoding='utf-8')
+
+
+def _binary_da_nho(ten: str) -> str | None:
+    remembered = str(_doc_bin_nho().get(ten) or '')
+    usable = False
+    with contextlib.suppress(Exception):
+        usable = bool(remembered) and os.path.isfile(remembered)
+    if usable:
+        print(
+            f"[tim_binary] PATH không còn '{ten}', dùng lại chỗ đã nhớ: {remembered}",
+            file=sys.stderr,
+        )
+    return remembered if usable else None
+
+
+def tim_binary(ten: str) -> str | None:
+    """Like `shutil.which`, but also looks in the usual install folders and remembers each hit."""
+    hit = shutil.which(ten) or shutil.which(ten, path=_duong_dan_tim_binary())
+    if hit:
+        _nho_binary(ten, hit)
+        return hit
     return _binary_da_nho(ten)
 
 
-def _sdk_bundled_claude() -> Optional[str]:
-    try:
-        import importlib.util
-        spec = importlib.util.find_spec("claude_agent_sdk")
-        exe = Path(spec.origin).parent / "_bundled" / "claude.exe"
-        return str(exe) if exe.is_file() else None
-    except Exception:
-        return None
+@_or_default(lambda: None)
+def _sdk_bundled_claude() -> str | None:
+    import importlib.util
+
+    origin = importlib.util.find_spec('claude_agent_sdk').origin
+    bundled = Path(origin).parent / '_bundled' / 'claude.exe'
+    return str(bundled) if bundled.is_file() else None
 
 
-def _is_windows() -> bool:
-    return os.name == "nt"
+def _is_windows() -> bool:  # patched by tests
+    return os.name == 'nt'
 
 
-def is_batch_script(path: str) -> bool:
-    """A .cmd/.bat file, which Windows runs through cmd.exe (PATHEXT may hand it back as `.CMD`)."""
-    return str(path or "").rstrip(". ").lower().endswith((".cmd", ".bat"))
+def is_batch_script(path: str | Path) -> bool:
+    """Whether `path` is a .cmd or .bat (Windows runs those through cmd.exe; PATHEXT may hand
+    one back as `.CMD`)."""
+    return str(path or '').rstrip('. ').lower().endswith(('.cmd', '.bat'))
 
 
-# A real Claude Code executable is tens of MB. The npm package also ships a tiny placeholder
-# `bin/claude.exe` that its postinstall replaces, so anything this small is not the CLI.
-_NATIVE_EXE_MIN_BYTES = 1 << 20
-_RX_SHIM_EXE = re.compile(r'%~?dp0%?[\\/]([^"\r\n%]*?claude[^"\\/\r\n%]*\.exe)', re.I)
+# A real Claude Code executable weighs tens of MB, while the npm package also ships a tiny
+# placeholder `bin/claude.exe` that its postinstall replaces. Anything this small is not the CLI.
+_NATIVE_EXE_MIN_BYTES = 1024 * 1024
+_RX_SHIM_EXE = re.compile(r'%~?dp0%?[\\/]([^"\r\n%]*?claude[^"\\/\r\n%]*\.exe)', re.IGNORECASE)
 
 
-def native_claude_exe(cli: Optional[str]) -> Optional[str]:
-    """The native `claude.exe` to run instead of npm's `claude.cmd` shim on Windows, else `cli` unchanged.
-
-    claude-agent-sdk refuses to spawn a .cmd/.bat as the CLI (cmd.exe re-parses the command line,
-    so arguments can inject commands: the "BatBadBut" class). Naota handed the SDK whatever PATH
-    resolved, and `npm install -g` puts `claude.cmd` there, so once the SDK updated itself every
-    Claude turn on such a machine died with "Refusing to execute batch script" (owner, 2026-11-10).
-    The executable is nearly always on the machine already: recent npm packages ship it next to
-    the shim, and the native installer puts one in ~/.local/bin. Returns the shim itself when no
-    executable is found, so callers that spawn it directly keep working as before."""
-    if not cli or not _is_windows() or not is_batch_script(cli):
-        return cli
-    shim = Path(cli)
-    cands = []
-    try:
-        text = shim.read_text(encoding="utf-8", errors="ignore")[:8192]
-        for m in _RX_SHIM_EXE.finditer(text):
-            cands.append(shim.parent / m.group(1).replace("\\", "/"))
-    except Exception:
-        pass
-    pkg = shim.parent / "node_modules" / "@anthropic-ai"
-    cands += [pkg / "claude-code" / "bin" / "claude.exe",
-              pkg / "claude-code-win32-x64" / "claude.exe",
-              pkg / "claude-code-win32-arm64" / "claude.exe",
-              shim.parent / "claude.exe",
-              _home_dir() / ".local" / "bin" / "claude.exe"]
-    for path in (None, _duong_dan_tim_binary()):
-        try:
-            hit = shutil.which("claude.exe", path=path)
-        except Exception:
-            hit = None
-        if hit and hit.lower().endswith(".exe"):      # PATHEXT can answer "claude.exe.cmd"
-            cands.append(Path(hit))
-    for c in cands:
-        try:
-            if c.is_file() and c.stat().st_size >= _NATIVE_EXE_MIN_BYTES:
-                return str(c)
-        except Exception:
-            pass
-    return cli
+@_or_default(bool)
+def _big_enough(candidate: Path) -> bool:
+    return candidate.is_file() and candidate.stat().st_size >= _NATIVE_EXE_MIN_BYTES
 
 
-def claude_cli_for_sdk() -> str:
-    """The `cli_path` to hand claude-agent-sdk, or "" to let the SDK pick its own bundled binary.
+def native_claude_exe(cli: str | None) -> str | None:
+    """On Windows, the native `claude.exe` to run in place of npm's `claude.cmd` shim; otherwise
+    `cli` as given.
 
-    Never a .cmd/.bat on Windows: the SDK refuses those, while its Windows wheel bundles a
-    claude.exe that works. Never the SDK's own `_bundled` binary either (see claude_sdk_engine)."""
-    cli = (os.environ.get("NAOTA_CLAUDE_CLI") or "").strip() or (tim_binary("claude") or "")
-    if not cli or "_bundled" in cli.replace("\\", "/"):
-        return ""
-    cli = native_claude_exe(cli) or ""
-    if _is_windows() and is_batch_script(cli):
-        return ""
-    return cli
+    claude-agent-sdk will not spawn a .cmd/.bat (cmd.exe parses the command line again, so arguments
+    could inject commands, the "BatBadBut" class). Naota passed the SDK whatever PATH found, `npm
+    install -g` puts `claude.cmd` there, and once the SDK updated itself every Claude turn on such a
+    machine died with "Refusing to execute batch script" (owner, 2026-11-10). The executable is
+    nearly always present already: newer npm packages ship it beside the shim and the native
+    installer puts one in ~/.local/bin. With no executable found the shim comes back unchanged, so
+    callers that spawn it directly keep working."""
+    if not cli or not (_is_windows() and is_batch_script(cli)):
+        return cli  # nothing to swap
+    shim = Path(str(cli))
+    options = []
+    with contextlib.suppress(Exception):
+        head = shim.read_text(encoding='utf-8', errors='ignore')[:8192]
+        options.extend(
+            shim.parent / hit.group(1).replace('\\', '/') for hit in _RX_SHIM_EXE.finditer(head)
+        )
+    scope = shim.parent / 'node_modules' / '@anthropic-ai'
+    options.append(scope / 'claude-code' / 'bin' / 'claude.exe')
+    options.extend(scope / f'claude-code-win32-{arch}' / 'claude.exe' for arch in ('x64', 'arm64'))
+    options.append(shim.parent / 'claude.exe')
+    options.append(_home_dir() / '.local' / 'bin' / 'claude.exe')
+    for search in (None, _duong_dan_tim_binary()):
+        located = None
+        with contextlib.suppress(Exception):
+            located = shutil.which('claude.exe', path=search)
+        # PATHEXT can answer "claude.exe.cmd", which is no better than the shim.
+        if located and located.lower().endswith('.exe'):
+            options.append(Path(located))
+    chosen = next((option for option in options if _big_enough(option)), None)
+    return str(chosen) if chosen is not None else cli
 
 
-_SDK_CLI_ENV = {"set": ""}      # the value Naota itself put in NAOTA_CLAUDE_CLI, never the user's
+def claude_cli_for_sdk() -> str | None:
+    """The `cli_path` for claude-agent-sdk, or '' to let the SDK use its own bundled binary.
+
+    Never a .cmd/.bat on Windows (the SDK refuses those, and its Windows wheel bundles a working
+    claude.exe), and never the SDK's own `_bundled` binary (see claude_sdk_engine)."""
+    picked = (os.environ.get('NAOTA_CLAUDE_CLI') or '').strip() or (tim_binary('claude') or '')
+    if not picked or '_bundled' in picked.replace('\\', '/'):
+        return ''
+    picked = native_claude_exe(picked) or ''
+    refused = _is_windows() and is_batch_script(picked)
+    return '' if refused else picked
 
 
-def use_native_claude_for_sdk() -> None:
-    """Windows: point NAOTA_CLAUDE_CLI at a native claude.exe when PATH resolves npm's shim.
+# The value Naota itself put in NAOTA_CLAUDE_CLI; a value the user set is never recorded here.
+_SDK_CLI_ENV = {'set': ''}
 
-    Why an environment variable: claude_sdk_engine.py and `tim_binary` are both pinned (the
-    native qualification evidence hashes the first, improvement_trial_selection the second), and
-    the one thing both read before PATH is NAOTA_CLAUDE_CLI. Setting it keeps the chat engine and
-    the trial resolver on the same executable. With only the shim on the machine it is set to the
-    SDK's bundled claude.exe: the engine drops a "_bundled" path and the SDK picks that file.
-    A value the user set is respected, unless it names a batch script the SDK would refuse."""
+
+def use_native_claude_for_sdk() -> None:  # idempotent
+    """Windows: point NAOTA_CLAUDE_CLI at a native claude.exe when PATH finds npm's shim.
+
+    Why an environment variable: claude_sdk_engine.py and `tim_binary` are both pinned (the native
+    qualification evidence hashes the first, improvement_trial_selection the second), and the one
+    input both read before PATH is NAOTA_CLAUDE_CLI, so setting it keeps the chat engine and the
+    trial resolver on one executable. When only the shim exists it is set to the SDK's bundled
+    claude.exe: the engine drops a "_bundled" path and the SDK takes that file. A user's own value
+    is respected unless it names a batch script the SDK would refuse."""
     if not _is_windows():
         return
-    cur = (os.environ.get("NAOTA_CLAUDE_CLI") or "").strip()
-    ours = _SDK_CLI_ENV["set"]
-    base = cur if (cur and cur != ours) else (tim_binary("claude") or "")
+    current = (os.environ.get('NAOTA_CLAUDE_CLI') or '').strip()
+    mine = _SDK_CLI_ENV['set']
+    user_owned = bool(current) and current != mine
+    base = current if user_owned else (tim_binary('claude') or '')
     if not is_batch_script(base):
-        if cur and cur == ours:           # PATH now resolves a real executable: step out of the way
-            os.environ.pop("NAOTA_CLAUDE_CLI", None)
-            _SDK_CLI_ENV["set"] = ""
+        if current and not user_owned:
+            # PATH now finds a real executable, so Naota's override steps aside.
+            os.environ.pop('NAOTA_CLAUDE_CLI', None)
+            _SDK_CLI_ENV['set'] = ''
         return
-    exe = native_claude_exe(base) or ""
-    want = exe if (exe and not is_batch_script(exe)) else (_sdk_bundled_claude() or "")
-    if want and want != cur:
-        os.environ["NAOTA_CLAUDE_CLI"] = want
-        _SDK_CLI_ENV["set"] = want
-        print(f"[claude] the SDK refuses batch scripts, using {want} instead of {base}", file=sys.stderr)
+    native = native_claude_exe(base) or ''
+    target = native if native and not is_batch_script(native) else (_sdk_bundled_claude() or '')
+    if not target or target == current:
+        return
+    os.environ['NAOTA_CLAUDE_CLI'] = target
+    _SDK_CLI_ENV['set'] = target
+    print(
+        f'[claude] the SDK refuses batch scripts, using {target} instead of {base}', file=sys.stderr
+    )
 
 
-def find_claude_cli() -> Optional[str]:
-    """Find the claude CLI. On Windows a native claude.exe wins over npm's claude.cmd shim."""
+def find_claude_cli() -> str | None:
+    """Locate the claude CLI. On Windows a native claude.exe wins over npm's claude.cmd shim."""
     return native_claude_exe(_find_claude_cli_raw())
 
 
-def _find_claude_cli_raw() -> Optional[str]:
-    """Tìm claude CLI trên máy. Cửa thoát NAOTA_CLAUDE_BIN cho máy cài chỗ lạ.
-
-    Có env override để ĐỒNG BỘ với `grok` (NAOTA_GROK_BIN), `agy` (NAOTA_AGY_BIN) và `codex`
-    (NAOTA_CODEX_BIN): trước đây đúng cái CLI quan trọng nhất lại là cái duy nhất không có
-    đường chỉ tay, nên máy cài vào chỗ lạ thì hết cách ngoài sửa PATH."""
-    envp = (os.environ.get("NAOTA_CLAUDE_BIN") or "").strip()
-    if envp:
-        try:
-            if Path(envp).exists():
-                return envp
-        except Exception:
-            pass
-    cli = tim_binary("claude")
-    if cli:
-        return cli
-    if os.name == "nt":
-        # npm global có thể nằm ở APPDATA hoặc LOCALAPPDATA tuỳ cách cài Node; nvm-windows
-        # thì mỗi bản Node một thư mục riêng. Liệt kê thẳng vì đây là ca hay gặp nhất khi
-        # cài mới trên Windows.
-        goc = [os.environ.get("APPDATA", ""), os.environ.get("LOCALAPPDATA", "")]
-        candidates = [
-            Path(os.environ.get("USERPROFILE", "")) / ".local" / "bin" / "claude.exe",
-            Path(os.environ.get("USERPROFILE", "")) / ".local" / "bin" / "claude.EXE",
-        ]
-        for g in goc:
-            if g:
-                candidates += [Path(g) / "npm" / "claude.cmd", Path(g) / "npm" / "claude.exe"]
-        for d in _thu_muc_bin_windows():
-            candidates += [Path(d) / "claude.cmd", Path(d) / "claude.exe"]
-        for p in candidates:
-            try:
-                if p.exists():
-                    _nho_binary("claude", str(p))
-                    return str(p)
-            except Exception:
-                pass
-    for p in ("/usr/local/bin/claude", "~/.local/bin/claude", "~/.npm-global/bin/claude"):
-        path = Path(p).expanduser()
-        if path.exists():
-            return str(path)
-    return _binary_da_nho("claude") or packaged_app_claude()
-
-
-_PACKAGED_WARNED = {"path": ""}
-
-
-def packaged_app_claude() -> Optional[str]:
-    """Windows: a Claude Code that npm installed from inside a packaged (MSIX) app, such as Claude Desktop.
-
-    Windows redirects %APPDATA% for every process a packaged app starts, so `npm install -g` run from a
-    terminal inside that app writes to %LOCALAPPDATA%\\Packages\\<app>\\LocalCache\\Roaming\\npm instead of
-    %APPDATA%\\npm. Only processes inside the app see that copy: a Naota started inside it works, the same Naota
-    restarted by the watchdog (Task Scheduler) reports Claude Code missing, and reinstalling from the app repeats
-    it. The file itself is an ordinary executable any process of the user can run, so it is the last
-    place looked. `claude update` run through it reinstalls into the real %APPDATA%\\npm, which then wins."""
-    if not _is_windows():
-        return None
-    local = (os.environ.get("LOCALAPPDATA") or "").strip()
-    if not local:
-        return None
-    try:
-        hits = sorted(Path(local, "Packages").glob(
-            "*/LocalCache/Roaming/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"))
-    except Exception:
-        return None
-    for exe in hits:
-        try:
-            if exe.is_file() and exe.stat().st_size >= _NATIVE_EXE_MIN_BYTES:
-                if _PACKAGED_WARNED["path"] != str(exe):
-                    _PACKAGED_WARNED["path"] = str(exe)
-                    print(f"[claude] Claude Code is only in an app's private AppData ({exe}): it was installed from "
-                          "inside a packaged app such as Claude Desktop. Using it; install it from a normal "
-                          "PowerShell to fix this for good.", file=sys.stderr)
-                return str(exe)
-        except Exception:
-            pass
+def _first_existing(paths) -> Path | None:
+    for path in paths:
+        with contextlib.suppress(Exception):
+            if path.exists():
+                return path
     return None
 
 
-# Câu nói khi KHÔNG tìm thấy một CLI. Phải nói ba thứ, vì thiếu thứ nào người dùng cũng tắc:
-# cài bằng lệnh nào, PHẢI KHỞI ĐỘNG LẠI NAOTA sau khi cài (tiến trình đang chạy giữ PATH cũ,
-# đây là chỗ mọi người mắc đúng một lần rồi tưởng cài hỏng), và cửa thoát khi máy cài chỗ lạ.
+def _find_claude_cli_raw() -> str | None:
+    """Locate the claude CLI. NAOTA_CLAUDE_BIN is the way out for a machine with an odd install.
+
+    The override matches `grok` (NAOTA_GROK_BIN), `agy` (NAOTA_AGY_BIN) and `codex`
+    (NAOTA_CODEX_BIN). Before it existed, the most important CLI was the only one without a manual
+    pointer, and an odd install location left nothing to do but edit PATH."""
+    override = (os.environ.get('NAOTA_CLAUDE_BIN') or '').strip()
+    if override and _first_existing([Path(override)]):
+        return override
+    on_path = tim_binary('claude')
+    if on_path:
+        return on_path
+    if os.name == 'nt':
+        # npm global sits in APPDATA or LOCALAPPDATA depending on how Node was installed, and
+        # nvm-windows gives each Node its own folder. Listed outright because this is the most
+        # common case on a fresh Windows install.
+        local_bin = Path(os.environ.get('USERPROFILE', '')) / '.local' / 'bin'
+        spots = [local_bin / 'claude.exe', local_bin / 'claude.EXE']
+        for root in (os.environ.get('APPDATA', ''), os.environ.get('LOCALAPPDATA', '')):
+            if root:
+                spots.extend(Path(root) / 'npm' / name for name in ('claude.cmd', 'claude.exe'))
+        for folder in _thu_muc_bin_windows():
+            spots.extend(Path(folder) / name for name in ('claude.cmd', 'claude.exe'))
+        hit = _first_existing(spots)
+        if hit is not None:
+            _nho_binary('claude', str(hit))
+            return str(hit)
+    unix_spots = ('/usr/local/bin/claude', '~/.local/bin/claude', '~/.npm-global/bin/claude')
+    for spot in unix_spots:
+        expanded = Path(spot).expanduser()
+        if expanded.exists():
+            return str(expanded)
+    return _binary_da_nho('claude') or packaged_app_claude()
+
+
+_PACKAGED_WARNED = {'path': ''}
+_PACKAGED_GLOB = '*/LocalCache/Roaming/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe'
+
+
+def packaged_app_claude() -> str | None:
+    """Windows: a Claude Code that npm installed from inside a packaged (MSIX) app such as Claude
+    Desktop.
+
+    Windows redirects %APPDATA% for every process a packaged app starts, so `npm install -g` from a
+    terminal inside that app writes to %LOCALAPPDATA%\\Packages\\<app>\\LocalCache\\Roaming\\npm
+    instead of %APPDATA%\\npm. Only processes inside the app see that copy: Naota started inside it
+    works, the same Naota restarted by the watchdog (Task Scheduler) reports Claude Code missing,
+    and reinstalling from the app repeats it. The file is an ordinary executable any process of the
+    user may run, so it is the last place looked. `claude update` run through it reinstalls into the
+    real %APPDATA%\\npm, which then wins."""
+    if not _is_windows():
+        return None
+    local = (os.environ.get('LOCALAPPDATA') or '').strip()
+    installs = []
+    with contextlib.suppress(Exception):
+        installs = sorted(Path(local, 'Packages').glob(_PACKAGED_GLOB)) if local else []
+    usable = next((exe for exe in installs if _big_enough(exe)), None)
+    if usable is None:
+        return usable
+    if _PACKAGED_WARNED['path'] != str(usable):
+        _PACKAGED_WARNED['path'] = str(usable)
+        print(
+            f"[claude] Claude Code is only in an app's private AppData ({usable}): it was "
+            'installed from inside a packaged app such as Claude Desktop. Using it; install it '
+            'from a normal PowerShell to fix this for good.',
+            file=sys.stderr,
+        )
+    return str(usable)
+
+
+# What to say when a CLI is missing. Three things, since leaving any out strands the user: the
+# install command, that NAOTA MUST BE RESTARTED after installing (the running process keeps its old
+# PATH; everyone trips on this once and thinks the install failed), and the way out for odd
+# install locations.
 _LENH_CAI_CLI = {
-    "claude": ("npm install -g @anthropic-ai/claude-code", "NAOTA_CLAUDE_BIN"),
-    "codex": ("npm install -g @openai/codex", "NAOTA_CODEX_BIN"),
-    "agy": ("irm https://antigravity.google/cli/install.ps1 | iex  (Windows) hoặc "
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash", "NAOTA_AGY_BIN"),
-    "grok": ("irm https://x.ai/cli/install.ps1 | iex  (Windows) hoặc "
-             "curl -fsSL https://x.ai/cli/install.sh | bash", "NAOTA_GROK_BIN"),
+    'claude': ('npm install -g @anthropic-ai/claude-code', 'NAOTA_CLAUDE_BIN'),
+    'codex': ('npm install -g @openai/codex', 'NAOTA_CODEX_BIN'),
+    'agy': (
+        'irm https://antigravity.google/cli/install.ps1 | iex  (Windows) hoặc '
+        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+        'NAOTA_AGY_BIN',
+    ),
+    'grok': (
+        'irm https://x.ai/cli/install.ps1 | iex  (Windows) hoặc '
+        'curl -fsSL https://x.ai/cli/install.sh | bash',
+        'NAOTA_GROK_BIN',
+    ),
 }
 
 
-def cau_thieu_cli(ten: str, nhan: str = "") -> str:
-    """Câu báo thiếu CLI, nói đủ để người dùng tự đi tiếp."""
-    lenh, env = _LENH_CAI_CLI.get(ten, ("", ""))
-    hien = nhan or ten
-    cau = f"{hien} CLI chưa cài"
-    en = f"{hien} CLI is not installed"
-    if lenh:
-        cau += f". Cài: {lenh}"
-        en += ". Install: " + lenh.replace("  (Windows) hoặc ", "  (Windows) or ")
-    cau += (". Cài rồi vẫn thấy dòng này thì KHỞI ĐỘNG LẠI NAOTA: tiến trình đang chạy giữ "
-            "PATH của lúc nó bật nên không thấy binary vừa cài")
-    en += (". Still seeing this after installing? RESTART NAOTA: the running process keeps the "
-           "PATH from when it started, so it cannot see the newly installed binary")
-    if os.name == "nt":
-        cau += (". Windows: một số installer ghi PATH bằng `setx` và cắt PATH ở 1024 ký tự, "
-                "làm biến mất thư mục npm - lúc đó chỉ thẳng đường dẫn bằng biến môi trường "
-                f"{env}")
-        en += (". Windows: some installers write PATH with `setx`, which cuts PATH at 1024 characters "
-               "and drops the npm folder - in that case point to the binary with the environment "
-               f"variable {env}")
-        # A CLI installed from a terminal inside a packaged app (Claude Desktop) lands in that app's
-        # private AppData, which Naota outside the app cannot see (see packaged_app_claude).
-        cau += (". Cài từ cửa sổ dòng lệnh BÊN TRONG một app (ví dụ Claude Desktop) thì Windows cất CLI vào vùng "
-                "riêng của app đó, Naota chạy ngoài app không thấy: hãy cài lại từ PowerShell mở bằng menu Start")
-        en += (". Installed from a terminal INSIDE an app (for example Claude Desktop)? Windows keeps the CLI in "
-               "that app's private folder, which Naota outside the app cannot see: install it again from a "
-               "PowerShell opened from the Start menu")
-    return localefmt.chu(cau + ".", en + ".")
+def cau_thieu_cli(ten: str, nhan: str = '') -> str:
+    """The missing-CLI message, complete enough for the user to carry on alone."""
+    command, override = _LENH_CAI_CLI.get(ten, ('', ''))
+    label = nhan or ten
+    vi = [f'{label} CLI chưa cài']
+    en = [f'{label} CLI is not installed']
+    if command:
+        vi.append(f'Cài: {command}')
+        en.append('Install: ' + command.replace('  (Windows) hoặc ', '  (Windows) or '))
+    vi.append(
+        'Cài rồi vẫn thấy dòng này thì KHỞI ĐỘNG LẠI NAOTA: tiến trình đang chạy giữ '
+        'PATH của lúc nó bật nên không thấy binary vừa cài'
+    )
+    en.append(
+        'Still seeing this after installing? RESTART NAOTA: the running process keeps the '
+        'PATH from when it started, so it cannot see the newly installed binary'
+    )
+    if os.name == 'nt':
+        vi.append(
+            'Windows: một số installer ghi PATH bằng `setx` và cắt PATH ở 1024 ký tự, '
+            'làm biến mất thư mục npm - lúc đó chỉ thẳng đường dẫn bằng biến môi trường '
+            f'{override}'
+        )
+        en.append(
+            'Windows: some installers write PATH with `setx`, which cuts PATH at 1024 characters '
+            'and drops the npm folder - in that case point to the binary with the environment '
+            f'variable {override}'
+        )
+        # A CLI installed from a terminal inside a packaged app (Claude Desktop) lands in that
+        # app's private AppData, out of sight for a Naota outside the app (packaged_app_claude).
+        vi.append(
+            'Cài từ cửa sổ dòng lệnh BÊN TRONG một app (ví dụ Claude Desktop) thì Windows cất CLI '
+            'vào vùng riêng của app đó, Naota chạy ngoài app không thấy: hãy cài lại từ PowerShell '
+            'mở bằng menu Start'
+        )
+        en.append(
+            'Installed from a terminal INSIDE an app (for example Claude Desktop)? Windows keeps '
+            "the CLI in that app's private folder, which Naota outside the app cannot see: install "
+            'it again from a PowerShell opened from the Start menu'
+        )
+    return localefmt.chu('. '.join(vi) + '.', '. '.join(en) + '.')
 
 
-# ---- Danh sách model của gói Claude Code, đọc từ CHÍNH BINARY `claude` ----
-#
-# Vì sao phải có: provider `anthropic-cli` chạy bằng đăng nhập của Claude Code, mà Naota KHÔNG
-# được đọc token đó (Anthropic cấm - xem claude_auth.py), nên nó không còn nguồn
-# danh sách model nào ngoài `anthropic_api_key`. Phần đông người dùng chạy gói thuê bao và
-# không có key, nên trình chọn model rơi về mấy alias ghi cứng trong config.py - và một khi
-# `settings.json` đã nhớ một danh sách cũ thì danh sách ĐÓ đè luôn bản mặc định mới, tức là
-# nâng cấp Naota cũng không thấy dòng model mới. Đúng lỗi đã gặp: cài xong bản
-# mới vẫn không có Fable 5.1.
-#
-# Nguồn mới ở đây KHÔNG đụng vào bất cứ thứ gì của người dùng: binary `claude` nhúng sẵn danh
-# mục model của chính nó (thử `claude --model tên-bậy` là nó tự nói "isn't described by this
-# version's model catalog"), nên đọc file binary ra là biết bản CLI đang cài hiểu những model
-# nào. Cập nhật Claude Code là danh sách tự mới theo, khỏi sửa code Naota - đúng thứ đường
-# mượn token ngày trước làm được, mà lần này không chạm credential của ai.
-#
-# Đây là HEURISTIC trên dữ liệu nội bộ của CLI, nên nó fail-soft: đọc không ra thì trả None và
-# caller giữ nguyên catalog mặc định, chứ không bao giờ làm hỏng trình chọn model.
+# ---- The model list of a Claude Code plan, read from the `claude` binary itself ----
+# Why: the `anthropic-cli` provider runs on Claude Code's own sign-in, and Naota may NOT read that
+# token (Anthropic forbids it, see claude_auth.py), which left `anthropic_api_key` as the only model
+# source. Most users are on a subscription without a key, so the picker fell back to a few aliases
+# hard-coded in config.py; and once `settings.json` remembered an old list, THAT list hid every new
+# default, so even upgrading Naota showed no new model (seen: Fable 5.1 missing after an update).
+# This source touches nothing of the user's: the `claude` binary embeds its own model catalog (`claude
+# --model nonsense` answers "isn't described by this version's model catalog"), so reading the file
+# tells which models the installed CLI understands. Updating Claude Code refreshes the list with no
+# Naota change, and no credential is read. It is a HEURISTIC over CLI internals, so it fails soft:
+# nothing readable means None and the caller keeps its default catalog.
 _RX_MODEL_ID = re.compile(rb'"(claude-[a-z]+-[0-9][0-9a-z-]{0,24})"')
-_MAX_QUET_MB = 600            # binary Claude Code ~215MB; quá ngưỡng này là file lạ, không quét
-_MODELS_CACHE = {"sig": None, "ids": None}
+_MAX_QUET_MB = 600  # the Claude Code binary is about 215MB; anything past this is not it
+_MODELS_CACHE = {'sig': None, 'ids': None}
 
 
-def tach_phien_ban(mid: str):
-    """`claude-opus-4-5-20251101` -> ("opus", (4, 5), 1). None = không phải model id.
+def tach_phien_ban(mid: str) -> tuple:
+    """`claude-opus-4-5-20251101` -> ('opus', (4, 5), 1); None when it is not a model id.
 
-    Số thứ ba là cờ "có gắn ngày". Tách ngày ra khỏi số phiên bản là bắt buộc chứ không phải
-    làm đẹp: `claude-opus-4-20250514` mà để nguyên thì nó thành phiên bản 4.20250514, tức mới
-    hơn cả `claude-opus-4-8` - trình chọn model sẽ bày một bản chụp năm ngoái lên đầu.
+    The third value flags a dated id. Splitting the date off is required: left in,
+    `claude-opus-4-20250514` would read as version 4.20250514, newer than `claude-opus-4-8`, and the
+    picker would put last year's snapshot on top.
 
-    Lọc ở đây cũng là chỗ duy nhất phân biệt model thật với chuỗi trùng khuôn: binary còn chứa
-    `claude-code-20250219` (tên client) và `claude-desktop-3p`. Luật: sau `claude-` phải là
-    một TÊN DÒNG toàn chữ, rồi tới một số phiên bản tối đa 2 chữ số - ngày tháng 8 chữ số
-    không bao giờ là số hiệu dòng.
-    """
-    parts = (mid or "").split("-")
-    if len(parts) < 3 or parts[0] != "claude" or not parts[1].isalpha():
-        return None
-    if not (parts[2].isdigit() and len(parts[2]) <= 2):
-        return None
-    so = []
-    for x in parts[2:]:
-        if not x.isdigit():
-            return None
-        so.append(int(x))
-    ngay = 1 if so[-1] > 9999 else 0
-    if ngay:
-        so = so[:-1]
-    return parts[1], tuple(so), ngay
+    This is also the one place that tells real models from look-alikes, since the binary contains
+    `claude-code-20250219` (a client name) and `claude-desktop-3p`. Rule: after `claude-` comes an
+    all-letter FAMILY name, then a version number of at most 2 digits (an 8-digit date never is)."""
+    pieces = (mid or '').split('-')
+    shaped = len(pieces) >= 3 and pieces[0] == 'claude' and pieces[1].isalpha()
+    tail = pieces[2:] if shaped else []
+    if not tail or len(tail[0]) > 2 or not all(piece.isdigit() for piece in tail):
+        return None  # not a model id
+    numbers = [int(piece) for piece in tail]
+    dated = int(numbers[-1] > 9999)
+    if dated:
+        numbers.pop()
+    return pieces[1], tuple(numbers), dated
 
 
-def bac_phien_ban(ver) -> tuple:
-    """Số phiên bản -> khoá sắp xếp MỚI NHẤT TRƯỚC, đệm về đủ 2 cấp.
+def bac_phien_ban(ver: str) -> tuple[int, ...]:
+    """A version -> a sort key that puts the NEWEST first, padded to two levels.
 
-    Đệm là phần dễ quên: `claude-opus-4` là (4,) còn `claude-opus-4-8` là (4, 8). So thẳng thì
-    tuple ngắn thắng, tức bản 4 trần đứng trên 4.8. Đệm số 0 vào rồi mới đổi dấu thì đúng thứ
-    tự người ta mong: 5.1 > 5 > 4.8 > 4.
-    """
-    v = tuple(ver[:2])
-    v = v + (0,) * (2 - len(v))
-    return tuple(-n for n in v)
+    The padding matters: `claude-opus-4` is (4,) and `claude-opus-4-8` is (4, 8), and compared raw
+    the shorter tuple wins, putting a bare 4 above 4.8. Padding with zeros before negating gives the
+    expected order 5.1 > 5 > 4.8 > 4."""
+    padded = (list(ver[:2]) + [0, 0])[:2]
+    return tuple(-level for level in padded)
 
 
-def _doc_id_model(path: Path) -> list:
-    """Mọi model id nhúng trong một file, đọc theo khối để không nuốt 200MB vào RAM."""
-    ra = []
-    thay = set()
-    with path.open("rb") as f:
-        du = b""
-        while True:
-            khoi = f.read(1 << 22)
-            if not khoi:
-                break
-            buf = du + khoi
-            for m in _RX_MODEL_ID.finditer(buf):
-                mid = m.group(1).decode("ascii", "ignore")
-                if mid not in thay:
-                    thay.add(mid)
-                    ra.append(mid)
-            du = buf[-64:]        # id bị cắt ngang ranh giới khối vẫn bắt được ở vòng sau
-    return ra
+def _doc_id_model(path: Path) -> list[str]:
+    """Every model id embedded in a file, read in blocks so 200MB never sits in RAM at once."""
+    found = {}
+    carry = b''
+    with path.open('rb') as handle:
+        for block in iter(lambda: handle.read(1 << 22), b''):
+            window = carry + block
+            for hit in _RX_MODEL_ID.finditer(window):
+                found.setdefault(hit.group(1).decode('ascii', 'ignore'), None)
+            # An id cut across a block boundary is caught on the next pass.
+            carry = window[-64:]
+    return list(found)
 
 
-def _file_co_danh_muc() -> Optional[Path]:
-    """File chứa danh mục model: binary native, hoặc `cli.js` khi cài bằng npm.
+_NPM_BUNDLES = (
+    'node_modules/@anthropic-ai/claude-code/cli.js',
+    '../lib/node_modules/@anthropic-ai/claude-code/cli.js',
+    '../node_modules/@anthropic-ai/claude-code/cli.js',
+)
 
-    Bản npm trên Windows là một file .cmd vài trăm byte trỏ sang cli.js, nên quét thẳng nó thì
-    không ra gì - phải lần sang bundle thật.
-    """
-    cli = find_claude_cli()
-    if not cli:
-        return None
+
+def _file_co_danh_muc() -> Path | None:
+    """The file holding the model catalog: the native binary, or `cli.js` for an npm install.
+
+    On Windows the npm install is a few-hundred-byte .cmd pointing at cli.js, so scanning it finds
+    nothing and the real bundle has to be followed."""
+    exe = find_claude_cli()
+    target = None
+    with contextlib.suppress(Exception):
+        target = Path(os.path.realpath(exe)) if exe else None
+    if target is None:
+        return target
     try:
-        p = Path(os.path.realpath(cli))
-    except Exception:
+        big = target.is_file() and target.stat().st_size > _NATIVE_EXE_MIN_BYTES
+    except OSError:  # the file vanished between the lookup and now
         return None
-    try:
-        if p.is_file() and p.stat().st_size > (1 << 20):
-            return p
-    except OSError:
-        return None
-    goc = p.parent
-    for phu in ("node_modules/@anthropic-ai/claude-code/cli.js",
-                "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
-                "../node_modules/@anthropic-ai/claude-code/cli.js"):
-        try:
-            q = (goc / phu).resolve()
-            if q.is_file():
-                return q
-        except OSError:
-            continue
-    return p if p.is_file() else None
+    if big:
+        return target
+    for relative in _NPM_BUNDLES:
+        with contextlib.suppress(OSError):
+            bundle = (target.parent / relative).resolve()
+            if bundle.is_file():
+                return bundle
+    return target if target.is_file() else None
 
 
-def _claude_config_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+def _claude_config_dir() -> Path:  # CLAUDE_CONFIG_DIR or ~/.claude
+    return Path(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'))
 
 
-def _catalog_cache_files() -> list:
-    """Claude Code's own model-catalog cache (`<config dir>/cache/model-catalog/*.json`).
+@_or_default(list, OSError)
+def _catalog_cache_files() -> list[Path]:
+    """The JSON files of Claude Code's model-catalog cache, `<config dir>/cache/model-catalog/`.
 
-    Claude Code downloads the model list from Anthropic and keeps it here, so a model released
-    after the installed binary was built appears here first. The file holds model names only,
-    no credential, so reading it stays within the rule set in the module header.
-    """
-    folder = _claude_config_dir() / "cache" / "model-catalog"
-    try:
-        return sorted(f for f in folder.glob("*.json") if f.is_file())
-    except OSError:
-        return []
+    Claude Code downloads the model list from Anthropic and keeps it here, so a model released after
+    the installed binary was built shows up here first. The files hold model names only, no
+    credential, so reading them stays within the rule in the section header."""
+    folder = _claude_config_dir() / 'cache' / 'model-catalog'
+    return sorted(entry for entry in folder.glob('*.json') if entry.is_file())
 
 
-def _catalog_cache_ids(files) -> list:
-    """Model ids listed in the catalog cache files. A file that fails to parse is skipped."""
-    out = []
-    for f in files or []:
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-            models = (((data.get("catalog") or {}).get("config") or {}).get("models")) or []
-        except Exception:  # noqa: BLE001 - a broken cache file must not hide the binary's list
-            continue
-        for m in models:
-            mid = str((m or {}).get("id") or "") if isinstance(m, dict) else ""
-            if mid and tach_phien_ban(mid) and mid not in out:
-                out.append(mid)
-    return out
+def _catalog_cache_ids(files: list[Path]) -> list[str]:
+    """Model ids listed in the catalog cache files; a file that fails to parse is skipped."""
+    ids = []
+    for cache in files or []:
+        entries = []
+        # A broken cache file must not hide the binary's list.
+        with contextlib.suppress(Exception):
+            parsed = json.loads(cache.read_text(encoding='utf-8'))
+            config = (parsed.get('catalog') or {}).get('config') or {}
+            entries = config.get('models') or []
+        for entry in entries:
+            model_id = str((entry or {}).get('id') or '') if isinstance(entry, dict) else ''
+            if model_id and model_id not in ids and tach_phien_ban(model_id):
+                ids.append(model_id)
+    return ids
 
 
-_FAMILY_TIERS = ("fable", "mythos", "opus", "sonnet", "haiku")
+_FAMILY_TIERS = ('fable', 'mythos', 'opus', 'sonnet', 'haiku')
 
 
-def sort_models(ids) -> list:
-    """Full model ids -> family aliases first, then the ids NEWEST first. Anything that is not a model id is dropped.
+def sort_models(ids: list[str]) -> list[str]:
+    """Full model ids -> family aliases first, then the ids NEWEST first. Non-ids are dropped.
 
-    Families go strongest tier first; inside a family the newer version comes first, and the
-    undated id sits above the dated one (`claude-haiku-4-5` before `claude-haiku-4-5-20251001`) because that is the
-    name people type. Aliases in the input are ignored and rebuilt from the ids, so the result has no duplicates.
-    """
-    hop, seen = [], set()
-    for mid in ids or []:
-        v = tach_phien_ban(mid)
-        if v and mid not in seen:
-            seen.add(mid)
-            hop.append((v[0], v[1], v[2], mid))
-    if not hop:
-        return []
-    moi_nhat = {}
-    for fam, ver, _, _ in hop:
-        if ver > moi_nhat.get(fam, ()):
-            moi_nhat[fam] = ver
-    # Known families go by tier, strongest first: by version alone Haiku 5.5 would sit above Fable 5.2. A family this
-    # code has never heard of follows them, newest version first, so a new line still shows without a code change.
-    def _tier(fam):
-        return _FAMILY_TIERS.index(fam) if fam in _FAMILY_TIERS else len(_FAMILY_TIERS)
-    hop.sort(key=lambda x: (_tier(x[0]), bac_phien_ban(moi_nhat[x[0]]), x[0], bac_phien_ban(x[1]), x[2], x[3]))
-    alias = []
-    for fam, _, _, _ in hop:
-        if fam not in alias:
-            alias.append(fam)
-    return alias + [mid for _, _, _, mid in hop]
+    Families go by tier, strongest first; within a family the newer version leads, and the undated
+    id sits above the dated one (`claude-haiku-4-5` before `claude-haiku-4-5-20251001`) because that
+    is the name people type. Aliases in the input are ignored and rebuilt from the ids, so the result
+    holds no duplicates."""
+    parsed = {}
+    for model_id in ids or []:
+        version = tach_phien_ban(model_id)
+        if version and model_id not in parsed:
+            parsed[model_id] = version
+    if not parsed:
+        return []  # nothing that looks like a model id
+    newest = {}
+    for family, version, _dated in parsed.values():
+        newest[family] = max(newest.get(family, ()), version)
 
+    # Known families go by tier, strongest first: by version alone Haiku 5.5 would sit above Fable
+    # 5.2. A family this code has never heard of comes after them, newest first, so a new line shows
+    # up without a code change.
+    def order(model_id: str) -> tuple:
+        family, version, dated = parsed[model_id]
+        tier = _FAMILY_TIERS.index(family) if family in _FAMILY_TIERS else len(_FAMILY_TIERS)
+        return tier, bac_phien_ban(newest[family]), family, bac_phien_ban(version), dated, model_id
 
-def merge_models(live, shipped) -> list:
-    """The catalog read from the installed `claude` binary, plus the models this Naota release ships with.
-
-    Owner report 2026-11-10: Fable 5.2 was out and Naota did not list it. The binary's catalog was the ONLY list
-    shown, so a machine whose Claude Code had not updated yet (Docker waits for a new image, the daily updater can
-    fail) never saw a model that the Naota release already knew. The union means either side can bring a new model.
-    """
-    return sort_models(list(live or []) + list(shipped or []))
+    ordered = sorted(parsed, key=order)
+    families = list(dict.fromkeys(parsed[model_id][0] for model_id in ordered))
+    return families + ordered
 
 
-def list_models() -> Optional[list]:
-    """Model của gói Claude Code: alias đứng trước, rồi id đầy đủ MỚI NHẤT trước.
+def merge_models(live: list[str], shipped: list[str]) -> list[str]:
+    """The catalog read from the installed `claude` binary, plus the models this Naota release
+    ships with.
 
-    None = không đọc được (chưa cài CLI, file lạ, hoặc bản CLI không nhúng danh mục) - caller
-    giữ nguyên catalog đang có. Kết quả nhớ theo (đường dẫn, cỡ file, mtime) nên cập nhật
-    Claude Code là lần hỏi sau tự quét lại, còn bình thường thì không đụng đĩa.
-    """
-    p = _file_co_danh_muc()
-    catalog_files = _catalog_cache_files()
-    if not p and not catalog_files:
-        return None
-    try:
-        sig = []
-        if p:
-            st = p.stat()
-            if st.st_size > _MAX_QUET_MB * (1 << 20):
-                p = None
-            else:
-                sig.append((str(p), st.st_size, st.st_mtime_ns))
-        for f in catalog_files:
-            st = f.stat()
-            sig.append((str(f), st.st_size, st.st_mtime_ns))
-        sig = tuple(sig)
-    except OSError:
-        return None
-    if not sig:
-        return None
-    if _MODELS_CACHE["sig"] == sig:
-        return list(_MODELS_CACHE["ids"]) if _MODELS_CACHE["ids"] else None
-    tho = []
-    if p:
-        try:
-            tho = _doc_id_model(p)
-        except Exception:
-            tho = []
-    # Models Anthropic ships after the installed CLI was built (Fable 5.2, 2026-11) are not in
-    # the binary: Claude Code fetches them into its model-catalog cache. Merge that list in.
-    for mid in _catalog_cache_ids(catalog_files):
-        if mid not in tho:
-            tho.append(mid)
-    ket_qua = sort_models(tho)[:40]
-    if not ket_qua:
-        _MODELS_CACHE.update(sig=sig, ids=None)
-        return None
-    _MODELS_CACHE.update(sig=sig, ids=list(ket_qua))
-    return ket_qua
+    Owner report 2026-11-10: Fable 5.2 was out and Naota did not list it, because the binary's
+    catalog was the ONLY list shown and a machine whose Claude Code had not updated yet (Docker waits
+    for a new image, the daily updater can fail) never saw a model the Naota release already knew.
+    The union lets either side bring a new model."""
+    return sort_models([*(live or []), *(shipped or [])])
 
 
-# ---- Binary `claude` có cờ nào: dò một lần rồi nhớ ----
-#
-# Cùng bài học với `antigravity_cli.co_co`: truyền một cờ bản CLI chưa có là nó thoát ngay với
-# "unknown option", hỏng TRỌN lượt chat chỉ vì một tuỳ chọn phụ. Máy người dùng cài Claude Code
-# từ đời nào cũng có, nên mọi cờ mới phải đi qua đây trước.
-_CO_CACHE = {"sig": None, "help": ""}
+def _catalog_signature(binary: Path | None, cache_files: list):
+    """(binary or None, signature tuple). The binary is dropped when it is too big to be Claude Code.
+    Raises OSError when a file cannot be examined."""
+    parts = []
+    if binary is not None:
+        info = binary.stat()
+        fits = info.st_size <= _MAX_QUET_MB * (1 << 20)
+        binary = binary if fits else None
+        if fits:
+            parts.append((str(binary), info.st_size, info.st_mtime_ns))
+    for cache in cache_files:
+        info = cache.stat()
+        parts.append((str(cache), info.st_size, info.st_mtime_ns))
+    return binary, tuple(parts)
 
 
-def _help_text() -> str:
-    """`claude --help`, nhớ theo (đường dẫn, cỡ file, mtime) nên cập nhật CLI là dò lại."""
-    cli = find_claude_cli()
-    if not cli:
-        return ""
-    try:
-        st = Path(cli).stat()
-        sig = (cli, st.st_size, st.st_mtime_ns)
-    except OSError:
-        sig = (cli, 0, 0)
-    if _CO_CACHE["sig"] == sig:
-        return _CO_CACHE["help"]
-    txt = ""
-    try:
-        r = subprocess.run([cli, "--help"], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=20, creationflags=_no_window(),
-                           stdin=subprocess.DEVNULL)
-        txt = (r.stdout or "") + (r.stderr or "")
-    except Exception:
-        txt = ""
-    _CO_CACHE.update(sig=sig, help=txt)
-    return txt
+def list_models() -> list | None:
+    """Models of the Claude Code plan: aliases first, then full ids NEWEST first.
+
+    None means nothing readable (no CLI, an unknown file, or a CLI with no embedded catalog), and the
+    caller keeps the catalog it has. The result is cached by (path, size, mtime), so updating Claude
+    Code triggers a rescan on the next call while normal calls never touch the disk."""
+    binary = _file_co_danh_muc()
+    cache_files = _catalog_cache_files()
+    signature = ()
+    if binary or cache_files:
+        with contextlib.suppress(OSError):
+            binary, signature = _catalog_signature(binary, cache_files)
+    if not signature:
+        return None  # nothing readable: the caller keeps its catalog
+    if _MODELS_CACHE['sig'] == signature:
+        cached = _MODELS_CACHE['ids']
+        return list(cached) if cached else None
+    raw_ids = []
+    with contextlib.suppress(Exception):
+        raw_ids = _doc_id_model(binary) if binary else []
+    # Models Anthropic ships after the installed CLI was built (Fable 5.2, 2026-11) are not in the
+    # binary: Claude Code fetches them into its model-catalog cache, so that list is merged in.
+    raw_ids += [model_id for model_id in _catalog_cache_ids(cache_files) if model_id not in raw_ids]
+    result = sort_models(raw_ids)[:40]
+    _MODELS_CACHE.update(sig=signature, ids=list(result) if result else None)
+    return result or None
 
 
-def co_co(co: str) -> bool:
-    """Bản `claude` trên máy này có cờ đó không. Dò hụt thì trả False (không truyền cho chắc)."""
-    return co in _help_text()
+# ---- Which flags the local `claude` has: probed once, then remembered ----
+# Same lesson as `antigravity_cli.co_co`: passing a flag the installed CLI lacks makes it exit at once
+# with "unknown option", killing the WHOLE chat turn over one optional setting. Users run Claude
+# Code versions of every age, so every new flag goes through this check first.
+_CO_CACHE = {'sig': None, 'help': ''}
 
 
-# ---- Claude Code auth (đăng nhập Anthropic dùng cho engine CLI) ----
-def _no_window():
-    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+def _help_text() -> str:  # cached per binary build
+    """`claude --help`, cached by (path, size, mtime) so updating the CLI probes again."""
+    exe = find_claude_cli()
+    if not exe:
+        return ''
+    signature = (exe, 0, 0)
+    with contextlib.suppress(OSError):
+        info = Path(exe).stat()
+        signature = (exe, info.st_size, info.st_mtime_ns)
+    if _CO_CACHE['sig'] == signature:
+        return _CO_CACHE['help']
+    text = ''
+    with contextlib.suppress(Exception):
+        done = subprocess.run(
+            [exe, '--help'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=20,
+            creationflags=_no_window(),
+            stdin=subprocess.DEVNULL,
+        )
+        text = (done.stdout or '') + (done.stderr or '')
+    _CO_CACHE.update(sig=signature, help=text)
+    return text
 
 
-# ---- MCP RỖNG cho fork học (cô lập tuyệt đối) ----
-# `--strict-mcp-config` của Claude Code CHỈ có hiệu lực khi đi kèm 1 file --mcp-config.
-# Fork học phải chạy với 0 MCP → ta ghi 1 file {"mcpServers":{}} rồi truyền strict.
-# Gọi _empty_mcp_file() TRẢ path đã ĐẢM BẢO tồn tại + non-empty (fail-closed: caller phải
-# assert path này trước khi spawn; None/rỗng ⇒ TỪ CHỐI spawn, không để fork nuốt MCP máy).
-import tempfile as _tempfile
-
-def _empty_mcp_file() -> Optional[str]:
-    try:
-        p = Path(_tempfile.gettempdir()) / "naota-empty-mcp.json"
-        if not (p.exists() and p.stat().st_size > 0):
-            p.write_text('{"mcpServers":{}}', encoding="utf-8")
-        return str(p) if p.stat().st_size > 0 else None
-    except Exception:
-        return None
+def co_co(co: str) -> bool:  # is this flag in `claude --help`
+    """Whether the local `claude` knows this flag. A failed probe says False (safer not to pass it)."""
+    return _help_text().find(co) >= 0
 
 
-# Trạng thái đăng nhập Claude lần hỏi gần nhất CÒN DÙNG ĐƯỢC, nhớ trong RAM.
-#
-# Vì sao cần: mỗi lần mở trang Models là một lần đẻ tiến trình Node (`claude auth status`), mất
-# cỡ một giây khi máy rảnh. Đổi Main Model sang Antigravity thì trang vẽ lại và CÙNG LÚC còn
-# `agy models` + /provider/models cũng đang đẻ tiến trình con - trên VPS nhỏ, lượt hỏi này hết
-# 25 giây rồi ném TimeoutExpired. Trước bản này lỗi đó trả `connected: False`, mà thẻ thì vẽ
-# `connected False` y hệt "chưa đăng nhập" kèm nút đăng nhập - nên người dùng đổi model xong lại
-# tưởng mình bị đăng xuất và phải nối lại Claude.
-_AUTH_CACHE = {"ts": 0.0, "val": None}
-_AUTH_TTL = 90.0
-# Mốc lần hỏi HỎNG gần nhất, và trần chờ trước khi cho hỏi lại.
-#
-# Vì sao phải có: nhánh `except` bên dưới trả bản nhớ cũ nhưng KHÔNG dời `_AUTH_CACHE["ts"]`,
-# nên khi binary `claude` hỏng hoặc treo thì MỌI lượt gọi lại đẻ một tiến trình Node và chờ
-# đủ 25 giây, lặp mãi. Trang Models gọi endpoint này mỗi lần mở, nên một máy có claude hỏng là
-# một máy có trang Models kẹt vĩnh viễn. `antigravity_cli` đã vấp và vá đúng lỗ này (xem chú
-# thích _HELP_TTL_LOI bên đó); ở đây trước nay chưa có.
-_AUTH_LOI = {"ts": 0.0}
-_AUTH_TTL_LOI = 30.0
+# ---- Claude Code sign-in (the Anthropic login the CLI engine runs on) ----
+def _no_window() -> int:
+    return subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 
 
-def _ten_goi_dong(goi: str, email: str = "", folder=None, chi_ten_that: bool = False) -> str:
+# ---- An EMPTY MCP file for the learning fork (fully isolated) ----
+# Claude Code's `--strict-mcp-config` only takes effect together with an --mcp-config file, and the
+# fork must run with zero MCP servers, so a `{"mcpServers":{}}` file is written and passed strictly.
+# `_empty_mcp_file()` returns a path that is guaranteed to exist and be non-empty. The caller must
+# check it before spawning: None means REFUSE to spawn (fail closed), so the fork never inherits the
+# machine's MCP servers.
+import tempfile as _tempfile  # noqa: E402
+
+
+@_or_default(lambda: None)
+def _empty_mcp_file() -> str | None:
+    marker = Path(_tempfile.gettempdir()) / 'naota-empty-mcp.json'
+    if not marker.exists() or marker.stat().st_size <= 0:
+        marker.write_text('{"mcpServers":{}}', encoding='utf-8')
+    return str(marker) if marker.stat().st_size > 0 else None
+
+
+# The last USABLE answer about the Claude sign-in, kept in RAM.
+# Why: every visit to the Models page spawns a Node process (`claude auth status`), about a second on
+# an idle machine. Switching Main Model to Antigravity redraws the page while `agy models` and
+# /provider/models spawn their own children, and on a small VPS this call ran 25 seconds and raised
+# TimeoutExpired. That used to return `connected: False`, drawn exactly like "not signed in" with a
+# sign-in button, so users thought switching models had signed them out.
+_AUTH_CACHE = {'ts': 0.0, 'val': None}
+_AUTH_TTL = 90.0  # seconds a good answer is reused
+# When the last FAILED check happened, and how long to wait before asking again.
+# Why: the `except` branch below returns the cached answer but does NOT move `_AUTH_CACHE['ts']`, so
+# a broken or hung `claude` made EVERY call spawn Node and wait the full 25 seconds, forever. The
+# Models page calls this on every visit, so a machine with a broken claude had a Models page stuck
+# for good. `antigravity_cli` hit and fixed the same hole (see _HELP_TTL_LOI there).
+_AUTH_LOI = {'ts': 0.0}
+_AUTH_TTL_LOI = 30.0  # seconds to rest after a failed check
+
+
+def _ten_goi_dong(goi: str, email: str = '', folder=None, chi_ten_that: bool = False) -> str:
     """Name a Claude plan the way Anthropic names it now, never from a table Naota keeps.
 
-    `claude auth status` only gives a CODE ("max" covers both Max and the renamed Ultra since
-    2026-10-30). The CLI also stores the profile's `plan_display_name` in `.claude.json`; that wins.
-    Without it, naota-store's plan-name catalog, then the code tidied ("max" -> "Max"). `chi_ten_that`: return "" rather than the
-    tidied code, so a caller can tell a vendor name from a guess."""
+    `claude auth status` only gives a CODE ("max" covers both Max and the Ultra rename of
+    2026-10-30). The CLI also keeps the profile's `plan_display_name` in `.claude.json`, which wins;
+    without it naota-store's plan-name catalog, then the code tidied ("max" -> "Max").
+    `chi_ten_that`: answer '' instead of the tidied code, so a caller can tell a vendor's name from a
+    guess."""
     if not goi:
-        return ""
-    try:
+        return ''
+    with contextlib.suppress(Exception):  # no catalog: the tidied code below
         import plan_limits
-        ten = plan_limits.ten_goi_claude(folder, email)
-        return ten or ("" if chi_ten_that else plan_limits.ten_goi(goi, "claude"))
-    except Exception:  # noqa: BLE001
-        return "" if chi_ten_that else goi
+
+        vendor_name = plan_limits.ten_goi_claude(folder, email)
+        if vendor_name or chi_ten_that:
+            return vendor_name or ''
+        return plan_limits.ten_goi(goi, 'claude')
+    return '' if chi_ten_that else goi
 
 
-def _auth_status_json(r) -> dict:
-    """The JSON `claude auth status --json` printed. Raises when it printed none, so the caller reports "unknown",
-    never "signed out": a Claude Code older than 2.1.41 has no `auth` command at all and prints only an error, which
-    the card used to read as signed out forever, however often the owner signed in."""
-    out = (getattr(r, "stdout", "") or "").strip()
-    i = out.find("{")
-    if i < 0:
-        said = " ".join(((getattr(r, "stderr", "") or "") + " " + out).split())[:200]
-        raise ValueError(localefmt.chu("Claude Code không trả lời lệnh kiểm tra đăng nhập (có thể là bản cũ)",
-                                       "Claude Code did not answer the sign-in check (it may be an old version)")
-                         + (f": {said}" if said else ""))
-    d = json.loads(out[i:])
-    if not isinstance(d, dict):
-        raise ValueError("claude auth status: not a JSON object")
-    return d
+def _auth_status_json(r: subprocess.CompletedProcess) -> dict[str, object]:
+    """The JSON that `claude auth status --json` printed. Raises when there is none, so the caller
+    reports "unknown" and never "signed out": a Claude Code older than 2.1.41 has no `auth` command and
+    prints only an error, which the card used to read as signed out forever, whatever the owner did."""
+    printed = (getattr(r, 'stdout', '') or '').strip()
+    start = printed.find('{')
+    if start < 0:
+        both = (getattr(r, 'stderr', '') or '') + ' ' + printed
+        said = ' '.join(both.split())[:200]
+        reason = localefmt.chu(
+            'Claude Code không trả lời lệnh kiểm tra đăng nhập (có thể là bản cũ)',
+            'Claude Code did not answer the sign-in check (it may be an old version)',
+        )
+        raise ValueError(reason + (f': {said}' if said else ''))
+    parsed = json.loads(printed[start:])
+    if not isinstance(parsed, dict):
+        raise ValueError('claude auth status: not a JSON object')
+    return parsed
 
 
-def auth_status(bo_qua_cache: bool = False):
-    """Trạng thái đăng nhập Claude Code: {connected, email, plan, org}.
+def _stale_copy(cached: dict, **extra) -> dict:
+    copy = dict(cached, stale=True)
+    copy.update(extra)
+    return copy
 
-    Hai thứ KHÁC NHAU mà bản cũ trộn làm một, nay tách bằng cờ `unknown`:
 
-    - `connected: False` = chính CLI nói chưa đăng nhập. Bày nút đăng nhập là đúng.
-    - `unknown: True`    = KHÔNG hỏi được (hết giờ, CLI lỗi, JSON hỏng). Không biết gì hết,
-      nên tuyệt đối đừng nói "chưa đăng nhập" - đó là dựng chuyện, và người dùng sẽ đi đăng
-      nhập lại một tài khoản vốn chưa hề mất.
+def _failure(error: str) -> dict:
+    return {'connected': False, 'unknown': True, 'error': error}
 
-    Hỏi hỏng mà trước đó từng hỏi được thì trả lại bản nhớ kèm `stale: True`: trạng thái cũ vài
-    chục giây gần sự thật hơn nhiều so với một câu đoán bừa.
-    """
-    cli = find_claude_cli()
-    if not cli:
-        # `cli_missing` lets the Models card show one install step instead of a login button
-        # that can only fail; `error` stays for callers that print it.
-        return {"connected": False, "cli_missing": True, "error": cau_thieu_cli("claude", "Claude")}
+
+@_or_default(dict)
+def _signin_env() -> dict:
+    """The credentials turns run with (claude_auth.env_cho_cli). With a long-lived token saved, the
+    CLI reports "oauth_token" and counts as signed in whatever its own login file says."""
+    import claude_auth
+
+    return claude_auth.env_cho_cli()
+
+
+def auth_status(bo_qua_cache: bool = False) -> dict[str, object]:
+    """Claude Code sign-in state: {connected, email, plan, org}.
+
+    Two DIFFERENT things the old version mixed up, now told apart by `unknown`:
+
+    - `connected: False` means the CLI itself says it is not signed in; a sign-in button is right.
+    - `unknown: True` means the question could not be asked (timeout, CLI error, broken JSON).
+      Nothing is known, so never claim "not signed in": that would be invented, and the user would
+      go and sign in again to an account that was never lost.
+
+    A failed check after an earlier good one returns the cached answer with `stale: True`: a state a
+    few seconds old is far closer to the truth than a guess."""
+    exe = find_claude_cli()
+    if not exe:
+        # `cli_missing` lets the Models card show one install step instead of a sign-in button that
+        # can only fail; `error` stays for callers that print it.
+        return {'connected': False, 'cli_missing': True, 'error': cau_thieu_cli('claude', 'Claude')}
     now = time.time()
-    if not bo_qua_cache and _AUTH_CACHE["val"] and now - _AUTH_CACHE["ts"] < _AUTH_TTL:
-        return dict(_AUTH_CACHE["val"])
-    # Vừa hỏi hỏng cách đây chưa lâu thì ĐỪNG đẻ tiến trình lần nữa. Không có cổng này, một
-    # `claude` treo biến mỗi lượt mở trang Models thành 25 giây chờ.
-    if not bo_qua_cache and now - _AUTH_LOI["ts"] < _AUTH_TTL_LOI:
-        cu = _AUTH_CACHE["val"]
-        if cu:
-            ra = dict(cu)
-            ra["stale"] = True
-            return ra
-        return {"connected": False, "unknown": True,
-                "error": localefmt.chu("vừa hỏi hỏng, tạm nghỉ vài giây rồi thử lại",
-                                       "the last check failed, wait a few seconds and try again")}
+    cached = _AUTH_CACHE['val']
+    if not bo_qua_cache:
+        if cached and now - _AUTH_CACHE['ts'] < _AUTH_TTL:
+            return dict(cached)
+        # A check failed moments ago: do NOT spawn again. Without this gate a hung `claude` turns
+        # every Models page visit into a 25-second wait.
+        if now - _AUTH_LOI['ts'] < _AUTH_TTL_LOI:
+            if cached:
+                return _stale_copy(cached)
+            return _failure(
+                localefmt.chu(
+                    'vừa hỏi hỏng, tạm nghỉ vài giây rồi thử lại',
+                    'the last check failed, wait a few seconds and try again',
+                )
+            )
     try:
-        # 8 giây cho đường VẼ TRANG, 25 giây cho nút "Kiểm tra lại" (bo_qua_cache=True). Người
-        # bấm nút thì sẵn lòng chờ; người chỉ mở trang thì không, và họ không có cách nào biết
-        # mình đang chờ cái gì.
-        # The same credentials the turns run with (claude_auth.env_cho_cli): with a long-lived token saved
-        # the CLI reports "oauth_token" and is signed in whatever its own login file says.
-        try:
-            import claude_auth
-            _env = claude_auth.env_cho_cli()
-        except Exception:  # noqa: BLE001 - an unreadable setting only means the plain check
-            _env = {}
-        r = subprocess.run([cli, "auth", "status", "--json"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace",
-                           timeout=25 if bo_qua_cache else 8, creationflags=_no_window(),
-                           env=({**os.environ, **_env} if _env else None))
-        d = _auth_status_json(r)
-        goi = d.get("subscriptionType", "") or ""
-        am = str(d.get("authMethod", "") or "")
-        ra = {"connected": bool(d.get("loggedIn")), "email": d.get("email", ""),
-              # "oauth_token" is how the CLI names a long-lived token: a method, not a plan name to show.
-              "plan": _ten_goi_dong(goi, d.get("email", "")) or ("" if am == "oauth_token" else am),
-              "org": d.get("orgName", ""), "auth_method": am,
-              # The plan CODE alone (pro, max...), never the auth method: the usage ring names the plan.
-              "goi": goi,
-              # The plan's name as Anthropic names it today ("Ultra"), read from the CLI's own profile copy.
-              "goi_ten": _ten_goi_dong(goi, d.get("email", ""), chi_ten_that=True)}
-        cu = _AUTH_CACHE["val"] or {}
-        if cu.get("connected") and not ra["connected"]:
-            # Đang đăng nhập mà CLI báo mất - in dấu vết CÓ GIỜ để lần sau có ai báo "thi thoảng
-            # bị đăng xuất" thì log nói được nó xảy ra lúc nào, cạnh sự kiện gì.
-            print(f"[claude auth] CLI báo ĐÃ ĐĂNG XUẤT (trước đó đang đăng nhập) lúc "
-                  f"{time.strftime('%Y-%m-%d %H:%M:%S')}", file=sys.stderr)
-        _AUTH_CACHE.update(ts=now, val=dict(ra))
-        return ra
-    except Exception as e:
-        _AUTH_LOI["ts"] = now      # đóng cổng, khỏi lặp vòng chờ ở lượt kế tiếp
-        cu = _AUTH_CACHE["val"]
-        if cu:
-            ra = dict(cu)
-            ra["stale"] = True
-            ra["error"] = f"{type(e).__name__}: {e}"
-            return ra
-        return {"connected": False, "unknown": True, "error": f"{type(e).__name__}: {e}"}
+        extra_env = _signin_env()
+        # 8 seconds while DRAWING the page, 25 for the "Check again" button (bo_qua_cache=True): a
+        # user who pressed the button is willing to wait, one who only opened the page is not and
+        # cannot know what they are waiting for.
+        done = subprocess.run(
+            [exe, 'auth', 'status', '--json'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=25 if bo_qua_cache else 8,
+            creationflags=_no_window(),
+            env={**os.environ, **extra_env} if extra_env else None,
+        )
+        info = _auth_status_json(done)
+        goi = info.get('subscriptionType', '') or ''
+        method = str(info.get('authMethod', '') or '')
+        email = info.get('email', '')
+        state = {'connected': bool(info.get('loggedIn')), 'email': email}
+        # A long-lived token makes the CLI say "oauth_token": that is how it signed in, not a plan.
+        state['plan'] = _ten_goi_dong(goi, email) or ('' if method == 'oauth_token' else method)
+        state['org'] = info.get('orgName', '')
+        state['auth_method'] = method
+        # The plan CODE alone (pro, max...), never the auth method: the usage ring names the plan.
+        state['goi'] = goi
+        # The plan as Anthropic names it today ("Ultra"), from the CLI's own copy of the profile.
+        state['goi_ten'] = _ten_goi_dong(goi, email, chi_ten_that=True)
+        if (cached or {}).get('connected') and not state['connected']:
+            # Signed in before, signed out now: log it WITH THE TIME, so the next "I get signed out
+            # now and then" report can be matched to what happened around it.
+            moment = time.strftime('%Y-%m-%d %H:%M:%S')
+            print(
+                f'[claude auth] CLI báo ĐÃ ĐĂNG XUẤT (trước đó đang đăng nhập) lúc {moment}',
+                file=sys.stderr,
+            )
+        _AUTH_CACHE.update(ts=now, val=dict(state))
+        return state
+    except Exception as exc:
+        _AUTH_LOI['ts'] = now  # close the gate so the next call does not wait all over again
+        error = f'{type(exc).__name__}: {exc}'
+        cached = _AUTH_CACHE['val']
+        return _stale_copy(cached, error=error) if cached else _failure(error)
 
 
-def auth_status_folder(folder) -> dict:
-    """Sign-in state of an extra Claude account (its own CLAUDE_CONFIG_DIR). No cache: called only while
-    that account is signing in, and by the Models page through plan_accounts (which reads the folder first)."""
-    cli = find_claude_cli()
-    if not cli or not folder:
-        return {"connected": False}
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(folder)}
-    # Ask with the account's own long-lived token, never account 1's from the server's environment.
-    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-    try:
+def auth_status_folder(folder: str | Path) -> dict[str, object]:
+    """Sign-in state of an extra Claude account (its own CLAUDE_CONFIG_DIR). Not cached: it is asked
+    only while that account signs in, and by the Models page through plan_accounts (which reads the
+    folder first)."""
+    exe = find_claude_cli()
+    if not exe or not folder:
+        return {'connected': False}
+    child = dict(os.environ, CLAUDE_CONFIG_DIR=str(folder))
+    # Ask with the account's own long-lived token, never account 1's from the server environment.
+    child.pop('CLAUDE_CODE_OAUTH_TOKEN', None)
+    token = ''
+    with contextlib.suppress(Exception):
         import plan_accounts
-        own = plan_accounts.claude_token(folder)
-    except Exception:  # noqa: BLE001
-        own = ""
-    if own:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = own
+
+        token = plan_accounts.claude_token(folder)
+    if token:
+        child['CLAUDE_CODE_OAUTH_TOKEN'] = token
+    command = [exe, 'auth', 'status', '--json']
     try:
-        r = subprocess.run([cli, "auth", "status", "--json"], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=15, creationflags=_no_window(), env=env)
-        d = _auth_status_json(r)
-        return {"connected": bool(d.get("loggedIn")), "email": d.get("email", ""),
-                "plan": _ten_goi_dong(d.get("subscriptionType", "") or "", d.get("email", ""), folder=folder)}
-    except Exception as e:  # noqa: BLE001
-        return {"connected": False, "unknown": True, "error": f"{type(e).__name__}: {e}"}
+        done = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=15,
+            creationflags=_no_window(),
+            env=child,
+        )
+        info = _auth_status_json(done)
+        email = info.get('email', '')
+        plan = _ten_goi_dong(info.get('subscriptionType', '') or '', email, folder=folder)
+        return {'connected': bool(info.get('loggedIn')), 'email': email, 'plan': plan}
+    except Exception as exc:  # noqa: BLE001
+        return _failure(f'{type(exc).__name__}: {exc}')
 
 
-def auth_quen_cache():
-    """Xoá bản nhớ - gọi sau khi đăng nhập/ngắt để thẻ hiện trạng thái mới ngay.
+def auth_quen_cache() -> None:
+    """Forget the cached answer, after a sign-in or sign-out, so the card shows the new state now.
 
-    Xoá CẢ mốc lỗi: vừa đăng nhập xong mà cổng nghỉ-vì-lỗi còn hiệu lực thì thẻ vẫn bày trạng
-    thái cũ thêm 30 giây, đúng vào lúc người dùng đang nhìn để xem đăng nhập có ăn không.
-    """
+    The failure mark goes too: with the rest-after-error gate still open, a fresh sign-in would keep
+    showing the old state for 30 more seconds, exactly while the user watches whether it worked."""
     _AUTH_CACHE.update(ts=0.0, val=None)
-    _AUTH_LOI["ts"] = 0.0
+    _AUTH_LOI['ts'] = 0.0
 
 
-# How long the CLI's last answer about account 1's sign-in counts for routing. The health round asks again when it
-# matters (main._claude_word_worth_asking); a Claude Code that stood aside stays not signed in past this age.
-SIGNIN_WORD_MAX_AGE = 1800.0
+# How long the CLI's last word on account 1's sign-in counts for routing. The health round asks again
+# when it matters (main._claude_word_worth_asking); a Claude Code that stood aside stays not signed in
+# past this age.
+SIGNIN_WORD_MAX_AGE = 1800.0  # half an hour
 
 
-def last_signed_in(now: float = None, max_age: float = SIGNIN_WORD_MAX_AGE) -> Optional[bool]:
-    """Account 1's sign-in as the CLI itself last reported it (`claude auth status`), or None when nobody asked yet,
-    the answer is older than `max_age`, or the CLI could not be asked.
+def last_signed_in(now: float = None, max_age: float = SIGNIN_WORD_MAX_AGE) -> bool | None:
+    """Account 1's sign-in as the CLI itself last reported it (`claude auth status`), or None when
+    nobody asked yet, the answer is older than `max_age`, or the CLI could not be asked.
 
-    Only the CLI's own word counts here, never a guess from the login file: Claude Code also signs in with an API key
-    kept in its own config, an `apiKeyHelper`, or Bedrock and Vertex variables, and routing must never take a working
-    Claude Code for a signed-out one. A sign-in or a sign-out on the Models page clears the word (`auth_quen_cache`)."""
-    val = _AUTH_CACHE.get("val")
-    if not isinstance(val, dict) or val.get("unknown"):
+    Only the CLI's own word counts, never a guess from the login file: Claude Code also signs in with
+    an API key kept in its own config, an `apiKeyHelper`, or Bedrock and Vertex variables, and routing
+    must never take a working Claude Code for a signed-out one. Signing in or out on the Models page
+    clears the word (`auth_quen_cache`)."""
+    answer = _AUTH_CACHE.get('val')
+    if not isinstance(answer, dict) or answer.get('unknown'):
         return None
-    now = time.time() if now is None else now
-    if now - float(_AUTH_CACHE.get("ts") or 0.0) > max_age:
-        return None
-    return bool(val.get("connected"))
+    moment = time.time() if now is None else now
+    age = moment - float(_AUTH_CACHE.get('ts') or 0.0)
+    return None if age > max_age else bool(answer.get('connected'))
 
 
-# ---- Vệ sĩ credentials: chống "tự nhiên bị đăng xuất" ----
-# Claude CLI TỰ quản token trong ~/.claude/.credentials.json và tự ghi lại file đó mỗi lần
-# refresh OAuth. Naota chạy nhiều tiến trình claude song song và có watchdog giết tiến trình
-# treo - kill rơi đúng lúc CLI đang ghi là file cụt nửa chừng, lượt sau CLI đọc không ra và
-# coi như chưa đăng nhập. Codex không bao giờ bị vì token ChatGPT do CHÍNH NAOTA giữ và ghi
-# nguyên tử. Vệ sĩ: thấy bản lành thì sao lưu; thấy file HỎNG/MẤT mà có bản sao lưu thì phục
-# hồi + hô to. Đăng xuất CHỦ ĐỘNG (file lành nhưng không còn token, hoặc bấm Ngắt trên UI)
-# thì xoá bản sao lưu - tôn trọng ý người dùng, không "hồi sinh" phiên họ vừa ngắt.
-def _cred_path() -> Path:
-    return _home_dir() / ".claude" / ".credentials.json"
+# ---- Credentials guard: against "signed out out of nowhere" ----
+# The Claude CLI manages its token in ~/.claude/.credentials.json and rewrites the file on every
+# OAuth refresh. Naota runs several claude processes at once and its watchdog kills hung ones; a kill
+# landing mid-write leaves a truncated file, the next turn cannot read it and counts as signed out.
+# Codex never suffers this, because NAOTA keeps the ChatGPT token and writes it atomically. The guard
+# backs up a healthy file, and restores (loudly) a BROKEN or MISSING one when a backup exists. A
+# DELIBERATE sign-out (a healthy file with no token, or Disconnect in the UI) deletes the backup, so
+# a session the user just ended is never brought back.
+def _cred_path() -> Path:  # the CLI login file
+    return _home_dir() / '.claude' / '.credentials.json'
 
 
-def _cred_bak_path() -> Path:
-    return _cred_path().with_name(".credentials.json.naota-bak")
+def _cred_bak_path() -> Path:  # the guard's spare copy
+    return _cred_path().with_name('.credentials.json.naota-bak')
 
 
-def _cred_co_token(raw: str) -> bool:
+@_or_default(bool)
+def _cred_co_token(raw: str | None) -> bool:
+    oauth = (json.loads(raw) or {}).get('claudeAiOauth') or {}
+    return bool(oauth.get('accessToken') or oauth.get('refreshToken'))
+
+
+def _atomic_private_write(target: Path, text: str) -> None:
+    """Write through a temp file and swap it in, with 0600 like the CLI's own file."""
+    staging = target.with_name(target.name + '.tmp')
+    staging.write_text(text, encoding='utf-8')
+    with contextlib.suppress(Exception):
+        os.chmod(staging, 0o600)
+    os.replace(staging, target)
+
+
+@_or_default(bool)
+def _parses(raw: str) -> bool:
+    json.loads(raw)
+    return True
+
+
+def _guard_healthy(raw: str, backup: Path) -> str:
+    """A readable credentials file: back up a file with a token, drop the backup otherwise."""
+    if _cred_co_token(raw):
+        # Back up only when it changed, atomically.
+        with contextlib.suppress(Exception):
+            if not backup.exists() or backup.read_text(encoding='utf-8') != raw:
+                _atomic_private_write(backup, raw)
+                return 'backup'
+        return ''
+    # Healthy JSON with NO token: the CLI signed out properly, so the backup goes.
+    with contextlib.suppress(Exception):
+        backup.unlink(missing_ok=True)
+    return 'logout'
+
+
+def giu_credentials() -> str:  # a short status word
+    """One guard round. Returns what it did: backup | restore | logout | hong | '' (nothing)."""
+    current, backup = _cred_path(), _cred_bak_path()
     try:
-        oa = (json.loads(raw) or {}).get("claudeAiOauth") or {}
-        return bool(oa.get("accessToken") or oa.get("refreshToken"))
-    except Exception:
-        return False
-
-
-def giu_credentials() -> str:
-    """Một vòng vệ sĩ. Trả nhãn việc đã làm: backup | restore | logout | hong | '' (yên)."""
-    p, b = _cred_path(), _cred_bak_path()
-    try:
-        raw = None
         try:
-            raw = p.read_text(encoding="utf-8")
+            raw = current.read_text(encoding='utf-8')
         except FileNotFoundError:
             raw = None
         except Exception:
-            return ""                      # đọc lỗi lạ (quyền...) → không kết luận, không đụng
-        if raw is not None:
-            try:
-                json.loads(raw)
-                hop_le = True
-            except Exception:
-                hop_le = False
-            if hop_le and _cred_co_token(raw):
-                # Bản lành → sao lưu (chỉ ghi khi khác, ghi nguyên tử, quyền 600 như bản gốc).
-                try:
-                    if not b.exists() or b.read_text(encoding="utf-8") != raw:
-                        tmp = b.with_name(b.name + ".tmp")
-                        tmp.write_text(raw, encoding="utf-8")
-                        try:
-                            os.chmod(tmp, 0o600)
-                        except Exception:
-                            pass
-                        os.replace(tmp, b)
-                        return "backup"
-                except Exception:
-                    pass
-                return ""
-            if hop_le:
-                # JSON lành nhưng KHÔNG còn token = CLI đã đăng xuất tử tế → xoá bản sao lưu.
-                try:
-                    b.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                return "logout"
-        # Tới đây: file MẤT hoặc JSON HỎNG. Có bản sao lưu lành thì phục hồi.
-        # macOS (token trong Keychain, file không bao giờ tồn tại) tự an toàn: không có file
-        # lành thì bản sao lưu chưa từng được tạo, nhánh này không bao giờ chạy.
+            return ''  # an odd read error (permissions...): draw no conclusion, touch nothing
+        if raw is not None and _parses(raw):
+            return _guard_healthy(raw, backup)
+        # The file is MISSING or its JSON is BROKEN: restore from a healthy backup if there is one.
+        # macOS (token in the Keychain, the file never exists) is safe by construction: with no
+        # healthy file a backup was never made, so this branch never runs there.
         try:
-            bak = b.read_text(encoding="utf-8")
+            saved = backup.read_text(encoding='utf-8')
         except Exception:
-            if raw is not None:
-                print("[claude auth] .credentials.json HỎNG (JSON không đọc được) và không có "
-                      "bản sao lưu - phải đăng nhập lại.", file=sys.stderr)
-                return "hong"
-            return ""
-        if not _cred_co_token(bak):
-            return ""
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(bak, encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except Exception:
-            pass
-        os.replace(tmp, p)
+            if raw is None:
+                return ''
+            print(
+                '[claude auth] .credentials.json HỎNG (JSON không đọc được) và không có '
+                'bản sao lưu - phải đăng nhập lại.',
+                file=sys.stderr,
+            )
+            return 'hong'
+        if not _cred_co_token(saved):
+            return ''
+        _atomic_private_write(current, saved)
         auth_quen_cache()
-        print("[claude auth] .credentials.json "
-              + ("hỏng" if raw is not None else "biến mất")
-              + " - đã PHỤC HỒI từ bản sao lưu. Đây là dấu vết của một tiến trình claude bị "
-              "giết giữa lúc ghi file token.", file=sys.stderr)
-        return "restore"
-    except Exception as e:
-        print(f"[claude auth] vệ sĩ credentials lỗi: {type(e).__name__}: {e}", file=sys.stderr)
-        return ""
-
-
-def auth_logout():
-    cli = find_claude_cli()
-    if not cli:
-        return {"ok": False, "error": cau_thieu_cli("claude", "Claude")}
-    try:
-        subprocess.run([cli, "auth", "logout"], capture_output=True, text=True, timeout=25, creationflags=_no_window())
-        auth_quen_cache()   # ngắt xong thẻ phải đổi NGAY, không chờ hết 90 giây nhớ
-        try:
-            # Ngắt CHỦ ĐỘNG thì xoá luôn bản sao lưu của vệ sĩ credentials - không thì vòng
-            # vệ sĩ kế tiếp "hồi sinh" đúng phiên người dùng vừa cố tình ngắt.
-            _cred_bak_path().unlink(missing_ok=True)
-        except Exception:
-            pass
-        return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-
-
-def auth_login():
-    """Mở luồng đăng nhập (browser) ở tiến trình nền - tự hoàn tất qua localhost callback rồi thoát.
-    Chạy được trên máy có trình duyệt (local). Frontend poll auth_status tới khi connected."""
-    cli = find_claude_cli()
-    if not cli:
-        return {"ok": False, "error": cau_thieu_cli("claude", "Claude")}
-    try:
-        subprocess.Popen([cli, "auth", "login", "--claudeai"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_no_window())
-        return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-
-
-# ---- Đăng nhập Claude NGAY TRÊN UI (chạy được cả VPS headless) ----
-# Chạy `claude auth login --claudeai` với pipe: đọc LINK nó in cho user mở, nhận CODE user dán rồi
-# ghi vào stdin. Trạng thái giữ ở _LOGIN (1 phiên 1 lúc là đủ). KHÔNG mở browser trên server.
-import re as _re_login
-_LOGIN = {"proc": None, "url": "", "done": False, "error": "", "lines": [], "env": None, "verified": None,
-          "finalized": False}
-_LOGIN_URL_RE = _re_login.compile(r"https?://\S+")
-# Lines the CLI prints for a code it will not take. It keeps waiting after them, so the user can paste again.
-_LOGIN_BAD_CODE = ("invalid code", "wasn't accepted", "login failed", "oauth error")
-
-
-def _login_line_done(low: str) -> bool:
-    """Only the CLI's own success line counts. Matching a bare "logged in" (as an older version did) also matched
-    "you are not logged in"."""
-    return "login successful" in low
-
-
-def _login_line_error(low: str) -> bool:
-    return any(x in low for x in _LOGIN_BAD_CODE) or low.startswith("error")
-
-
-def _login_tail(n: int = 3) -> str:
-    """The last lines the CLI printed, minus the sign-in link: the real reason when it says no."""
-    keep = [x for x in _LOGIN.get("lines", []) if not _LOGIN_URL_RE.search(x)
-            and not x.lower().startswith("opening browser") and not _login_line_done(x.lower())]
-    return " ".join(keep[-n:])[:400]
-
-
-def _login_verify() -> dict:
-    """Ask `claude auth status` whether the sign-in really landed.
-
-    `claude auth login` prints "Login successful." and exits 0 even when it could not SAVE the credentials (it
-    only fails on a transient storage error). On a Mac the store is the Keychain; a locked or unreachable one
-    leaves the CLI signed out while the login flow said yes, and the Models card went straight back to
-    "Not signed in" with no word of why.
-    """
-    env = _LOGIN.get("env") or {}
-    folder = env.get("CLAUDE_CONFIG_DIR")
-    if folder:
-        st = auth_status_folder(folder)
-    else:
-        auth_quen_cache()
-        st = auth_status(bo_qua_cache=True)
-    if st.get("connected") or st.get("unknown"):
-        # Unknown (the check timed out) is not a no: the CLI said yes, the card's own check will settle it.
-        return {"ok": True}
-    print("[claude auth] login flow said success but `claude auth status` reports signed out. CLI output: "
-          + " | ".join(_LOGIN.get("lines", [])[-6:]), file=sys.stderr)
-    if sys.platform == "darwin":
-        msg = localefmt.chu(
-            "Claude báo đăng nhập xong nhưng không lưu được phiên vào Keychain của Mac, nên máy vẫn chưa đăng nhập. "
-            "Mở Terminal trên máy chạy Naota, gõ: claude auth login (nếu Keychain đang khoá thì mở khoá trước: "
-            "security unlock-keychain), xong bấm Kiểm tra lại.",
-            "Claude said the sign-in worked but could not save it to the Mac Keychain, so this machine is still "
-            "signed out. Open Terminal on the machine running Naota and run: claude auth login (if the Keychain is "
-            "locked, unlock it first: security unlock-keychain), then click Check again.")
-    else:
-        msg = localefmt.chu(
-            "Claude báo đăng nhập xong nhưng không lưu được phiên đăng nhập, nên máy vẫn chưa đăng nhập. Mở terminal "
-            "trên máy chạy Naota, gõ: claude auth login, xong bấm Kiểm tra lại.",
-            "Claude said the sign-in worked but could not save it, so this machine is still signed out. Open a "
-            "terminal on the machine running Naota and run: claude auth login, then click Check again.")
-    tail = _login_tail()
-    return {"ok": False, "error": msg + (f" ({tail})" if tail else "")}
-
-
-def auth_login_ui_start(env: Optional[dict] = None):
-    """`env`: extra variables for the login process; an extra Claude account passes its CLAUDE_CONFIG_DIR
-    (plan_accounts) so the login lands in that account's folder."""
-    cli = find_claude_cli()
-    if not cli:
-        return {"ok": False, "error": cau_thieu_cli("claude", "Claude")}
-    try:
-        if _LOGIN["proc"] and _LOGIN["proc"].poll() is None:
-            _kill_tree(_LOGIN["proc"])
-    except Exception:
-        pass
-    _LOGIN.update({"proc": None, "url": "", "done": False, "error": "", "lines": [], "env": dict(env or {}),
-                   "verified": None, "finalized": False})
-    try:
-        proc = subprocess.Popen(
-            [cli, "auth", "login", "--claudeai"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1,
-            creationflags=_no_window(), start_new_session=(os.name != "nt"),
-            env=({**os.environ, **env} if env else None),
+        what = 'hỏng' if raw is not None else 'biến mất'
+        print(
+            f'[claude auth] .credentials.json {what} - đã PHỤC HỒI từ bản sao lưu. Đây là dấu vết '
+            'của một tiến trình claude bị giết giữa lúc ghi file token.',
+            file=sys.stderr,
         )
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-    _LOGIN["proc"] = proc
+        return 'restore'
+    except Exception as exc:
+        print(f'[claude auth] vệ sĩ credentials lỗi: {type(exc).__name__}: {exc}', file=sys.stderr)
+        return ''
 
-    def _reader():
-        try:
-            for line in proc.stdout:
-                # The prompt "Paste code here if prompted > " has no newline, so the CLI's answer lands on the
-                # same line after it. Drop the prompt so the line reads as the answer.
-                line = line.replace("Paste code here if prompted >", "").strip()
-                if not line:
-                    continue
-                _LOGIN["lines"].append(line)
-                if not _LOGIN["url"]:
-                    m = _LOGIN_URL_RE.search(line)
-                    if m:
-                        _LOGIN["url"] = m.group(0)
-                        continue
-                low = line.lower()
-                if _login_line_done(low):
-                    _LOGIN["done"] = True
-                elif _login_line_error(low):
-                    _LOGIN["error"] = line
-        except Exception as e:
-            _LOGIN["error"] = f"{type(e).__name__}: {e}"
-        finally:
-            try:
-                if proc.poll() is not None and proc.returncode == 0:
-                    _LOGIN["done"] = True
-            except Exception:
-                pass
-    threading.Thread(target=_reader, daemon=True).start()
-    for _ in range(60):   # đợi tối đa ~12s để có URL / xong sớm / lỗi
-        if _LOGIN["url"] or _LOGIN["done"] or _LOGIN["error"]:
-            break
+
+def _missing_claude() -> dict:
+    return {'ok': False, 'error': cau_thieu_cli('claude', 'Claude')}
+
+
+@_error_reply(ok=False)
+def auth_logout() -> dict[str, object]:
+    exe = find_claude_cli()
+    if not exe:
+        return _missing_claude()
+    subprocess.run(
+        [exe, 'auth', 'logout'],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        creationflags=_no_window(),
+    )
+    auth_quen_cache()  # the card must change NOW, not after the 90-second cache
+    # A deliberate sign-out also deletes the guard's backup; otherwise the next guard round would
+    # bring back the very session the user just ended.
+    with contextlib.suppress(Exception):
+        _cred_bak_path().unlink(missing_ok=True)
+    return {'ok': True}
+
+
+@_error_reply(ok=False)
+def auth_login() -> dict[str, object]:
+    """Start the (browser) sign-in in the background; it completes through a localhost callback
+    and exits. Works on a machine with a browser (local). The page polls auth_status until signed in."""
+    exe = find_claude_cli()
+    if not exe:
+        return _missing_claude()
+    quiet = subprocess.DEVNULL
+    subprocess.Popen(
+        [exe, 'auth', 'login', '--claudeai'],
+        stdout=quiet,
+        stderr=quiet,
+        creationflags=_no_window(),
+    )
+    return {'ok': True}
+
+
+# ---- Claude sign-in RIGHT IN THE UI (works on a headless VPS too) ----
+# Runs `claude auth login --claudeai` over pipes: the LINK it prints goes to the user, and the CODE the
+# user pastes is written to its stdin. One sign-in at a time is enough, kept in _LOGIN. The server never
+# opens a browser.
+import re as _re_login  # noqa: E402
+
+_LOGIN = {
+    'proc': None,
+    'url': '',
+    'done': False,
+    'error': '',
+    'lines': [],
+    'env': None,
+    'verified': None,
+    'finalized': False,
+}
+_LOGIN_URL_RE = _re_login.compile(r'https?://\S+')
+# Lines the CLI prints for a code it will not take. It keeps waiting afterwards, so the user can paste
+# again.
+_LOGIN_BAD_CODE = ('invalid code', "wasn't accepted", 'login failed', 'oauth error')
+_LOGIN_PROMPT = 'Paste code here if prompted >'
+
+
+def _login_line_done(low: str) -> bool:  # `low` is lowercased
+    """Only the CLI's own success line counts. A bare "logged in" (what an older version matched) is
+    also inside "you are not logged in"."""
+    return 'login successful' in low
+
+
+def _login_line_error(low: str) -> bool:  # `low` is lowercased
+    return low.startswith('error') or any(marker in low for marker in _LOGIN_BAD_CODE)
+
+
+def _login_tail(n: int = 3) -> str:  # at most 400 characters
+    """What the CLI printed last, without the sign-in link: its own reason when it refuses."""
+
+    def telling(line: str) -> bool:
+        lowered = line.lower()
+        if _LOGIN_URL_RE.search(line) or lowered.startswith('opening browser'):
+            return False
+        return not _login_line_done(lowered)
+
+    kept = [line for line in _LOGIN.get('lines', []) if telling(line)]
+    return ' '.join(kept[-n:])[:400]
+
+
+def _with_tail(message: str) -> str:
+    tail = _login_tail()
+    return f'{message} ({tail})' if tail else message
+
+
+_KEYCHAIN_NOT_SAVED = (
+    'Claude báo đăng nhập xong nhưng không lưu được phiên vào Keychain của Mac, nên máy vẫn chưa '
+    'đăng nhập. Mở Terminal trên máy chạy Naota, gõ: claude auth login (nếu Keychain đang khoá thì '
+    'mở khoá trước: security unlock-keychain), xong bấm Kiểm tra lại.',
+    'Claude said the sign-in worked but could not save it to the Mac Keychain, so this machine is '
+    'still signed out. Open Terminal on the machine running Naota and run: claude auth login (if the '
+    'Keychain is locked, unlock it first: security unlock-keychain), then click Check again.',
+)
+_LOGIN_NOT_SAVED = (
+    'Claude báo đăng nhập xong nhưng không lưu được phiên đăng nhập, nên máy vẫn chưa đăng nhập. '
+    'Mở terminal trên máy chạy Naota, gõ: claude auth login, xong bấm Kiểm tra lại.',
+    'Claude said the sign-in worked but could not save it, so this machine is still signed out. '
+    'Open a terminal on the machine running Naota and run: claude auth login, then click Check '
+    'again.',
+)
+_LOGIN_ENDED = (
+    'Phiên đăng nhập này đã kết thúc. Bấm Đăng nhập Claude để lấy link mới.',
+    'This sign-in has ended. Click Sign in to Claude for a new link.',
+)
+
+
+def _login_verify() -> dict[str, object]:
+    """Check with a fresh `claude auth status` that the sign-in was really saved.
+
+    `claude auth login` prints "Login successful." and exits 0 even when it could not SAVE the
+    credentials (it only fails on a transient storage error). On a Mac the store is the Keychain, and
+    a locked or unreachable one leaves the CLI signed out while the flow said yes: the Models card
+    went straight back to "Not signed in" with no word of why."""
+    folder = (_LOGIN.get('env') or {}).get('CLAUDE_CONFIG_DIR')
+    if folder:
+        state = auth_status_folder(folder)
+    else:
+        auth_quen_cache()
+        state = auth_status(bo_qua_cache=True)
+    # Unknown (the check timed out) is not a no: the CLI said yes and the card's own check settles it.
+    if state.get('connected') or state.get('unknown'):
+        return {'ok': True}
+    recent = ' | '.join(_LOGIN.get('lines', [])[-6:])
+    print(
+        '[claude auth] login flow said success but `claude auth status` reports signed out. '
+        f'CLI output: {recent}',
+        file=sys.stderr,
+    )
+    wording = _KEYCHAIN_NOT_SAVED if sys.platform == 'darwin' else _LOGIN_NOT_SAVED
+    return {'ok': False, 'error': _with_tail(localefmt.chu(*wording))}
+
+
+def _login_settled() -> bool:
+    return bool(_LOGIN['url'] or _LOGIN['done'] or _LOGIN['error'])
+
+
+def _read_login_output(proc) -> None:
+    """Reader thread of the sign-in process: catches the link, success and refusals."""
+    try:
+        for raw in proc.stdout:
+            # The prompt has no newline, so the CLI's answer lands on the same line after it; dropping
+            # the prompt leaves the answer.
+            line = raw.replace(_LOGIN_PROMPT, '').strip()
+            if not line:
+                continue
+            _LOGIN['lines'].append(line)
+            link = None if _LOGIN['url'] else _LOGIN_URL_RE.search(line)
+            if link:
+                _LOGIN['url'] = link.group(0)
+                continue
+            lowered = line.lower()
+            if _login_line_done(lowered):
+                _LOGIN['done'] = True
+            elif _login_line_error(lowered):
+                _LOGIN['error'] = line
+    except Exception as exc:
+        _LOGIN['error'] = f'{type(exc).__name__}: {exc}'
+    finally:
+        with contextlib.suppress(Exception):
+            if proc.poll() is not None and proc.returncode == 0:
+                _LOGIN['done'] = True
+
+
+@_error_reply(ok=False)
+def auth_login_ui_start(env: dict | None = None):
+    """`env`: extra variables for the sign-in process; an extra Claude account passes its
+    CLAUDE_CONFIG_DIR (plan_accounts) so the sign-in lands in that account's folder."""
+    exe = find_claude_cli()
+    if not exe:
+        return _missing_claude()
+    with contextlib.suppress(Exception):
+        previous = _LOGIN['proc']
+        if previous and previous.poll() is None:
+            _kill_tree(previous)
+    _LOGIN.update(
+        proc=None,
+        url='',
+        done=False,
+        error='',
+        lines=[],
+        env=dict(env or {}),
+        verified=None,
+        finalized=False,
+    )
+    proc = subprocess.Popen(
+        [exe, 'auth', 'login', '--claudeai'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        bufsize=1,
+        creationflags=_no_window(),
+        start_new_session=os.name != 'nt',
+        env={**os.environ, **env} if env else None,
+    )
+    _LOGIN['proc'] = proc
+    threading.Thread(target=_read_login_output, args=(proc,), daemon=True).start()
+    # Up to about 12 seconds for a link, an early success or an error.
+    deadline = 60
+    while deadline and not _login_settled():
         time.sleep(0.2)
-    if not (_LOGIN["url"] or _LOGIN["done"] or _LOGIN["error"]):
-        return {"ok": False, "error": localefmt.chu("Không lấy được link đăng nhập (claude CLI không in URL).",
-                                                    "Could not get the sign-in link (the claude CLI printed no URL).")}
-    return {"ok": True, "url": _LOGIN["url"], "done": _LOGIN["done"], "error": _LOGIN["error"]}
+        deadline -= 1
+    if not _login_settled():
+        message = localefmt.chu(
+            'Không lấy được link đăng nhập (claude CLI không in URL).',
+            'Could not get the sign-in link (the claude CLI printed no URL).',
+        )
+        return {'ok': False, 'error': message}
+    return {'ok': True, 'url': _LOGIN['url'], 'done': _LOGIN['done'], 'error': _LOGIN['error']}
 
 
-def auth_login_ui_poll() -> dict:
-    """Has the sign-in started by auth_login_ui_start finished WITHOUT a pasted code?
+def auth_login_ui_poll() -> dict[str, object]:
+    """Did the sign-in started by auth_login_ui_start finish WITHOUT a pasted code?
 
-    `claude auth login` opens the browser itself on a machine that has one, with a link whose answer goes back to
-    the CLI over localhost. Signing in there ends on platform.claude.com/oauth/code/success ("You're all set up"),
-    which shows NO code, and the CLI saves the login and exits. The card used to wait for a code that never comes
-    and asked `/claude/status`, whose 90 s cache kept saying "signed out" (seen on Windows: success
-    page in Edge, the card in Chrome still asking for a code until the page was reloaded).
+    On a machine with a browser `claude auth login` opens it itself, with a link whose answer comes
+    back to the CLI over localhost. That ends on platform.claude.com/oauth/code/success ("You're all
+    set up"), which shows NO code, and the CLI saves the sign-in and exits. The card used to wait for a
+    code that never came and asked `/claude/status`, whose 90 s cache kept saying "signed out" (seen on
+    Windows: the success page in Edge, the card in Chrome asking for a code until a reload).
 
-    Returns {connected: True} once (it verifies with a fresh `claude auth status`), {waiting: True} while the CLI
-    is still waiting, or {ended: True, error} when it exited without signing in.
-    """
-    proc = _LOGIN.get("proc")
+    Returns {connected: True} once (verified by a fresh `claude auth status`), {waiting: True} while
+    the CLI still waits, or {ended: True, error} when it exited without signing in."""
+    proc = _LOGIN.get('proc')
     if not proc:
-        return {"ok": True, "waiting": False, "connected": False}
-    if _LOGIN.get("verified"):
-        return dict(_LOGIN["verified"])
-    if not _LOGIN["done"] and proc.poll() is not None:
-        time.sleep(0.3)   # let the reader take the last line
-        if proc.returncode == 0:
-            _LOGIN["done"] = True
-    if _LOGIN["done"]:
-        v = _login_verify()
-        res = ({"ok": True, "connected": True} if v.get("ok")
-               else {"ok": False, "connected": False, "ended": True, "error": v.get("error", "")})
-        _LOGIN["verified"] = res
-        return dict(res)
-    if proc.poll() is not None:
-        tail = _login_tail()
-        return {"ok": False, "connected": False, "ended": True,
-                "error": localefmt.chu("Phiên đăng nhập này đã kết thúc. Bấm Đăng nhập Claude để lấy link mới.",
-                                       "This sign-in has ended. Click Sign in to Claude for a new link.")
-                + (f" ({tail})" if tail else "")}
-    return {"ok": True, "waiting": True, "connected": False}
-
-
-def auth_login_ui_code(code):
-    proc = _LOGIN.get("proc")
-    if not proc:
-        return {"ok": False, "error": localefmt.chu("Chưa bắt đầu đăng nhập (bấm Đăng nhập trước).",
-                                                    "Sign-in has not started (click Sign in first).")}
-    if proc.poll() is not None and not _LOGIN["done"]:
-        return {"ok": False, "error": localefmt.chu(
-            "Phiên đăng nhập này đã kết thúc. Bấm Đăng nhập Claude để lấy link mới.",
-            "This sign-in has ended. Click Sign in to Claude for a new link.")
-            + (f" ({_login_tail()})" if _login_tail() else "")}
-    # A wrong code leaves the CLI waiting for another one; the old error must not answer the new code.
-    _LOGIN["error"] = ""
-    if not _LOGIN["done"]:
-        try:
-            proc.stdin.write((code or "").strip() + "\n")
-            proc.stdin.flush()
-        except Exception as e:
-            return {"ok": False, "error": localefmt.chu(f"Không gửi được code: {e}", f"Could not send the code: {e}")}
-    for _ in range(120):   # ~24s
-        if _LOGIN["done"]:
-            return _login_verify()
-        if _LOGIN["error"]:
-            return {"ok": False, "error": _LOGIN["error"]}
-        if proc.poll() is not None:
-            time.sleep(0.3)   # let the reader take the last line
-            if proc.returncode == 0 or _LOGIN["done"]:
-                return _login_verify()
-            tail = _login_tail()
-            return {"ok": False, "error": localefmt.chu("Đăng nhập thất bại - thử lại.", "Sign-in failed - try again.")
-                    + (f" ({tail})" if tail else "")}
-        time.sleep(0.2)
-    return {"ok": False, "error": _LOGIN.get("error") or localefmt.chu(
-        "Claude chưa trả lời sau 24 giây. Bấm Kiểm tra lại, hoặc lấy link mới.",
-        "Claude has not answered after 24 seconds. Click Check again, or get a new link.")}
-
-
-# ---- MCP native (cho server OAuth - Claude Code tự lo OAuth; scope user = dùng chung mọi cwd) ----
-def mcp_native_add(name, url, transport="http", header=None, client_id=None):
-    cli = find_claude_cli()
-    if not cli:
-        return {"ok": False, "error": cau_thieu_cli("claude", "Claude")}
-    args = [cli, "mcp", "add", "--scope", "user", "--transport", transport]
-    if header:
-        args += ["--header", header]
-    if client_id:
-        args += ["--client-id", client_id]
-    args += [name, url]
-    try:
-        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=30, creationflags=_no_window())
-        ok = r.returncode == 0
-        return {"ok": ok, "out": (r.stdout or r.stderr or "").strip()[:300]}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-
-
-def mcp_native_remove(name):
-    cli = find_claude_cli()
-    if not cli:
-        return {"ok": False, "error": cau_thieu_cli("claude", "Claude")}
-    try:
-        subprocess.run([cli, "mcp", "remove", "--scope", "user", name], capture_output=True,
-                       text=True, timeout=30, creationflags=_no_window())
-        return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-
-
-def mcp_native_status(name):
-    """Trạng thái server OAuth native: {authenticated, status} qua `claude mcp get` (parse 'Needs authentication')."""
-    cli = find_claude_cli()
-    if not cli:
-        return {"authenticated": False, "status": "no_cli"}
-    try:
-        r = subprocess.run([cli, "mcp", "get", name], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=30, creationflags=_no_window())
-        out = ((r.stdout or "") + (r.stderr or "")).lower()
-        if "needs authentication" in out:
-            return {"authenticated": False, "status": "needs_auth"}
-        if r.returncode != 0 or "not found" in out or "no mcp server" in out:
-            return {"authenticated": False, "status": "not_found"}
-        return {"authenticated": True, "status": "ok"}
-    except Exception as e:
-        return {"authenticated": False, "status": "error", "error": f"{type(e).__name__}: {e}"}
-
-
-def mcp_native_list():
-    """Liệt kê MCP sẵn trong Claude Code (đồng bộ từ claude.ai) - chỉ để hiển thị.
-    Parse output `<tên>: <url> - <trạng thái>` (health check nên hơi lâu)."""
-    cli = find_claude_cli()
-    if not cli:
-        return []
-    try:
-        r = subprocess.run([cli, "mcp", "list"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=60, creationflags=_no_window())
-        out = r.stdout or ""
-    except Exception:
-        return []
-    servers = []
-    for line in out.splitlines():
-        line = line.strip()
-        if " - " not in line:
-            continue
-        pos = line.find("http://")
-        if pos < 0:
-            pos = line.find("https://")
-        if pos < 0:
-            continue
-        name = line[:pos].rstrip().rstrip(":").strip()
-        rest = line[pos:]
-        dash = rest.rfind(" - ")
-        if dash < 0:
-            continue
-        url = rest[:dash].strip()
-        status = rest[dash + 3:].strip()
-        connected = ("connected" in status.lower()) or ("✔" in status) or ("✓" in status)
-        servers.append({"name": name, "url": url, "status": status, "connected": connected})
-    return servers
-
-
-def mcp_open_auth_terminal():
-    """Mở 1 cửa sổ terminal chạy `claude` để user gõ /mcp xác thực OAuth MCP (chỉ máy local có màn hình)."""
-    cli = find_claude_cli()
-    if not cli:
-        return {"ok": False, "error": cau_thieu_cli("claude", "Claude")}
-    try:
-        if os.name == "nt":
-            subprocess.Popen('start "Naota - Xac thuc MCP (go /mcp)" cmd /k claude', shell=True)
+        return {'ok': True, 'waiting': False, 'connected': False}
+    if _LOGIN.get('verified'):
+        return dict(_LOGIN['verified'])
+    if not _LOGIN['done'] and proc.poll() is not None:
+        time.sleep(0.3)  # let the reader take the last line
+        _LOGIN['done'] = _LOGIN['done'] or proc.returncode == 0
+    if _LOGIN['done']:
+        outcome = _login_verify()
+        if outcome.get('ok'):
+            verdict = {'ok': True, 'connected': True}
         else:
-            for term in ("x-terminal-emulator", "gnome-terminal", "konsole", "xterm"):
-                if shutil.which(term):
-                    subprocess.Popen([term, "-e", "claude"])
-                    break
-            else:
-                return {"ok": False, "error": localefmt.chu("Không tìm thấy terminal", "No terminal found")}
-        return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            error = outcome.get('error', '')
+            verdict = {'ok': False, 'connected': False, 'ended': True, 'error': error}
+        _LOGIN['verified'] = verdict
+        return dict(verdict)
+    if proc.poll() is None:
+        return {'ok': True, 'waiting': True, 'connected': False}
+    ended = _with_tail(localefmt.chu(*_LOGIN_ENDED))
+    return {'ok': False, 'connected': False, 'ended': True, 'error': ended}
+
+
+def auth_login_ui_code(code: str | None) -> dict[str, object]:
+    proc = _LOGIN.get('proc')
+    if not proc:
+        message = localefmt.chu(
+            'Chưa bắt đầu đăng nhập (bấm Đăng nhập trước).',
+            'Sign-in has not started (click Sign in first).',
+        )
+        return {'ok': False, 'error': message}
+    if proc.poll() is not None and not _LOGIN['done']:
+        return {'ok': False, 'error': _with_tail(localefmt.chu(*_LOGIN_ENDED))}
+    # A wrong code leaves the CLI waiting for another; the old error must not answer the new code.
+    _LOGIN['error'] = ''
+    if not _LOGIN['done']:
+        try:
+            proc.stdin.write((code or '').strip() + '\n')
+            proc.stdin.flush()
+        except Exception as exc:
+            message = localefmt.chu(
+                f'Không gửi được code: {exc}', f'Could not send the code: {exc}'
+            )
+            return {'ok': False, 'error': message}
+    for _tick in range(120):  # about 24 seconds
+        if _LOGIN['done']:
+            return _login_verify()
+        if _LOGIN['error']:
+            return {'ok': False, 'error': _LOGIN['error']}
+        if proc.poll() is not None:
+            time.sleep(0.3)  # let the reader take the last line
+            if proc.returncode == 0 or _LOGIN['done']:
+                return _login_verify()
+            failed = localefmt.chu('Đăng nhập thất bại - thử lại.', 'Sign-in failed - try again.')
+            return {'ok': False, 'error': _with_tail(failed)}
+        time.sleep(0.2)
+    silent = localefmt.chu(
+        'Claude chưa trả lời sau 24 giây. Bấm Kiểm tra lại, hoặc lấy link mới.',
+        'Claude has not answered after 24 seconds. Click Check again, or get a new link.',
+    )
+    return {'ok': False, 'error': _LOGIN.get('error') or silent}
+
+
+# ---- Native MCP servers (OAuth servers: Claude Code handles the OAuth; user scope = every cwd) ----
+def _run_claude(args, timeout: int, **extra):
+    """`subprocess.run` of the claude CLI with captured text output and no console window."""
+    return subprocess.run(
+        args, capture_output=True, text=True, timeout=timeout, creationflags=_no_window(), **extra
+    )
+
+
+@_error_reply(ok=False)
+def mcp_native_add(name, url, transport='http', header=None, client_id=None):
+    exe = find_claude_cli()
+    if not exe:
+        return _missing_claude()
+    command = [exe, 'mcp', 'add', '--scope', 'user', '--transport', transport]
+    for flag, value in (('--header', header), ('--client-id', client_id)):
+        if value:
+            command.extend((flag, value))
+    command.extend((name, url))
+    done = _run_claude(command, 30, encoding='utf-8', errors='replace')
+    said = (done.stdout or done.stderr or '').strip()[:300]
+    return {'ok': done.returncode == 0, 'out': said}
+
+
+@_error_reply(ok=False)
+def mcp_native_remove(name: str) -> dict[str, object]:
+    exe = find_claude_cli()
+    if not exe:
+        return _missing_claude()
+    _run_claude([exe, 'mcp', 'remove', '--scope', 'user', name], 30)
+    return {'ok': True}
+
+
+@_error_reply(authenticated=False, status='error')
+def mcp_native_status(name: str) -> dict[str, object]:
+    """State of a native OAuth server, {authenticated, status}, from `claude mcp get`
+    ('Needs authentication' in its output)."""
+    exe = find_claude_cli()
+    if not exe:
+        return {'authenticated': False, 'status': 'no_cli'}
+    done = _run_claude([exe, 'mcp', 'get', name], 30, encoding='utf-8', errors='replace')
+    said = ((done.stdout or '') + (done.stderr or '')).lower()
+    if 'needs authentication' in said:
+        status = 'needs_auth'
+    elif done.returncode != 0 or 'not found' in said or 'no mcp server' in said:
+        status = 'not_found'
+    else:
+        status = 'ok'
+    return {'authenticated': status == 'ok', 'status': status}
+
+
+def _parse_mcp_line(line: str) -> dict | None:
+    """`<name>: <url> - <status>` from `claude mcp list`, or None for any other line."""
+    line = line.strip()
+    if ' - ' not in line:
+        return None
+    start = next((at for at in (line.find('http://'), line.find('https://')) if at >= 0), -1)
+    if start < 0:
+        return None
+    address = line[start:]
+    cut = address.rfind(' - ')
+    if cut < 0:
+        return None
+    status = address[cut + 3 :].strip()
+    ticked = '✔' in status or '✓' in status
+    return {
+        'name': line[:start].rstrip().rstrip(':').strip(),
+        'url': address[:cut].strip(),
+        'status': status,
+        'connected': 'connected' in status.lower() or ticked,
+    }
+
+
+@_or_default(list)
+def mcp_native_list() -> list[dict]:
+    """MCP servers already in Claude Code (synced from claude.ai), for display only.
+    Parses `<name>: <url> - <status>` lines (the health check makes this slowish)."""
+    exe = find_claude_cli()
+    if not exe:
+        return []
+    printed = _run_claude([exe, 'mcp', 'list'], 60, encoding='utf-8', errors='replace').stdout
+    parsed = (_parse_mcp_line(line) for line in (printed or '').splitlines())
+    return [entry for entry in parsed if entry]
+
+
+_TERMINALS = ('x-terminal-emulator', 'gnome-terminal', 'konsole', 'xterm')
+
+
+@_error_reply(ok=False)
+def mcp_open_auth_terminal() -> dict[str, object]:
+    """Open a terminal window running `claude` so the user can type /mcp for MCP OAuth (only on a
+    local machine with a screen)."""
+    exe = find_claude_cli()
+    if not exe:
+        return _missing_claude()
+    if os.name == 'nt':
+        subprocess.Popen('start "Naota - Xac thuc MCP (go /mcp)" cmd /k claude', shell=True)
+        return {'ok': True}
+    terminal = next((name for name in _TERMINALS if shutil.which(name)), None)
+    if terminal is None:
+        return {
+            'ok': False,
+            'error': localefmt.chu('Không tìm thấy terminal', 'No terminal found'),
+        }
+    subprocess.Popen([terminal, '-e', 'claude'])
+    return {'ok': True}
 
 
 _engine_env_warned = False
 
 
-def claude_engine(system_prompt=None, cwd=None, tag="chat", allowed_tools=None, model=None):
-    """FACTORY engine Claude - mọi call site tạo engine qua đây. Engine Claude
-    CHỈ chạy qua claude-agent-sdk (claude_sdk_engine.ClaudeSDK); nhánh Popen ClaudeCLI cũ
-    đã gỡ sau khi bake ổn (nhật ký ở ke-hoach-agent-sdk mục 8).
-    SDK chưa cài thì ClaudeSDK tự báo lỗi rõ trong .query() (hướng dẫn pip install).
-    Env NAOTA_CLAUDE_ENGINE=cli|sdk-loops chỉ còn giá trị lịch sử - bị bỏ qua kèm log 1 lần."""
+@contextlib.contextmanager
+def _reported(prefix: str):
+    """Run a block whose failure is logged as `prefix: Type: message` and never breaks a turn."""
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - reported, the turn goes on
+        print(f'{prefix}: {type(exc).__name__}: {exc}', file=sys.stderr)
+
+
+def claude_engine(system_prompt=None, cwd=None, tag='chat', allowed_tools=None, model=None):
+    """The Claude engine FACTORY: every call site builds its engine here.
+
+    The Claude engine runs ONLY on claude-agent-sdk (claude_sdk_engine.ClaudeSDK); the old Popen
+    ClaudeCLI branch was removed once the SDK proved stable (log in ke-hoach-agent-sdk section 8).
+    Without the SDK installed, ClaudeSDK reports it plainly from .query() with the pip command.
+    NAOTA_CLAUDE_ENGINE=cli|sdk-loops is history now: ignored, with one log line."""
     global _engine_env_warned
-    mode = os.getenv("NAOTA_CLAUDE_ENGINE", "sdk").strip().lower()
-    if mode in ("cli", "sdk-loops") and not _engine_env_warned:
+    chosen = os.getenv('NAOTA_CLAUDE_ENGINE', 'sdk').strip().lower()
+    if chosen in ('cli', 'sdk-loops') and not _engine_env_warned:
         _engine_env_warned = True
-        print(f"[claude engine] NAOTA_CLAUDE_ENGINE={mode} đã gỡ - engine Claude "
-              "luôn chạy Agent SDK. Gặp lỗi hãy báo issue kèm log.", file=sys.stderr)
+        print(
+            f'[claude engine] NAOTA_CLAUDE_ENGINE={chosen} đã gỡ - engine Claude '
+            'luôn chạy Agent SDK. Gặp lỗi hãy báo issue kèm log.',
+            file=sys.stderr,
+        )
     from claude_sdk_engine import ClaudeSDK
-    # Claude Code's rate_limit_event -> the plan usage ring. Hooked here, when the SDK is loaded
-    # anyway, not at server import (that would load the whole SDK at startup; test_khoi_dong_nhe).
-    # token cache count on the turn's final event. Installed BEFORE plan_limits so its
-    # own "already wrapped?" check keeps seeing itself on top (no stacked wrappers per turn).
-    # answer text streams piece by piece (StreamEvent text_delta), like Codex. Lowest in the chain,
-    # installed first, so the two wrappers below keep their own "already wrapped?" checks on top.
-    try:
+
+    # The wrappers below go on when the SDK is loaded anyway, never at server import (that would load
+    # the whole SDK at startup, see test_khoi_dong_nhe). Order matters, lowest first:
+    #   1. streamed answer text (StreamEvent text_delta), like Codex;
+    #   2. "Autocompact is thrashing" turned into a lost thread;
+    #   3. the cache-token count on the final event;
+    #   4. Claude Code's rate_limit_event feeding the plan usage ring.
+    # Each later one keeps its own "already wrapped?" check on top, so turns never stack wrappers.
+    with contextlib.suppress(Exception):  # streaming must never stop a turn
         import claude_stream_text
+
         claude_stream_text.cai_vao_claude_sdk()
-    except Exception:  # noqa: BLE001 - streaming must never stop a turn
-        pass
-    try:
-        # "Autocompact is thrashing" becomes a lost thread. Below the two wrappers that follow, for the same reason.
+    with contextlib.suppress(Exception):  # never stop a turn over this
         import claude_thread_full
+
         claude_thread_full.install()
-    except Exception:  # noqa: BLE001 - never stop a turn over this
-        pass
-    try:
+    with contextlib.suppress(Exception):  # a counter must never stop a turn
         _cai_dem_cache()
-    except Exception:  # noqa: BLE001 - a counter must never stop a turn
-        pass
-    try:
+    with contextlib.suppress(Exception):  # a meter must never stop a turn
         import plan_limits
+
         plan_limits.cai_vao_claude_sdk()
-    except Exception:  # noqa: BLE001 - a meter must never stop a turn
-        pass
-    try:
-        # A whitelisted run below Full access writes only ordinary files inside its brain. Installed BEFORE
-        # the secret hook: that one must stay the outermost wrapper of _options, it looks for its mark only there.
+    # The next wrappers report failures but never break a turn. All of them go on BEFORE the secret
+    # hook, which must stay the outermost wrapper of _options because it looks for its mark only there.
+    with _reported('[write scope] Claude hook not installed'):
+        # A whitelisted run below Full access writes only ordinary files inside its brain.
         import claude_write_scope_hook
+
         claude_write_scope_hook.install()
-    except Exception as e:  # noqa: BLE001 - reported, never a broken turn
-        print(f"[write scope] Claude hook not installed: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        # 2026-11-17: Claude Code compacting its conversation drops the turn's record of repeated tool results
-        # (tool_result_reuse). Installed BEFORE the secret hook, which must stay the outermost wrapper of _options.
+    with _reported('[result reuse] Claude hook not installed'):
+        # 2026-11-17: Claude Code compacting its conversation dropped the turn's record of repeated
+        # tool results (tool_result_reuse).
         import claude_result_reuse
+
         claude_result_reuse.install()
-    except Exception as e:  # noqa: BLE001 - reported, never a broken turn
-        print(f"[result reuse] Claude hook not installed: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        # --chrome for an owner chat that turned on Claude in Chrome. Before the secret hook (outermost wrapper).
+    with _reported('[chrome] Claude wrapper not installed'):
+        # --chrome for an owner chat that turned on Claude in Chrome.
         import claude_chrome
+
         claude_chrome.install()
-    except Exception as e:  # noqa: BLE001 - reported, never a broken turn
-        print(f"[chrome] Claude wrapper not installed: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        # Naota's own secrets (admin password, its tokens) reach `claude` empty (child_env). Before the secret hook.
+    with _reported('[env scrub] Claude wrapper not installed'):
+        # Naota's own secrets (admin password, its tokens) reach `claude` empty (child_env).
         import claude_env_scrub
+
         claude_env_scrub.install()
-    except Exception as e:  # noqa: BLE001 - reported, never a broken turn
-        print(f"[env scrub] Claude wrapper not installed: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        # every Claude turn refuses tool calls on Naota's secret files (secret_guard.py).
+    with _reported('[secret guard] Claude hook not installed'):
+        # Every Claude turn refuses tool calls on Naota's secret files (secret_guard.py).
         import claude_secret_hook
+
         claude_secret_hook.install()
-    except Exception as e:  # noqa: BLE001 - the guard must never stop a turn
-        print(f"[secret guard] Claude hook not installed: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        # 2026-11-12 (customer report): a `claude` that exits before answering names the reason it printed, in place
-        # of the SDK's "Check stderr output for details".
+    with _reported('[claude] exit reason wrapper not installed'):
+        # 2026-11-12 (customer report): a `claude` that exits before answering names the reason it
+        # printed, instead of the SDK's "Check stderr output for details".
         import claude_exit_reason
+
         claude_exit_reason.install()
-    except Exception as e:  # noqa: BLE001 - reported, never a broken turn
-        print(f"[claude] exit reason wrapper not installed: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        # 2026-11-10 (owner incident): the SDK refuses npm's claude.cmd on Windows; hand it a native claude.exe.
+    with _reported('[claude] native CLI lookup failed'):
+        # 2026-11-10 (owner incident): the SDK refuses npm's claude.cmd on Windows.
         use_native_claude_for_sdk()
-    except Exception as e:  # noqa: BLE001 - reported, never a broken turn
-        print(f"[claude] native CLI lookup failed: {type(e).__name__}: {e}", file=sys.stderr)
-    eng = ClaudeSDK(system_prompt=system_prompt, cwd=cwd, tag=tag,
-                    allowed_tools=allowed_tools, model=model)
-    # Every run (chat, loops, reminders, bots) skips the repo CLAUDE.md and compacts at ~180k;
-    # main._cli_fast keeps both.
+    eng = ClaudeSDK(
+        system_prompt=system_prompt, cwd=cwd, tag=tag, allowed_tools=allowed_tools, model=model
+    )
+    # Every run (chat, loops, reminders, bots) skips the repo CLAUDE.md and compacts at about 180k,
+    # and main._cli_fast keeps both settings.
     eng.fast_settings = naota_claude_settings()
-    # the dashboard chat, Telegram and background work picked the account from the card's
-    # order, but other runs (the no-tool shortcut, titles, bots with tools, the wiki lint, workflow steps) ran on
-    # account 1 even when it was switched off, and refilled the usage ring with its plan. Every engine now starts on
-    # the account that should run; a caller that picks another one (background work, a chat turn) still overrides it.
-    try:
+    # Start every engine on the account that should run. The dashboard chat, Telegram and background
+    # work used to pick the account from the card order, while other runs (the no-tool shortcut,
+    # titles, bots with tools, the wiki lint, workflow steps) stayed on account 1 even when it was
+    # switched off and refilled the usage ring with its plan. A caller that picks another account
+    # (background work, a chat turn) still overrides this.
+    with _reported('[plan accounts] claude engine'):  # account 1 runs as before
         import config as _cfg
         import plan_accounts
-        plan_accounts.apply(eng, "anthropic-cli", _cfg.read_settings().get("model") or {})
-    except Exception as e:  # noqa: BLE001 - account 1 runs as before, reported
-        print(f"[plan accounts] claude engine: {type(e).__name__}: {e}", file=sys.stderr)
+
+        chosen_model = _cfg.read_settings().get('model') or {}
+        plan_accounts.apply(eng, 'anthropic-cli', chosen_model)
     return eng
 
 
-def _claude_md_repo() -> list:
+def _claude_md_repo() -> list[str]:
     """The repo's own CLAUDE.md files, in both spellings Claude Code may compare against.
 
-    `.claude/CLAUDE.md` holds the owner's dev rules for Claude Code sessions on this repo, never
-    meant for a Naota turn."""
-    root = Path(__file__).resolve().parent.parent
-    ps = (root / "CLAUDE.md", root / ".claude" / "CLAUDE.md")
-    return list(dict.fromkeys(s for p in ps for s in (str(p), p.as_posix())))
+    `.claude/CLAUDE.md` holds the owner's dev rules for Claude Code sessions on this repo and is
+    never meant for a Naota turn."""
+    repo = Path(__file__).resolve().parent.parent
+    spellings = []
+    for doc in (repo / 'CLAUDE.md', repo / '.claude' / 'CLAUDE.md'):
+        spellings.extend((str(doc), doc.as_posix()))
+    return list(dict.fromkeys(spellings))
 
 
-# Claude Code compacts a thread natively once it nears this many tokens. Its "auto" default
-# follows the model's context window, which measured 980,000 on a 1M-context model: a long chat then
-# re-reads close to a million tokens on every turn. 200k is the classic Claude window, so a 200k
-# model behaves exactly as before and a 1M model compacts at ~180k (Claude Code keeps a 20k buffer)
-# with its own summary, keeping the thread. `NAOTA_CLAUDE_COMPACT_WINDOW=auto` restores the default.
-CLAUDE_COMPACT_WINDOW = 200_000
+# Claude Code compacts a thread natively once it nears this many tokens. Its "auto" default follows
+# the model's context window, measured at 980,000 on a 1M-context model, so a long chat re-read close
+# to a million tokens every turn. 200k is the classic Claude window: a 200k model behaves exactly as
+# before and a 1M model compacts at about 180k (Claude Code keeps a 20k buffer) with its own summary,
+# keeping the thread. `NAOTA_CLAUDE_COMPACT_WINDOW=auto` restores the default.
+CLAUDE_COMPACT_WINDOW = 200_000  # tokens
 
 
-def _compact_window():
-    v = os.getenv("NAOTA_CLAUDE_COMPACT_WINDOW", "").strip().lower()
-    if v in ("auto", "0", "off"):
-        return None
-    try:
-        n = int(v.rstrip("k")) * (1000 if v.endswith("k") else 1) if v else CLAUDE_COMPACT_WINDOW
-    except ValueError:
-        return CLAUDE_COMPACT_WINDOW
-    # Claude Code accepts 100k to 1M and rejects anything else.
-    return max(100_000, min(n, 1_000_000))
+def _compact_window() -> int | None:
+    raw = os.getenv('NAOTA_CLAUDE_COMPACT_WINDOW', '').strip().lower()
+    if raw in ('auto', '0', 'off'):
+        return None  # Claude Code's own default
+    tokens = None if raw else CLAUDE_COMPACT_WINDOW
+    with contextlib.suppress(ValueError):
+        tokens = tokens or int(raw.rstrip('k')) * (1000 if raw.endswith('k') else 1)
+    if tokens is None:
+        return CLAUDE_COMPACT_WINDOW  # unreadable value
+    # Outside 100k..1M Claude Code refuses the setting, so clamp into that range.
+    return max(100_000, min(tokens, 1_000_000))
 
 
 def naota_claude_settings(settings: str = None) -> str:
     """Claude Code settings JSON for every Naota run, merged over `settings`.
 
-    - `claudeMdExcludes`: a native install keeps brains under the repo (BRAINS_DIR defaults to
-      <repo>/brains), and Claude Code walks up from its cwd loading every CLAUDE.md it meets. The
-      repo one IS the Naota system prompt, which Naota already appends, so each turn paid for it
-      twice (about 12k tokens, measured on a plain "chào em").
-    - `autoCompactWindow`: see CLAUDE_COMPACT_WINDOW. Must be a number: "200k" is ignored here.
-    - `fastMode` stays explicit false unless the caller set it.
-    Older Claude Code versions ignore keys they do not know."""
-    try:
-        d = json.loads(settings) if settings else {}
-    except (TypeError, ValueError):
-        d = {}
-    if not isinstance(d, dict):
-        d = {}
-    d.setdefault("fastMode", False)
-    cu = d.get("claudeMdExcludes")
-    cu = cu if isinstance(cu, list) else []
-    d["claudeMdExcludes"] = list(dict.fromkeys([*cu, *_claude_md_repo()]))
-    w = _compact_window()
-    if w:
-        d.setdefault("autoCompactWindow", w)
-    return json.dumps(d, ensure_ascii=False)
+    - `claudeMdExcludes`: on a native install the brains live under the repo (BRAINS_DIR is
+      <repo>/brains by default) and Claude Code loads every CLAUDE.md on the way up from its cwd.
+      The repo's file IS the Naota system prompt, which Naota appends anyway, so each turn carried
+      it twice (about 12k tokens, measured on a bare "chào em").
+    - `autoCompactWindow`: see CLAUDE_COMPACT_WINDOW; it has to be a number ("200k" is ignored).
+    - `fastMode` stays an explicit false unless the caller set it.
+    Keys an older Claude Code does not know are simply ignored by it."""
+    merged = {}
+    with contextlib.suppress(TypeError, ValueError):
+        merged = json.loads(settings) if settings else {}
+    if not isinstance(merged, dict):
+        merged = {}
+    merged.setdefault('fastMode', False)
+    earlier = merged.get('claudeMdExcludes')
+    if not isinstance(earlier, list):
+        earlier = []
+    merged['claudeMdExcludes'] = list(dict.fromkeys(earlier + _claude_md_repo()))
+    window = _compact_window()
+    if window:
+        merged.setdefault('autoCompactWindow', window)
+    return json.dumps(merged, ensure_ascii=False)
 
 
-def _cai_dem_cache() -> bool:
-    """Add `tokens_cache_read` to Claude Code's final event without editing claude_sdk_engine.py.
+_CONTEXT_KEYS = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
 
-    That file is pinned by the native qualification evidence (see plan_limits.cai_vao_claude_sdk),
-    so this wraps its module-level `map_message` the same way. Idempotent across the whole wrapper
-    chain, whichever order the wrappers went on."""
-    import claude_sdk_engine as eng
-    f = eng.map_message
-    while f is not None:
-        if getattr(f, "_dem_cache", False):
+
+def _context_size(usage) -> int:
+    """Tokens the request carried, or 0 when the usage block is not trustworthy."""
+    if not isinstance(usage, dict):
+        return 0
+    values = [usage.get(key, 0) for key in _CONTEXT_KEYS]
+    if any(type(value) is not int or value < 0 for value in values):
+        return 0
+    return sum(values)
+
+
+def _cai_dem_cache() -> bool:  # True once in place
+    """Put `tokens_cache_read` on Claude Code's final event while leaving claude_sdk_engine.py as is.
+
+    That file is pinned by the native qualification evidence (see plan_limits.cai_vao_claude_sdk), so
+    its module-level `map_message` is wrapped the same way. Idempotent across the whole wrapper chain,
+    whatever order the wrappers went on in."""
+    import claude_sdk_engine as sdk_engine
+
+    layer = sdk_engine.map_message
+    while layer is not None:
+        if getattr(layer, '_dem_cache', False):
             return True
-        f = getattr(f, "__wrapped__", None)
-    goc = eng.map_message
+        layer = getattr(layer, '__wrapped__', None)
+    inner = sdk_engine.map_message
 
-    def map_message(msg):
-        out = goc(msg)
-        if type(msg).__name__ == "AssistantMessage" and not getattr(msg, "parent_tool_use_id", None):
-            usage = getattr(msg, "usage", None)
-            keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-            if isinstance(usage, dict) and all(type(usage.get(k, 0)) is int and usage.get(k, 0) >= 0 for k in keys):
-                count = sum(usage.get(k, 0) for k in keys)
-            else:
-                count = 0
-            out[0].insert(0, {"type": "request_context", "input_tokens": count})
-        if type(msg).__name__ == "ResultMessage":
-            try:
-                n = int((getattr(msg, "usage", None) or {}).get("cache_read_input_tokens") or 0)
-                for ev in out[0]:
-                    if isinstance(ev, dict) and ev.get("type") == "final":
-                        ev.setdefault("tokens_cache_read", n)
-            except Exception:  # noqa: BLE001 - a counter must never break a turn
-                pass
-        return out
+    def map_message(msg: object) -> tuple:
+        mapped = inner(msg)
+        kind = type(msg).__name__
+        if kind == 'AssistantMessage' and not getattr(msg, 'parent_tool_use_id', None):
+            size = _context_size(getattr(msg, 'usage', None))
+            mapped[0].insert(0, {'type': 'request_context', 'input_tokens': size})
+        if kind == 'ResultMessage':
+            with contextlib.suppress(Exception):  # a counter must never break a turn
+                usage = getattr(msg, 'usage', None) or {}
+                cached = int(usage.get('cache_read_input_tokens') or 0)
+                for event in mapped[0]:
+                    if isinstance(event, dict) and event.get('type') == 'final':
+                        event.setdefault('tokens_cache_read', cached)
+        return mapped
+
     map_message._dem_cache = True
-    map_message.__wrapped__ = goc
-    eng.map_message = map_message
+    map_message.__wrapped__ = inner
+    sdk_engine.map_message = map_message
     return True
 
 
-# ============================================================
-# Codex CLI - chạy `codex exec --json` cho provider ChatGPT OAuth (gói subscription).
-# Giống cách Hermes spawn codex (app-server); ta dùng `exec` gọn hơn. codex tự lo
-# subscription auth (~/.codex/auth.json) + MCP (~/.codex/config.toml) + tool NATIVE
-# → ChatGPT subscription DÙNG ĐƯỢC MCP (điều mà raw HTTP endpoint không làm được).
-# ============================================================
-def _home_dir() -> Path:
-    """Thư mục home đáng tin trên MỌI cách khởi động server.
+# ------------------------------------------------------------
+# Codex CLI: `codex exec --json` for the ChatGPT OAuth provider (a subscription plan).
+# Hermes drives codex the same way (through app-server); `exec` is leaner here. codex handles the
+# subscription sign-in (~/.codex/auth.json), MCP (~/.codex/config.toml) and its NATIVE tools, which is
+# how a ChatGPT plan gets MCP at all (the raw HTTP endpoint cannot).
+# ------------------------------------------------------------
+def _home_dir() -> Path:  # Path('') when nothing works
+    """A home folder that holds up however the server was started.
 
-    Không dựa mỗi USERPROFILE: khi server được bật lại bởi tự-cập-nhật, dịch vụ Windows
-    hay tác vụ nền, biến này có thể trống - lúc đó home thành Path("") nên mọi đường dẫn
-    ~/.codex/... hoá ra tương đối và không tồn tại, khiến Naota báo nhầm "chưa cài Codex CLI"
-    dù binary vẫn nằm đó. Thử lần lượt các nguồn rồi mới chịu thua.
-    """
-    cands = [os.environ.get("USERPROFILE"), os.environ.get("HOME")]
-    drive, path = os.environ.get("HOMEDRIVE", ""), os.environ.get("HOMEPATH", "")
-    if drive and path:
-        cands.append(drive + path)
-    for c in cands:
-        try:
-            if c and Path(c).exists():
-                return Path(c)
-        except Exception:
-            pass
-    try:
-        h = Path.home()          # dự phòng cuối: pathlib tự suy ra (pwd trên POSIX)
-        if h.exists():
-            return h
-    except Exception:
-        pass
-    return Path("")
+    USERPROFILE alone is not enough: after a self-update restart, as a Windows service or a background
+    task it can be empty, home becomes Path(''), every ~/.codex/... path turns relative and missing,
+    and Naota wrongly reports "Codex CLI not installed" with the binary right there. Each source is
+    tried in turn before giving up."""
+    sources = [os.environ.get('USERPROFILE'), os.environ.get('HOME')]
+    drive = os.environ.get('HOMEDRIVE', '')
+    rest = os.environ.get('HOMEPATH', '')
+    if drive and rest:
+        sources.append(drive + rest)
+    for source in filter(None, sources):
+        with contextlib.suppress(Exception):
+            if Path(source).exists():
+                return Path(source)
+    with contextlib.suppress(Exception):
+        # Last resort: pathlib works it out (pwd on POSIX).
+        fallback = Path.home()
+        if fallback.exists():
+            return fallback
+    return Path('')
 
 
-_CODEX_VERSIONS: dict = {}
+_CODEX_VERSIONS: dict[tuple, tuple | None] = {}
+_RX_VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)')
 
 
-def _codex_version(path: str) -> Optional[tuple]:
-    """(major, minor, patch) của một binary Codex, nhớ theo (đường dẫn, mtime) để chỉ tốn một
-    tiến trình `--version` mỗi bản, và tự đo lại khi bản đó được cập nhật."""
-    try:
-        key = (path, os.stat(path).st_mtime)
-    except OSError:
-        return None
-    if key not in _CODEX_VERSIONS:
-        try:
-            out = subprocess.run([path, "--version"], capture_output=True, text=True,
-                                 timeout=15, creationflags=_no_window()).stdout
-            m = re.search(r"(\d+)\.(\d+)\.(\d+)", out or "")
-            _CODEX_VERSIONS[key] = tuple(int(x) for x in m.groups()) if m else None
-        except Exception:
-            _CODEX_VERSIONS[key] = None
-    return _CODEX_VERSIONS[key]
+def _codex_version(path: str) -> tuple | None:
+    """(major, minor, patch) of a Codex binary, cached by (path, mtime): one `--version` process per
+    build, measured again once that build is updated."""
+    stamp = None
+    with contextlib.suppress(OSError):
+        stamp = (path, os.stat(path).st_mtime)
+    if stamp is None or stamp in _CODEX_VERSIONS:
+        return _CODEX_VERSIONS.get(stamp)
+    version = None
+    with contextlib.suppress(Exception):
+        printed = subprocess.run(
+            [path, '--version'],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=_no_window(),
+        ).stdout
+        found = _RX_VERSION.search(printed or '')
+        if found:
+            version = tuple(int(part) for part in found.groups())
+    _CODEX_VERSIONS[stamp] = version
+    return version
 
 
-def find_codex_cli() -> Optional[str]:
-    envp = os.environ.get("NAOTA_CODEX_BIN")     # cửa thoát: chỉ thẳng chỗ cài lạ
-    if envp:
-        try:
-            if Path(envp).exists():
-                return envp
-        except Exception:
-            pass
+def find_codex_cli() -> str | None:
+    override = os.environ.get('NAOTA_CODEX_BIN')  # the way out for an odd install location
+    if override:
+        with contextlib.suppress(Exception):
+            if Path(override).exists():
+                return override
     home = _home_dir()
-    cands = [
-        home / ".codex" / ".sandbox-bin" / "codex.exe",
-        home / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe",
-        Path(os.environ.get("APPDATA", "")) / "npm" / "codex.cmd",
-        Path(os.environ.get("APPDATA", "")) / "npm" / "codex.exe",
-        home / ".codex" / ".sandbox-bin" / "codex",
-        home / ".local" / "bin" / "codex",
-    ]
-    # Windows Store có thể đặt app-execution alias ``codex.exe`` lên PATH nhưng service/tiến trình nền không được
-    # quyền chạy alias đó (WinError 5), nên alias đó chỉ là đường lui cuối. Since PR 1608 the PATH binary on
-    # Mac/Linux no longer wins outright either: it joins the candidates below and the newest one is asked.
-    cli = tim_binary("codex")
-    co = []
-    if cli and "windowsapps" not in cli.lower():
-        co.append(cli)
-    for p in cands:
-        try:
-            if p.exists():
-                co.append(str(p))
-        except Exception:
-            pass
-    # Một máy hay có NHIỀU bản Codex cùng lúc: Codex Desktop xuất một bản vào ~/.codex/.sandbox-bin và không phải lúc
-    # nào cũng cập nhật nó, npm đặt bản khác. Trước 0.71.1 bản đứng đầu danh sách thắng, và chủ repo đo 03/10/2026:
-    # sandbox-bin kẹt ở 0.147 (tháng 8) trong khi npm đã 0.160, nên `model/list` chỉ trả đời GPT-5.6 và trang Models
-    # không có GPT-6.1-Sol. Danh sách model là lời của CHÍNH binary được hỏi, nên phải hỏi bản MỚI NHẤT. PR 1608
-    # (2026-11-19): the same holds on Mac/Linux (PATH, npm, ~/.local/bin). A binary whose version cannot be read is
-    # skipped; when none can be read, the old search order stands.
-    if len(co) > 1:
-        versioned = [(p, _codex_version(p)) for p in co]
-        versioned = [(p, version) for p, version in versioned if version is not None]
-        if versioned:
-            return max(versioned, key=lambda item: item[1])[0]
-    if co:
-        return co[0]
-    if cli:
-        return cli
-    for p in ("/usr/local/bin/codex", "~/.local/bin/codex"):
-        pp = Path(p).expanduser()
-        if pp.exists():
-            return str(pp)
+    npm = Path(os.environ.get('APPDATA', '')) / 'npm'
+    known = (
+        home / '.codex' / '.sandbox-bin' / 'codex.exe',
+        home / '.codex' / 'plugins' / '.plugin-appserver' / 'codex.exe',
+        npm / 'codex.cmd',
+        npm / 'codex.exe',
+        home / '.codex' / '.sandbox-bin' / 'codex',
+        home / '.local' / 'bin' / 'codex',
+    )
+    # The Windows Store can put a `codex.exe` app-execution alias on PATH that services and background
+    # processes may not run (WinError 5), so that alias is only the last resort. Since PR 1608 the
+    # PATH binary on Mac/Linux no longer wins outright either: it joins the candidates and the newest
+    # one is asked.
+    on_path = tim_binary('codex')
+    found = [on_path] if on_path and 'windowsapps' not in on_path.lower() else []
+    for candidate in known:
+        with contextlib.suppress(Exception):
+            if candidate.exists():
+                found.append(str(candidate))
+    # A machine often holds SEVERAL Codex builds: Codex Desktop exports one into ~/.codex/.sandbox-bin
+    # and does not always update it, npm installs another. Before 0.71.1 the first one listed won; the
+    # owner measured on 03/10/2026 a sandbox-bin stuck at 0.147 (August) next to npm's 0.160, so
+    # `model/list` only offered GPT-5.6 and the Models page had no GPT-6.1-Sol. The model list is the
+    # word of the binary asked, so the NEWEST must be asked. PR 1608 (2026-11-19): the same on
+    # Mac/Linux (PATH, npm, ~/.local/bin). A binary whose version cannot be read is skipped; when none
+    # can be read the search order above stands.
+    if len(found) > 1:
+        readable = [(path, _codex_version(path)) for path in found]
+        readable = [pair for pair in readable if pair[1] is not None]
+        if readable:
+            return max(readable, key=lambda pair: pair[1])[0]
+    if found:
+        return found[0]
+    if on_path:
+        return on_path
+    for spot in ('/usr/local/bin/codex', '~/.local/bin/codex'):
+        expanded = Path(spot).expanduser()
+        if expanded.exists():
+            return str(expanded)
     return None
 
 
-# ---- MCP NATIVE của Codex (kho gốc ~/.codex/config.toml, quản bằng `codex mcp ...`) ----
-# Đối xứng với bộ mcp_native_* của Claude ở trên: Codex cũng có kho MCP gốc riêng (user tự
-# `codex mcp add`, hoặc app khác ghi vào config.toml). Naota chạy `codex exec -p naota` mà
-# profile chỉ PHỦ THÊM lên config gốc nên kho này vẫn được engine ChatGPT nạp - các hàm dưới
-# cho Naota liệt kê/thêm/gỡ/kiểm tra nó, và mở `codex mcp login <tên>` cho server OAuth.
-def _codex_run(sub_args, timeout=30):
-    """Chạy `codex <sub_args...>` trả CompletedProcess; None nếu chưa cài Codex CLI."""
-    cli = find_codex_cli()
-    if not cli:
+# ---- Codex's NATIVE MCP servers (its own ~/.codex/config.toml, managed with `codex mcp ...`) ----
+# The counterpart of the Claude mcp_native_* helpers above: Codex keeps its own MCP list too (added by
+# the user with `codex mcp add`, or written into config.toml by another app). Naota runs
+# `codex exec -p naota`, and a profile only LAYERS over the base config, so the ChatGPT engine still
+# loads this list. These helpers let Naota list, add, remove and check it, and open
+# `codex mcp login <name>` for OAuth servers.
+def _codex_run(sub_args: list[str], timeout: int = 30) -> subprocess.CompletedProcess | None:
+    """Run `codex <sub_args...>` and return the CompletedProcess; None without a Codex CLI."""
+    exe = find_codex_cli()
+    if not exe:
         return None
-    return subprocess.run([cli] + list(sub_args), capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout,
-                          creationflags=_no_window(), env=codex_env())
+    return subprocess.run(
+        [exe, *sub_args],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=timeout,
+        creationflags=_no_window(),
+        env=codex_env(),
+    )
 
 
-def codex_mcp_parse_list(out):
-    """Parse output `codex mcp list --json` → list chuẩn hoá [{name, url, command, transport,
-    status, connected}]. PURE (test được không cần codex). Format --json từng đổi giữa các bản
-    Codex nên chấp nhận nhiều hình dạng: list phẳng, bọc {"servers": [...]}, hay map tên→cấu
-    hình; parse hụt trả [] chứ không nổ."""
-    out = (out or "").strip()
-    if not out:
-        return []
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        return []
+def _codex_entries(data):
+    """The server entries inside any of the shapes `codex mcp list --json` has used, or None."""
+    inner = data
     if isinstance(data, dict):
-        inner = data.get("servers") or data.get("mcp_servers") or data
-        if isinstance(inner, list):
-            data = inner
-        elif isinstance(inner, dict):
-            data = [dict(v, name=v.get("name") or k) if isinstance(v, dict) else {"name": str(k)}
-                    for k, v in inner.items()]
-        else:
-            return []
-    if not isinstance(data, list):
-        return []
+        inner = data.get('servers') or data.get('mcp_servers') or data
+    elif not isinstance(data, list):
+        inner = None
+    if inner is None or isinstance(inner, list):
+        return inner
+    if not isinstance(inner, dict):
+        return None  # a shape no Codex build has used
+    return [
+        dict(value, name=value.get('name') or key)
+        if isinstance(value, dict)
+        else {'name': str(key)}
+        for key, value in inner.items()
+    ]
+
+
+_LOGIN_STATES = ('unauthenticated', 'needs_login', 'not_logged_in', 'logged_out')
+
+
+def _codex_server(entry: dict) -> dict | None:
+    name = str(entry.get('name') or '').strip()
+    if name == '':
+        return None  # an entry with no name cannot be shown
+    raw_transport = entry.get('transport')
+    nested = raw_transport if isinstance(raw_transport, dict) else {}
+    url = str(entry.get('url') or nested.get('url') or '')
+    command = entry.get('command') or nested.get('command') or ''
+    if not isinstance(command, str):
+        command = ' '.join(str(part) for part in command)
+    extra = entry.get('args') or nested.get('args') or []
+    if command and extra:
+        command = f'{command} {" ".join(str(arg) for arg in extra)}'.strip()
+    kind = raw_transport if isinstance(raw_transport, str) else nested.get('type')
+    kind = str(kind or ('http' if url else 'stdio' if command else ''))
+    enabled = entry.get('enabled')
+    auth = str(entry.get('auth_status') or entry.get('auth') or '').lower()
+    needs_login = auth in _LOGIN_STATES
+    if enabled is False:
+        status = localefmt.chu('tắt', 'off')
+    elif needs_login:
+        status = localefmt.chu(
+            'cần đăng nhập (codex mcp login)', 'sign-in needed (codex mcp login)'
+        )
+    else:
+        status = localefmt.chu('đã khai báo', 'declared')
+    usable = enabled is not False and not needs_login
+    return {
+        'name': name,
+        'url': url,
+        'command': command,
+        'transport': kind,
+        'status': status,
+        'connected': usable,
+    }
+
+
+def codex_mcp_parse_list(out: str | None) -> list[dict]:
+    """`codex mcp list --json` -> a normalised list of {name, url, command, transport, status,
+    connected}. PURE (testable without codex). The --json format changed between Codex versions, so
+    several shapes are accepted: a flat list, {"servers": [...]}, or a name -> config map. Anything
+    unparsable gives [] instead of raising."""
+    text = (out or '').strip()
+    entries = None
+    with contextlib.suppress(json.JSONDecodeError):
+        entries = _codex_entries(json.loads(text)) if text else None
+    parsed = (
+        _codex_server(entry)
+        for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, dict)
+    )
+    return [server for server in parsed if server]
+
+
+_TABLE_RULE_CHARS = set('-─┼┤├┌┐└┘│| ')
+
+
+def codex_mcp_parse_list_text(out: str | None) -> list[dict]:
+    """Fallback for old Codex builds without `mcp list --json`: read the text table's name column.
+    PURE. Header lines, table rules and 'No MCP servers configured' are skipped."""
+    declared = localefmt.chu('đã khai báo', 'declared')
     servers = []
-    for it in data:
-        if not isinstance(it, dict):
+    for raw in (out or '').splitlines():
+        row = raw.strip().strip('│|').strip()
+        if not row or 'no mcp servers' in row.lower() or set(row) <= _TABLE_RULE_CHARS:
             continue
-        name = str(it.get("name") or "").strip()
-        if not name:
+        name = row.split()[0]
+        if name.lower() in ('name', 'server'):  # the table header
             continue
-        tr = it.get("transport") if isinstance(it.get("transport"), dict) else {}
-        url = str(it.get("url") or tr.get("url") or "")
-        cmd = it.get("command") or tr.get("command") or ""
-        if not isinstance(cmd, str):
-            cmd = " ".join(str(x) for x in cmd)
-        args = it.get("args") or tr.get("args") or []
-        if cmd and args:
-            cmd = (cmd + " " + " ".join(str(a) for a in args)).strip()
-        ttype = str((it.get("transport") if isinstance(it.get("transport"), str) else tr.get("type"))
-                    or ("http" if url else ("stdio" if cmd else "")))
-        enabled = it.get("enabled")
-        auth = str(it.get("auth_status") or it.get("auth") or "").lower()
-        needs_login = auth in ("unauthenticated", "needs_login", "not_logged_in", "logged_out")
-        status = (localefmt.chu("tắt", "off") if enabled is False
-                  else localefmt.chu("cần đăng nhập (codex mcp login)", "sign-in needed (codex mcp login)")
-                  if needs_login else localefmt.chu("đã khai báo", "declared"))
-        servers.append({"name": name, "url": url, "command": cmd, "transport": ttype,
-                        "status": status, "connected": enabled is not False and not needs_login})
+        servers.append(
+            {
+                'name': name,
+                'url': '',
+                'command': '',
+                'transport': '',
+                'status': declared,
+                'connected': True,
+            }
+        )
     return servers
 
 
-def codex_mcp_parse_list_text(out):
-    """Fallback cho bản codex cũ không có `mcp list --json`: parse bảng text, lấy cột tên.
-    PURE. Bỏ dòng header/kẻ bảng/'No MCP servers configured'."""
-    servers = []
-    for line in (out or "").splitlines():
-        line = line.strip().strip("│|").strip()
-        if not line or "no mcp servers" in line.lower():
-            continue
-        if not set(line) - set("-─┼┤├┌┐└┘│| "):   # dòng kẻ bảng
-            continue
-        first = line.split()[0]
-        if first.lower() in ("name", "server"):    # dòng header bảng
-            continue
-        servers.append({"name": first, "url": "", "command": "", "transport": "",
-                        "status": localefmt.chu("đã khai báo", "declared"), "connected": True})
-    return servers
+@_or_default(list)
+def codex_mcp_native_list() -> list[dict]:
+    """Codex's own MCP servers (~/.codex/config.toml), for display only, like mcp_native_list on the
+    Claude side. `codex mcp list --json` first; old builds fall back to the text table."""
+    listed = _codex_run(['mcp', 'list', '--json'], timeout=30)
+    if listed is None:
+        return []
+    servers = codex_mcp_parse_list(listed.stdout) if listed.returncode == 0 else []
+    if servers:
+        return servers
+    table = _codex_run(['mcp', 'list'], timeout=30)
+    if table is None or table.returncode != 0:
+        return []
+    return codex_mcp_parse_list_text(table.stdout)
 
 
-def codex_mcp_native_list():
-    """Liệt kê MCP gốc của Codex (~/.codex/config.toml) - chỉ hiển thị, như mcp_native_list
-    bên Claude. Ưu tiên `codex mcp list --json`; bản cũ fallback parse bảng text."""
-    try:
-        r = _codex_run(["mcp", "list", "--json"], timeout=30)
-    except Exception:
-        return []
-    if r is None:
-        return []
-    if r.returncode == 0:
-        servers = codex_mcp_parse_list(r.stdout)
-        if servers:
-            return servers
-    try:
-        r2 = _codex_run(["mcp", "list"], timeout=30)
-    except Exception:
-        return []
-    if r2 is None or r2.returncode != 0:
-        return []
-    return codex_mcp_parse_list_text(r2.stdout)
-
-
-def _codex_mcp_add_args(name, url=None, command=None, bearer_env=None):
-    """Dựng argv sau `codex` cho `mcp add` (PURE để test). url → server HTTP (bearer_env =
-    TÊN biến env chứa token, không phải token); command (str hoặc list) → server stdio sau '--'."""
-    args = ["mcp", "add", name]
+def _codex_mcp_add_args(
+    name: str, url: str | None = None, command=None, bearer_env: str | None = None
+) -> list[str]:
+    """The argv after `codex` for `mcp add` (PURE, for tests). `url` -> an HTTP server (`bearer_env`
+    is the NAME of the variable holding the token, never the token); `command` (str or list) -> a
+    stdio server after '--'."""
+    argv = ['mcp', 'add', name]
     if url:
-        args += ["--url", url]
+        argv.extend(('--url', url))
         if bearer_env:
-            args += ["--bearer-token-env-var", bearer_env]
-    elif command:
-        cmd = command if isinstance(command, list) else str(command).split()
-        args += ["--"] + [str(c) for c in cmd]
-    return args
+            argv.extend(('--bearer-token-env-var', bearer_env))
+        return argv
+    if command:
+        parts = command if isinstance(command, list) else str(command).split()
+        argv.append('--')
+        argv.extend(str(part) for part in parts)
+    return argv
 
 
-def codex_mcp_native_add(name, url=None, command=None, bearer_env=None):
-    """Đăng ký 1 server vào kho MCP gốc của Codex (`codex mcp add`). Server OAuth: thêm bằng
-    url rồi user chạy `codex mcp login <tên>` MỘT lần (như claude → /mcp bên Claude)."""
+def _missing_codex() -> dict:
+    return {'ok': False, 'error': cau_thieu_cli('codex', 'Codex')}
+
+
+@_error_reply(ok=False)
+def codex_mcp_native_add(
+    name: str, url: str | None = None, command=None, bearer_env: str | None = None
+) -> dict[str, object]:
+    """Register a server in Codex's own MCP list (`codex mcp add`). For an OAuth server add the url,
+    then the user runs `codex mcp login <name>` ONCE (like claude -> /mcp on the Claude side)."""
     if not find_codex_cli():
-        return {"ok": False, "error": cau_thieu_cli("codex", "Codex")}
+        return _missing_codex()
     if not (url or command):
-        return {"ok": False, "error": localefmt.chu("Thiếu url hoặc command", "Missing url or command")}
-    try:
-        r = _codex_run(_codex_mcp_add_args(name, url, command, bearer_env), timeout=30)
-        ok = r is not None and r.returncode == 0
-        return {"ok": ok, "out": ((r.stdout or "") + (r.stderr or "")).strip()[:300] if r else ""}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        return {
+            'ok': False,
+            'error': localefmt.chu('Thiếu url hoặc command', 'Missing url or command'),
+        }
+    done = _codex_run(_codex_mcp_add_args(name, url, command, bearer_env), timeout=30)
+    if done is None:
+        return {'ok': False, 'out': ''}
+    said = ((done.stdout or '') + (done.stderr or '')).strip()[:300]
+    return {'ok': done.returncode == 0, 'out': said}
 
 
-def codex_mcp_native_remove(name):
+@_error_reply(ok=False)
+def codex_mcp_native_remove(name: str) -> dict[str, object]:
     if not find_codex_cli():
-        return {"ok": False, "error": cau_thieu_cli("codex", "Codex")}
-    try:
-        _codex_run(["mcp", "remove", name], timeout=30)
-        return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        return _missing_codex()
+    _codex_run(['mcp', 'remove', name], timeout=30)
+    return {'ok': True}
 
 
-def codex_mcp_native_status(name):
-    """Trạng thái 1 server trong kho gốc Codex qua `codex mcp get` (parse chuỗi cần đăng nhập) -
-    đối xứng mcp_native_status bên Claude."""
+_CODEX_LOGIN_HINTS = ('not logged in', 'needs login', 'unauthenticated', 'login required')
+
+
+@_error_reply(authenticated=False, status='error')
+def codex_mcp_native_status(name: str) -> dict[str, object]:
+    """State of one server in Codex's own list, from `codex mcp get` (looking for a sign-in
+    request), the counterpart of mcp_native_status on the Claude side."""
     if not find_codex_cli():
-        return {"authenticated": False, "status": "no_cli"}
-    try:
-        r = _codex_run(["mcp", "get", name], timeout=30)
-        out = (((r.stdout or "") + (r.stderr or "")) if r else "").lower()
-        if r is None or r.returncode != 0 or "not found" in out or "no mcp server" in out:
-            return {"authenticated": False, "status": "not_found"}
-        if ("not logged in" in out or "needs login" in out or "unauthenticated" in out
-                or "login required" in out):
-            return {"authenticated": False, "status": "needs_auth"}
-        return {"authenticated": True, "status": "ok"}
-    except Exception as e:
-        return {"authenticated": False, "status": "error", "error": f"{type(e).__name__}: {e}"}
+        return {'authenticated': False, 'status': 'no_cli'}
+    done = _codex_run(['mcp', 'get', name], timeout=30)
+    said = ((done.stdout or '') + (done.stderr or '')).lower() if done else ''
+    if done is None or done.returncode != 0 or 'not found' in said or 'no mcp server' in said:
+        status = 'not_found'
+    elif any(hint in said for hint in _CODEX_LOGIN_HINTS):
+        status = 'needs_auth'
+    else:
+        status = 'ok'
+    return {'authenticated': status == 'ok', 'status': status}
 
 
-def codex_mcp_open_login_terminal(name):
-    """Mở 1 cửa sổ terminal chạy `codex mcp login <tên>` để user xác thực OAuth cho MCP gốc
-    của Codex (chỉ máy local có màn hình - như mcp_open_auth_terminal bên Claude)."""
-    cli = find_codex_cli()
-    if not cli:
-        return {"ok": False, "error": cau_thieu_cli("codex", "Codex")}
-    # Tên đi vào chuỗi shell trên Windows → chỉ nhận chữ/số/_/- để khỏi tiêm lệnh.
-    safe = "".join(ch for ch in str(name or "") if ch.isalnum() or ch in "_-")
+@_error_reply(ok=False)
+def codex_mcp_open_login_terminal(name: str) -> dict[str, object]:
+    """Open a terminal window running `codex mcp login <name>` so the user can finish OAuth for one of
+    Codex's own MCP servers (only on a local machine with a screen, like mcp_open_auth_terminal)."""
+    exe = find_codex_cli()
+    if not exe:
+        return _missing_codex()
+    # The name ends up in a Windows shell string, so only letters, digits, '_' and '-' get through.
+    wanted = str(name or '')
+    safe = ''.join(ch for ch in wanted if ch.isalnum() or ch in '_-')
     if not safe or safe != str(name):
-        return {"ok": False, "error": localefmt.chu("Tên server không hợp lệ", "Invalid server name")}
-    try:
-        if os.name == "nt":
-            subprocess.Popen(f'start "Naota - Dang nhap MCP Codex" cmd /k codex mcp login {safe}',
-                             shell=True, env=codex_env())
-        else:
-            for term in ("x-terminal-emulator", "gnome-terminal", "konsole", "xterm"):
-                if shutil.which(term):
-                    subprocess.Popen([term, "-e", cli, "mcp", "login", safe], env=codex_env())
-                    break
-            else:
-                return {"ok": False, "error": localefmt.chu("Không tìm thấy terminal", "No terminal found")}
-        return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        return {
+            'ok': False,
+            'error': localefmt.chu('Tên server không hợp lệ', 'Invalid server name'),
+        }
+    if os.name == 'nt':
+        subprocess.Popen(
+            f'start "Naota - Dang nhap MCP Codex" cmd /k codex mcp login {safe}',
+            shell=True,
+            env=codex_env(),
+        )
+        return {'ok': True}
+    terminal = next((program for program in _TERMINALS if shutil.which(program)), None)
+    if terminal is None:
+        return {
+            'ok': False,
+            'error': localefmt.chu('Không tìm thấy terminal', 'No terminal found'),
+        }
+    subprocess.Popen([terminal, '-e', exe, 'mcp', 'login', safe], env=codex_env())
+    return {'ok': True}
 
 
-# Dấu vết "sandbox của Codex không khởi động nổi trong môi trường này".
-#
-# Lỗi đã gặp: loop nền chạy bằng ChatGPT, mọi lệnh đọc/ghi file đều trả
-# `bwrap: Failed to make / slave: Permission denied`, và bản báo cáo gửi về Telegram là một
-# bài dài model tự kể lại nỗi bối rối của nó. Nguyên nhân nằm ngoài Naota: bubblewrap cần tạo
-# được user namespace + đổi propagation của `/`, mà container Naota chạy user thường, không có
-# CAP_SYS_ADMIN, và Ubuntu 24.04 còn chặn user namespace không đặc quyền bằng AppArmor.
-#
-# Hệ quả: TRONG DOCKER, hai mức sandbox `read-only` (mode suggest) và `workspace-write` (mode
-# auto) của Codex không bao giờ chạy được. Mà loop tạo từ chat mặc định là suggest, nên mọi
-# việc nền chạy bằng ChatGPT trong Docker đều câm theo đúng kiểu này.
-_SANDBOX_HONG = re.compile(r"bwrap:|Failed to make / slave", re.I)
+# The sign that Codex's own sandbox cannot start in this environment.
+# Seen: a background loop on ChatGPT where every file read or write answered `bwrap: Failed to make /
+# slave: Permission denied`, and the Telegram report was a long account of the model's confusion. The
+# cause is outside Naota: bubblewrap needs a user namespace and a propagation change on `/`, the Naota
+# container runs as a plain user without CAP_SYS_ADMIN, and Ubuntu 24.04 also blocks unprivileged user
+# namespaces through AppArmor.
+# So INSIDE DOCKER the `read-only` (suggest) and `workspace-write` (auto) sandboxes of Codex never run.
+# Loops created from chat default to suggest, so every ChatGPT background job in Docker went mute
+# this way.
+_SANDBOX_HONG = re.compile(r'bwrap:|Failed to make / slave', re.I)
 
 _NOTE_SANDBOX_HONG = (
-    "⚠ Naota tự kiểm: rào sandbox riêng của Codex (ChatGPT) KHÔNG khởi động được trên máy này (hệ "
-    "điều hành chặn user namespace, hay gặp trong container và trên Ubuntu 24.04), nên mọi lệnh đọc/ghi "
-    "file của nó đều bị chặn ngay từ đầu. Đây là giới hạn của máy chứ không phải lỗi của lượt chạy, và "
-    "thử lại bao nhiêu lần cũng vậy. Hai lối ra: thêm dòng NAOTA_CODEX_SANDBOX=off vào tệp .env trong "
-    "thư mục Naota (bản Docker tự dựng: vào mục environment của compose) rồi khởi động lại Naota, hoặc "
-    "chuyển việc nền này sang bộ não Claude. Tắt rào thì việc nền ChatGPT ở mức chỉ đọc không còn bị "
-    "chặn ghi file; rào tiền, đơn, đăng bài, gửi tin nằm ở MCP Hub nên vẫn giữ nguyên."
+    '⚠ Naota tự kiểm: rào sandbox riêng của Codex (ChatGPT) KHÔNG khởi động được trên máy này (hệ '
+    'điều hành chặn user namespace, hay gặp trong container và trên Ubuntu 24.04), nên mọi lệnh '
+    'đọc/ghi file của nó đều bị chặn ngay từ đầu. Đây là giới hạn của máy chứ không phải lỗi của lượt '
+    'chạy, và thử lại bao nhiêu lần cũng vậy. Hai lối ra: thêm dòng NAOTA_CODEX_SANDBOX=off vào tệp '
+    '.env trong thư mục Naota (bản Docker tự dựng: vào mục environment của compose) rồi khởi động lại '
+    'Naota, hoặc chuyển việc nền này sang bộ não Claude. Tắt rào thì việc nền ChatGPT ở mức chỉ đọc '
+    'không còn bị chặn ghi file; rào tiền, đơn, đăng bài, gửi tin nằm ở MCP Hub nên vẫn giữ nguyên.'
 )
 _NOTE_SANDBOX_HONG_EN = (
     "⚠ Naota self-check: Codex's own sandbox (ChatGPT) CANNOT start on this machine (the system "
-    "blocks user namespaces, common inside a container and on Ubuntu 24.04), so every file read/write "
-    "command it runs is blocked from the start. This is a limit of the machine, not a failure of this run, "
-    "and retrying will not change it. Two ways out: add the line NAOTA_CODEX_SANDBOX=off to the .env file "
-    "in the Naota folder (a self-built Docker setup: under environment in compose), then restart Naota, or "
-    "move this background work to the Claude brain. With the sandbox off, a ChatGPT background job at the "
-    "read-only level is no longer stopped from writing files; the money, order, posting and messaging "
-    "guards live in the MCP Hub and stay in place."
+    'blocks user namespaces, common inside a container and on Ubuntu 24.04), so every file '
+    'read/write command it runs is blocked from the start. This is a limit of the machine, not a '
+    'failure of this run, and retrying will not change it. Two ways out: add the line '
+    'NAOTA_CODEX_SANDBOX=off to the .env file in the Naota folder (a self-built Docker setup: under '
+    'environment in compose), then restart Naota, or move this background work to the Claude brain. '
+    'With the sandbox off, a ChatGPT background job at the read-only level is no longer stopped from '
+    'writing files; the money, order, posting and messaging guards live in the MCP Hub and stay in '
+    'place.'
 )
 
+_SANDBOX_FOR_MODE = {'suggest': 'read-only', 'auto': 'workspace-write', 'full': None}
 
-def codex_sandbox_cho_mode(mode: str) -> Optional[str]:
-    """Cờ `--sandbox` của Codex cho một mức quyền của Naota. None = không đặt rào riêng.
 
-    `NAOTA_CODEX_SANDBOX=off` bỏ hẳn rào của Codex ở MỌI mức. Cần cho Docker, nơi bubblewrap
-    không chạy nổi nên rào đó không phải là "chặt hơn" mà là "chết hẳn". Đánh đổi phải nói rõ:
-    lúc đó mức `suggest` không còn thứ gì chặn Codex ghi file, vì Codex không có allowlist
-    per-call như Claude. Ai đặt cờ này là đang chọn "container là rào duy nhất".
-    """
-    if str(os.getenv("NAOTA_CODEX_SANDBOX", "auto")).strip().lower() in ("off", "0", "false", "none"):
+def codex_sandbox_cho_mode(mode: str) -> str | None:
+    """Codex's `--sandbox` value for one of Naota's permission levels; None sets no sandbox.
+
+    `NAOTA_CODEX_SANDBOX=off` drops Codex's sandbox at EVERY level. Docker needs it: bubblewrap cannot
+    run there, so the sandbox is not "stricter" but simply dead. The trade-off must be said plainly:
+    with it off nothing stops Codex from writing files at `suggest`, because Codex has no per-call
+    allowlist the way Claude does. Setting this flag means choosing the container as the only fence."""
+    switch = str(os.getenv('NAOTA_CODEX_SANDBOX', 'auto')).strip().lower()
+    if switch in ('off', '0', 'false', 'none'):
         return None
-    return {"suggest": "read-only", "auto": "workspace-write", "full": None}.get(mode or "full")
+    return _SANDBOX_FOR_MODE.get(mode or 'full')
 
 
-# Đường truyền của Codex tới ChatGPT. Codex mặc định mở WebSocket
-# `wss://chatgpt.com/backend-api/codex/responses`. Ở môi trường mà WebSocket bị đóng giữa chừng
-# ("websocket closed by server before response.completed"), MỖI lượt Codex thử lại 5 lần rồi
-# mới tự lùi về HTTPS, và mỗi lần thử lại in một sự kiện `error` "Reconnecting... n/5". Mà
-# `codex exec` là tiến trình mới mỗi lượt, nên nó không nhớ đã lùi: lượt nào cũng chịu lại.
-#
-# Không có cờ nào tắt được: `features.responses_websockets` đã bị gỡ, `prefer_websockets` do máy
-# chủ OpenAI khai theo model, còn provider dựng sẵn `openai` thì cấm ghi đè. Lối ra là khai một
-# provider RIÊNG cùng địa chỉ ChatGPT, cùng đăng nhập (requires_openai_auth) nhưng
-# supports_websockets=false. Đã thử thật với 0.147: trả lời được, resume thread tạo từ provider
-# `openai` vẫn giữ đủ ngữ cảnh.
-#
-# NAOTA_CODEX_TRANSPORT: auto (mặc định) = WebSocket như Codex, trừ khi máy này vừa thấy
-# WebSocket hỏng thì đi HTTPS một thời gian; http = luôn HTTPS; ws = luôn để Codex tự quyết.
-CODEX_HTTP_PROVIDER = "naota-chatgpt-http"
-_WS_HONG_FILE = "codex_ws_hong.json"
-_WS_HONG_TTL = 3 * 86400        # hết hạn thì thử lại WebSocket: lỗi phía mạng hay phía OpenAI đều có lúc hết
-_RECONNECT_RE = re.compile(r"^\s*(Reconnecting\.\.\.|Falling back from WebSockets)", re.I)
+# How Codex reaches ChatGPT. By default Codex opens a WebSocket to
+# `wss://chatgpt.com/backend-api/codex/responses`. Where WebSockets get closed midway ("websocket
+# closed by server before response.completed"), EVERY Codex turn retries 5 times before falling back
+# to HTTPS, printing an `error` event "Reconnecting... n/5" each time. `codex exec` is a fresh process
+# per turn and never remembers that it fell back, so every turn pays again.
+# No flag turns it off: `features.responses_websockets` is gone, `prefer_websockets` is declared per
+# model by OpenAI's servers, and the built-in `openai` provider cannot be overridden. The way out is a
+# SEPARATE provider with the same ChatGPT address and sign-in (requires_openai_auth) but
+# supports_websockets=false. Tried for real on 0.147: it answers, and resuming a thread created under
+# the `openai` provider keeps all of its context.
+# NAOTA_CODEX_TRANSPORT: auto (default) = WebSocket like Codex, unless this machine just saw WebSockets
+# fail, then HTTPS for a while; http = always HTTPS; ws = always let Codex decide.
+CODEX_HTTP_PROVIDER = 'naota-chatgpt-http'
+_WS_HONG_FILE = 'codex_ws_hong.json'
+# After this, try WebSockets again: network-side and OpenAI-side faults both end at some point.
+_WS_HONG_TTL = 3 * 86400
+_RECONNECT_RE = re.compile(r'^\s*(Reconnecting\.\.\.|Falling back from WebSockets)', re.I)
 
 
-def _codex_home() -> Path:
-    home = os.getenv("CODEX_HOME")
-    return Path(home) if home else _home_dir() / ".codex"
+def _codex_home() -> Path:  # CODEX_HOME or ~/.codex
+    configured = os.getenv('CODEX_HOME')
+    if configured:
+        return Path(configured)
+    return _home_dir() / '.codex'
 
 
-def _windows() -> bool:
-    return os.name == "nt"
+def _windows() -> bool:  # patched by tests
+    return os.name == 'nt'
 
 
-def codex_windows_sandbox_config(sandbox: Optional[str], codex_home=None) -> list:
+def _read_toml(path: Path) -> dict:
+    import tomllib
+
+    with open(path, 'rb') as handle:
+        return tomllib.load(handle) or {}
+
+
+def codex_windows_sandbox_config(sandbox: str | None, codex_home=None) -> list:
     """`-c` overrides that make `--sandbox` mean what it says on Windows.
 
-    On Windows, with no `[windows] sandbox` in config.toml, Codex quietly downgrades `workspace-write` to `read-only`:
-    every background job at `auto` could read but not write, and stopped as if waiting for the owner. Naota asks for the
-    unelevated Windows sandbox (no admin prompt) whenever it sets a sandbox. A choice already made in config.toml of
-    that Codex home (for example `elevated`) is kept: an override would beat it. Nothing on other systems, nothing when
-    no sandbox is set (full access)."""
+    On Windows, with no `[windows] sandbox` in config.toml, Codex quietly downgrades `workspace-write`
+    to `read-only`: every background job at `auto` could read but not write, and stopped as if waiting
+    for the owner. Naota asks for the unelevated Windows sandbox (no admin prompt) whenever it sets a
+    sandbox. A choice already made in that Codex home's config.toml (for example `elevated`) is kept,
+    since an override would beat it. Nothing on other systems, nothing without a sandbox (full
+    access)."""
     if not sandbox or not _windows():
         return []
-    try:
-        import tomllib
-        cfg = Path(codex_home or _codex_home()) / "config.toml"
-        if cfg.is_file():
-            with open(cfg, "rb") as f:
-                if ((tomllib.load(f) or {}).get("windows") or {}).get("sandbox"):
-                    return []
-    except Exception:  # noqa: BLE001 - an unreadable config: still ask for the sandbox that makes writes work
-        pass
+    config = Path(codex_home or _codex_home()) / 'config.toml'
+    with contextlib.suppress(Exception):  # unreadable config: still ask for the sandbox that writes
+        if config.is_file() and (_read_toml(config).get('windows') or {}).get('sandbox'):
+            return []
     return ['windows.sandbox="unelevated"']
 
 
-# Lỗi trên Windows: mọi lượt chat ChatGPT chết với "Codex lỗi (exit 1):
-# WARNING: proceeding, even though we could not create PATH aliases: Could not find home
-# directory". Codex tự tìm home bằng `dirs::home_dir()`: trên Windows hàm đó hỏi thẳng hồ sơ người
-# dùng của Windows (SHGetKnownFolderPath), KHÔNG đọc USERPROFILE, nên hồ sơ hỏng, hồ sơ tạm hay
-# tài khoản không có hồ sơ là Codex mù home, không thấy auth.json, trong khi Naota (đọc
-# USERPROFILE/HOME qua `_home_dir`) vẫn thấy đăng nhập ChatGPT đầy đủ. Đặt CODEX_HOME thì Codex
-# bỏ qua hẳn bước hỏi Windows, và cả hai bên nhìn cùng một thư mục.
-def _mark_env(env, tag):
-    """`env` plus the background-work mark of turn `tag` (tien_trinh_nen.mark_env). Never fails a turn."""
-    try:
+def _mark_env(env: dict, tag: str) -> dict:
+    """`env` plus the background-work mark of turn `tag` (tien_trinh_nen.mark_env). Never fails a
+    turn."""
+    with contextlib.suppress(Exception):
         import tien_trinh_nen
+
         return tien_trinh_nen.mark_env(env, tag)
-    except Exception:  # noqa: BLE001
-        return env
+    return env  # unmarked, as before the mark existed
 
 
-def codex_env(codex_home: Optional[str] = None) -> dict:
-    """Biến môi trường cho MỌI tiến trình Codex mà Naota bật.
+def codex_env(codex_home: str | None = None) -> dict:
+    """Environment for EVERY Codex process Naota starts.
 
-    `codex_home`: the folder of an extra ChatGPT account (plan_accounts). None = account 1, as before.
-    The server's environment without Naota's own secrets (child_env, after Harness2#37): Codex runs model-chosen
-    commands, and an `env` it prints lands in the transcript."""
+    `codex_home`: the folder of an extra ChatGPT account (plan_accounts); None = account 1, as before.
+    It is the server's environment minus Naota's own secrets (child_env, after Harness2#37): Codex runs
+    commands the model chooses, and an `env` it prints ends up in the transcript.
+
+    Why CODEX_HOME is set: on Windows every ChatGPT turn died with "Codex lỗi (exit 1): WARNING:
+    proceeding, even though we could not create PATH aliases: Could not find home directory". Codex
+    finds home with `dirs::home_dir()`, which on Windows asks the user profile directly
+    (SHGetKnownFolderPath) and does NOT read USERPROFILE. A broken or temporary profile, or an account
+    with none, leaves Codex blind to home and to auth.json, while Naota (USERPROFILE/HOME through
+    `_home_dir`) sees a full ChatGPT sign-in. With CODEX_HOME set Codex skips asking Windows, and both
+    sides look at the same folder."""
     env = child_env.for_engine()
     if codex_home:
-        env["CODEX_HOME"] = str(codex_home)
+        env['CODEX_HOME'] = str(codex_home)
         return env
-    if str(env.get("CODEX_HOME") or "").strip():
-        return env                      # người dùng tự trỏ chỗ khác: tôn trọng
+    if str(env.get('CODEX_HOME') or '').strip():
+        return env  # the user pointed it elsewhere: respect that
     home = _home_dir()
-    if str(home) in ("", "."):
-        return env                      # Naota cũng không biết home: để Codex tự xoay như cũ
-    codex_home = home / ".codex"
-    try:
-        # Codex bắt CODEX_HOME phải tồn tại sẵn (nó canonicalize), máy chưa từng đăng nhập thì chưa có.
-        codex_home.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    if str(home) in ('', '.'):
+        return env  # Naota does not know home either: let Codex cope as before
+    default_home = home / '.codex'
+    # Codex requires CODEX_HOME to exist already (it canonicalizes it); a machine that never signed
+    # in has none yet. A folder that cannot be made leaves the environment as it was.
+    with contextlib.suppress(OSError):
+        default_home.mkdir(parents=True, exist_ok=True)
+    if not default_home.is_dir():
         return env
-    env["CODEX_HOME"] = str(codex_home)
-    if os.name == "nt":
-        if not env.get("USERPROFILE"):
-            env["USERPROFILE"] = str(home)
-    elif not env.get("HOME"):
-        env["HOME"] = str(home)
+    env['CODEX_HOME'] = str(default_home)
+    home_key = 'USERPROFILE' if os.name == 'nt' else 'HOME'
+    if not env.get(home_key):
+        env[home_key] = str(home)
     return env
 
 
-# Câu Codex in khi một server MCP `required` không lên (codex-mcp/src/connection_manager/required.rs).
-# Việc nền theo lịch đặt hub là server bắt buộc (mcp_hub.CODEX_REQUIRED_KEY).
-CODEX_REQUIRED_FAIL = "required MCP servers failed to initialize"
+# What Codex prints when a `required` MCP server does not come up
+# (codex-mcp/src/connection_manager/required.rs). Scheduled background work makes the hub a required
+# server (mcp_hub.CODEX_REQUIRED_KEY).
+CODEX_REQUIRED_FAIL = 'required MCP servers failed to initialize'
 
 
-def codex_loi_hub_bat_buoc(text) -> bool:
-    """Lỗi engine này có phải "hub bắt buộc không lên" của Codex không."""
-    return CODEX_REQUIRED_FAIL in str(text or "")
+def codex_loi_hub_bat_buoc(text: object) -> bool:
+    """Whether this engine error is Codex's "required hub did not come up"."""
+    return CODEX_REQUIRED_FAIL in str(text or '')
 
 
-def codex_error_text(returncode, stderr_lines) -> str:
-    """Câu lỗi khi Codex thoát giữa chừng. Lỗi không tìm thấy home thì nói bằng lời người
-    dùng hiểu và chỉ cách xử lý, dòng gốc của Codex vẫn giữ ở dưới để chẩn đoán."""
-    raw = "\n".join(stderr_lines[-5:])
-    # Hub bắt buộc không lên: lý do đứng ĐẦU. stderr của Codex mở đầu bằng vài dòng log rmcp dài
-    # (thử với codex-cli 0.161.0), mà thẻ chat chỉ giữ 300 ký tự và reminders.json 400, nên để
-    # nguyên thì đúng dòng nói lý do bị cắt mất.
-    hub = next((str(l).strip() for l in stderr_lines if CODEX_REQUIRED_FAIL in str(l)), "")
-    if hub:
+def codex_error_text(returncode: int, stderr_lines: list[str]) -> str:
+    """The message when Codex exits midway. A missing home folder is explained in words the user
+    understands, with what to do; Codex's own lines stay underneath for diagnosis."""
+    raw = '\n'.join(stderr_lines[-5:])
+    # A required hub that did not start: the reason goes FIRST. Codex's stderr opens with a few long
+    # rmcp log lines (seen with codex-cli 0.161.0), while the chat card keeps 300 characters and
+    # reminders.json 400, so left as is the one line with the reason was cut off.
+    hub_line = next(
+        (str(line).strip() for line in stderr_lines if CODEX_REQUIRED_FAIL in str(line)), ''
+    )
+    if hub_line:
+        reason = hub_line[hub_line.find(CODEX_REQUIRED_FAIL) :][:240]
         return localefmt.chu(
-            "Cổng công cụ của Naota (hub) không lên kịp nên Codex không mở phiên, việc chưa chạy. "
-            "Chi tiết từ Codex (exit {code}): {ly_do}",
-            "The Naota tool hub did not come up in time, so Codex did not open a session and the job "
-            "did not run. Details from Codex (exit {code}): {ly_do}",
-            code=returncode, ly_do=hub[hub.find(CODEX_REQUIRED_FAIL):][:240])
-    if any("could not find home directory" in str(l).lower() for l in stderr_lines):
+            'Cổng công cụ của Naota (hub) không lên kịp nên Codex không mở phiên, việc chưa chạy. '
+            'Chi tiết từ Codex (exit {code}): {ly_do}',
+            'The Naota tool hub did not come up in time, so Codex did not open a session and the job '
+            'did not run. Details from Codex (exit {code}): {ly_do}',
+            code=returncode,
+            ly_do=reason,
+        )
+    exit_part = f'(exit {returncode}):\n{raw}'
+    if any('could not find home directory' in str(line).lower() for line in stderr_lines):
         return localefmt.chu(
-            "Codex không tìm thấy thư mục người dùng trên máy này nên không đọc được đăng nhập "
-            "ChatGPT. Hay gặp khi Windows đang dùng hồ sơ tạm hoặc Naota được bật bằng một tài "
-            "khoản khác. Đăng xuất Windows rồi đăng nhập lại (hoặc khởi động lại máy), sau đó bật "
-            "lại Naota bằng chính tài khoản đó.\n\nChi tiết từ Codex (exit "
-            + str(returncode) + "):\n" + raw,
-            "Codex could not find the user folder on this computer, so it cannot read the ChatGPT "
-            "sign-in. This usually happens when Windows is on a temporary profile or Naota was "
-            "started under another account. Sign out of Windows and back in (or restart), then "
-            "start Naota again from that same account.\n\nDetails from Codex (exit "
-            + str(returncode) + "):\n" + raw)
-    return "Codex lỗi (exit " + str(returncode) + "):\n" + raw
+            'Codex không tìm thấy thư mục người dùng trên máy này nên không đọc được đăng nhập '
+            'ChatGPT. Hay gặp khi Windows đang dùng hồ sơ tạm hoặc Naota được bật bằng một tài '
+            'khoản khác. Đăng xuất Windows rồi đăng nhập lại (hoặc khởi động lại máy), sau đó bật '
+            'lại Naota bằng chính tài khoản đó.\n\nChi tiết từ Codex ' + exit_part,
+            'Codex could not find the user folder on this computer, so it cannot read the ChatGPT '
+            'sign-in. This usually happens when Windows is on a temporary profile or Naota was '
+            'started under another account. Sign out of Windows and back in (or restart), then '
+            'start Naota again from that same account.\n\nDetails from Codex ' + exit_part,
+        )
+    return 'Codex lỗi ' + exit_part
 
 
-def _codex_dung_provider_rieng() -> bool:
-    """Người dùng tự trỏ Codex sang provider khác (proxy, Ollama...) trong config.toml thì
-    Naota không được giành lấy: provider HTTPS của Naota chỉ thay cho `openai` mặc định."""
+@_or_default(bool)
+def _codex_dung_provider_rieng() -> bool:  # model_provider set by the user
+    """The user pointed Codex at another provider (a proxy, Ollama...) in config.toml, so Naota must not
+    take over: Naota's HTTPS provider only stands in for the default `openai`."""
+    chosen = str(_read_toml(_codex_home() / 'config.toml').get('model_provider') or '').strip()
+    return chosen not in ('', 'openai', CODEX_HTTP_PROVIDER)
+
+
+def ghi_codex_ws_hong(ly_do: str = '') -> None:
+    """Remember that Codex's WebSocket just failed on this machine (replaces the previous mark)."""
+    mark = {'ts': time.time(), 'ly_do': str(ly_do)[:300]}
     try:
-        import tomllib
-        with open(_codex_home() / "config.toml", "rb") as f:
-            prov = str((tomllib.load(f) or {}).get("model_provider") or "").strip()
-    except Exception:
-        return False
-    return bool(prov) and prov not in ("openai", CODEX_HTTP_PROVIDER)
+        target = _state_dir() / _WS_HONG_FILE
+        target.write_text(json.dumps(mark, ensure_ascii=False), encoding='utf-8')
+    except Exception as exc:
+        print(f'[codex ws] không ghi được dấu hỏng: {exc}', file=sys.stderr)
 
 
-def ghi_codex_ws_hong(ly_do: str = "") -> None:
-    """Nhớ rằng WebSocket của Codex vừa hỏng trên máy này (ghi đè mốc cũ)."""
-    try:
-        f = _state_dir() / _WS_HONG_FILE
-        f.write_text(json.dumps({"ts": time.time(), "ly_do": str(ly_do)[:300]},
-                                ensure_ascii=False), encoding="utf-8")
-    except Exception as e:
-        print(f"[codex ws] không ghi được dấu hỏng: {e}", file=sys.stderr)
+@_or_default(bool)
+def _ws_failed_recently() -> bool:
+    mark = json.loads((_state_dir() / _WS_HONG_FILE).read_text(encoding='utf-8'))
+    return time.time() - float(mark.get('ts') or 0) < _WS_HONG_TTL
 
 
-def codex_transport() -> str:
-    """'http' hoặc 'ws' cho lượt Codex sắp chạy."""
-    chon = str(os.getenv("NAOTA_CODEX_TRANSPORT", "auto")).strip().lower()
-    if chon in ("http", "https", "sse"):
-        return "http" if not _codex_dung_provider_rieng() else "ws"
-    if chon in ("ws", "websocket", "websockets", "off"):
-        return "ws"
-    try:
-        d = json.loads((_state_dir() / _WS_HONG_FILE).read_text(encoding="utf-8"))
-        moi = time.time() - float(d.get("ts") or 0) < _WS_HONG_TTL
-    except Exception:
-        moi = False
-    return "http" if moi and not _codex_dung_provider_rieng() else "ws"
+def codex_transport() -> str:  # 'http' or 'ws'
+    """'http' or 'ws' for the Codex turn about to run."""
+    setting = str(os.getenv('NAOTA_CODEX_TRANSPORT', 'auto')).strip().lower()
+    if setting in ('ws', 'websocket', 'websockets', 'off'):
+        return 'ws'
+    wants_http = setting in ('http', 'https', 'sse') or _ws_failed_recently()
+    return 'http' if wants_http and not _codex_dung_provider_rieng() else 'ws'
 
 
-def codex_http_config() -> list:
-    """Các `-c` khai provider HTTPS của Naota và chọn nó."""
-    p = f"model_providers.{CODEX_HTTP_PROVIDER}"
-    return [f'{p}.name="OpenAI"',
-            f'{p}.base_url="https://chatgpt.com/backend-api/codex"',
-            f'{p}.wire_api="responses"',
-            f"{p}.requires_openai_auth=true",
-            f"{p}.supports_websockets=false",
-            f'model_provider="{CODEX_HTTP_PROVIDER}"']
+def codex_http_config() -> list[str]:
+    """The `-c` entries that declare Naota's HTTPS provider and select it."""
+    prefix = f'model_providers.{CODEX_HTTP_PROVIDER}'
+    settings = (
+        ('name', '"OpenAI"'),
+        ('base_url', '"https://chatgpt.com/backend-api/codex"'),
+        ('wire_api', '"responses"'),
+        ('requires_openai_auth', 'true'),
+        ('supports_websockets', 'false'),
+    )
+    entries = [f'{prefix}.{key}={value}' for key, value in settings]
+    entries.append(f'model_provider="{CODEX_HTTP_PROVIDER}"')
+    return entries
 
 
-def la_thong_bao_ket_noi_lai(msg: str) -> bool:
-    """Dòng Codex tự thử lại / tự lùi đường truyền: tin tạm thời, KHÔNG phải lỗi của lượt."""
-    return bool(_RECONNECT_RE.match(str(msg or "")))
+def la_thong_bao_ket_noi_lai(msg: str | None) -> bool:
+    """A line where Codex retries or falls back on its own: a passing notice, NOT a turn failure."""
+    return _RECONNECT_RE.match(str(msg or '')) is not None
 
 
-def cau_ket_noi_lai(msg: str) -> str:
-    """Dòng trạng thái tiếng Việt cho một tin thử lại của Codex (hiện tạm, không thành bong bóng)."""
-    s = str(msg or "")
-    if s.lower().lstrip().startswith("falling back"):
-        return localefmt.chu("Codex chuyển sang đường HTTPS để tới ChatGPT…",
-                             "Codex is switching to HTTPS to reach ChatGPT…")
-    m = re.search(r"(\d+)\s*/\s*(\d+)", s)
-    lan = f" (lần {m.group(1)}/{m.group(2)})" if m else ""
-    lan_en = f" (attempt {m.group(1)}/{m.group(2)})" if m else ""
-    return localefmt.chu(f"Kết nối tới ChatGPT bị ngắt, Codex đang tự kết nối lại{lan}…",
-                         f"The connection to ChatGPT dropped, Codex is reconnecting{lan_en}…")
+def cau_ket_noi_lai(msg: str | None) -> str:
+    """The status line for a Codex retry notice (shown briefly, never as a chat bubble)."""
+    text = str(msg or '')
+    if text.lower().lstrip().startswith('falling back'):
+        return localefmt.chu(
+            'Codex chuyển sang đường HTTPS để tới ChatGPT…',
+            'Codex is switching to HTTPS to reach ChatGPT…',
+        )
+    counter = re.search(r'(\d+)\s*/\s*(\d+)', text)
+    vi_count = en_count = ''
+    if counter:
+        attempt, total = counter.groups()
+        vi_count = f' (lần {attempt}/{total})'
+        en_count = f' (attempt {attempt}/{total})'
+    return localefmt.chu(
+        f'Kết nối tới ChatGPT bị ngắt, Codex đang tự kết nối lại{vi_count}…',
+        f'The connection to ChatGPT dropped, Codex is reconnecting{en_count}…',
+    )
 
 
-# Loại item của Codex là một BƯỚC LÀM VIỆC (lệnh máy, gọi tool, tìm web), hiện thành bước trong chat.
-_CODEX_TOOL_ITEMS = ("mcp_tool_call", "command_execution", "function_call",
-                     "tool_call", "local_shell_call", "web_search_call")
+# Codex item types that are a WORK STEP (a machine command, a tool call, a web search), shown as a
+# step in the chat.
+_CODEX_TOOL_ITEMS = (
+    'mcp_tool_call',
+    'command_execution',
+    'function_call',
+    'tool_call',
+    'local_shell_call',
+    'web_search_call',
+)
 
 
-# A message Codex writes right before it works ("Let me check the class list.") is a lead-in, not part of the answer.
-# Codex sends it as its own agent message, and both readers used to join every message of the turn into the answer, so
-# a customer bot sent the lead-in too. Longer text before a step is kept: it may be content.
-CODEX_LEAD_IN_MAX = 280
+# A message Codex writes right before it works ("Let me check the class list.") is a lead-in, not
+# part of the answer. Codex sends it as an agent message of its own, and both readers used to join
+# every message of the turn into the answer, so a customer bot sent the lead-in too. Longer text
+# before a step is kept, since it may be content.
+CODEX_LEAD_IN_MAX = 280  # characters
 
 
-def codex_answer_text(messages: list) -> str:
-    """The turn's answer from its agent messages, lead-ins left out. Each message: {"text", "phase", "before_step"}.
-
-    `phase` comes from app-server ("commentary" / "final_answer"); `codex exec` and some models send none, and then a
-    short message followed by a work step in the same turn counts as a lead-in. If that would leave nothing, every
-    message is kept: an answer with a lead-in beats an empty reply."""
-    def lead_in(m):
-        if m.get("phase") == "final_answer":
-            return False
-        if m.get("phase") == "commentary":
-            return True
-        return bool(m.get("before_step")) and len(str(m.get("text") or "").strip()) <= CODEX_LEAD_IN_MAX
-    keep = [m for m in messages if not lead_in(m)] or list(messages)
-    return "\n".join(str(m.get("text") or "") for m in keep)
+def _is_lead_in(message: dict) -> bool:
+    phase = message.get('phase')
+    if phase in ('final_answer', 'commentary'):
+        return phase == 'commentary'
+    short = len(str(message.get('text') or '').strip()) <= CODEX_LEAD_IN_MAX
+    return bool(message.get('before_step')) and short
 
 
-def codex_mark_step(messages: list) -> None:
-    """A work step started: every message so far came before a step."""
-    for m in messages:
-        m["before_step"] = True
+def codex_answer_text(messages: list[dict]) -> str:
+    """The turn's answer from its agent messages, without lead-ins. Each message is
+    {"text", "phase", "before_step"}.
+
+    `phase` comes from app-server ("commentary" / "final_answer"); `codex exec` and some models send
+    none, and then a short message followed by a work step in the same turn counts as a lead-in. When
+    that would leave nothing, every message is kept: an answer with a lead-in beats an empty reply."""
+    kept = [message for message in messages if not _is_lead_in(message)] or list(messages)
+    return '\n'.join(str(message.get('text') or '') for message in kept)
 
 
-def _codex_tool_name(it: dict) -> str:
-    """Tên bước: LOẠI việc, không phải nguyên câu lệnh. Trước đây lệnh shell lấy `command` làm
-    tên, nên Telegram in nguyên `/bin/sh -lc "sed -n ..."` lên dòng vết. mcp_tool_call của Codex
-    có `server` + `tool`: tên tool mới nói việc gì."""
-    return str(it.get("tool") or it.get("name") or it.get("server") or it.get("type") or "")[:80]
+def codex_mark_step(messages: list[dict]) -> None:
+    """A work step started, so every message so far came before a step."""
+    for message in messages:
+        message.update(before_step=True)
+
+
+def _codex_tool_name(it: dict) -> str:  # at most 80 characters
+    """A step's name is the KIND of work, never the whole command. Shell commands used to be named by
+    their `command`, so Telegram printed `/bin/sh -lc "sed -n ..."` on the trace line. A Codex
+    mcp_tool_call carries `server` + `tool`, and the tool says what is being done."""
+    for key in ('tool', 'name', 'server', 'type'):
+        if it.get(key):
+            return str(it.get(key))[:80]
+    return ''
 
 
 # Text-only Codex (moved here from team_engine so every text-only caller shares ONE recipe: the group
-# turn, `aux_engine.strip_tools` and the Auto goal turn). Native tools are switched off with `-c features.<name>=false`.
-# A name a given Codex does not know is ignored (tested), so the list may be longer than what one build has.
-# Seen in practice (GPT-6 astra): with only `code_mode_host` off, Codex 0.171 still handed the model code
-# mode's run-code tool; the model called it, got "code-mode host is disabled", and told the team it "could not read the
-# config". `code_mode` and `code_mode_only` go off too.
+# turn, `aux_engine.strip_tools` and the Auto goal turn). Native tools go off with
+# `-c features.<name>=false`; a name a given Codex does not know is ignored (tested), so the list may be
+# longer than what one build has. Seen in practice (GPT-6 astra): with only `code_mode_host` off, Codex
+# 0.171 still offered the model code mode's run-code tool, the model called it, got "code-mode host is
+# disabled" and told the team it "could not read the config". So `code_mode` and `code_mode_only` go
+# off too.
 CODEX_TEXT_ONLY_OFF_FEATURES = (
-    "shell_tool", "unified_exec", "view_image", "goals", "apps", "multi_agent", "multi_agent_v2", "image_generation",
-    "browser_use", "browser_use_external", "computer_use", "plugins", "tool_suggest", "skill_search", "sleep_tool",
-    "code_mode", "code_mode_only", "code_mode_host", "in_app_browser", "shell_snapshot", "js_repl", "memories")
-_CODEX_TEXT_ONLY_PREFIXES = ("mcp_servers", "features.", "web_search", "service_tier=")
+    'shell_tool',
+    'unified_exec',
+    'view_image',
+    'goals',
+    'apps',
+    'multi_agent',
+    'multi_agent_v2',
+    'image_generation',
+    'browser_use',
+    'browser_use_external',
+    'computer_use',
+    'plugins',
+    'tool_suggest',
+    'skill_search',
+    'sleep_tool',
+    'code_mode',
+    'code_mode_only',
+    'code_mode_host',
+    'in_app_browser',
+    'shell_snapshot',
+    'js_repl',
+    'memories',
+)
+_CODEX_TEXT_ONLY_PREFIXES = ('mcp_servers', 'features.', 'web_search', 'service_tier=')
 
 
-def codex_text_only(cc):
-    """Put a CodexCLI in text-only mode: no profile (`-p` is where the hub lives), no hub turn key, no live steering,
-    `mcp_servers={}`, web search off, every native tool feature off, and ALWAYS `--sandbox read-only`, also when the
-    machine sets `NAOTA_CODEX_SANDBOX=off`: a text-only turn runs no command, so a sandbox that cannot start in Docker
-    does not hurt the answer, while a leftover tool (`apply_patch`) is refused at the policy layer.
+def _text_only_switches() -> list:
+    switches = ['mcp_servers={}', 'web_search="disabled"']
+    switches.extend(f'features.{feature}=false' for feature in CODEX_TEXT_ONLY_OFF_FEATURES)
+    return switches
+
+
+def codex_text_only(cc: CodexCLI) -> CodexCLI:
+    """Put a CodexCLI in text-only mode: no profile (`-p` is where the hub lives), no hub turn key, no
+    live steering, `mcp_servers={}`, web search off, every native tool feature off, and ALWAYS
+    `--sandbox read-only`, even when the machine sets `NAOTA_CODEX_SANDBOX=off`: a text-only turn runs
+    no command, so a sandbox that cannot start in Docker does not hurt the answer, while a leftover
+    tool (`apply_patch`) is refused at the policy layer.
 
     Checked with Codex 0.172.0 against a fake Responses server: gpt-5.5 is offered only
-    `request_user_input` and `apply_patch` (without these flags: exec_command, web_search, view_image, goals and more);
-    an `apply_patch` to an absolute or a relative path answers "patch rejected: writing is blocked by read-only
-    sandbox", and `exec_command`/`shell` answer "unsupported call". gpt-6-astra still lists code mode and the agent
-    tools, but `exec` answers "code-mode host is disabled" and `spawn_agent` "unsupported call". No file was written."""
-    cc.profile = None
-    cc.hub_turn = False
-    cc.steer = False
-    cc.sandbox = "read-only"
-    cfg = [c for c in (cc.extra_config or []) if not str(c).startswith(_CODEX_TEXT_ONLY_PREFIXES)]
-    cfg.append("mcp_servers={}")
-    cfg.append('web_search="disabled"')
-    cfg += [f"features.{f}=false" for f in CODEX_TEXT_ONLY_OFF_FEATURES]
-    # Fast mode: text-only turns run at the normal tier whatever config.toml says.
-    cfg.append('service_tier="default"')
-    cc.extra_config = cfg
+    `request_user_input` and `apply_patch` (without these flags: exec_command, web_search, view_image,
+    goals and more); an `apply_patch` to an absolute or relative path answers "patch rejected: writing
+    is blocked by read-only sandbox", and `exec_command`/`shell` answer "unsupported call".
+    gpt-6-astra still lists code mode and the agent tools, but `exec` answers "code-mode host is
+    disabled" and `spawn_agent` "unsupported call". No file was written."""
+    cc.profile = None  # `-p` is where the hub lives
+    cc.hub_turn = cc.steer = False
+    cc.sandbox = 'read-only'
+    kept = [
+        entry
+        for entry in cc.extra_config or []
+        if not str(entry).startswith(_CODEX_TEXT_ONLY_PREFIXES)
+    ]
+    # Fast mode: a text-only turn runs at the normal tier whatever config.toml says.
+    cc.extra_config = kept + _text_only_switches() + ['service_tier="default"']
     cc.text_only = True
-    return cc
+    return cc  # for chaining
 
 
-def codex_is_text_only(cc) -> bool:
-    """True only when `cc` still holds exactly what `codex_text_only` set: a later `-c` that re-adds an MCP server,
-    turns a feature back on, or a profile, hub key, steering or a looser sandbox makes it False."""
-    if getattr(cc, "text_only", False) is not True:
+def codex_is_text_only(cc: object) -> bool:
+    """True only while `cc` still holds exactly what `codex_text_only` set. A later `-c` that adds an
+    MCP server back or turns a feature on, or a profile, hub key, steering or looser sandbox, makes it
+    False."""
+    if getattr(cc, 'text_only', False) is not True:
         return False
-    if getattr(cc, "profile", None) or getattr(cc, "hub_turn", False) or getattr(cc, "steer", False):
+    loosened = (
+        getattr(cc, 'profile', None)
+        or getattr(cc, 'hub_turn', False)
+        or getattr(cc, 'steer', False)
+    )
+    if loosened or getattr(cc, 'sandbox', None) != 'read-only':
         return False
-    if getattr(cc, "sandbox", None) != "read-only":
+    entries = [str(entry) for entry in getattr(cc, 'extra_config', None) or []]
+    required = set(_text_only_switches())
+    if not required.issubset(entries):
         return False
-    cfg = [str(c) for c in (getattr(cc, "extra_config", None) or [])]
-    want = {"mcp_servers={}", 'web_search="disabled"'} | {f"features.{f}=false" for f in CODEX_TEXT_ONLY_OFF_FEATURES}
-    if not want.issubset(cfg):
-        return False
-    # Nothing else may touch MCP, features or web search (the last `-c` for a key wins in Codex).
-    return all(c in want for c in cfg if c.startswith(("mcp_servers", "features.", "web_search")))
+    # Nothing else may touch MCP, features or web search (in Codex the last `-c` for a key wins).
+    touching = (
+        entry for entry in entries if entry.startswith(('mcp_servers', 'features.', 'web_search'))
+    )
+    return all(entry in required for entry in touching)
+
+
+def _post(loop, queue, item) -> None:
+    """Hand one item from a worker thread to the asyncio queue of the turn."""
+    asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+
+
+def _silence_message(kind: str, seconds: int) -> str:
+    """The message when the watchdog stops a Codex process that went quiet for too long."""
+    if kind == 'tool':
+        return localefmt.chu(
+            f'Tool chạy quá {seconds}s chưa xong - đã dừng để tránh treo server. (tăng '
+            'NAOTA_CLAUDE_TOOL_TIMEOUT nếu tác vụ thật sự dài hơn, đặt 0 để bỏ hẳn trần)',
+            f'A tool ran over {seconds}s without finishing - stopped to avoid hanging the server. '
+            '(raise NAOTA_CLAUDE_TOOL_TIMEOUT if the job really takes longer, set 0 to remove the '
+            'limit)',
+        )
+    if kind == 'dau':
+        return localefmt.chu(
+            f'Codex chưa trả lời gì sau {seconds}s - đã dừng để tránh treo server. Hay gặp khi '
+            'hội thoại đã rất dài: lượt đầu phải nạp lại toàn bộ ngữ cảnh nên lâu. '
+            'Mở hội thoại mới thường hết ngay. (NAOTA_CLAUDE_FIRST_TIMEOUT=0 để bỏ hẳn trần này)',
+            f'Codex had not answered after {seconds}s - stopped to avoid hanging the server. Common '
+            'when the conversation is very long: the first turn must reload the whole context, '
+            'which is slow. A new conversation usually fixes it. (NAOTA_CLAUDE_FIRST_TIMEOUT=0 '
+            'removes this limit)',
+        )
+    return localefmt.chu(
+        f'Codex đang trả lời rồi im {seconds}s - đã dừng để tránh treo server. '
+        '(NAOTA_CLAUDE_IDLE_TIMEOUT=0 để bỏ hẳn trần này)',
+        f'Codex went silent for {seconds}s mid-answer - stopped to avoid hanging the server. '
+        '(NAOTA_CLAUDE_IDLE_TIMEOUT=0 removes this limit)',
+    )
+
+
+_NO_CODEX = (
+    'Không tìm thấy Codex CLI (cần ChatGPT login qua codex).',
+    'Codex CLI not found (ChatGPT sign-in through codex is needed).',
+)
+_CODEX_QUIT_EARLY = (
+    'Codex dừng giữa chừng, chưa trả lời và không báo lỗi. Thử gửi lại; vẫn vậy thì đổi model '
+    'khác (model này có thể chưa dùng được với gói ChatGPT đang đăng nhập).',
+    'Codex stopped before answering and reported no error. Send again; if it repeats, pick another '
+    'model (this one may not be available on the ChatGPT plan signed in).',
+)
+_PLAN_EVENTS = ('item.started', 'item.updated', 'item.completed')
 
 
 class CodexCLI:
-    def __init__(self, cwd: Optional[str] = None, tag: str = "chat", model: Optional[str] = None,
-                 instructions: Optional[str] = None):
-        self.cli_path = find_codex_cli()
-        self.cwd = cwd or os.getcwd()
-        self.tag = tag
-        self.model = model              # gpt-5.5 / gpt-5.4 ...
-        self.instructions = instructions
-        self.extra_config = []          # list '-c key=value' (override config, vd thêm mcp_servers)
-        self.profile = None             # tên profile codex (-p) - Naota ghi naota.config.toml để thêm MCP
-        self.session_id = None          # Codex thread_id; có giá trị → `codex exec resume <id>`
-        # Sandbox của Codex: None = toàn quyền (mặc định, giữ nguyên hành vi cũ của chat/workflow).
-        # Việc nền đặt 'read-only' / 'workspace-write' để khớp mode suggest/auto của loop -
-        # Codex KHÔNG có allowlist per-call như Claude nên đây là lớp chặn thật sự duy nhất.
-        self.sandbox = None
-        # Brain nhận ảnh Codex tự vẽ (anh_codex). None = dùng cwd. Phiên trang Coding có cwd là
-        # repo nên caller phải đặt rõ, kẻo ảnh rơi vào cây mã nguồn thay vì brain.
-        self.vault_root = None
-        # 'http' / 'ws' ép đường truyền; None = codex_transport() tự chọn mỗi lượt.
-        self.transport = None
-        # True only when the profile's `naota` entry is the hub (main._apply_codex_hub): then each
-        # query carries the current turn's key so hub hooks know who is talking (turn_context).
-        # Off otherwise, because an override under mcp_servers.naota with no hub entry would
-        # create a broken half-entry.
-        self.hub_turn = False
-        # True only on the main engine of a chat turn (web or chat channel, set by main.py): the turn then runs on
-        # `codex app-server` and takes the owner's messages mid-way (codex_steer.py).
-        self.steer = False
+    def __init__(
+        self,
+        cwd: str | None = None,
+        tag: str = 'chat',
+        model: str | None = None,
+        instructions: str | None = None,
+    ):
+        self.cli_path: str | None = find_codex_cli()
+        self.cwd: str = cwd or os.getcwd()
+        self.tag: str = tag
+        self.model: str | None = model  # gpt-5.5, gpt-5.4 ...
+        self.instructions: str | None = instructions
+        # Extra '-c key=value' overrides (for example more mcp_servers).
+        self.extra_config: list[str] = []
+        # Codex profile name (-p); Naota writes naota.config.toml to add its MCP servers.
+        self.profile: str | None = None
+        # The Codex thread_id; when set the turn runs `codex exec resume <id>`.
+        self.session_id: str | None = None
+        # Codex's sandbox. None = full access (the default, chat and workflows unchanged).
+        # Background work sets 'read-only' / 'workspace-write' to match a loop's suggest/auto
+        # level: Codex has NO per-call allowlist like Claude, so this is the only real fence.
+        self.sandbox: str | None = None
+        # The brain that receives images Codex draws (anh_codex). None = cwd. A Coding page session
+        # has the repo as cwd, so its caller must set this or images land in the source tree.
+        self.vault_root: str | None = None
+        # 'http' / 'ws' forces the transport; None lets codex_transport() choose every turn.
+        self.transport: str | None = None
+        # True only when the profile's `naota` entry is the hub (main._apply_codex_hub): each query
+        # then carries the current turn's key so hub hooks know who is talking (turn_context). Off
+        # otherwise, because an override under mcp_servers.naota with no hub entry would leave a
+        # broken half-entry.
+        self.hub_turn: bool = False
+        # True only on the main engine of a chat turn (web or chat channel, set by main.py): the turn
+        # then runs on `codex app-server` and takes the owner's messages midway (codex_steer.py).
+        self.steer: bool = False
         # Folder of an extra ChatGPT account (plan_accounts.use). None = account 1 (~/.codex).
-        self.codex_home = None
+        self.codex_home: str | None = None
 
-    def is_available(self) -> bool:
-        return self.cli_path is not None
+    def is_available(self) -> bool:  # a Codex binary was found
+        return isinstance(self.cli_path, str)
 
-    def _build_args(self) -> list[str]:
-        """Dựng argv cho lượt mới/resume.
+    def _turn_key(self) -> str | None:
+        """This query's hub turn key. Built per query: one CodexCLI serves many turns (and several
+        people of one group chat), so the key can never live in extra_config."""
+        try:
+            import turn_context
 
-        Cờ sandbox/approval/model/profile/config là GLOBAL của Codex CLI. Một số bản CLI
-        chấp nhận chúng sau ``exec``, nhưng bản trên VPS không nhận
-        ``exec --ask-for-approval`` và thoát exit 2. Đặt tất cả global flag trước
-        subcommand để tương thích cả bản cũ lẫn mới.
-        """
-        args = [self.cli_path]
+            return turn_context.codex_override()
+        except Exception as exc:  # noqa: BLE001 - no key means "nobody", never a broken turn
+            print(f'[codex] khoá lượt lỗi: {type(exc).__name__}: {exc}', file=sys.stderr)
+            return None
+
+    def _build_args(self) -> list[str]:  # binary first
+        """The argv of a new or resumed turn.
+
+        Sandbox, approval, model, profile and config flags are GLOBAL Codex CLI flags. Some builds
+        take them after ``exec``, but the one on the VPS rejects ``exec --ask-for-approval`` and
+        exits 2, so every global flag goes before the subcommand to suit old and new builds."""
         if self.sandbox:
-            args += ["--sandbox", self.sandbox, "--ask-for-approval", "never"]
+            argv = [self.cli_path, '--sandbox', self.sandbox, '--ask-for-approval', 'never']
         else:
-            args += ["--dangerously-bypass-approvals-and-sandbox"]
-        if self.model:
-            args += ["-m", self.model]
-        if self.profile:
-            args += ["-p", self.profile]
-        for c in (self.extra_config or []):
-            args += ["-c", c]
-        for c in codex_windows_sandbox_config(self.sandbox, self.codex_home):
-            args += ["-c", c]
-        if self.hub_turn:
-            # Built per query, inside the turn: the same CodexCLI serves many turns (and several
-            # people in one group chat), so the key can never live in extra_config.
-            try:
-                import turn_context
-                luot = turn_context.codex_override()
-            except Exception as e:   # noqa: BLE001 - no key means "nobody", never a broken turn
-                print(f"[codex] khoá lượt lỗi: {type(e).__name__}: {e}", file=sys.stderr)
-                luot = None
-            if luot:
-                args += ["-c", luot]
-        if (self.transport or codex_transport()) == "http":
-            for c in codex_http_config():
-                args += ["-c", c]
-        args += ["exec", "--json", "--skip-git-repo-check"]
-        if self.session_id:
-            args += ["resume", self.session_id]
-        args.append("-")
-        return args
+            argv = [self.cli_path, '--dangerously-bypass-approvals-and-sandbox']
+        for flag, value in (('-m', self.model), ('-p', self.profile)):
+            if value:
+                argv.extend((flag, value))
+        overrides = list(self.extra_config or [])
+        overrides.extend(codex_windows_sandbox_config(self.sandbox, self.codex_home))
+        key = self._turn_key() if self.hub_turn else None
+        overrides.extend([key] if key else [])
+        if (self.transport or codex_transport()) == 'http':
+            overrides.extend(codex_http_config())
+        for override in overrides:
+            argv.extend(('-c', override))
+        argv.extend(('exec', '--json', '--skip-git-repo-check'))
+        argv.extend(('resume', self.session_id) if self.session_id else ())
+        argv.append('-')  # the prompt arrives on stdin
+        return argv
 
-    async def query(self, prompt: str) -> AsyncIterator[dict]:
+    async def query(self, prompt: str) -> AsyncIterator[dict[str, object]]:
+        steered = None
         if self.cli_path:
             import codex_steer
+
             if codex_steer.wanted(self):
-                agen = codex_steer.run(self, prompt)
+                steered = codex_steer.run(self, prompt)
+        if steered is not None:
+            try:
+                opening = await steered.__anext__()
+            except StopAsyncIteration:
+                return
+            except codex_steer.Fallback:
+                # app-server would not start: take the exec path below, as before.
+                opening = None
+            if opening is not None:
                 try:
-                    first = await agen.__anext__()
-                except StopAsyncIteration:
-                    return
-                except codex_steer.Fallback:
-                    first = None   # could not start on app-server: the exec path below, as before
-                if first is not None:
-                    try:
-                        yield first
-                        async for ev in agen:
-                            yield ev
-                    finally:
-                        await agen.aclose()   # Stop or an abandoned turn: close app-server now, not at GC
-                    return
-        async for ev in self._query_exec(prompt):
-            yield ev
+                    yield opening
+                    async for event in steered:
+                        yield event
+                finally:
+                    # Stop or an abandoned turn: close app-server now, not at garbage collection.
+                    await steered.aclose()
+                return
+        async for event in self._query_exec(prompt):
+            yield event
 
-    async def _query_exec(self, prompt: str) -> AsyncIterator[dict]:
+    def _run_process(self, argv, full_prompt, loop, queue, done_marker, exit_info) -> None:
+        """Worker thread of one `codex exec` run: starts it, feeds the prompt, watches for silence and
+        forwards every stdout line (or an `__error__` dict) to the turn's queue."""
+        from claude_sdk_engine import tran_watchdog
+
+        proc = None
+        tinfo = {'timed_out': False}
+        last = {'t': time.time()}
+        # Three limits, None = unlimited. Same as the Claude SDK engine, defaults included: all three
+        # are off, the 1 hour TOOL wait too; NAOTA_CLAUDE_TOOL_TIMEOUT brings it back.
+        IDLE = tran_watchdog('NAOTA_CLAUDE_IDLE_TIMEOUT', '0')
+        TOOL_IDLE = tran_watchdog('NAOTA_CLAUDE_TOOL_TIMEOUT', '0')
+        FIRST_IDLE = tran_watchdog('NAOTA_CLAUDE_FIRST_TIMEOUT', '0')
+        busy = {'n': 0}  # tool or command items started and not yet completed
+        seen = {'dong_dau': False}  # has a first line arrived (decides which limit applies)
+        try:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=self.cwd,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                bufsize=1,
+                creationflags=flags,
+                start_new_session=os.name != 'nt',
+                env=_mark_env(codex_env(getattr(self, 'codex_home', None)), self.tag),
+            )
+            with _PROC_LOCK:
+                _ACTIVE_PROCS[proc] = self.tag
+            # Remember the pid (= the process group id) under the turn's tag: a group still alive
+            # after the turn means Codex left a command running, and Naota takes it over
+            # (tien_trinh_nen).
+            with contextlib.suppress(Exception):
+                import tien_trinh_nen
+
+                tien_trinh_nen.ghi_nhom(self.tag, proc.pid)
+            err_lines: list[str] = []
+            stderr_reader = self._start_helpers(proc, full_prompt, err_lines)
+
+            def _watchdog(p):
+                while p.poll() is None:
+                    if busy['n'] > 0:
+                        limit, kind = TOOL_IDLE, 'tool'
+                    elif seen['dong_dau']:
+                        limit, kind = IDLE, 'im'
+                    else:
+                        limit, kind = FIRST_IDLE, 'dau'
+                    # A None limit is switched off: let codex run, the user can press Stop and
+                    # background work keeps its own wall-clock limit.
+                    if limit and time.time() - last['t'] > limit:
+                        tinfo['timed_out'] = True
+                        _kill_tree(p)
+                        _post(loop, queue, {'__error__': _silence_message(kind, int(limit))})
+                        return
+                    time.sleep(5.0)
+
+            threading.Thread(target=_watchdog, args=(proc,), daemon=True).start()
+            for raw in proc.stdout:
+                last['t'] = time.time()
+                seen['dong_dau'] = True  # text arrived: from here the short IDLE limit applies
+                line = raw.strip()
+                if not line:
+                    continue
+                # Count tool items still running so the watchdog widens its limit at the right time.
+                is_tool = any(kind in line for kind in _CODEX_TOOL_ITEMS)
+                if is_tool and '"item.started"' in line:
+                    busy['n'] += 1
+                elif is_tool and '"item.completed"' in line:
+                    busy['n'] = max(0, busy['n'] - 1)
+                _post(loop, queue, line)
+            proc.wait()
+            stderr_reader.join(timeout=2)
+            code = exit_info['rc'] = proc.returncode
+            # A non-zero exit is an error even with nothing on stderr (the chat used to show "(no
+            # content returned)"). A process killed by a signal (Stop, a cancelled turn) stays quiet.
+            failed = code not in (0, None) and not tinfo['timed_out']
+            if failed and (err_lines or code > 0):
+                text = codex_error_text(code, err_lines or ['(no output)'])
+                _post(loop, queue, {'__error__': text})
+        except Exception as exc:
+            traceback.print_exc()
+            _post(loop, queue, {'__error__': f'Codex subprocess: {type(exc).__name__}: {exc}'})
+        finally:
+            with contextlib.suppress(Exception):
+                if proc is not None:
+                    with _PROC_LOCK:
+                        _ACTIVE_PROCS.pop(proc, None)
+            _post(loop, queue, done_marker)
+
+    @staticmethod
+    def _start_helpers(proc, full_prompt, err_lines) -> threading.Thread:
+        """Feed the prompt on stdin and collect stderr, each on a thread of its own; returns the
+        stderr reader so the caller can wait for it."""
+
+        def feed():
+            with contextlib.suppress(Exception):
+                proc.stdin.write(full_prompt)
+                proc.stdin.close()
+
+        def drain():
+            for raw in proc.stderr:
+                kept = raw.rstrip()
+                if kept:
+                    err_lines.append(kept)
+
+        threading.Thread(target=feed, daemon=True).start()
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        return reader
+
+    def _finish_text(self, messages, sandbox_dead, started_at) -> str:
+        """The answer carried by a turn.completed event, with the sandbox note and Codex's own
+        images."""
+        answer = codex_answer_text(messages)
+        # The explanation goes into the report itself. Without it the owner receives a long account
+        # of the model's confusion, and nobody can tell the fix belongs to the container.
+        if sandbox_dead:
+            note = localefmt.chu(_NOTE_SANDBOX_HONG, _NOTE_SANDBOX_HONG_EN)
+            answer = f'{answer}\n\n{note}' if answer else note
+        # Images Codex draws with its own imagegen skill land in ~/.codex/generated_images, outside
+        # the brain: copy them to attachments/ and embed them again so the chat and Telegram can show
+        # them. Done here, every Codex path (chat, Telegram, workflows, background work) gets it.
+        try:
+            import anh_codex
+
+            answer, _ = anh_codex.dua_anh_ve_brain(
+                answer, self.session_id or '', started_at, self.vault_root or self.cwd
+            )
+        except Exception as exc:
+            print(f'[anh codex] {type(exc).__name__}: {exc}', file=sys.stderr)
+        return answer
+
+    async def _query_exec(self, prompt: str) -> AsyncIterator[dict[str, object]]:
         if not self.cli_path:
-            yield {"type": "error", "content": localefmt.chu("Không tìm thấy Codex CLI (cần ChatGPT login qua codex).",
-                                                             "Codex CLI not found (ChatGPT sign-in through codex is needed).")}
+            yield {'type': 'error', 'content': localefmt.chu(*_NO_CODEX)}
             return
-        resume_requested = bool(self.session_id)
-        t_bat_dau = time.time()
-        args = self._build_args()
-        # Codex exec không nhận system-prompt riêng → gộp instructions (vai trò agent) vào đầu prompt.
-        # Prompt bơm qua STDIN (positional "-") thay vì argv - né trần command line 32767 ký tự
-        # của Windows (WinError 206 khi dán bài dài).
-        full_prompt = (self.instructions.strip() + "\n\n" + prompt) if self.instructions else prompt
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
-        SENTINEL = object()
-        exit_info = {"rc": None}   # the process's exit code, read when the stream ends
+        resuming = bool(self.session_id)
+        started_at = time.time()
+        argv = self._build_args()
+        # `codex exec` takes no separate system prompt, so the instructions (the agent's role) go at
+        # the top of the prompt. The prompt goes in on STDIN (positional "-") rather than argv, which
+        # avoids Windows' 32767 character command line limit (WinError 206 on a long paste).
+        full_prompt = f'{self.instructions.strip()}\n\n{prompt}' if self.instructions else prompt
+        event_loop = asyncio.get_running_loop()
+        inbox: asyncio.Queue = asyncio.Queue()
+        done_marker = object()
+        exit_info = {'rc': None}  # the process's exit code, read when the stream ends
+        threading.Thread(
+            target=self._run_process,
+            args=(argv, full_prompt, event_loop, inbox, done_marker, exit_info),
+            daemon=True,
+        ).start()
 
-        def reader_thread():
-            proc = None
-            tinfo = {"timed_out": False}
-            last = {"t": time.time()}
-            from claude_sdk_engine import tran_watchdog
-            # Ba trần, None = không giới hạn. Parity với engine Claude SDK, kể cả mặc định: cả ba
-            # đều bỏ trần. Trần chờ TOOL (1 tiếng) cũng bỏ; muốn có lại thì đặt NAOTA_CLAUDE_TOOL_TIMEOUT.
-            IDLE = tran_watchdog("NAOTA_CLAUDE_IDLE_TIMEOUT", "0")
-            TOOL_IDLE = tran_watchdog("NAOTA_CLAUDE_TOOL_TIMEOUT", "0")
-            FIRST_IDLE = tran_watchdog("NAOTA_CLAUDE_FIRST_TIMEOUT", "0")
-            busy = {"n": 0}   # số item tool/lệnh đã started mà chưa completed
-            seen = {"dong_dau": False}   # đã có dòng đầu tiên chưa (quyết định dùng trần nào)
-            _TOOL_ITEMS = ("command_execution", "mcp_tool_call", "function_call",
-                           "tool_call", "local_shell_call", "web_search_call")
-            try:
-                creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                proc = subprocess.Popen(
-                    args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    cwd=self.cwd, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                    creationflags=creationflags, start_new_session=(os.name != "nt"),
-                    env=_mark_env(codex_env(getattr(self, "codex_home", None)), self.tag),
-                )
-                with _PROC_LOCK:
-                    _ACTIVE_PROCS[proc] = self.tag
-                # Nhớ pid (= mã nhóm tiến trình) theo tag lượt: hết lượt mà nhóm còn sống là Codex
-                # đã bỏ lại lệnh chạy ngầm, Naota nhận theo dõi (tien_trinh_nen).
-                try:
-                    import tien_trinh_nen
-                    tien_trinh_nen.ghi_nhom(self.tag, proc.pid)
-                except Exception:
-                    pass
+        def failure(message: str) -> dict:
+            lost = resuming and _looks_like_codex_resume_error(message)
+            return {'type': 'error', 'content': message, 'resume_failed': lost}
 
-                def _feed_stdin():
-                    try:
-                        proc.stdin.write(full_prompt)
-                        proc.stdin.close()
-                    except Exception:
-                        pass
-                threading.Thread(target=_feed_stdin, daemon=True).start()
-
-                def _watchdog(p):
-                    while p.poll() is None:
-                        if busy["n"] > 0:
-                            limit, ly_do = TOOL_IDLE, "tool"
-                        elif seen["dong_dau"]:
-                            limit, ly_do = IDLE, "im"
-                        else:
-                            limit, ly_do = FIRST_IDLE, "dau"
-                        # limit None = trần đó bị tắt: cứ để codex chạy, người dùng bấm Dừng
-                        # được và việc nền vẫn có trần wall-clock riêng.
-                        if limit and time.time() - last["t"] > limit:
-                            tinfo["timed_out"] = True
-                            _kill_tree(p)
-                            if ly_do == "tool":
-                                err = localefmt.chu(
-                                    f"Tool chạy quá {int(TOOL_IDLE)}s chưa xong - đã dừng để tránh treo "
-                                    f"server. (tăng NAOTA_CLAUDE_TOOL_TIMEOUT nếu tác vụ thật sự dài hơn, "
-                                    f"đặt 0 để bỏ hẳn trần)",
-                                    f"A tool ran over {int(TOOL_IDLE)}s without finishing - stopped to avoid hanging the "
-                                    f"server. (raise NAOTA_CLAUDE_TOOL_TIMEOUT if the job really takes longer, "
-                                    f"set 0 to remove the limit)")
-                            elif ly_do == "dau":
-                                err = localefmt.chu(
-                                    f"Codex chưa trả lời gì sau {int(FIRST_IDLE)}s - đã dừng để tránh treo "
-                                    f"server. Hay gặp khi hội thoại đã rất dài: lượt đầu phải nạp lại toàn "
-                                    f"bộ ngữ cảnh nên lâu. Mở hội thoại mới thường hết ngay. "
-                                    f"(NAOTA_CLAUDE_FIRST_TIMEOUT=0 để bỏ hẳn trần này)",
-                                    f"Codex had not answered after {int(FIRST_IDLE)}s - stopped to avoid hanging the "
-                                    f"server. Common when the conversation is very long: the first turn must reload the whole "
-                                    f"context, which is slow. A new conversation usually fixes it. "
-                                    f"(NAOTA_CLAUDE_FIRST_TIMEOUT=0 removes this limit)")
-                            else:
-                                err = localefmt.chu(
-                                    f"Codex đang trả lời rồi im {int(IDLE)}s - đã dừng để tránh treo server. "
-                                    f"(NAOTA_CLAUDE_IDLE_TIMEOUT=0 để bỏ hẳn trần này)",
-                                    f"Codex went silent for {int(IDLE)}s mid-answer - stopped to avoid hanging the server. "
-                                    f"(NAOTA_CLAUDE_IDLE_TIMEOUT=0 removes this limit)")
-                            asyncio.run_coroutine_threadsafe(queue.put({"__error__": err}), loop)
-                            return
-                        time.sleep(5)
-                threading.Thread(target=_watchdog, args=(proc,), daemon=True).start()
-
-                stderr_lines = []
-
-                def read_stderr():
-                    for line in proc.stderr:
-                        line = line.rstrip()
-                        if line:
-                            stderr_lines.append(line)
-                st = threading.Thread(target=read_stderr, daemon=True)
-                st.start()
-                for line in proc.stdout:
-                    last["t"] = time.time()
-                    seen["dong_dau"] = True   # có chữ rồi → từ đây dùng trần ngắn IDLE
-                    line = line.strip()
-                    if line:
-                        # Theo dõi tool/lệnh đang chạy dở để watchdog nới trần đúng lúc
-                        if '"item.started"' in line and any(t in line for t in _TOOL_ITEMS):
-                            busy["n"] += 1
-                        elif '"item.completed"' in line and any(t in line for t in _TOOL_ITEMS):
-                            busy["n"] = max(0, busy["n"] - 1)
-                        asyncio.run_coroutine_threadsafe(queue.put(line), loop)
-                proc.wait()
-                st.join(timeout=2)
-                exit_info["rc"] = proc.returncode
-                # A non-zero exit is an error also with nothing on stderr (before, the chat then showed
-                # "(no content returned)"). A process killed by a signal (Stop, a cancelled turn) stays quiet as before.
-                if proc.returncode not in (0, None) and not tinfo["timed_out"] \
-                        and (stderr_lines or proc.returncode > 0):
-                    asyncio.run_coroutine_threadsafe(
-                        queue.put({"__error__": codex_error_text(proc.returncode, stderr_lines or ["(no output)"])}),
-                        loop)
-            except Exception as e:
-                traceback.print_exc()
-                asyncio.run_coroutine_threadsafe(queue.put({"__error__": f"Codex subprocess: {type(e).__name__}: {e}"}), loop)
-            finally:
-                try:
-                    if proc is not None:
-                        with _PROC_LOCK:
-                            _ACTIVE_PROCS.pop(proc, None)
-                except Exception:
-                    pass
-                asyncio.run_coroutine_threadsafe(queue.put(SENTINEL), loop)
-
-        threading.Thread(target=reader_thread, daemon=True).start()
-
-        final_text = ""
-        messages = []   # this turn's agent messages, joined into `final_text` when the turn ends (codex_answer_text)
-        sandbox_hong = False
-        # 2026-11-16: each agent message is its own paragraph in the live chat, as on the app-server path
-        # (codex_steer); they used to reach the chat glued together ("...xong.Bước tiếp...").
+        messages = []  # this turn's agent messages, joined into the answer at the end
+        sandbox_dead = False
+        # 2026-11-16: each agent message is its own paragraph in the live chat, as on the app-server
+        # path (codex_steer); they used to arrive glued together ("...xong.Bước tiếp...").
         import text_breaks
-        shown = text_breaks.Joiner()
-        ended = False   # the turn ended (finished or failed): it has an outcome
+
+        para = text_breaks.Joiner()
+        settled = False  # the turn finished or failed: it has an outcome
         while True:
-            item = await queue.get()
-            if item is SENTINEL:
-                if not ended and (exit_info["rc"] or 0) >= 0:
-                    # Codex went away without ending the turn and without an error (exit 0 before the
-                    # end event). Say so instead of leaving an empty bubble.
-                    yield {"type": "error", "content": localefmt.chu(
-                        "Codex dừng giữa chừng, chưa trả lời và không báo lỗi. Thử gửi lại; vẫn vậy thì đổi model "
-                        "khác (model này có thể chưa dùng được với gói ChatGPT đang đăng nhập).",
-                        "Codex stopped before answering and reported no error. Send again; if it repeats, pick "
-                        "another model (this one may not be available on the ChatGPT plan signed in).")}
+            entry = await inbox.get()
+            if entry is done_marker:
+                if not settled and (exit_info['rc'] or 0) >= 0:
+                    # Codex left without ending the turn and without an error (exit 0 before the end
+                    # event): say so rather than leave an empty bubble.
+                    yield {'type': 'error', 'content': localefmt.chu(*_CODEX_QUIT_EARLY)}
                 break
-            if isinstance(item, dict) and "__error__" in item:
-                ended = True
-                # Lỗi chỉ có trên stderr (Codex thoát trước khi phát sự kiện JSON nào) vẫn có thể là mất
-                # rollout: gắn cờ để caller dựng lại ngữ cảnh từ lịch sử, như nhánh sự kiện JSON ở dưới.
-                yield {"type": "error", "content": item["__error__"],
-                       "resume_failed": resume_requested and _looks_like_codex_resume_error(item["__error__"])}
+            if isinstance(entry, dict) and '__error__' in entry:
+                settled = True
+                # An error only on stderr (Codex quit before any JSON event) can still be a lost
+                # rollout: flag it so the caller rebuilds context from history, like the JSON branch.
+                yield failure(entry['__error__'])
                 continue
-            # Soi trên DÒNG THÔ: output của lệnh nằm rải trong nhiều khuôn item khác nhau tuỳ
-            # bản CLI, còn dấu vết của bwrap thì luôn đi qua đây nguyên văn.
-            if not sandbox_hong and isinstance(item, str) and _SANDBOX_HONG.search(item):
-                sandbox_hong = True
-                print(f"[codex sandbox] rào riêng của Codex không khởi động được "
-                      f"(sandbox={self.sandbox or 'bypass'}) - xem _NOTE_SANDBOX_HONG",
-                      file=sys.stderr)
+            # Checked on the RAW line: command output is spread over item shapes that differ between
+            # CLI builds, while bwrap's trace always passes here verbatim.
+            if not sandbox_dead and isinstance(entry, str) and _SANDBOX_HONG.search(entry):
+                sandbox_dead = True
+                print(
+                    '[codex sandbox] rào riêng của Codex không khởi động được '
+                    f'(sandbox={self.sandbox or "bypass"}) - xem _NOTE_SANDBOX_HONG',
+                    file=sys.stderr,
+                )
             try:
-                ev = json.loads(item)
+                record = json.loads(entry)
             except json.JSONDecodeError:
                 continue
-            t = ev.get("type")
-            if t == "thread.started":
-                thread_id = ev.get("thread_id") or ""
-                if thread_id:
-                    self.session_id = thread_id
-                    # Phát ngay để caller lưu trước cả khi lượt bị ngắt giữa chừng.
-                    yield {"type": "session", "session_id": thread_id}
-            elif t in ("item.started", "item.updated", "item.completed") \
-                    and (ev.get("item") or {}).get("type") == "todo_list":
-                # Codex's plan for this turn (update_plan). Each update carries the whole list; the chat draws it as a
-                # checklist (turn_plan.py). It used to fall through every branch and be dropped.
-                it = ev.get("item") or {}
-                yield {"type": "tool_call", "name": "todo_list", "item": it}
-            elif t == "item.started":
-                # Codex báo lúc một bước BẮT ĐẦU (đo với Codex 0.160: lệnh `ping` 5 giây có
-                # item.started ở giây 8,8, item.completed ở giây 14). Trước đây Naota chỉ nghe
-                # item.completed, nên suốt lúc một lệnh dài chạy, khung chat im hẳn và người dùng
-                # tưởng treo. Phát `progress` để trang hiện ngay bước đang chạy;
-                # nơi nào không biết loại này thì bỏ qua, `tool_call` lúc xong vẫn y như cũ.
-                it = ev.get("item") or {}
-                itype = it.get("type")
-                if itype in _CODEX_TOOL_ITEMS:
+            kind = record.get('type')
+            it = record.get('item') or {}
+            if kind == 'turn.completed':
+                settled = True
+                usage = record.get('usage') or {}
+                yield {
+                    'type': 'final',
+                    'content': self._finish_text(messages, sandbox_dead, started_at),
+                    'session_id': self.session_id,
+                    # Codex already counts cached_input_tokens inside input_tokens.
+                    'tokens_in': usage.get('input_tokens') or 0,
+                    'tokens_cache_read': usage.get('cached_input_tokens') or 0,
+                    'tokens_out': usage.get('output_tokens') or 0,
+                }
+            elif kind == 'thread.started':
+                new_thread = record.get('thread_id') or ''
+                if new_thread:
+                    self.session_id = new_thread
+                    # Sent at once so the caller saves it even if the turn breaks off midway.
+                    yield {'type': 'session', 'session_id': new_thread}
+            elif kind in _PLAN_EVENTS and it.get('type') == 'todo_list':
+                # Codex's plan for this turn (update_plan). Every update carries the whole list and
+                # the chat draws it as a checklist (turn_plan.py); it used to be dropped.
+                yield {'type': 'tool_call', 'name': 'todo_list', 'item': it}
+            elif kind == 'item.started':
+                # Codex reports when a step STARTS (measured on Codex 0.160: a 5 second `ping` had
+                # item.started at 8.8 s and item.completed at 14 s). Naota used to hear only
+                # item.completed, so the chat sat silent through a long command and looked hung.
+                # `progress` shows the running step at once; a place that does not know this kind
+                # ignores it, and the `tool_call` on completion is unchanged.
+                if it.get('type') in _CODEX_TOOL_ITEMS:
                     codex_mark_step(messages)
-                    yield {"type": "progress", "name": _codex_tool_name(it), "item": it,
-                           "id": str(it.get("id") or "")}
-            elif t == "item.completed":
-                it = ev.get("item") or {}
-                itype = it.get("type")
-                if itype in ("context_compaction", "contextCompaction"):
-                    # Codex summarised the thread: earlier tool results may be gone (tool_result_reuse).
-                    import tool_result_reuse
-                    tool_result_reuse.forget_current_turn()
-                if itype == "agent_message":
-                    # Bóc dấu trích dẫn nội bộ của OpenAI TRƯỚC khi text đi bất cứ đâu. Nếu
-                    # để lọt, ba ký tự vô hình đó hiện thành ô vuông giữa câu trả lời, VÀ đi
-                    # thẳng vào lịch sử hội thoại - lượt sau model đọc lại rồi tưởng
-                    # "turn4view0" là một nguồn có thật để trích dẫn tiếp.
-                    txt = engine.strip_provider_markers(it.get("text") or "")
-                    if txt.strip():
-                        # Shown live as before; the answer (`final`) leaves lead-ins out (codex_answer_text).
-                        messages.append({"text": txt, "phase": it.get("phase")})
-                        shown.tool()   # a new message: a new paragraph after earlier text
-                        yield {"type": "text", "content": shown.text(txt)}
-                elif itype in _CODEX_TOOL_ITEMS:
-                    codex_mark_step(messages)
-                    # Câu lệnh đi kèm trong `item` để tool_label.chi_tiet rút ra khi cần.
-                    name = _codex_tool_name(it)
-                    # Kèm `item` THÔ. Codex không có trường file_path chuẩn hoá như Claude:
-                    # đường dẫn nằm rải trong changes[]/arguments/command tuỳ loại item, và
-                    # khuôn còn đổi theo bản CLI. Caller tự moi (channel_context
-                    # .candidate_paths_from_tool) thay vì tầng này đoán một khuôn cố định.
-                    yield {"type": "tool_call", "name": name, "item": it, "id": str(it.get("id") or "")}
-                elif itype == "error" and la_thong_bao_ket_noi_lai(it.get("message")):
-                    # Cùng loại tin với nhánh `error` ở dưới, chỉ khác khuôn (bản CLI in cảnh báo
-                    # dạng item). Không đẩy lên thành bước tool.
-                    msg = str(it.get("message") or "")
-                    if "websocket" in msg.lower():
-                        ghi_codex_ws_hong(msg)
-                    yield {"type": "retry", "content": msg}
-                elif itype:
-                    if itype == "file_change":
-                        codex_mark_step(messages)
-                    # Item lạ (vd bản vá file) - KHÔNG dựng thành "đang gọi tool" để khỏi ồn,
-                    # nhưng vẫn đẩy payload lên cho caller moi đường dẫn file vừa ghi.
-                    yield {"type": "item", "item": it}
-            elif t == "turn.completed":
-                ended = True
-                u = ev.get("usage") or {}
-                final_text = codex_answer_text(messages)
-                # Dán lời giải thích vào chính bản báo cáo. Không dán thì thứ tới tay chủ là
-                # một bài dài model tự kể lại nỗi bối rối của nó, và không ai đọc ra được là
-                # phải đi sửa ở tầng container.
-                if sandbox_hong:
-                    final_text = ((final_text + "\n\n" if final_text else "")
-                                  + localefmt.chu(_NOTE_SANDBOX_HONG, _NOTE_SANDBOX_HONG_EN))
-                # Ảnh Codex vẽ bằng skill imagegen riêng nằm ở ~/.codex/generated_images, ngoài
-                # brain: chép về attachments/ và nhúng lại để khung chat, Telegram hiện được.
-                # Làm ở đây thì mọi đường gọi Codex (chat, Telegram, workflow, việc nền) cùng có.
-                try:
-                    import anh_codex
-                    final_text, _ = anh_codex.dua_anh_ve_brain(
-                        final_text, self.session_id or "", t_bat_dau,
-                        self.vault_root or self.cwd)
-                except Exception as e:
-                    print(f"[anh codex] {type(e).__name__}: {e}", file=sys.stderr)
-                yield {"type": "final", "content": final_text, "session_id": self.session_id,
-                       # Codex đã tính cached_input_tokens trong input_tokens.
-                       "tokens_in": u.get("input_tokens") or 0,
-                       "tokens_cache_read": u.get("cached_input_tokens") or 0,
-                       "tokens_out": u.get("output_tokens") or 0}
-            elif t in ("error", "stream.error") and la_thong_bao_ket_noi_lai(ev.get("message")):
-                # "Reconnecting... 2/5 (...)": Codex đang tự thử lại, lượt CHƯA hỏng. Đẩy lên thành
-                # lỗi là người dùng thấy năm bong bóng đỏ cho một lượt rồi vẫn có câu trả lời.
-                # WebSocket hỏng thì nhớ lại để lượt sau đi thẳng HTTPS (codex_transport).
-                msg = str(ev.get("message") or "")
-                if "websocket" in msg.lower():
-                    ghi_codex_ws_hong(msg)
-                yield {"type": "retry", "content": msg}
-            elif t in ("error", "turn.failed", "thread.error", "stream.error"):
-                ended = True
-                msg = ev.get("message") or (ev.get("error") or {}).get("message") or json.dumps(ev)[:200]
-                yield {"type": "error", "content": "Codex: " + str(msg),
-                       "resume_failed": resume_requested and _looks_like_codex_resume_error(str(msg))}
+                    step = _codex_tool_name(it)
+                    yield {
+                        'type': 'progress',
+                        'name': step,
+                        'item': it,
+                        'id': str(it.get('id') or ''),
+                    }
+            elif kind == 'item.completed':
+                for event in self._completed_item(it, messages, para):
+                    yield event
+            elif kind in ('error', 'stream.error') and la_thong_bao_ket_noi_lai(
+                record.get('message')
+            ):
+                # "Reconnecting... 2/5 (...)": Codex is retrying and the turn has NOT failed. Shown as
+                # an error, the user saw five red bubbles for one turn that still answered. A broken
+                # WebSocket is remembered so the next turn goes straight to HTTPS (codex_transport).
+                yield self._retry_event(record.get('message'))
+            elif kind in ('error', 'turn.failed', 'thread.error', 'stream.error'):
+                settled = True
+                nested = record.get('error') or {}
+                reason = record.get('message') or nested.get('message') or json.dumps(record)[:200]
+                event = failure(str(reason))
+                event['content'] = f'Codex: {reason}'
+                yield event
+
+    @staticmethod
+    def _retry_event(message) -> dict:
+        text = str(message or '')
+        if 'websocket' in text.lower():
+            ghi_codex_ws_hong(text)
+        return {'type': 'retry', 'content': text}
+
+    def _completed_item(self, it: dict, messages: list, shown):
+        """Yield the events for one `item.completed`."""
+        kind = it.get('type')
+        if kind in ('context_compaction', 'contextCompaction'):
+            # Codex summarised the thread, so earlier tool results may be gone (tool_result_reuse).
+            import tool_result_reuse
+
+            tool_result_reuse.forget_current_turn()
+        if kind == 'agent_message':
+            # OpenAI's internal citation marks come off BEFORE the text goes anywhere. Left in, those
+            # three invisible characters show as boxes mid-answer AND go into the history, where the
+            # next turn reads "turn4view0" as a real source to cite again.
+            text = engine.strip_provider_markers(it.get('text') or '')
+            if text.strip():
+                # Streamed live as before; only the `final` answer drops lead-ins (codex_answer_text).
+                messages.append({'text': text, 'phase': it.get('phase')})
+                shown.tool()  # a new message: a new paragraph after earlier text
+                yield {'type': 'text', 'content': shown.text(text)}
+        elif kind in _CODEX_TOOL_ITEMS:
+            codex_mark_step(messages)
+            # The RAW `item` goes along. Codex has no normalised file_path field like Claude: paths
+            # are spread over changes[]/arguments/command depending on the item, and the shape moves
+            # between CLI builds, so the caller digs them out (channel_context
+            # .candidate_paths_from_tool, tool_label.chi_tiet for the command) instead of this layer
+            # guessing one fixed shape.
+            step = _codex_tool_name(it)
+            yield {'type': 'tool_call', 'name': step, 'item': it, 'id': str(it.get('id') or '')}
+        elif kind == 'error' and la_thong_bao_ket_noi_lai(it.get('message')):
+            # The same notice as the `error` event branch, in item form (some CLI builds print
+            # warnings as items). Never shown as a tool step.
+            yield self._retry_event(it.get('message'))
+        elif kind:
+            if kind == 'file_change':
+                codex_mark_step(messages)
+            # Any other item (a file patch, say) is NOT drawn as a tool call, to keep the chat quiet,
+            # but its payload still goes up so the caller can find the file paths just written.
+            yield {'type': 'item', 'item': it}

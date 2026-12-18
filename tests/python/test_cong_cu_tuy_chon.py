@@ -153,10 +153,11 @@ mn = open(os.path.join(ROOT, 'server', 'main.py'), encoding='utf-8').read()
 check(
     'đăng ký bằng phiên cookie, giống trang Gói',
     re.search(
-        r'tools_routes\.register\(app, tools_routes\.ToolsDeps\(\s*\n\s*co_phien=lambda r: cfgmod\.valid_session',
+        r'tools_routes\.register\(app, tools_routes\.ToolsDeps\(\s*\n\s*co_phien=_has_browser_session',
         mn,
     )
-    is not None,
+    is not None
+    and 'return cfgmod.valid_session(request.cookies.get("naota_session", ""))' in mn,
 )
 
 # ---- 7. Task tải phải được GIỮ REF (bài học cũ) ----

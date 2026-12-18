@@ -174,9 +174,9 @@ class LivePasteRouteTests(LiveRouteMixin, unittest.IsolatedAsyncioTestCase):
 class SourceCanaries(unittest.TestCase):
     def test_route_and_dashboard(self):
         main = (SERVER / 'main.py').read_text(encoding='utf-8')
-        self.assertIn('d.get("type") == "ask"', main)
+        self.assertIn('kind == "ask" and frame.get("text")', main)
         self.assertIn(
-            '[voice live] bỏ ask_naota trùng', main, 'a blocked duplicate leaves a log line'
+            '[voice live] dropped ask_naota about the file just sent', main, 'a blocked duplicate leaves a log line'
         )
         self.assertNotIn(
             'call_lang=lang_mod.call_language(', main, 'every Live brain turn uses the fallback'

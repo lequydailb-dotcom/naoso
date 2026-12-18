@@ -130,7 +130,7 @@ check(
 )
 check(
     'route /inbox/read nhận danh sách ids',
-    'inbox.mark_read_many(p["ids"])' in (SERVER / 'main.py').read_text(encoding='utf-8'),
+    'inbox.mark_read_many(body["ids"])' in (SERVER / 'main.py').read_text(encoding='utf-8'),
 )
 inbox.doc_het()
 
@@ -323,7 +323,7 @@ check(
 _mp = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'cảnh báo ngân sách vào hòm với nhãn hệ thống',
-    '_notify_owner("", tin, kind="system", source="cost",' in _mp,
+    '"", _budget_message(state, spent, cap, braking), kind="system", source="cost",' in _mp,
 )  # includes its group for Naota Core
 
 _tk = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')

@@ -171,12 +171,12 @@ try:
     check(
         "both runners pass the step assistant's level (graph path and legacy path)",
         '**_step_reasoning_kw(agent_sysprompt, node.agent)' in src
-        and '**_step_reasoning_kw(_agent_sysprompt, agent_slug)' in src,
+        and '**_step_reasoning_kw(agent_prompt, agent_slug)' in src,
     )
     check(
         "both runners pass the verify assistant's level",
         '**_step_reasoning_kw(agent_sysprompt, node.verify_agent)' in src
-        and '**_step_reasoning_kw(_agent_sysprompt, verify_slug)' in src,
+        and '**_step_reasoning_kw(agent_prompt, verify_slug)' in src,
     )
 finally:
     main.cfgmod.read_settings = saved_read

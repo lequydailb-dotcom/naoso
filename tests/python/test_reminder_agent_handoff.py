@@ -101,7 +101,7 @@ check('AGENT_CLEAR gives the job back to Naota', out['ok'] and out['reminder']['
 src = inspect.getsource(reminders.RemindersFeature)
 check(
     'the route takes an agent form field',
-    'agent: str = Form(None)' in src and 'agent=agent)' in src,
+    'agent: str = Form(None)' in src and 'call=call,\n                agent=agent,\n            )' in src,
 )
 
 if fails:

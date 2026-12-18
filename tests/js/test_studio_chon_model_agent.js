@@ -34,11 +34,12 @@ function check(name, cond, extra) {
   if (!cond) fails.push(name);
 }
 
-// Bóc đúng thân editAgent để không bắt nhầm chỗ khác trong file.
-const i = SRC.indexOf('async function editAgent(');
-const j = SRC.indexOf('\n  function ', i);
+// Bóc đúng phần trình sửa trợ lý (chọn model, dựng form, editAgent) để không bắt nhầm chỗ khác.
+const i = SRC.indexOf('// ---------- Assistant model choice ----------');
+const j = SRC.indexOf('// ---------- Skill picker inside the assistant form', i);
 const FN = SRC.slice(i, j > i ? j : undefined);
-check('tìm thấy editAgent', i !== -1 && FN.length > 0);
+const EDIT = FN.slice(FN.indexOf('async function editAgent('));
+check('tìm thấy editAgent', i !== -1 && EDIT.length > 0 && FN.length > EDIT.length);
 // Bỏ dòng chú thích: canary phải soi MÃ CHẠY, không phải câu giải thích vì sao bỏ nó đi.
 const CHAY = FN.split('\n')
   .filter((l) => !l.trim().startsWith('//'))
@@ -46,53 +47,62 @@ const CHAY = FN.split('\n')
 
 // Hai lượt mạng nền của form (danh sách skill + /settings) nằm trong duLieuForm(): nó giữ
 // kết quả một lát vì trang Cộng sự dựng lại form này mỗi lần bấm sang một trợ lý khác.
-const k = SRC.indexOf('async function duLieuForm(');
-const FORM = SRC.slice(k, SRC.indexOf('\n  function quenForm', k));
+const k = SRC.indexOf('async function loadFormSources(');
+const FORM = SRC.slice(k, SRC.indexOf('\n\tfunction forgetFormCache', k));
 
 // ---- 1. Nguồn danh sách ----
 check(
-  'editAgent lấy dữ liệu form qua duLieuForm()',
-  k !== -1 && /Promise\.all\(\[duLieuForm\(\)/.test(FN),
+  'editAgent lấy dữ liệu form qua loadFormSources()',
+  k !== -1 && /Promise\.all\(\[loadFormSources\(\)/.test(EDIT),
 );
 check(
   'đọc /settings (cùng nguồn với trình chọn model chính)',
-  FORM.indexOf('api("/settings")') !== -1,
+  FORM.indexOf("requestJson('/settings')") !== -1,
 );
 check(
   'đọc /skills của đúng brain đang chọn',
-  /api\(`\/skills\?brain=\$\{encodeURIComponent\(b\)\}`\)/.test(FORM),
+  /requestJson\(`\/skills\?brain=\$\{encodeURIComponent\(brain\)\}`\)/.test(FORM) &&
+    /const brain = currentBrain\(\);/.test(FORM),
 );
 check(
   'bộ nhớ tạm khoá theo brain và có hạn dùng',
-  /_formCache\.brain === b/.test(FORM) && /FORM_TTL/.test(FORM),
+  /formCache\.brain === brain/.test(FORM) && /FORM_TTL/.test(FORM),
 );
-check('duyệt model.providers', /\(st\.model \|\| \{\}\)\.providers/.test(FN));
+check('duyệt model.providers', /\(settings\.model \|\| \{\}\)\.providers/.test(FN));
 check(
   'CANARY: không còn gõ cứng riêng hai nhà Claude + ChatGPT',
   CHAY.indexOf('provider=anthropic-cli') === -1,
 );
 
 // ---- 2. Lọc agent_ok, nhưng KHÔNG lọc configured ----
-check('lọc theo agent_ok để không bày lựa chọn hứa suông', /filter\(p => p\.agent_ok\)/.test(CHAY));
+check(
+  'lọc theo agent_ok để không bày lựa chọn hứa suông',
+  /filter\(\(p\) => p\.agent_ok\)/.test(CHAY),
+);
 check(
   'CANARY: không lọc `configured` nữa (nhà chưa cắm key phải hiện ra có ổ khoá)',
   CHAY.indexOf('p.agent_ok && p.configured') === -1,
 );
 check(
   'vẫn biết đã kết nối nhà nào để chọn câu dẫn phù hợp',
-  /const coKetNoi = provs\.some\(p => p\.configured\)/.test(CHAY),
+  /anyConnected: providers\.some\(\(p\) => p\.configured\)/.test(CHAY),
 );
 
 // ---- 3. Giá trị mang theo tên nhà ----
-check('có hằng ngăn cách provider::model', SRC.indexOf('const MODEL_SEP = "::"') !== -1);
-check('mỗi dòng model ghép kèm nhà', /const val = \(pid, m\) => pid \+ MODEL_SEP \+ m/.test(FN));
+check('có hằng ngăn cách provider::model', SRC.indexOf("const MODEL_SEP = '::'") !== -1);
+check(
+  'mỗi dòng model ghép kèm nhà',
+  /return this\.model \? this\.provider \+ MODEL_SEP \+ this\.model : '';/.test(FN),
+);
 check(
   'lưu thì tách ra thành model + model_provider',
-  FN.indexOf('model: mName, model_provider: mProv') !== -1,
+  /const \{ provider, model \} = splitModelValue\(box\.querySelector\('#agModel'\)\.value\);/.test(
+    FN,
+  ) && /model,\s*model_provider: provider,/.test(FN),
 );
 check(
   'tách bằng chỉ số ký tự đầu tiên (tên model có thể chứa dấu / hay :)',
-  FN.indexOf('raw.indexOf(MODEL_SEP)') !== -1,
+  FN.indexOf('value.indexOf(MODEL_SEP)') !== -1,
 );
 
 // ---- 4. Dùng CHUNG thân bảng với thanh model dưới khung chat ----
@@ -106,7 +116,7 @@ check(
 );
 check(
   'vẫn còn một ô mang id agModel để chỗ lưu đọc ra (nay là input ẩn)',
-  /id="agModel"/.test(FN) && FN.indexOf('box.querySelector("#agModel").value') !== -1,
+  /id="agModel"/.test(FN) && FN.indexOf("box.querySelector('#agModel').value") !== -1,
 );
 check(
   'model-list.js được nạp TRƯỚC studio.js trong index.html',
@@ -122,15 +132,16 @@ check(
 // ---- 5. Không làm hỏng agent cũ / model đã lưu ----
 check(
   'agent CŨ chỉ lưu tên model vẫn dò được đúng nhà (không nhảy về Mặc định)',
-  /const doanNha = \(m\) =>/.test(CHAY) && /a\.model_provider\) \|\| doanNha\(mModel\)/.test(CHAY),
+  /const providerOfModel = \(model\) =>/.test(CHAY) &&
+    /agent\.model_provider\) \|\| providerOfModel\(model\)/.test(CHAY),
 );
 check(
   "model đã lưu mà nhà đã ngắt vẫn nói rõ 'đang lưu' (khoá i18n studio.saved_suffix)",
-  CHAY.indexOf('t("studio.saved_suffix")') !== -1,
+  CHAY.indexOf("t('studio.saved_suffix')") !== -1,
 );
 check(
   'vẫn còn lựa chọn Mặc định (khoá i18n studio.model_default)',
-  CHAY.indexOf('t("studio.model_default")') !== -1,
+  CHAY.indexOf("t('studio.model_default')") !== -1,
 );
 
 // ---- 6. Một nhà lỗi không được kéo cả ô chọn chết; Codex vẫn ép lấy live ----
@@ -156,7 +167,7 @@ check(
 // ---- 7. Chưa kết nối nhà nào thì nói thẳng, không để ô trống khó hiểu ----
 check(
   'có câu dẫn khi chưa kết nối nhà nào (khoá i18n studio.model_none)',
-  CHAY.indexOf('t("studio.model_none")') !== -1,
+  CHAY.indexOf("t('studio.model_none')") !== -1,
 );
 
 console.log();

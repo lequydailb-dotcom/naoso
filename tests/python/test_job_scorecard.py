@@ -383,8 +383,9 @@ src = inspect.getsource(reminders)
 check(
     "a reminder is scored: nothing returned is the model's fault, an engine error is not, a stopped run says nothing",
     'job_scorecard.run(f"reminder:' in src
-    and 'if rem.get("id") in self._stopped:' in src
-    and '_score.fail(job_scorecard.CAUSE_OTHER' in src,
+    and 'if rid in self._stopped:' in src
+    and "rid = rem.get('id')" in src
+    and 'score.fail(job_scorecard.CAUSE_OTHER' in src,
 )
 src = inspect.getsource(tasks)
 check(

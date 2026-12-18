@@ -34,13 +34,15 @@ check(
 );
 check(
   'nút trong Cài đặt trợ lý (trang Cộng sự) cũng đi đường đó, đứng sẵn ở phạm vi trợ lý',
-  /opts\.host && window\.NaotaChatSide && window\.NaotaChatSide\.moTaiLieu\)\s*\n\s*window\.NaotaChatSide\.moTaiLieu\(a\.slug, a\.name \|\| a\.slug, "agent"\)/.test(
-    ST,
-  ),
+  /const side = window\.NaotaChatSide;\s*const title = agent\.name \|\| agent\.slug;/.test(ST) &&
+    /if \(inWorkspace && side && side\.moTaiLieu\) side\.moTaiLieu\(agent\.slug, title, 'agent'\);/.test(
+      ST,
+    ) &&
+    /wireAssetsButton\(box, agent, !!host\);/.test(ST),
 );
 check(
   'Studio (không có cuộc liên quan) vẫn mở ngăn riêng của trợ lý',
-  /window\.NaotaChatSide\.moKhungAgent\(a\.slug/.test(ST),
+  /else if \(side && side\.moKhungAgent\) side\.moKhungAgent\(agent\.slug, title\);/.test(ST),
 );
 
 // ---- 2. Công tắc ----

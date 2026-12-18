@@ -184,7 +184,10 @@ main.cfgmod.read_settings = _goc_cfg
 
 # /ws/voice-live dựng nhà cung cấp theo đường đã chọn
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
-seg = src[src.index('async def voice_live_ws') : src.index('async def voice_live_ws') + 4000]
+# The whole handler, up to the next top-level definition.
+seg_start = src.index('async def voice_live_ws')
+import re  # noqa: E402
+seg = src[seg_start : seg_start + re.search(r'\n(?:@|async def |def )', src[seg_start + 1 :]).start() + 1]
 check(
     '/ws/voice-live dùng voice_call.live_settings để chọn nhà cung cấp',
     'voice_call.live_settings(' in seg,

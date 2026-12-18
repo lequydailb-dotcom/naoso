@@ -56,7 +56,7 @@ for ten, nguon, tool_mac_dinh in (
     ):
         check(
             f'{ten}: có trần {bien} (mặc định {mac_dinh})',
-            re.search(rf'{bien}"\s*,\s*"{mac_dinh}"', nguon) is not None,
+            re.search(rf'{bien}["\']\s*,\s*["\']{mac_dinh}["\']', nguon) is not None,
         )
 
 # ---- 2. "0 = không giới hạn" phải là hành vi THẬT, không chỉ là con số trong mã ----
@@ -82,7 +82,7 @@ check(
 
 # ---- 2b. Hai trần đo SỰ IM LẶNG mặc định tắt, trần chờ TOOL thì không ----
 def _mac_dinh(nguon, bien):
-    m = re.search(rf'{bien}"\s*,\s*"([\d.]+)"', nguon)
+    m = re.search(rf'{bien}["\']\s*,\s*["\']([\d.]+)["\']', nguon)
     return float(m.group(1)) if m else -1
 
 
@@ -134,13 +134,13 @@ check(
     'tran, ly_do = IDLE' in than_query and 'tran, ly_do = FIRST_IDLE' in than_query,
 )
 
-check('CLI: có cờ đánh dấu đã nhận dòng đầu', '"dong_dau"' in cli)
-check('CLI: cờ khởi tạo là False', 'seen = {"dong_dau": False}' in cli)
-check('CLI: cờ được lật True trong vòng đọc stdout', 'seen["dong_dau"] = True' in cli)
-check('CLI: watchdog chọn trần theo cờ', 'seen["dong_dau"]' in than_watchdog_cli)
+check('CLI: có cờ đánh dấu đã nhận dòng đầu', "'dong_dau'" in cli)
+check('CLI: cờ khởi tạo là False', "seen = {'dong_dau': False}" in cli)
+check('CLI: cờ được lật True trong vòng đọc stdout', "seen['dong_dau'] = True" in cli)
+check('CLI: watchdog chọn trần theo cờ', "seen['dong_dau']" in than_watchdog_cli)
 check(
     'CLI: watchdog vẫn ưu tiên trần tool khi đang chạy tool',
-    'busy["n"] > 0' in than_watchdog_cli and 'TOOL_IDLE' in than_watchdog_cli,
+    "busy['n'] > 0" in than_watchdog_cli and 'TOOL_IDLE' in than_watchdog_cli,
 )
 
 # ---- 4. Thông báo phải chỉ được lối thoát mà người thường làm được ----
@@ -161,7 +161,9 @@ for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
 
 # ---- 6. Quy tắc cứng của dự án ----
 for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
-    doan = ''.join(re.findall(r'"[^"]*đã dừng để tránh treo[^"]*"', nguon))
+    doan = ''.join(
+        re.findall(r'"[^"]*đã dừng để tránh treo[^"]*"|\'[^\']*đã dừng để tránh treo[^\']*\'', nguon)
+    )
     check(f'{ten}: thông báo không có em/en dash', '—' not in doan and '–' not in doan)
 
 if _fails:

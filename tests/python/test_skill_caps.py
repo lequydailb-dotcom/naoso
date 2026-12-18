@@ -223,10 +223,10 @@ if _save_node is not None:
         and isinstance(n.value, ast.Call)
         and isinstance(n.value.func, ast.Attribute)
         and n.value.func.attr == 'validate_description'
-        and any(isinstance(t, ast.Name) and t.id == 'desc_err' for t in n.targets)
+        and any(isinstance(t, ast.Name) and t.id == 'description_error' for t in n.targets)
     ]
     check(
-        'POST /skills gọi validate_description và gán vào desc_err (AST, không tính ' 'chú thích)',
+        'POST /skills gọi validate_description và gán vào description_error (AST, không tính ' 'chú thích)',
         bool(_vd_assign),
     )
     # Chốt chặn: `if desc_err:` (tham chiếu TRẦN, bản đảo `if not desc_err` cố ý KHÔNG khớp)
@@ -240,12 +240,12 @@ if _save_node is not None:
         for n in _save_node.body
         if isinstance(n, ast.If)
         and isinstance(n.test, ast.Name)
-        and n.test.id == 'desc_err'
+        and n.test.id == 'description_error'
         and _returns_400(n)
     ]
     check(
-        "POST /skills có chốt chặn SỐNG 'if desc_err: return ...400' ngay ở thân hàm "
-        "(AST - trượt check này nếu chốt bị comment lại, bị đảo thành 'if not desc_err', "
+        "POST /skills có chốt chặn SỐNG 'if description_error: return ...400' ngay ở thân hàm "
+        "(AST - trượt check này nếu chốt bị comment lại, bị đảo thành 'if not description_error', "
         "return bị bọc trong nhánh chết như 'if False:', hoặc chốt bị dời vào hàm con "
         'không ai gọi)',
         bool(_guards),

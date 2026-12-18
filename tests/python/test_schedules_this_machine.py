@@ -37,11 +37,11 @@ check('switch back on', main.schedules_run_here() is True)
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'reminder tick is gated',
-    'if schedules_run_here():\n                        await reminders_feature.tick()' in src,
+    'if schedules_run_here():\n        await reminders_feature.tick()' in src,
 )
 check(
     'loop tick is gated',
-    'if schedules_run_here():\n                        await loop_feature.tick()' in src,
+    'if schedules_run_here():\n        await loop_feature.tick()' in src,
 )
 
 if _fails:

@@ -1,13 +1,14 @@
-"""Test collect_turn_files bắt được file NHÚNG dạng đường dẫn TƯƠNG ĐỐI trong vault
-(vd ảnh Naota tạo: ![](attachments/x.png)) để tự đính kèm về ĐÚNG phiên chat. Chạy tay / CI:
+"""collect_turn_files picks up files EMBEDDED by a RELATIVE vault path and attaches them to the right chat.
 
     python tests/run.py turn_files
 
-KHÔNG mạng. Hồi quy cho lỗi: ảnh Naota tạo (lưu attachments/ dạng path tương đối) không
-được auto-attach nên engine phải curl -> rơi về ID Telegram đầu tiên (chủ bot).
+No network. Regression: images Naota creates are saved under attachments/ and referenced by a
+relative path such as ![](attachments/x.png). They were not attached automatically, so the
+engine had to curl them itself and ended up sending to the first Telegram ID it knew (the bot
+owner) instead of the person in the chat.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import os
 import sys
 import tempfile
@@ -20,142 +21,149 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-turnfile
 import channel_context  # noqa: E402
 from telegram_bot import TelegramBot  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-# ---- Vault tạm với attachments/ + 1 ảnh vừa tạo ----
+PNG_HEADER = b'\x89PNG\r\n\x1a\n'
+
+
+def fake_png(path, filler):
+    """A tiny file that passes is_file() with a non-zero size."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(PNG_HEADER + filler)
+    return path
+
+
+def norm(path):
+    return os.path.normpath(str(path))
+
+
 vault = Path(tempfile.mkdtemp(prefix='naota-vault-'))
-adir = vault / 'attachments'
-adir.mkdir(parents=True, exist_ok=True)
-img = adir / 'naota-img-20260720-abc123.png'
-img.write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 64)  # PNG giả, đủ để is_file + size > 0
-img_abs = os.path.normpath(str(img))
-t0 = time.time() - 1  # ảnh vừa tạo (mtime >= t0-2)
+turn_started = time.time() - 1  # files modified after (turn_started - 2) count as new
 
-# ---- 1. NHÚNG đường dẫn tương đối trong vault -> resolve ra abs path ----
-reply = f'Đã tạo ảnh con mèo cho anh nhé ![con mèo](attachments/{img.name})'
-out = channel_context.collect_turn_files(reply, [], t0, cwd=os.getcwd(), vault_root=str(vault))
+
+def files_in_reply(reply, with_vault=True):
+    """Run the collector on `reply` and return the normalised paths it found."""
+    extra = {'vault_root': str(vault)} if with_vault else {}
+    found = channel_context.collect_turn_files(reply, [], turn_started, cwd=os.getcwd(), **extra)
+    return [norm(p) for p in found]
+
+
+new_image = fake_png(vault / 'attachments' / 'naota-img-20260720-abc123.png', b'0' * 64)
+relative_reply = f'Đã tạo ảnh con mèo cho anh nhé ![con mèo](attachments/{new_image.name})'
+
+# 1. A relative embed inside the vault resolves to the absolute file.
 check(
-    'nhúng tương đối: bắt được ảnh trong attachments', img_abs in [os.path.normpath(p) for p in out]
+    'nhúng tương đối: bắt được ảnh trong attachments',
+    norm(new_image) in files_in_reply(relative_reply),
 )
 
-# ---- 2. Không có vault_root -> KHÔNG đoán bừa (giữ hành vi cũ, an toàn) ----
-out2 = channel_context.collect_turn_files(reply, [], t0, cwd=os.getcwd())
-check('không vault_root: bỏ qua path tương đối', img_abs not in [os.path.normpath(p) for p in out2])
-
-# ---- 3. Đường dẫn TUYỆT ĐỐI vẫn hoạt động như cũ (không hồi quy) ----
-reply_abs = f'File nằm ở {img_abs}'
-out3 = channel_context.collect_turn_files(reply_abs, [], t0, cwd=os.getcwd(), vault_root=str(vault))
-check('path tuyệt đối vẫn bắt', img_abs in [os.path.normpath(p) for p in out3])
-
-# ---- 4. URL http(s) trong markdown KHÔNG bị coi là file ----
-reply_url = 'Xem tại ![logo](https://example.com/logo.png) nhé'
-out4 = channel_context.collect_turn_files(reply_url, [], t0, cwd=os.getcwd(), vault_root=str(vault))
-check('URL không bị thu làm file', out4 == [])
-
-# ---- 5. Chống thoát vault: ../ ra ngoài KHÔNG được nhận ----
-outside = Path(tempfile.mkdtemp(prefix='naota-outside-')) / 'secret.txt'
-outside.write_text('bí mật', encoding='utf-8')
-rel_escape = os.path.relpath(outside, vault).replace(os.sep, '/')
-reply_escape = f'tài liệu ![x]({rel_escape})'
-out5 = channel_context.collect_turn_files(
-    reply_escape, [], t0, cwd=os.getcwd(), vault_root=str(vault)
+# 2. Without a vault root there is nothing safe to resolve against, so no guessing.
+check(
+    'không vault_root: bỏ qua path tương đối',
+    norm(new_image) not in files_in_reply(relative_reply, with_vault=False),
 )
+
+# 3. Absolute paths keep working as before.
+check('path tuyệt đối vẫn bắt', norm(new_image) in files_in_reply(f'File nằm ở {norm(new_image)}'))
+
+# 4. An http(s) image in markdown is not a local file.
+check(
+    'URL không bị thu làm file',
+    files_in_reply('Xem tại ![logo](https://example.com/logo.png) nhé') == [],
+)
+
+# 5. A ../ path that climbs out of the vault is refused.
+outside_file = Path(tempfile.mkdtemp(prefix='naota-outside-')) / 'secret.txt'
+outside_file.write_text('bí mật', encoding='utf-8')
+escaping_path = os.path.relpath(outside_file, vault).replace(os.sep, '/')
 check(
     'chống thoát vault: ../ ra ngoài bị chặn',
-    os.path.normpath(str(outside)) not in [os.path.normpath(p) for p in out5],
+    norm(outside_file) not in files_in_reply(f'tài liệu ![x]({escaping_path})'),
 )
 
-# ---- 6. File cũ (mtime trước lượt) KHÔNG bị gửi lại ----
-old_img = adir / 'cu.png'
-old_img.write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 32)
-os.utime(old_img, (t0 - 100, t0 - 100))
-reply_old = f'ảnh cũ ![cu](attachments/{old_img.name})'
-out6 = channel_context.collect_turn_files(reply_old, [], t0, cwd=os.getcwd(), vault_root=str(vault))
+# 6. A file older than the turn is not sent again.
+stale_image = fake_png(vault / 'attachments' / 'cu.png', b'0' * 32)
+os.utime(stale_image, (turn_started - 100, turn_started - 100))
 check(
     'file cũ không auto-gửi lại',
-    os.path.normpath(str(old_img)) not in [os.path.normpath(p) for p in out6],
+    norm(stale_image) not in files_in_reply(f'ảnh cũ ![cu](attachments/{stale_image.name})'),
 )
 
-# ---- 7. Hồi quy thật: folder "99 - Attachments" có khoảng trắng (ChatGPT/Codex Telegram) ----
-numbered = vault / '99 - Attachments'
-numbered.mkdir(parents=True, exist_ok=True)
-social = numbered / 'claude-workforce-vietnamese-4x5.png'
-social.write_bytes(b'\x89PNG\r\n\x1a\n' + b'1' * 64)
-reply_spaces = (
-    '![claude workforce tiếng việt](99 - Attachments/claude-workforce-vietnamese-4x5.png)'
-)
-out7 = channel_context.collect_turn_files(
-    reply_spaces, [], t0, cwd=os.getcwd(), vault_root=str(vault)
-)
-social_abs = os.path.normpath(str(social))
-check('markdown path có khoảng trắng được bắt', social_abs in [os.path.normpath(p) for p in out7])
-
-# ---- 8. Khi file đã attach, bỏ Markdown local khỏi text để Telegram chỉ hiện ảnh thật ----
-clean = channel_context.strip_attached_media(reply_spaces, out7, str(vault))
-check('đã attach thì bỏ markdown ảnh local', clean == '')
-mixed = 'Đã tạo ảnh cho anh:\n' + reply_spaces
-clean_mixed = channel_context.strip_attached_media(mixed, out7, str(vault))
-check('giữ phần lời, chỉ bỏ markdown ảnh', clean_mixed == 'Đã tạo ảnh cho anh:')
-
-# ---- 9. Path bọc <> cũng hoạt động; ảnh URL/link thường không bị xoá ----
-reply_angle = '![ảnh](<99 - Attachments/claude-workforce-vietnamese-4x5.png>)'
-out8 = channel_context.collect_turn_files(
-    reply_angle, [], t0, cwd=os.getcwd(), vault_root=str(vault)
+# 7. Real regression: a "99 - Attachments" folder with spaces (ChatGPT/Codex over Telegram).
+SPACED_REL = '99 - Attachments/claude-workforce-vietnamese-4x5.png'
+spaced_image = fake_png(vault / SPACED_REL, b'1' * 64)
+spaced_reply = f'![claude workforce tiếng việt]({SPACED_REL})'
+spaced_found = channel_context.collect_turn_files(
+    spaced_reply, [], turn_started, cwd=os.getcwd(), vault_root=str(vault)
 )
 check(
+    'markdown path có khoảng trắng được bắt',
+    norm(spaced_image) in [norm(p) for p in spaced_found],
+)
+
+
+def strip_attached(text):
+    return channel_context.strip_attached_media(text, spaced_found, str(vault))
+
+
+# 8. Once attached, the local image markdown leaves the text so Telegram shows only the photo.
+check('đã attach thì bỏ markdown ảnh local', strip_attached(spaced_reply) == '')
+check(
+    'giữ phần lời, chỉ bỏ markdown ảnh',
+    strip_attached('Đã tạo ảnh cho anh:\n' + spaced_reply) == 'Đã tạo ảnh cho anh:',
+)
+
+# 9. An <angle-bracketed> path also works; web images and plain links stay in the text.
+check(
     'markdown path có khoảng trắng bọc <> được bắt',
-    social_abs in [os.path.normpath(p) for p in out8],
+    norm(spaced_image) in files_in_reply(f'![ảnh](<{SPACED_REL}>)'),
 )
-keep_url = channel_context.strip_attached_media(
-    '![ảnh web](https://example.com/a.png)', out7, str(vault)
+WEB_IMAGE = '![ảnh web](https://example.com/a.png)'
+check('ảnh URL không bị xoá', strip_attached(WEB_IMAGE) == WEB_IMAGE)
+check(
+    'link thường không bị xoá', strip_attached(f'[mở file]({SPACED_REL})').startswith('[mở file]')
 )
-check('ảnh URL không bị xoá', keep_url == '![ảnh web](https://example.com/a.png)')
-keep_link = channel_context.strip_attached_media(
-    '[mở file](99 - Attachments/claude-workforce-vietnamese-4x5.png)', out7, str(vault)
-)
-check('link thường không bị xoá', keep_link.startswith('[mở file]'))
 
-# ---- 10. Reply chỉ còn file: Telegram không gửi tin "(không có nội dung)" trước ảnh ----
-sent_text, sent_files = [], []
+# 10. A reply that is only a file: Telegram must not send an empty-text message before it.
+texts_sent = []
+files_sent = []
 
 
-async def _answer_file_only(text, meta, progress):
-    return {'text': '', 'files': [str(social)]}
+async def answer_with_file_only(text, meta, progress):
+    return {'text': '', 'files': [str(spaced_image)]}
 
 
-bot = TelegramBot('fake-token', '123', _answer_file_only)
-
-
-async def _noop(*args, **kwargs):
+async def do_nothing(*args, **kwargs):
     return None
 
 
-async def _capture_text(client, chat, text, reply_markup=None):
-    sent_text.append(text)
+async def record_text(client, chat, text, reply_markup=None):
+    texts_sent.append(text)
 
 
-async def _capture_file(path, caption='', chat=None):
-    sent_files.append((path, chat))
+async def record_file(path, caption='', chat=None):
+    files_sent.append((path, chat))
     return True, ''
 
 
-bot._typing = _noop
-bot._send_status = _noop
-bot._del_msg = _noop
-bot._send = _capture_text
-bot.send_file = _capture_file
+bot = TelegramBot('fake-token', '123', answer_with_file_only)
+bot._typing = do_nothing
+bot._send_status = do_nothing
+bot._del_msg = do_nothing
+bot._send = record_text
+bot.send_file = record_file
 asyncio.run(bot._handle_turn(object(), '123', 'tạo ảnh', {'chat_id': '123'}))
-check('reply chỉ có file: không gửi text rỗng', sent_text == [])
-check('reply chỉ có file: vẫn gửi ảnh đúng chat', sent_files == [(str(social), '123')])
+check('reply chỉ có file: không gửi text rỗng', texts_sent == [])
+check('reply chỉ có file: vẫn gửi ảnh đúng chat', files_sent == [(str(spaced_image), '123')])
 
-if _fails:
-    print(f'\nFAIL - {len(_fails)} test: {_fails}')
+if failures:
+    print(f'\nFAIL - {len(failures)} test: {failures}')
     sys.exit(1)
 print('\nOK - test_turn_files: tất cả pass')

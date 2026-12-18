@@ -1,8 +1,9 @@
-"""Every dashboard answer can ring the phone, but not when the owner is looking at that chat (owner 2026-11-17).
+"""A finished dashboard answer may buzz the phone, except while the owner is reading that very chat (owner 2026-11-17).
 
-"After you answer, notify me, but only when I left for another app; still notify when I opened another chat in the
-dashboard." The bell switch `push.turn_done` = "all" makes every turn push; the service worker asks the tab in front
-which chat it shows and stays quiet only for that chat.
+The owner's wish: be told when an answer is done, but only after switching to another app, and
+still be told when another chat in the dashboard is open. Setting the bell option
+`push.turn_done` to "all" pushes on every turn; the service worker then asks the visible tab
+which chat it is showing and keeps quiet only for that one.
 
     python tests/run.py turn_done_every
 """
@@ -18,75 +19,103 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-tde-')
 import turn_done_notice as N  # noqa: E402
 import webpush  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    shown = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failures.append(label)
 
 
-# --- the switch ---
+def read_source(path):
+    return path.read_text(encoding='utf-8')
+
+
+# The setting itself.
 check('off by default', not N.every_turn({}))
 check("'long' keeps the old rule", not N.every_turn({'push': {'turn_done': 'long'}}))
 check("'all' turns it on", N.every_turn({'push': {'turn_done': 'all'}}))
 
-# --- push body: one plain line ---
-raw = '### Kết luận\n**Kiwi** là [trái cây](x.md) có [[Wiki|vitamin C]] cao.\n- ý 1\n```py\nprint(1)\n```'
-got = N.push_text(raw)
-check(
-    'markdown stripped to one line', got == 'Kết luận Kiwi là trái cây có vitamin C cao. ý 1', got
+# The notification body is a single plain line.
+markdown_answer = (
+    '### Kết luận\n**Kiwi** là [trái cây](x.md) có [[Wiki|vitamin C]] cao.\n'
+    '- ý 1\n```py\nprint(1)\n```'
 )
-long = N.push_text('a ' * 500)
-check('a long answer is cut', len(long) <= N.PUSH_BODY and long.endswith('...'), len(long))
+flattened = N.push_text(markdown_answer)
+check(
+    'markdown stripped to one line',
+    flattened == 'Kết luận Kiwi là trái cây có vitamin C cao. ý 1',
+    flattened,
+)
+shortened = N.push_text('a ' * 500)
+check(
+    'a long answer is cut',
+    len(shortened) <= N.PUSH_BODY and shortened.endswith('...'),
+    len(shortened),
+)
 check('an empty answer gives nothing', N.push_text('  \n ') == '')
 
-# --- the push names the chat so the service worker can tell chats apart ---
-sent = []
+# The push names its chat so the service worker can tell chats apart. Encryption is the
+# last step before the network, so the fake records the payload there and bails out.
+payloads = []
 webpush.danh_sach_sub = lambda: [
     {'endpoint': 'https://fcm.googleapis.com/x', 'p256dh': 'k', 'auth': 'a'}
 ]
 
 
-def fake_encrypt(payload, *_a):
-    sent.append(payload.decode('utf-8'))
+def capture_then_stop(payload, *_rest):
+    payloads.append(payload.decode('utf-8'))
     raise RuntimeError('stop before the network')
 
 
-webpush.ma_hoa = fake_encrypt
+webpush.ma_hoa = capture_then_stop
 asyncio.run(
     webpush.gui_het('Naota', 'hi', '/?mo_phien=s1', tag='t', quiet_if_visible=True, session_id='s1')
 )
 check(
     'payload carries the chat id',
-    sent and '"session_id": "s1"' in sent[0] and '"quiet_if_visible": true' in sent[0],
-    sent[:1],
+    payloads and '"session_id": "s1"' in payloads[0] and '"quiet_if_visible": true' in payloads[0],
+    payloads[:1],
 )
-sent.clear()
+payloads.clear()
 asyncio.run(webpush.gui_het('Naota', 'hi', '/', tag='t'))
-check('an ordinary push carries no chat id', sent and 'session_id' not in sent[0], sent[:1])
+check(
+    'an ordinary push carries no chat id',
+    payloads and 'session_id' not in payloads[0],
+    payloads[:1],
+)
 
-# --- wiring in the files the browser runs ---
-sw = (ROOT / 'dashboard' / 'sw.js').read_text(encoding='utf-8')
-push_js = (ROOT / 'dashboard' / 'push.js').read_text(encoding='utf-8')
-noti = (ROOT / 'dashboard' / 'notifications.js').read_text(encoding='utf-8')
-main = (SERVER / 'main.py').read_text(encoding='utf-8')
-check('sw asks the tab which chat it shows', 'naota-which-session' in sw and 'd.session_id' in sw)
-check('sw keeps the old rule for a tab that does not answer', 'sid === null' in sw)
+# The browser-side files and the server have to be wired up to match.
+service_worker = read_source(ROOT / 'dashboard' / 'sw.js')
+push_js = read_source(ROOT / 'dashboard' / 'push.js')
+notifications_js = read_source(ROOT / 'dashboard' / 'notifications.js')
+main_py = read_source(SERVER / 'main.py')
+check(
+    'sw asks the tab which chat it shows',
+    'naota-which-session' in service_worker and 'd.session_id' in service_worker,
+)
+check('sw keeps the old rule for a tab that does not answer', 'sid === null' in service_worker)
 check(
     'the tab answers with its chat',
     'naota-which-session' in push_js and 'NaotaSessions.current()' in push_js,
 )
-check('a tap opens the chat', 'mo_phien' in noti and 'NaotaSessions.open(sid)' in noti)
-check('the bell has the switch', 'notificationPushEvery' in noti and 'turn_done' in noti)
-check('server saves the switch', '["turn_done"] = "all" if' in main)
+check(
+    'a tap opens the chat',
+    'mo_phien' in notifications_js and 'NaotaSessions.open(sid)' in notifications_js,
+)
+check(
+    'the bell has the switch',
+    'notificationPushEvery' in notifications_js and 'turn_done' in notifications_js,
+)
+check('server saves the switch', '["turn_done"] = "all" if' in main_py)
 check(
     'a short turn pushes when the switch is on',
-    'return _bao_luot_xong_ngan(conv_sid, text)' in main,
+    'return _bao_luot_xong_ngan(conv_sid, answer)' in main_py,
 )
 
-if fails:
-    print(f"\nFAIL - test_turn_done_every: {len(fails)}: {', '.join(fails)}")
+if failures:
+    print(f'\nFAIL - test_turn_done_every: {len(failures)}: {", ".join(failures)}')
     raise SystemExit(1)
 print('\nOK - test_turn_done_every: all pass')

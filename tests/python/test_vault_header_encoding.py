@@ -1,10 +1,12 @@
-"""A brain with an accented name keeps the hub's tools on every engine.
+"""A brain whose name has accents keeps the hub's tools on every engine.
 
-Every place that writes the X-Naota-Vault header must send an ASCII value that the hub maps back to that brain. HTTP
-header values are ASCII: with a raw accented path ("Công việc IEG") Claude Code dropped the whole naota MCP server, so
-the owner's chats and background runs lost every hub tool. Only the Codex override encoded the value; the Claude and
-Antigravity config files, the Grok and Antigravity hub entries of owner chats, and the Grok and Antigravity background
-engines all sent it raw. The last check stops a new writer from skipping the shared helper.
+Whatever writes the X-Naota-Vault header has to send an ASCII value that the hub can map back
+to the brain. Header values are ASCII only: given a raw accented path ("Công việc IEG"), Claude
+Code dropped the entire naota MCP server, and the owner's chats and background runs lost every
+hub tool. Only the Codex override used to encode the value; the Claude and Antigravity config
+files, the Grok and Antigravity hub entries of owner chats and the Grok and Antigravity
+background engines all sent it raw. The final check keeps any new writer from bypassing the
+shared helper.
 
     python tests/run.py vault_header_encoding
 """
@@ -16,11 +18,12 @@ import re
 import tempfile
 import types
 from pathlib import Path
+from unittest.mock import patch
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-vault-header-'))
-os.environ.setdefault('NAOTA_STATE_DIR', str(_TMP / 'state'))
-os.environ.setdefault('NAOTA_SESSIONS_DB', str(_TMP / 'conversations.db'))
-(_TMP / 'state').mkdir(parents=True, exist_ok=True)
+WORK_DIR = Path(tempfile.mkdtemp(prefix='naota-vault-header-'))
+os.environ.setdefault('NAOTA_STATE_DIR', str(WORK_DIR / 'state'))
+os.environ.setdefault('NAOTA_SESSIONS_DB', str(WORK_DIR / 'conversations.db'))
+(WORK_DIR / 'state').mkdir(parents=True, exist_ok=True)
 
 import main  # noqa: E402
 import mcp_hub  # noqa: E402
@@ -28,26 +31,24 @@ import aux_engine  # noqa: E402
 import grok_cli  # noqa: E402
 import antigravity_cli  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  [{str(extra)[:300]}]' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    shown = f'  [{str(detail)[:300]}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failures.append(label)
 
 
-accented = _TMP / 'brains' / 'Công việc IEG'
-plain = _TMP / 'brains' / 'My Journal'
-for folder in (accented, plain):
+ACCENTED_BRAIN = WORK_DIR / 'brains' / 'Công việc IEG'
+PLAIN_BRAIN = WORK_DIR / 'brains' / 'My Journal'
+for folder in (ACCENTED_BRAIN, PLAIN_BRAIN):
     folder.mkdir(parents=True, exist_ok=True)
 
 
-def check_header(where, value, folder=accented):
+def check_header(where, value, folder=ACCENTED_BRAIN):
+    """The value must be ASCII and resolve back to `folder` through the hub."""
     check(f'{where}: the header value is ASCII', isinstance(value, str) and value.isascii(), value)
     root, source, broken = mcp_hub.resolve_vault(value)
     check(
@@ -57,107 +58,96 @@ def check_header(where, value, folder=accented):
     )
 
 
-# ---- The helper itself.
+def vault_header_of(entry):
+    return ((entry or {}).get('headers') or {}).get('X-Naota-Vault')
+
+
+def naota_server_in(config_path):
+    return json.loads(Path(config_path).read_text(encoding='utf-8'))['mcpServers']['naota']
+
+
+# The helper itself.
 check(
     'an ASCII brain path is sent unchanged',
-    mcp_hub.vault_header_value(str(plain)) == str(plain.resolve()),
+    mcp_hub.vault_header_value(str(PLAIN_BRAIN)) == str(PLAIN_BRAIN.resolve()),
 )
-check('CANARY: the accented brain path really is not ASCII', not str(accented.resolve()).isascii())
-check_header('vault_header_value', mcp_hub.vault_header_value(str(accented)))
-
-captured = {}
-saved = (
-    mcp_hub._has_connections,
-    main._hub_enabled,
-    grok_cli.ghi_mcp_settings,
-    antigravity_cli.ghi_mcp_settings,
+check(
+    'CANARY: the accented brain path really is not ASCII',
+    not str(ACCENTED_BRAIN.resolve()).isascii(),
 )
-try:
-    mcp_hub._has_connections = lambda: True
-    main._hub_enabled = lambda: True
-    grok_cli.ghi_mcp_settings = lambda root, hub: captured.__setitem__('grok', hub)
-    antigravity_cli.ghi_mcp_settings = lambda root, hub: captured.__setitem__('agy', hub)
+check_header('vault_header_value', mcp_hub.vault_header_value(str(ACCENTED_BRAIN)))
 
-    # ---- Claude Code config file (owner chats, bots, background runs on the Claude engine).
-    p = mcp_hub.claude_config_path('full', str(accented))
-    hdr = json.loads(Path(p).read_text(encoding='utf-8'))['mcpServers']['naota']['headers']
-    check_header('claude_config_path', hdr.get('X-Naota-Vault'))
-    p_plain = mcp_hub.claude_config_path('full', str(plain))
-    check('claude_config_path: each brain still gets its own file', p != p_plain)
-
-    # ---- Antigravity per-brain config file.
-    p = mcp_hub.antigravity_config_path('full', str(accented))
-    entry = json.loads(Path(p).read_text(encoding='utf-8'))['mcpServers']['naota']
-    check_header('antigravity_config_path', (entry.get('headers') or {}).get('X-Naota-Vault'))
-
-    # ---- Grok and Antigravity hub entries of owner chats.
-    main._apply_grok_hub(types.SimpleNamespace(cwd=None), str(accented), 'full')
+# The CLI settings writers are swapped for recorders so each hub entry can be inspected.
+written_hub = {}
+with (
+    patch.object(mcp_hub, '_has_connections', lambda: True),
+    patch.object(main, '_hub_enabled', lambda: True),
+    patch.object(
+        grok_cli, 'ghi_mcp_settings', lambda root, hub: written_hub.__setitem__('grok', hub)
+    ),
+    patch.object(
+        antigravity_cli, 'ghi_mcp_settings', lambda root, hub: written_hub.__setitem__('agy', hub)
+    ),
+):
+    # Claude Code config file (owner chats, bots and background runs on the Claude engine).
+    accented_config = mcp_hub.claude_config_path('full', str(ACCENTED_BRAIN))
     check_header(
-        '_apply_grok_hub', ((captured.get('grok') or {}).get('headers') or {}).get('X-Naota-Vault')
+        'claude_config_path', naota_server_in(accented_config)['headers'].get('X-Naota-Vault')
     )
-    cli = types.SimpleNamespace(cwd=None)
-    main._apply_antigravity_hub(cli, str(accented), 'full')
-    check_header(
-        '_apply_antigravity_hub',
-        ((captured.get('agy') or {}).get('headers') or {}).get('X-Naota-Vault'),
-    )
+    plain_config = mcp_hub.claude_config_path('full', str(PLAIN_BRAIN))
+    check('claude_config_path: each brain still gets its own file', accented_config != plain_config)
+
+    # Antigravity's per-brain config file.
+    agy_config = mcp_hub.antigravity_config_path('full', str(ACCENTED_BRAIN))
+    check_header('antigravity_config_path', vault_header_of(naota_server_in(agy_config)))
+
+    # Hub entries that owner chats hand to Grok and Antigravity.
+    main._apply_grok_hub(types.SimpleNamespace(cwd=None), str(ACCENTED_BRAIN), 'full')
+    check_header('_apply_grok_hub', vault_header_of(written_hub.get('grok')))
+    agy_cli = types.SimpleNamespace(cwd=None)
+    main._apply_antigravity_hub(agy_cli, str(ACCENTED_BRAIN), 'full')
+    check_header('_apply_antigravity_hub', vault_header_of(written_hub.get('agy')))
     check_header(
         '_apply_antigravity_hub: the entry handed to agy acp',
-        ((getattr(cli, 'hub_entry', None) or {}).get('headers') or {}).get('X-Naota-Vault'),
+        vault_header_of(getattr(agy_cli, 'hub_entry', None)),
     )
 
-    # ---- Grok and Antigravity background engines.
-    captured.clear()
-    owner = types.SimpleNamespace(
-        naota_vault=str(accented),
-        cwd=str(accented),
+    # Grok and Antigravity as background engines.
+    written_hub.clear()
+    background_owner = types.SimpleNamespace(
+        naota_vault=str(ACCENTED_BRAIN),
+        cwd=str(ACCENTED_BRAIN),
         tag='aux',
         system_prompt=None,
         naota_mode='full',
     )
-    aux_engine._build_grok({}, owner, 'full', 'aux')
-    check_header(
-        'aux_engine._build_grok',
-        ((captured.get('grok') or {}).get('headers') or {}).get('X-Naota-Vault'),
-    )
-    aux_engine._build_antigravity({}, owner, 'full', 'aux')
-    check_header(
-        'aux_engine._build_antigravity',
-        ((captured.get('agy') or {}).get('headers') or {}).get('X-Naota-Vault'),
-    )
-finally:
-    (
-        mcp_hub._has_connections,
-        main._hub_enabled,
-        grok_cli.ghi_mcp_settings,
-        antigravity_cli.ghi_mcp_settings,
-    ) = saved
+    aux_engine._build_grok({}, background_owner, 'full', 'aux')
+    check_header('aux_engine._build_grok', vault_header_of(written_hub.get('grok')))
+    aux_engine._build_antigravity({}, background_owner, 'full', 'aux')
+    check_header('aux_engine._build_antigravity', vault_header_of(written_hub.get('agy')))
 
-# ---- Codex override (already encoded before; it now shares the helper).
-override = mcp_hub.codex_vault_override(str(accented))
-value = override.split('=', 1)[1].strip().strip('"').replace('\\\\', '\\')
-check_header('codex_vault_override', value)
+# The Codex override was already encoded; it now goes through the same helper.
+codex_override = mcp_hub.codex_vault_override(str(ACCENTED_BRAIN))
+override_value = codex_override.split('=', 1)[1].strip().strip('"').replace('\\\\', '\\')
+check_header('codex_vault_override', override_value)
 
-# ---- No writer of the header bypasses the helper.
-writer = re.compile(r"""["']X-Naota-Vault["'](?:\]\s*=(?!=)|\s*:)\s*(.+)""")
-raw_writers = []
-for path in sorted(SERVER.rglob('*.py')):
-    for no, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
-        m = writer.search(line)
-        if (
-            m
-            and 'vault_header_value(' not in m.group(1)
-            and 'encode_vault_header(' not in m.group(1)
-        ):
-            raw_writers.append(f'{path.relative_to(SERVER)}:{no}')
+# Scan server/ for any line that assigns the header without one of the two helpers.
+HEADER_ASSIGNMENT = re.compile(r"""["']X-Naota-Vault["'](?:\]\s*=(?!=)|\s*:)\s*(.+)""")
+SAFE_HELPERS = ('vault_header_value(', 'encode_vault_header(')
+unencoded_writers = []
+for source_file in sorted(SERVER.rglob('*.py')):
+    for line_no, line in enumerate(source_file.read_text(encoding='utf-8').splitlines(), 1):
+        found = HEADER_ASSIGNMENT.search(line)
+        if found and not any(helper in found.group(1) for helper in SAFE_HELPERS):
+            unencoded_writers.append(f'{source_file.relative_to(SERVER)}:{line_no}')
 check(
     'every X-Naota-Vault writer in server/ goes through vault_header_value or encode_vault_header',
-    not raw_writers,
-    raw_writers,
+    not unencoded_writers,
+    unencoded_writers,
 )
 
 print()
-if fails:
-    print(f'FAILED: {len(fails)}')
+if failures:
+    print(f'FAILED: {len(failures)}')
     raise SystemExit(1)
 print('ALL PASS')

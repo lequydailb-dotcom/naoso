@@ -113,15 +113,15 @@ check(
 );
 check(
   'server: ask_naota chạy nền bằng create_task, không await trong vòng đọc',
-  /asyncio\.create_task\(_run_tool\(ev\)\)/.test(main),
+  /call\.track\(on_tool_call\(event\)\)/.test(main) && /task = asyncio\.create_task\(coro\)/.test(main),
 );
 check(
   'server: nhận khung context và played',
-  /d\.get\("type"\) == "context"/.test(main) && /d\.get\("type"\) == "played"/.test(main),
+  /kind == "context"/.test(main) && /kind == "played"/.test(main),
 );
 check(
   'server: goaway -> reconnect',
-  /if ev\.get\("type"\) == "goaway":/.test(main) && /await prov\.reconnect\(\)/.test(main),
+  /if event\.get\("type"\) == "goaway":/.test(main) && /await prov\.reconnect\(\)/.test(main),
 );
 
 // 4

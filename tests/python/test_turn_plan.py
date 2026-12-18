@@ -208,7 +208,7 @@ check(
 steer_src = (SERVER / 'codex_steer.py').read_text(encoding='utf-8')
 check('codex_steer: turn/plan/updated is read', 'method == "turn/plan/updated"' in steer_src)
 cli_src = (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
-check('codex exec: todo_list items are passed on', '"name": "todo_list"' in cli_src)
+check('codex exec: todo_list items are passed on', "'name': 'todo_list'" in cli_src)
 
 print('\n' + (f'{len(fails)} FAIL' if fails else 'All green'))
 raise SystemExit(1 if fails else 0)

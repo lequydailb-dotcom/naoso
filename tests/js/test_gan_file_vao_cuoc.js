@@ -196,7 +196,7 @@ check(
 // Dọn mất tài liệu người dùng gắn vào là để lại một hàng trỏ vào hư không.
 check(
   'media_gc giữ lại file gắn tay của cuộc',
-  /all_project_file_paths\(\)\s*\n?\s*\| get_store\(\)\.all_session_file_paths\(\)/.test(PY),
+  /(get_store\(\)|store)\.all_project_file_paths\(\)\s*\n?\s*\| (get_store\(\)|store)\.all_session_file_paths\(\)/.test(PY),
 );
 
 // ============================================================

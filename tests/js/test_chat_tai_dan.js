@@ -194,29 +194,30 @@ check('console.js xuất pager ra cho module khác', /window\.NaotaPager = pager
 check('pager nhận được cả Node lẫn chuỗi HTML', /if \((\w+) && \1\.nodeType\)/.test(CONSOLE));
 check(
   'trang Kỹ năng gọi pager dùng chung, không tự viết bản thứ hai',
-  /window\.NaotaPager\(box, list, SK_MOI_TRANG, veTrang[,)]/.test(STUDIO),
+  /window\.NaotaPager\(holder, shown, SKILLS_PER_PAGE, cardsFor[,)]/.test(STUDIO),
 );
 // bật/tắt một skill ở trang 3 từng nhảy về trang 1 vì pager giữ số trang trong biến
 // cục bộ. Trang Kỹ năng nay truyền trang đang xem vào và nhận lại mỗi lần lật.
 check(
   'trang Kỹ năng nhớ trang đang xem qua pager',
-  /page: _skState\.page, onPage: \(p\) => \{ _skState\.page = p; \}/.test(STUDIO),
+  /page: skillView\.page,\s*onPage: \(page\) => \{\s*skillView\.page = page;\s*\}/.test(STUDIO),
 );
-check('có hằng số số skill mỗi trang', /const SK_MOI_TRANG = \d+;/.test(STUDIO));
+check('có hằng số số skill mỗi trang', /const SKILLS_PER_PAGE = \d+;/.test(STUDIO));
 check(
   'thẻ skill tách thành hàm riêng để mỗi trang dựng lại được',
-  /function theSkill\(s\) \{/.test(STUDIO) &&
-    /phan\.forEach\(s => fr\.appendChild\(theSkill\(s\)\)\)/.test(STUDIO),
+  /function skillCard\(skill\) \{/.test(STUDIO) &&
+    /for \(const skill of slice\) fragment\.appendChild\(skillCard\(skill\)\)/.test(STUDIO),
 );
 // Chọn tất cả phải gom CẢ danh sách đang lọc, không phải mỗi trang đang hiện - đúng bài học
 // đã ghi trong test_chon_skill_va_phan_trang.js: lọc rồi đọc trạng thái từ DOM là mất tick.
 check(
   'Chọn tất cả vẫn gom cả danh sách đang lọc, không chỉ trang đang hiện',
-  /_skFiltered\(\)\.filter\(s => !s\.system\)\.map\(s => s\.slug\)/.test(STUDIO),
+  /const slugs = exportableSlugs\(visibleSkills\(\)\);/.test(STUDIO) &&
+    /skills\.filter\(\(skill\) => !skill\.system\)\.map\(\(skill\) => skill\.slug\)/.test(STUDIO),
 );
 check(
   'tick phục hồi từ Set khi lật trang',
-  /el\.checked = _sel\[kind\]\.has\(slug\);/.test(STUDIO),
+  /box\.checked = picked\[kind\]\.has\(slug\);/.test(STUDIO),
 );
 check(
   'hàng phân trang trong danh sách skill được căn giữa',

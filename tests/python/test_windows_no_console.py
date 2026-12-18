@@ -48,10 +48,10 @@ _CO_Y = {
     ('claude_cli.py', 'codex_mcp_open_login_terminal'),
     # Khởi động lại Naota sau khi cập nhật: tiến trình mới phải sống lâu hơn tiến trình sinh ra
     # nó, nên đi bằng DETACHED_PROCESS chứ không phải CREATE_NO_WINDOW. Chính là lệnh mở
-    # updater.py trong _update_core() (thân của POST /update, tách khỏi do_update() 2026-11-15 để tool
-    # naota_improve dùng chung); trước đây mục này ghi "_trigger" chỉ vì một hàm lồng tên
+    # updater.py, now in _update_git_checkout() (the git half of _update_core(), the body of POST
+    # /update shared with naota_improve); trước đây mục này ghi "_trigger" chỉ vì một hàm lồng tên
     # đó (gọi Watchtower) nằm ngay phía trên, và _ham_chua lấy nhầm tên hàm lồng.
-    ('main.py', '_update_core'),
+    ('main.py', '_update_git_checkout'),
     ('updater.py', 'start_server'),
     # The same nohup start, moved into its own function so the launchd path can fall back to it (PR 1609).
     ('updater.py', '_start_nohup'),

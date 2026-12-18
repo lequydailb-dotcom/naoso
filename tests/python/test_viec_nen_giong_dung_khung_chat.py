@@ -1,28 +1,29 @@
-"""Việc nền của giọng nói phải ở LẠI khung chat đang nói, và không đội lốt Telegram.
+"""Background work started by voice stays IN the chat being spoken in, and does not pose as Telegram.
 
-    python tests/run.py viec_nen_giong_dung_khung_chat        (KHÔNG mạng)
+    python tests/run.py viec_nen_giong_dung_khung_chat        (no network)
 
-Hai triệu chứng của CÙNG một gốc:
+Two symptoms with ONE root cause:
 
-  1. Chạy nền xong đang trả lời mang nhãn TG là không đúng - hội thoại sinh ra mang nhãn TG
-     trong thanh Lịch sử, dù người dùng đang ngồi trên dashboard.
-  2. Mỗi 1 lần gọi chạy nền khi nói chuyện giọng nói là nó sinh ra 1 hội thoại mới, từ đó
-     sinh ra rất nhiều hội thoại chỉ có 1 tin hay 2 tin.
+  1. When a background job finished, its answer carried the TG label: the conversation it
+     produced showed up as Telegram in the History bar although the owner was on the dashboard.
+  2. Every background job started during a voice chat produced a brand-new conversation, so the
+     list filled up with conversations holding one or two messages each.
 
-Gốc nằm ở `_voice_ask_naota`: nó chạy lượt bộ não chính qua vỏ chung `_tg_answer` với
-`chat_id` DUY NHẤT cho mỗi việc (`voice:<sid>:<uuid>`). Vỏ đó tự khớp phiên theo chat_id, mà
-chat_id chưa từng thấy nghĩa là chưa có phiên, nên `_tg_conv_sid` mở một bản ghi hội thoại
-MỚI - mỗi việc nền một cái. Và `_tg_conv_sid` lại đóng cứng `channel="telegram"` cho mọi bản
-ghi nó tạo, bất kể kênh thật là gì, nên đống hội thoại rơi vãi ấy còn đeo thêm nhãn TG.
+The root was `_voice_ask_naota`: it ran the main-brain turn through the shared `_tg_answer`
+wrapper with a chat_id that was UNIQUE per job (`voice:<sid>:<uuid>`). The wrapper finds its
+session by chat_id, an unseen chat_id means no session yet, so `_tg_conv_sid` opened a NEW
+conversation record for every job. On top of that `_tg_conv_sid` hard-coded
+`channel="telegram"` on every record it made, whatever the real channel was, hence the TG
+label on all those stray conversations.
 
-Hai chỗ sửa, test canh cả hai:
+Two fixes, both guarded here:
 
-  * `_tg_conv_sid` nhận kênh thật và đóng đúng dấu (chữa luôn cho Zalo, CLI và bot chuyên
-    trách - cả ba đang bị dán nhãn telegram y hệt).
-  * `_tg_answer` nhận `phien_kho` (dùng đúng phiên kho này, đừng tự mở) và `ghi_kho`
-    (False = chỉ ĐỌC phiên đó làm ngữ cảnh, không ghi tin nào), để việc nền của giọng chạy
-    NGAY TRONG hội thoại người dùng đang nói, còn `push_to_chat` vẫn là nơi duy nhất ghi kết
-    quả xuống - không đẻ phiên, không ghi đôi.
+  * `_tg_conv_sid` takes the real channel and labels the record with it (which also fixes
+    Zalo, CLI and dedicated bots, all three were labelled telegram the same way).
+  * `_tg_answer` takes `phien_kho` (use this stored session, do not open one) and `ghi_kho`
+    (False = only READ that session as context, write nothing), so voice background work runs
+    INSIDE the conversation being spoken in while `push_to_chat` stays the only place that
+    writes the result: no new session, no double write.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -43,37 +44,44 @@ except Exception:
 
 import main  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=None):
+    print(
+        ('ok   ' if passed else 'FAIL ')
+        + label
+        + ('' if passed or detail is None else f'  [{detail}]')
+    )
+    if not passed:
+        failures.append(label)
 
 
-SRC = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+MAIN_SOURCE = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 BRAIN = tempfile.mkdtemp(prefix='naota-vnkc-brain-')
+ENGINE_REPLY = 'Xong rồi anh: doanh thu hôm nay 250k.'
 
 
-# ---------------------------------------------------------------- kho giả
-class KhoGia:
-    """Bản rút gọn của kho phiên, đủ cho đường lưu một lượt (xem test_luu_luot_chat)."""
+class FakeSessionStore:
+    """The slice of the session store that saving one turn touches (see test_luu_luot_chat)."""
 
     def __init__(self):
         self.sessions = {}
         self.messages = []  # (sid, role, content)
         self.titles = []
-        self.da_tao = []  # kênh của từng phiên MỚI mở, theo thứ tự
+        self.created_channels = []  # channel of each NEWLY opened session, in order
+
+    def _next_sid(self):
+        return f'sid-{len(self.sessions) + 1}'
 
     def get_or_create(self, session_id, *, brain, engine, model):
-        sid = session_id or f'sid-{len(self.sessions) + 1}'
+        sid = session_id or self._next_sid()
         row = self.sessions.setdefault(sid, {'id': sid, 'msg_count': 0})
         row.update({'brain': brain, 'engine': engine, 'model': model, 'updated_at': time.time()})
         return sid
 
     def create_session(self, *, brain=None, engine=None, model=None, channel='web', **kw):
-        sid = f'sid-{len(self.sessions) + 1}'
+        sid = self._next_sid()
         self.sessions[sid] = {
             'id': sid,
             'brain': brain,
@@ -83,7 +91,7 @@ class KhoGia:
             'updated_at': time.time(),
             'msg_count': 0,
         }
-        self.da_tao.append(channel)
+        self.created_channels.append(channel)
         return sid
 
     def archive_stale(self, channel, before_ts):
@@ -93,7 +101,9 @@ class KhoGia:
         return self.sessions.get(sid)
 
     def get_messages(self, sid):
-        return [{'role': r, 'content': c} for s, r, c in self.messages if s == sid]
+        return [
+            {'role': role, 'content': text} for owner, role, text in self.messages if owner == sid
+        ]
 
     def append_message(self, sid, role, content, tool_calls=None):
         self.messages.append((sid, role, content))
@@ -114,219 +124,228 @@ class KhoGia:
     def clear_codex_thread_id(self, sid):
         self.sessions.setdefault(sid, {}).pop('codex_thread_id', None)
 
+    def channel_of(self, sid):
+        return self.get_session(sid)['channel']
 
-def lap_gia():
-    """Thay phụ thuộc ngoài của `_tg_answer` bằng bản giả. Trả về (kho, đã-thấy-lịch-sử)."""
-    kho = KhoGia()
-    thay = {'lich_su': None, 'hoi': None}
 
-    async def _loi_engine(text, meta, progress, **kw):
-        # Lõi giả: ghi lại ngữ cảnh mà vỏ truyền xuống rồi trả một câu như thật.
-        thay['hoi'] = text
-        thay['lich_su'] = main._tg_lich_su_kho(kw.get('store'), kw.get('conv_sid') or '', text)[0]
-        return {'text': 'Xong rồi anh: doanh thu hôm nay 250k.'}
+async def return_nothing(*args, **kwargs):
+    return None
 
-    main.get_store = lambda: kho
-    main._tg_answer_engine = _loi_engine
+
+def install_fakes():
+    """Swap every outside dependency of `_tg_answer` for a fake.
+
+    Returns (store, engine_view); engine_view records what the fake engine was handed."""
+    store = FakeSessionStore()
+    engine_view = {'lich_su': None, 'hoi': None}
+
+    async def fake_engine(text, meta, progress, **kw):
+        # Note down the context the wrapper passed in, then answer like a real engine would.
+        engine_view['hoi'] = text
+        engine_view['lich_su'] = main._tg_lich_su_kho(
+            kw.get('store'), kw.get('conv_sid') or '', text
+        )[0]
+        return {'text': ENGINE_REPLY}
+
+    async def no_promise_warning(brain, chat, text, trace):
+        return ''
+
+    main.get_store = lambda: store
+    main._tg_answer_engine = fake_engine
     main._chat_provider = lambda mcfg: ('anthropic-cli', 'cli', '', 'opus')
     main._chat_provider_kenh = lambda mcfg, kenh, chat_key='': ('anthropic-cli', 'cli', '', 'opus')
     main._tg_brain = lambda chat_id: BRAIN
     main._brain_root = lambda b: BRAIN
     main.log_conversation = lambda brain, u, j: None
-
-    async def _enqueue(brain, conv_sid, user, assistant):
-        return None
-
-    main.learn_feature.enqueue = _enqueue
-
-    async def _khong_canh_bao(brain, chat, text, trace):
-        return ''
-
-    main._canh_bao_hua_suong = _khong_canh_bao
+    main.learn_feature.enqueue = return_nothing
+    main._canh_bao_hua_suong = no_promise_warning
     main._missing_file_links = lambda root, text: []
 
     main._TG_SESS.clear()
     main._TG_SID_MAP.clear()
-    return kho, thay
+    return store, engine_view
 
 
-# ================================================================
-# 1. `_tg_conv_sid` đóng dấu ĐÚNG kênh thật
-# ================================================================
-# Trước bản này mọi bản ghi nó tạo đều mang channel="telegram", nên hội thoại của Zalo, của
-# CLI, của bot chuyên trách và của việc nền giọng nói đều hiện nhãn TG ở thanh Lịch sử.
-_sig = inspect.signature(main._tg_conv_sid)
-check('_tg_conv_sid nhận được kênh thật', 'channel' in _sig.parameters)
+def open_web_chat(store, *messages):
+    """A dashboard chat already holding `messages`, given as (role, text) pairs."""
+    sid = store.create_session(brain=BRAIN, engine='codex', model='opus', channel='web')
+    for role, text in messages:
+        store.append_message(sid, role, text)
+    return sid
+
+
+def one_off_key(sid):
+    return f'voice:{sid}:abcd1234'
+
+
+# 1. `_tg_conv_sid` labels the record with the REAL channel. Until this change every record
+# said channel="telegram", so Zalo, CLI, dedicated-bot and voice-background conversations all
+# showed the TG label in History.
+conv_sid_params = inspect.signature(main._tg_conv_sid).parameters
+check('_tg_conv_sid nhận được kênh thật', 'channel' in conv_sid_params)
 check(
     'mặc định vẫn là telegram (chỗ gọi cũ không đổi nghĩa)',
-    _sig.parameters.get('channel') is not None and _sig.parameters['channel'].default == 'telegram',
+    conv_sid_params.get('channel') is not None and conv_sid_params['channel'].default == 'telegram',
 )
 
-kho, _ = lap_gia()
-sess_tg = main._tg_session('555')
-sid_tg = main._tg_conv_sid(kho, sess_tg, BRAIN, 'cli', 'opus')
-check("lượt Telegram vẫn gắn channel='telegram'", kho.get_session(sid_tg)['channel'] == 'telegram')
+store, _ = install_fakes()
+telegram_sid = main._tg_conv_sid(store, main._tg_session('555'), BRAIN, 'cli', 'opus')
+check("lượt Telegram vẫn gắn channel='telegram'", store.channel_of(telegram_sid) == 'telegram')
 
-for kenh in ('cli', 'zalo', 'bot:ban-hang'):
-    kho, _ = lap_gia()
-    s = main._tg_session('kh-' + kenh)
-    sid = main._tg_conv_sid(kho, s, BRAIN, 'cli', 'opus', channel=kenh)
+for channel in ('cli', 'zalo', 'bot:ban-hang'):
+    store, _ = install_fakes()
+    sid = main._tg_conv_sid(
+        store, main._tg_session('kh-' + channel), BRAIN, 'cli', 'opus', channel=channel
+    )
     check(
-        f'kênh {kenh!r} KHÔNG bị dán nhãn telegram',
-        kho.get_session(sid)['channel'] == kenh,
-        kho.get_session(sid)['channel'],
+        f'kênh {channel!r} KHÔNG bị dán nhãn telegram',
+        store.channel_of(sid) == channel,
+        store.channel_of(sid),
     )
 
 
-# ================================================================
-# 2. `_tg_answer` nhận phiên kho có sẵn, và chế độ chỉ-đọc
-# ================================================================
-_sig_ans = inspect.signature(main._tg_answer)
-check('_tg_answer nhận phien_kho', 'phien_kho' in _sig_ans.parameters)
-check('_tg_answer nhận ghi_kho', 'ghi_kho' in _sig_ans.parameters)
+# 2. `_tg_answer` accepts an existing stored session and a read-only mode.
+answer_params = inspect.signature(main._tg_answer).parameters
+check('_tg_answer nhận phien_kho', 'phien_kho' in answer_params)
+check('_tg_answer nhận ghi_kho', 'ghi_kho' in answer_params)
 check(
     'CANARY: vỏ chung vẫn giữ nguyên bốn tham số đầu (kênh CLI canh chuỗi này)',
-    'async def _tg_answer(text, meta=None, progress=None, channel="telegram"' in SRC,
+    'async def _tg_answer(text, meta=None, progress=None, channel="telegram"' in MAIN_SOURCE,
 )
 
-# --- 2a. Mặc định không đổi: vẫn tự mở phiên, vẫn ghi đủ hai tin ---
-kho, thay = lap_gia()
+# 2a. Defaults are unchanged: it still opens its own session and stores both messages.
+store, engine_view = install_fakes()
 asyncio.run(main._tg_answer('doanh thu hôm nay?', {'chat_id': '555'}))
-check('mặc định: vẫn tự mở một phiên', len(kho.sessions) == 1)
-check('mặc định: vẫn ghi đủ tin user + assistant', len(kho.messages) == 2)
+check('mặc định: vẫn tự mở một phiên', len(store.sessions) == 1)
+check('mặc định: vẫn ghi đủ tin user + assistant', len(store.messages) == 2)
 
-# --- 2b. Có phien_kho + ghi_kho=False: không đẻ phiên, không ghi tin nào ---
-kho, thay = lap_gia()
-KHUNG = kho.create_session(brain=BRAIN, engine='codex', model='opus', channel='web')
-kho.append_message(KHUNG, 'user', 'kiểm tra giúp anh mã nguồn có nối GitHub không')
-kho.append_message(KHUNG, 'assistant', 'Ừ, để xem ngay.')
-so_phien_truoc = len(kho.sessions)
-so_tin_truoc = len(kho.messages)
+# 2b. With phien_kho and ghi_kho=False: no new session and nothing written.
+store, engine_view = install_fakes()
+spoken_chat = open_web_chat(
+    store,
+    ('user', 'kiểm tra giúp anh mã nguồn có nối GitHub không'),
+    ('assistant', 'Ừ, để xem ngay.'),
+)
+sessions_before = len(store.sessions)
+messages_before = len(store.messages)
 
 asyncio.run(
     main._tg_answer(
         'kiểm tra mã nguồn có nối GitHub không',
         {'chat_id': 'voice:khung-1:abcd1234'},
         channel='cli',
-        phien_kho=KHUNG,
+        phien_kho=spoken_chat,
         ghi_kho=False,
     )
 )
 
 check(
     'việc nền KHÔNG đẻ hội thoại mới',
-    len(kho.sessions) == so_phien_truoc,
-    f'{len(kho.sessions)} phiên',
+    len(store.sessions) == sessions_before,
+    f'{len(store.sessions)} phiên',
 )
 check(
     'việc nền KHÔNG tự ghi tin nào (push_to_chat mới là nơi ghi)',
-    len(kho.messages) == so_tin_truoc,
-    f'{len(kho.messages)} tin',
+    len(store.messages) == messages_before,
+    f'{len(store.messages)} tin',
 )
-check('việc nền không đặt lại tiêu đề khung chat', kho.titles == [])
+check('việc nền không đặt lại tiêu đề khung chat', store.titles == [])
+history = engine_view['lich_su']
 check(
     'nhưng vẫn ĐỌC được lịch sử của đúng khung chat đó',
-    thay['lich_su'] is not None
-    and len(thay['lich_su']) == 2
-    and 'nối GitHub' in thay['lich_su'][0]['content'],
-    thay['lich_su'],
+    history is not None and len(history) == 2 and 'nối GitHub' in history[0]['content'],
+    history,
 )
 check(
     'không ghi liên kết bền chat->phiên cho khoá dùng một lần',
-    not any(k.startswith('voice:') for k in main._TG_SID_MAP),
+    not any(chat_key.startswith('voice:') for chat_key in main._TG_SID_MAP),
 )
 
 
-# ================================================================
-# 3. `_voice_ask_naota` ghim lượt vào khung chat đang nói
-# ================================================================
-kho, thay = lap_gia()
-KHUNG2 = kho.create_session(brain=BRAIN, engine='codex', model='opus', channel='web')
-kho.append_message(KHUNG2, 'user', 'tra doanh thu tháng 6 giúp anh')
-
-out = asyncio.run(
-    main._voice_ask_naota('tra doanh thu tháng 6', KHUNG2, BRAIN, key=f'voice:{KHUNG2}:abcd1234')
+# 3. `_voice_ask_naota` pins its turn to the chat being spoken in.
+store, engine_view = install_fakes()
+june_chat = open_web_chat(store, ('user', 'tra doanh thu tháng 6 giúp anh'))
+background_answer = asyncio.run(
+    main._voice_ask_naota('tra doanh thu tháng 6', june_chat, BRAIN, key=one_off_key(june_chat))
 )
-check('việc nền vẫn trả về nội dung như cũ', '250k' in out, out)
-check('và vẫn không đẻ hội thoại nào', len(kho.sessions) == 1, len(kho.sessions))
-check('và không ghi thêm tin nào vào khung chat', len(kho.messages) == 1, len(kho.messages))
+check('việc nền vẫn trả về nội dung như cũ', '250k' in background_answer, background_answer)
+check('và vẫn không đẻ hội thoại nào', len(store.sessions) == 1, len(store.sessions))
+check('và không ghi thêm tin nào vào khung chat', len(store.messages) == 1, len(store.messages))
 
 
-# ================================================================
-# 3b. Bản ghi hội thoại sau một lượt nói + một việc nền trông ĐÚNG như phải thế
-# ================================================================
-# Đây là thứ người dùng thật sự nhìn thấy: một khung chat, ba tin, không có khung nào khác mọc
-# ra bên cạnh. Dựng lại đúng chuỗi mà `run_voice_turn` + `_voice_bg_task` đi qua.
-kho, thay = lap_gia()
-KHUNG3 = kho.create_session(brain=BRAIN, engine='codex', model='opus', channel='web')
-kho.append_message(KHUNG3, 'user', 'kiểm tra giúp anh mã nguồn có nối GitHub không')  # người nói
-kho.append_message(KHUNG3, 'assistant', 'Ừ, để xem ngay.')  # câu chờ
+# 3b. What the owner actually sees after one spoken turn plus one background job: a single
+# chat with three messages and nothing sprouting next to it. This replays the path that
+# `run_voice_turn` and `_voice_bg_task` take.
+store, engine_view = install_fakes()
+github_chat = open_web_chat(
+    store,
+    ('user', 'kiểm tra giúp anh mã nguồn có nối GitHub không'),  # what the owner said
+    ('assistant', 'Ừ, để xem ngay.'),  # the holding reply
+)
 
 
-async def _mot_luot_co_viec_nen():
-    ket_qua = await main._voice_ask_naota(
-        'kiểm tra mã nguồn có nối GitHub không', KHUNG3, BRAIN, key=f'voice:{KHUNG3}:abcd1234'
+async def spoken_turn_with_background_job():
+    result = await main._voice_ask_naota(
+        'kiểm tra mã nguồn có nối GitHub không', github_chat, BRAIN, key=one_off_key(github_chat)
     )
-    # `push_to_chat` là nơi DUY NHẤT ghi kết quả việc nền xuống kho.
-    main._CHAT_RUNTIME.publish = _khong_bat_ws
-    await main.push_to_chat(KHUNG3, ket_qua)
+    # `push_to_chat` is the ONLY place that writes a background result into the store.
+    main._CHAT_RUNTIME.publish = return_nothing
+    await main.push_to_chat(github_chat, result)
 
 
-async def _khong_bat_ws(frame):
-    return None
-
-
-asyncio.run(_mot_luot_co_viec_nen())
+asyncio.run(spoken_turn_with_background_job())
 
 check(
     'cả lượt nói lẫn việc nền nằm trong ĐÚNG MỘT khung chat',
-    len(kho.sessions) == 1 and list(kho.sessions)[0] == KHUNG3,
-    list(kho.sessions),
+    len(store.sessions) == 1 and list(store.sessions)[0] == github_chat,
+    list(store.sessions),
 )
-tin = [(r, c) for s, r, c in kho.messages if s == KHUNG3]
-check('khung chat có đúng 3 tin: người nói -> câu chờ -> kết quả', len(tin) == 3, tin)
+chat_messages = [(role, text) for sid, role, text in store.messages if sid == github_chat]
+roles = [role for role, _text in chat_messages]
+check(
+    'khung chat có đúng 3 tin: người nói -> câu chờ -> kết quả',
+    len(chat_messages) == 3,
+    chat_messages,
+)
 check(
     "không có tin 'user' giả nào mang câu máy tự đặt ra",
-    [r for r, _c in tin] == ['user', 'assistant', 'assistant'],
-    [r for r, _c in tin],
+    roles == ['user', 'assistant', 'assistant'],
+    roles,
 )
 check(
     'kết quả việc nền ghi đúng MỘT lần, không ghi đôi',
-    sum(1 for _r, c in tin if '250k' in c) == 1,
-    tin,
+    sum(1 for _role, text in chat_messages if '250k' in text) == 1,
+    chat_messages,
 )
 check(
     'khung chat vẫn mang kênh web, không bị đổi thành telegram',
-    kho.get_session(KHUNG3)['channel'] == 'web',
-    kho.get_session(KHUNG3)['channel'],
+    store.channel_of(github_chat) == 'web',
+    store.channel_of(github_chat),
 )
 
 
-# ================================================================
-# 4. Khoá phiên dùng một lần phải được dọn, không rò bộ nhớ
-# ================================================================
-# Mỗi việc nền tạo một khoá `voice:<sid>:<uuid>` trong `_TG_SESS`, mà `_TG_SESS` chỉ bị xoá
-# khi bot Telegram khởi động lại. Nói chuyện cả buổi là cả trăm khoá chết nằm lại, mỗi khoá
-# còn ôm một đối tượng engine CLI.
-body = (
-    re.search(r'async def _voice_bg_task\([\s\S]*?\n        async def _start_resumed_turn', SRC)
-    or ['']
-)[0]
-check('nhấc được thân _voice_bg_task', bool(body))
+# 4. The one-off session key must be cleaned up. Each background job adds a
+# `voice:<sid>:<uuid>` key to `_TG_SESS`, which is only emptied when the Telegram bot restarts:
+# an afternoon of talking leaves a hundred dead keys, each still holding a CLI engine object.
+match = re.search(
+    r'async def _voice_bg_task\([\s\S]*?\n        async def _start_resumed_turn', MAIN_SOURCE
+)
+bg_task_body = match[0] if match else ''
+check('nhấc được thân _voice_bg_task', bool(bg_task_body))
 check(
     'việc nền xong thì dọn khoá phiên dùng một lần khỏi _TG_SESS',
-    '_TG_SESS.pop(' in body,
-    body[-400:] if body else '',
+    '_TG_SESS.pop(' in bg_task_body,
+    bg_task_body[-400:] if bg_task_body else '',
 )
-check('kết quả vẫn đi về khung chat bằng push_to_chat', 'push_to_chat(conv_sid' in body)
+check('kết quả vẫn đi về khung chat bằng push_to_chat', 'push_to_chat(conv_sid' in bg_task_body)
 check(
     'việc nền vẫn ghim vào khung chat đang nói (phien_kho=conv_sid)',
-    re.search(r'_voice_ask_naota\(request, conv_sid, brain,', body) is not None,
+    re.search(r'_voice_ask_naota\(request, conv_sid, brain,', bg_task_body) is not None,
 )
 check(
     '_voice_ask_naota truyền phiên kho xuống vỏ chung',
-    re.search(r'phien_kho=.{0,30}conv_sid', SRC) is not None,
+    re.search(r'phien_kho=.{0,30}conv_sid', MAIN_SOURCE) is not None,
 )
 
-print(('\n%d FAIL' % len(_fails)) if _fails else '\nTat ca OK')
-raise SystemExit(1 if _fails else 0)
+print(('\n%d FAIL' % len(failures)) if failures else '\nTat ca OK')
+raise SystemExit(1 if failures else 0)

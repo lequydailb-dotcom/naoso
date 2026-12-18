@@ -159,7 +159,7 @@ check(
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'the inbox step turns quiet for a muted partner',
-    '_partner_muted(get_store().get_session(sid) or {}):\n                    quiet = True' in src,
+    '_partner_muted(session):\n                    quiet = True' in src,
 )
 for f in ('agent_notify.py',):
     check(

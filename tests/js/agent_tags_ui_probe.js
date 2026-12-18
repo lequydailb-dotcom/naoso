@@ -29,21 +29,25 @@ global.localStorage = { getItem: () => null, setItem() {} };
 require(path.join(ROOT, 'dashboard', 'workspace.js'));
 const W = window.NaotaWorkspace;
 
-// Studio: bóc khối tag (từ TAG_NONE tới hết locTheoNhom) và chạy trong vm với đúng các phụ thuộc của nó.
+// Studio: bóc khối tag (từ TAG_NONE tới hết filterByGroup) và chạy trong vm với đúng các phụ thuộc của nó.
 const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'studio.js'), 'utf8');
-const a = SRC.indexOf('  const TAG_NONE = " none";');
-const b = SRC.indexOf('  // Bấm nhóm thì vẽ lại CẢ trang');
+const a = SRC.indexOf("\tconst TAG_NONE = ' none';");
+const b = SRC.indexOf('\t// ---------- Frame wiring ----------');
 const ctx = {
-  NHOM_MD: 'Chung',
-  nhomCua: (x) => (x && String(x.group || '').trim()) || 'Chung',
-  LOC: () => 'vi',
+  DEFAULT_GROUP: 'Chung',
+  groupOf: (x) => (x && String(x.group || '').trim()) || 'Chung',
+  uiLocale: () => 'vi',
   t: (k) => k,
-  esc: (s) => String(s),
-  _spNoAccent: (s) => String(s).toLowerCase(),
-  demNhom: () => ({}),
+  escHtml: (s) => String(s),
+  foldAccents: (s) => String(s).toLowerCase(),
+  countGroups: () => ({}),
 };
 vm.createContext(ctx);
-vm.runInContext(SRC.slice(a, b) + '\nthis.__S = { demTag, locTheoNhom, tagCap };', ctx);
+vm.runInContext(
+  SRC.slice(a, b) +
+    '\nthis.__S = { demTag: countTags, locTheoNhom: filterByGroup, tagCap: tagPairs };',
+  ctx,
+);
 const S = ctx.__S;
 
 // Bảng kết quả không có prototype: khoá là tên tag tuỳ ý ("__proto__" là tag hợp lệ).

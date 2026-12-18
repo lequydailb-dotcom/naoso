@@ -842,21 +842,12 @@ def test_planner_proposals_still_go_through_the_permission_check(tmp_path, monke
 
 
 def _extract_planner(main):
-    """Lấy closure planner ra khỏi execute_workflow_graph để test gọi thẳng."""
+    """The planner execute_workflow_graph hands to the agent runner, for the test to call directly."""
     import inspect
 
     source = inspect.getsource(main.execute_workflow_graph)
-    start = source.index('    async def planner(')
-    end = source.index('    async def drive(', start)
-    body = '\n'.join(line[4:] for line in source[start:end].splitlines())
-    ns = {
-        'json': main.json,
-        'cfgmod': main.cfgmod,
-        'engine': main.engine,
-        '_chat_provider': main._chat_provider,
-    }
-    exec(compile(body, '<planner>', 'exec'), ns)
-    return ns['planner']
+    assert '_plan_extra_steps, sink' in source, 'execute_workflow_graph no longer passes its planner'
+    return main._plan_extra_steps
 
 
 if __name__ == '__main__':

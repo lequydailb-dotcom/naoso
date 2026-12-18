@@ -166,7 +166,7 @@ check(
 MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'background-job tracking line starts without a pronoun',
-    'dong = ["Đang theo dõi việc chạy nền của lượt này:"]' in MAIN,
+    'return f"Đang theo dõi việc chạy nền của lượt này:\\n{listing}' in MAIN,
 )
 check(
     'no em dash or en dash in the rewritten lines',

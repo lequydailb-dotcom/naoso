@@ -129,8 +129,8 @@ check(
 check(
     'push_to_chat gắn khối SAU khi bóc (không tự bóc mất)',
     re.search(
-        r'clean = channel_context\.strip_control_blocks\(text or \"\"\)\.strip\(\)[\s\S]{0,400}'
-        r'_k = khoi_viec\(viec\)',
+        r'body = channel_context\.strip_control_blocks\(text or \"\"\)\.strip\(\)[\s\S]{0,400}'
+        r'job_card = khoi_viec\(viec\)',
         MAIN,
     )
     is not None,

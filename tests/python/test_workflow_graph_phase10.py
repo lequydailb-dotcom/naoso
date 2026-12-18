@@ -794,7 +794,9 @@ def test_studio_handles_every_event_type_the_graph_path_emits():
     studio = (Path(__file__).resolve().parents[2] / 'dashboard' / 'studio.js').read_text(
         encoding='utf-8'
     )
-    handled = set(_re.findall(r'd\.type === "([a-z_]+)"', studio))
+    # Studio keeps one handler per event type in the object runEventHandlers() returns.
+    handlers = studio.split('function runEventHandlers(', 1)[1].split('function runWorkflow(', 1)[0]
+    handled = set(_re.findall(r'^\t\t\t([a-z_]+)\((?:event)?\) \{', handlers, _re.M))
     # Mọi loại event mà execute_workflow_graph / workflow_runtime / agent_runtime phát.
     emitted = {
         'start',
@@ -825,11 +827,16 @@ def test_paused_workflow_is_not_shown_as_a_crash():
     studio = (Path(__file__).resolve().parents[2] / 'dashboard' / 'studio.js').read_text(
         encoding='utf-8'
     )
-    block = studio.split('d.type === "wait_user"', 1)[1].split('} else if', 1)[0]
-    assert 'es.close()' in block and 'endRun()' in block
+    handlers = studio.split('function runEventHandlers(', 1)[1].split('function runWorkflow(', 1)[0]
+    block = handlers.split('\t\t\twait_user(event) {', 1)[1].split('\t\t\t},', 1)[0]
+    stop = handlers.split('const stop = () => {', 1)[1].split('};', 1)[0]
+    assert 'stop();' in block and 'run.close();' in stop and 'card.finish();' in stop
+    assert 'close: () => stream.close()' in studio
+    assert 'waitNoticeHtml(event)' in block
+    notice = studio.split('function waitNoticeHtml(event) {', 1)[1].split('\n\t}', 1)[0]
     # Xưng hô đổi sang "bạn" ; câu dời vào từ điển i18n. Test bám vào Ý
     # ("đang chờ duyệt"): khối phải nhắc khoá, và giá trị tiếng Việt của khoá phải còn nguyên ý.
-    assert 't("studio.wait1")' in block
+    assert "t('studio.wait1')" in notice
     vi = (Path(__file__).resolve().parents[2] / 'dashboard' / 'i18n' / 'vi.json').read_text(
         encoding='utf-8'
     )
@@ -922,11 +929,14 @@ def test_studio_offers_an_approve_button_carrying_the_code():
     studio = (Path(__file__).resolve().parents[2] / 'dashboard' / 'studio.js').read_text(
         encoding='utf-8'
     )
-    block = studio.split('d.type === "wait_user"', 1)[1].split('} else if', 1)[0]
+    block = studio.split('function waitNoticeHtml(event) {', 1)[1].split('\n\t}', 1)[0]
     assert 'wf-approve' in block
-    assert '${esc(t("studio.approve"))} ${esc(d.code)}' in block, 'nhãn nút phải mang mã'
-    assert 't("studio.wait_warn")' in block, 'phải cảnh báo trước khi bấm'
+    assert (
+        "${escHtml(t('studio.approve'))} ${escHtml(event.code)}" in block
+    ), 'nhãn nút phải mang mã'
+    assert "t('studio.wait_warn')" in block, 'phải cảnh báo trước khi bấm'
     # Và cú bấm gửi đủ ba thứ định danh, không đoán bên server.
+    assert studio.count('wf-approve') == 2
     handler = studio.split('wf-approve', 2)[2]
     for field in ('task_id', 'node', 'code'):
         assert field in handler, field

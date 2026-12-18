@@ -404,7 +404,7 @@ def test_main_wiring():
     health = src.split('async def health(request: Request):', 1)[1].split('\n\n\n', 1)[0]
     assert 'cli = _HEALTH_CLI.get()' in health and 'find_claude_cli()' not in health
     prime = src.split('async def _prime_kept_values():', 1)[1].split('\n\n\n', 1)[0]
-    assert 'await asyncio.wait_for(asyncio.to_thread(run), timeout=10)' in prime
+    assert 'await asyncio.wait_for(asyncio.to_thread(warm_all), timeout=10)' in prime
 
 
 def test_connection_health_reads_on_worker_threads():

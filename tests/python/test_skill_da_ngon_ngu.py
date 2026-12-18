@@ -236,7 +236,7 @@ _src = pathlib.Path(SERVER, 'main.py').read_text(encoding='utf-8')
 _ghi = _src[_src.find('async def save_skill(') :]
 _ghi = _ghi[: _ghi.find('@app.post("/skills/delete")')]
 check(
-    'CANARY: POST /skills đọc frontmatter cũ trước khi ghi đè', '_read_md(d / "SKILL.md")' in _ghi
+    'CANARY: POST /skills đọc frontmatter cũ trước khi ghi đè', '_read_md(skill_md)' in _ghi
 )
 check('CANARY: POST /skills giữ lại khoá bản dịch', 'la_khoa_ngon_ngu' in _ghi)
 

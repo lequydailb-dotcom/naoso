@@ -228,7 +228,7 @@ route = src[src.index('async def voice_live_ws(') :]
 route = route[: route.index('\n@app.')]
 check(
     'Live route builds its provider with the partner persona',
-    '_voice_persona(session_id, brain)' in route and '**_persona_kw' in route,
+    '_voice_persona(session_id, brain)' in route and '**extra' in route,
 )
 check(
     'fast lane builds its brain with the partner prompt',

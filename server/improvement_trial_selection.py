@@ -33,13 +33,13 @@ _binary_observation = threading.local()
 # Audited ordinary discovery semantics. Unknown source changes require another
 # parity review, rather than silently assigning the SDK a different executable.
 _DISCOVERY_CODE = {
-    'tim_binary': '3a106ae21c4cfa126d8c36e732dffe9045226239038bff13cdb70db2860b1c2b',
-    '_duong_dan_tim_binary': '4b54e92c6b5b078adcf123159c37341bf99d304eb8195dae82431b71622d3ba2',
-    '_thu_muc_bin_windows': '84ec5dc0a1c0ec7c977e6b80383f57497509b6cd5ef6547b7b5f1a0da618254c',
-    '_home_dir': 'c82677f7ea8771479992fd7943ebe3e3d9ee58436334ea42b1e6d68017411a68',
-    '_state_dir': 'c6504a2b2480e3de7691d24fec4f92fd4e98d61fe0eede93d69769cccdfc0851',
-    '_doc_bin_nho': 'df04b8ed0929d15f74cbce87f7a9c803c071a1f7447d53f542874e1dbbb24979',
-    '_binary_da_nho': '0a70eeed3ebe4623019425b374f3ce20acec9d539f36c882dbd8d38e50b9dcbc',
+    'tim_binary': '297bce2c887b4933842b7b138e891ae08f1f125cbfc9fa2300081cce12f31352',
+    '_duong_dan_tim_binary': '778dc4145d08aeeba99756272b1d2bd2b075bef9bf08d18d5060ee925f3eefd0',
+    '_thu_muc_bin_windows': 'c23857a86eb56fd1d42bcb157f45bca1b60184a6862791e6d567ad10716387cd',
+    '_home_dir': 'd4b53ee2abf82349eed8bd8eda2f60328178c685f126844e46e2c1d681fb3ab8',
+    '_state_dir': '23997eeab90ff9f506032190fb3fbd3b6a3938a1861dae45b281a5c233b587d4',
+    '_doc_bin_nho': '33539bd5e7c467dda26fc8da54986d4aec16894beb530ee3df7601b20d400245',
+    '_binary_da_nho': 'c2ba89cf3a0ba44fa601bbff4c26568c2af56296d022402bdefd7d8ed03c85f2',
     'ClaudeSDK._options': 'f6809cbf8551b40ee1752428921adc6aba81fc992e42d1068851835d7e1a0f52',
 }
 

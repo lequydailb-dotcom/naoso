@@ -231,7 +231,7 @@ check(
 );
 check(
   'the server does not re-show its own new tab when it attaches late',
-  /if tid != self\._active and not self\._waking and not tab\.own:/.test(
+  /opened_by_page = not self\._waking_now and not tab\.own\n\s+if target_id == self\._active:\n\s+await self\._begin_stream\(tab\)\n\s+elif opened_by_page:/.test(
     R('server/browser_panel.py'),
   ),
 );
@@ -247,11 +247,14 @@ check(
 const sv = R('server/browser_panel.py');
 check(
   'the server marks the tabs Naota opened, in the tab list and in every nav',
-  /"own": self\.own/.test(sv) &&
-    /"own": tab\.own\}/.test(sv) &&
+  /names = \('id', 'title', 'url', 'loading', 'crashed', 'sleeping', 'own'\)/.test(sv) &&
+    /message\['own'\] = tab\.own/.test(sv) &&
     /tab\.own = True/.test(sv) &&
     /live\.own = True/.test(sv) &&
-    /own=bool\(self\._opening or self\._waking\) and not info\.get\("openerId"\)/.test(sv),
+    /ours = bool\(self\._opening_now or self\._waking_now\) and not info\.get\('openerId'\)/.test(
+      sv,
+    ) &&
+    /own=ours,/.test(sv),
 );
 check(
   'a blank tab is called New tab, not about:blank',

@@ -138,7 +138,7 @@ check(
 )
 check(
     'chỉ lật cờ ĐÃ CÓ, không tự tạo mới (không có cờ vốn đã là bật)',
-    'if _autostart_bi_chan(raw):' in _MAIN_SRC,
+    'if _autostart_bi_chan(flag):' in _MAIN_SRC,
 )
 check(
     'trạng thái trả về kèm đường dẫn log để còn chỗ mà soi',

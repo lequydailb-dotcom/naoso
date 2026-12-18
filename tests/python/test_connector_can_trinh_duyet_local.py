@@ -57,7 +57,7 @@ for h, mong in [
 import main  # noqa: E402
 import inspect
 
-src = inspect.getsource(main.connect_add)
+src = inspect.getsource(main.connect_add) + inspect.getsource(main._local_browser_blocker)
 check('connect_add đọc cờ needs_local_browser từ catalog', 'needs_local_browser' in src)
 check(
     'chặn theo host NHƯ NGƯỜI DÙNG THẤY (external_base, sau reverse proxy)',

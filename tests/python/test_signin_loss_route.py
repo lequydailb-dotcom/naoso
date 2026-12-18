@@ -671,11 +671,11 @@ def _steps_and_teams(mp):
         src.count('async for ev in _step_run(') == 2,
     )
     mk = src[
-        src.index('    def _mk(sysprompt, model=None') : src.index('    def _agent_sysprompt(aslug')
+        src.index('    def make_engine(sysprompt, model=None') : src.index('    def agent_prompt(aslug')
     ]
     check(
         'wiring: _mk sends an ungated step off a signed-out card, and keeps a gated one on its safety rail',
-        '_signed_out_until(prov)' in mk and 'tools is not None and not signed_out' in mk,
+        '_signed_out_until(prov)' in mk and 'if gated and not signed_out' in mk,
     )
 
     # A team member's own model on a signed-out card: the turn is built on the main model, with the reason.

@@ -20,6 +20,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import importlib.util
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -516,9 +517,12 @@ check(
 src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'main: nối đường cập nhật của nút Cập nhật, phiên bản và lượt đang chạy',
-    'self_upgrade.wire(start=_self_upgrade_start, versions=_self_upgrade_versions, turn_busy=luot_dang_chay.has_turn)'
-    in src
-    and 'res = await _update_core()' in src
+    re.search(
+        r'self_upgrade\.wire\(\s*start=_self_upgrade_start,\s*versions=_self_upgrade_versions,'
+        r'\s*turn_busy=luot_dang_chay\.has_turn,?\s*\)',
+        src,
+    )
+    and 'outcome = await _update_core()' in src
     and 'return await _update_core()' in src,
 )
 check(

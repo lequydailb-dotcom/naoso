@@ -81,24 +81,24 @@ const st = read('dashboard/studio.js'),
   css = read('dashboard/console.css');
 check(
   'save button has an icon and says Save changes / Create agent',
-  /id="saveAg"[^>]*>\$\{ic\("save"\)\} \$\{esc\(a \? t\("studio\.save_changes"\) : t\("studio\.create_agent"\)\)\}/.test(
+  /const saveLabel = agent \? t\('studio\.save_changes'\) : t\('studio\.create_agent'\);/.test(
     st,
-  ),
+  ) && /id="saveAg"[^>]*>\$\{ic\('save'\)\} \$\{escHtml\(saveLabel\)\}/.test(st),
 );
 check('the bar has a live state line', st.includes('id="agSaveState" aria-live="polite"'));
 check(
   'edits mark the form unsaved, a save says Saved',
-  st.includes('datTrangThai("dirty")') && st.includes('datTrangThai("saved")'),
+  st.includes("state.show('dirty')") && st.includes("saveState.show('saved')"),
 );
 check(
   'Ctrl/Cmd+S saves',
-  /\(e\.ctrlKey \|\| e\.metaKey\) && \(e\.key === "s" \|\| e\.key === "S"\)\) \{ e\.preventDefault\(\); box\.querySelector\("#saveAg"\)\.click\(\); \}/.test(
+  /const saveKey = \(key\.ctrlKey \|\| key\.metaKey\) && \(key\.key === 's' \|\| key\.key === 'S'\);\s*if \(!saveKey\) return;\s*key\.preventDefault\(\);\s*box\.querySelector\('#saveAg'\)\.click\(\);/.test(
     st,
   ),
 );
 check(
   "the avatar picker's first report is not an edit",
-  st.includes('if (avatarSan) danhDau()') && st.includes('avatarSan = true;'),
+  st.includes('if (avatarReady) saveState.markDirty();') && st.includes('avatarReady = true;'),
 );
 check(
   'save button is the filled primary colour and the bar stays pinned',

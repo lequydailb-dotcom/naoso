@@ -188,7 +188,7 @@ check(
 vo = main_src.split('@app.get("/voice/options")', 1)[1].split('\n\n\n', 1)[0]
 check(
     '/voice/options reads the CLI model lists in a worker thread',
-    'asyncio.to_thread(_cli_models)' in vo
+    'asyncio.to_thread(_voice_cli_models)' in vo
     and '_models_items(claude_cli.list_models()' not in vo
     and '_models_items(grok_cli.list_models()' not in vo,
 )

@@ -199,17 +199,16 @@ cau = 'Zalo (Shop): Lan asked to join the group'
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'CANARY: the engine down is urgent, broken connections after a restart are important',
-    'connect_health.on_engine_down = lambda text: _loop_notify(text, source="engine", level="urgent")'
-    in src
-    and 'connect_health.on_connections_down = lambda text: _loop_notify(text, source="connections", level="important")'
-    in src,
+    'connect_health.on_engine_down = _engine_down_notice' in src
+    and 'return _loop_notify(text, source="engine", level="urgent")' in src
+    and 'connect_health.on_connections_down = _connections_down_notice' in src
+    and 'return _loop_notify(text, source="connections", level="important")' in src,
 )
 check(
     'CANARY: every chatbot notice is urgent (a customer waits), team questions are urgent questions',
-    'level="urgent", channel=channel))'
-    in src.split(
-        'notify=lambda text, channel="": _bo_vao_hom_thu("", text, kind="system", source="chatbot"'
-    )[1][:300]
+    'channel=channel, level="urgent")'
+    in src.split('def _chatbot_bell(text, channel=""):')[1][:500]
+    and 'notify=_chatbot_bell,' in src
     and 'group="question" if asks else "team"' in src,
 )
 check(

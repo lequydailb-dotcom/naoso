@@ -226,7 +226,7 @@ check(
     'push_body' in main and '(item.get("summary") or item["body"])' not in main,
 )
 check(
-    'chat answers no longer title themselves Naota', 'title, body, f"/?mo_phien={conv_sid}"' in main
+    'chat answers no longer title themselves Naota', 'heading = _chat_push_title(conv_sid)' in main and '"/?mo_phien=" + conv_sid' in main
 )
 check(
     'the bell shows the week and the controls',

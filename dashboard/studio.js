@@ -2,1057 +2,1766 @@
 // NAOTA - Studio: Agents / Skills / Workflows
 // ============================================
 (function () {
-  // Locale để định dạng số/ngày. Lấy từ i18n chứ KHÔNG khoá "vi-VN": người dùng đổi
-  // ngôn ngữ giao diện thì ngày giờ phải đổi theo, nếu không thì nửa màn hình tiếng Anh
-  // mà ngày vẫn dd/mm/yyyy kiểu Việt.
-  const LOC = () => (window.NaotaI18n && NaotaI18n.locale()) || "vi-VN";
-  const studio = document.getElementById("studio");
-  const editor = document.getElementById("studioEditor");
-  const brain = () => (window.currentBrainPath ? currentBrainPath() : "brain");
-  const esc = (s) => (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  // the (i) button and its hidden block (info-tip.js); without it the text is drawn open.
-  const infoBtn = () => (window.NaotaInfo ? window.NaotaInfo.btn(t("info.more")) : "");
-  const infoBody = (html) => (window.NaotaInfo ? window.NaotaInfo.body(html) : `<div class="info-body">${html}</div>`);
-  const api = async (p, o) => {
-    // Timeout 12s → loader hiện trạng thái rỗng thay vì kẹt "Đang tải..." mãi nếu server chậm/treo.
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 12000);
-    try { return await (await fetch(p, Object.assign({}, o, { signal: ctrl.signal }))).json(); }
-    catch (e) { return {}; }
-    finally { clearTimeout(t); }
-  };
-  const fd = (obj) => { const f = new FormData(); Object.entries(obj).forEach(([k, v]) => f.append(k, v)); return f; };
+	// Dates and numbers follow the interface language chosen in i18n, not a fixed "vi-VN":
+	// an English screen with Vietnamese-style dates reads as half translated.
+	const uiLocale = () => (window.NaotaI18n && NaotaI18n.locale()) || 'vi-VN';
+	const editor = document.getElementById('studioEditor');
+	const currentBrain = () => (window.currentBrainPath ? currentBrainPath() : 'brain');
 
-  // ===== Hai lượt mạng NỀN của trình sửa trợ lý: danh sách skill + /settings (dựng ô chọn model) =====
-  // Ở trang Cộng sự, form này dựng lại MỖI LẦN bấm sang một trợ lý khác, nên cứ một cú bấm là
-  // thêm hai lượt mạng chen vào cùng lúc với /sessions và /agents của chính trang đó - trình
-  // duyệt chỉ mở 6 kết nối một lúc, và /settings thì còn đi dò từng binary CLI trên đĩa.
-  // Nên trang trợ lý và cài đặt load rất chậm.
-  // Trong vài giây giữa hai cú bấm, hai thứ này không đổi, nên giữ lại một lát. Khoá theo
-  // BRAIN để đổi bộ não là hết hiệu lực ngay; đổi skill/model rồi thì gọi quenForm().
-  const FORM_TTL = 20000;
-  let _formCache = null;
-  async function duLieuForm() {
-    const b = brain();
-    if (_formCache && _formCache.brain === b && Date.now() - _formCache.luc < FORM_TTL) return _formCache.ds;
-    const ds = await Promise.all([
-      api(`/skills?brain=${encodeURIComponent(b)}`),
-      api("/settings"),
-    ]);
-    // Lượt hỏng (api() nuốt lỗi và trả {}) thì ĐỪNG nhớ: nhớ một câu trả lời rỗng 20 giây là
-    // form mở lên không có skill nào, không có model nào, mà không gì nói vì sao.
-    if ((ds[0] && ds[0].skills) || (ds[1] && ds[1].model)) _formCache = { brain: b, luc: Date.now(), ds: ds };
-    return ds;
-  }
-  function quenForm() { _formCache = null; }
+	const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const escHtml = (text) => (text || '').replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
 
-  // ===== Trợ lý ĐẦY ĐỦ (kèm system prompt) cho trình sửa =====
-  // Các danh sách nay xin bản NHẸ (`/agents?prompt=0`): đo trên brain 14 trợ lý, kèm prompt
-  // là 366 KB còn bỏ ra là 2.9 KB, mà cột trái chưa bao giờ hiện prompt. Đổi lại, mục truyền
-  // vào trình sửa thiếu `prompt` nên phải đi lấy riêng đúng một trợ lý.
-  //
-  // Lấy HỎNG thì trả `false`, KHÔNG rơi về chuỗi rỗng: một ô sửa mở ra trống nhìn y hệt một
-  // trợ lý chưa có prompt, bấm Lưu một cái là prompt thật bị ghi đè mất, lặng lẽ.
-  async function layAgentDay(a) {
-    if (!a || !a.slug) return null;                  // tạo mới: chưa có gì để lấy
-    if (typeof a.prompt === "string") return a;      // người gọi đã cầm bản đầy đủ
-    const url = `/agents/get?slug=${encodeURIComponent(a.slug)}&brain=${encodeURIComponent(brain())}`;
-    let r = await api(url);
-    // `{}` trơn = api() nuốt một lần hết giờ / rớt mạng, KHÁC với `{error}` (server nói không
-    // có trợ lý này). Máy chủ bận một lượt chat là đủ để lần đầu trượt, nên thử lại đúng một
-    // lần trước khi báo lỗi. Trước đây trượt một lần là hiện ngay "Không tải được trợ lý này"
-    // dù trợ lý vẫn nằm nguyên đó.
-    if (r && !r.error && typeof r.prompt !== "string") r = await api(url);
-    if (!r || typeof r.prompt !== "string") return false;
-    return Object.assign({}, a, r);
-  }
-  // Đổi bộ não / lưu skill / cắm key model ở trang khác đều làm bộ nhớ tạm này sai.
-  try {
-    const _gs = document.getElementById("graphSource");
-    if (_gs) _gs.addEventListener("change", quenForm);
-  } catch (e) { /* không có ô chọn brain thì thôi */ }
+	// The (i) toggle and its folded text come from info-tip.js. Without that file the text
+	// is drawn open, so nothing is lost.
+	const infoToggle = () => (window.NaotaInfo ? window.NaotaInfo.btn(t('info.more')) : '');
+	const infoPanel = (html) =>
+		window.NaotaInfo ? window.NaotaInfo.body(html) : `<div class="info-body">${html}</div>`;
 
-  // ===== Xuất / Nhập năng lực (chia sẻ agent/skill/workflow qua file .zip) =====
-  // slug nhận 1 chuỗi hoặc mảng (chọn nhiều) - server gói tất cả vào MỘT file .zip.
-  const exportUrl = (kind, slug) => `/export?kind=${kind}&slug=${encodeURIComponent(Array.isArray(slug) ? slug.join(",") : slug)}&brain=${encodeURIComponent(brain())}&deps=1`;
-  function exportItem(kind, slug) { window.open(exportUrl(kind, slug), "_blank"); }
+	const REQUEST_TIMEOUT_MS = 12000;
 
-  // ===== Chọn nhiều để tải về: tick từng thẻ hoặc Chọn tất cả, tải MỘT gói =====
-  const _sel = { workflow: new Set(), agent: new Set(), skill: new Set() };
-  function taiDaChon(kind) {
-    const ds = [..._sel[kind]];
-    if (ds.length) window.open(exportUrl(kind, ds), "_blank");
-  }
-  function capNhatNutTai(kind, btnId) {
-    const b = document.getElementById(btnId);
-    if (!b) return;
-    const n = _sel[kind].size;
-    b.disabled = !n;
-    b.textContent = t("studio.dl_sel") + (n ? ` (${n})` : "");
-  }
-  // Tick một thẻ. `boxCls` là class của ô tick để Chọn tất cả gom được cả trang.
-  function noiSel(kind, btnId, el, slug) {
-    el.onchange = () => { el.checked ? _sel[kind].add(slug) : _sel[kind].delete(slug); capNhatNutTai(kind, btnId); };
-    el.checked = _sel[kind].has(slug);
-  }
-  // Chọn tất cả <-> bỏ chọn: đã chọn đủ thì bấm lần nữa là bỏ hết.
-  function chonTatCa(kind, btnId, boxCls, slugsHienCo) {
-    const duTat = slugsHienCo.length && slugsHienCo.every(s => _sel[kind].has(s));
-    _sel[kind] = new Set(duTat ? [] : slugsHienCo);
-    document.querySelectorAll("." + boxCls).forEach(c => { c.checked = _sel[kind].has(c.dataset.slug); });
-    capNhatNutTai(kind, btnId);
-  }
-  function importItems(reload) {
-    const inp = document.createElement("input");
-    inp.type = "file"; inp.accept = ".zip,.md,.skill,application/zip";
-    inp.onchange = async () => {
-      if (!inp.files || !inp.files.length) return;
-      const ow = confirm(t("studio.import_confirm"));
-      const f = new FormData();
-      f.append("file", inp.files[0]); f.append("brain", brain()); f.append("overwrite", ow ? "1" : "0");
-      let r;
-      try { r = await (await fetch("/import", { method: "POST", body: f })).json(); }
-      catch (e) { alert(t("studio.upload_err") + " " + e.message); return; }
-      if (r && r.error) { alert(t("studio.import_fail") + " " + r.error); return; }
-      const show = (a) => (a && a.length) ? a.join(", ") : t("studio.none");
-      alert(`${t("studio.import_done")}\n• ${t("studio.imported")} ${show(r.imported)}\n• ${t("studio.skipped")} ${show(r.skipped)}`
-        + ((r.errors && r.errors.length) ? `\n• ${t("studio.errors")} ${r.errors.join("; ")}` : ""));
-      if (reload) reload();
-    };
-    inp.click();
-  }
+	// Every call resolves: a slow or dead server gives {} after 12 seconds, so a page shows
+	// its empty state instead of hanging on "Loading..." forever.
+	async function requestJson(url, options) {
+		const abort = new AbortController();
+		const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
+		try {
+			const response = await fetch(url, { ...options, signal: abort.signal });
+			return await response.json();
+		} catch (err) {
+			return {};
+		} finally {
+			clearTimeout(timer);
+		}
+	}
 
-  // Studio đã tách thành các trang sidebar riêng. openStudio = điều hướng rail (giữ tương thích
-  // cho nút header & dải số liệu .bstat ở đáy graph). Console gọi loader qua window.NaotaStudio.
-  //
-  // Hai trang "agents" và "workflows" ĐÃ BỎ, cả hai gộp vào trang Cộng sự (workspace). Nút cũ
-  // vẫn truyền tên trang cũ (dải .bstat trong index.html, nút Studio trên thanh đầu), nên đổi
-  // tên ở ĐÂY thay vì đi sửa từng nút: gọi go("agents") bây giờ là đi tới một trang không tồn
-  // tại, rail không sáng mục nào và khung giữa trắng trơn.
-  // This file loads with the lazy group "congviec", so window.openStudio and the Studio button, which
-  // must work from the first second, moved to app.js together with this renaming of the old page names.
-  window.NaotaStudio = {
-    workflows: loadWorkflows, agents: loadAgents, skills: loadSkills,
-    // Trang Cộng sự mượn chính hai trình sửa này (xem editAgent/editWorkflow) + nút Xuất.
-    editAgent: editAgent, editWorkflow: editWorkflow, exportItem: exportItem, importItems: importItems,
-    // Trang Models gọi sau khi cắm/ngắt key: ô chọn model trong form trợ lý dựng từ /settings.
-    quenForm: quenForm,
-    // Lọc/đếm tag của trang agent, để test chạy đúng mã thật (gọi lúc dùng: các hàm khai sau dòng này).
-    tags: () => ({ demTag, tagCap, locTheoNhom, khungNhomHtml, TAG_NONE }),
-  };
-  const refreshStats = () => { if (window.loadBrainStats) window.loadBrainStats(); };
+	function toFormData(fields) {
+		const form = new FormData();
+		for (const [key, value] of Object.entries(fields)) form.append(key, value);
+		return form;
+	}
 
-  // ===== Khung NHÓM: cột nhóm bên trái + ô tìm - DÙNG CHUNG cho Workflows / Agents / Skills =====
-  // Trang Skills có cột nhóm từ lâu, còn Agents và Workflows thì không: brain dùng vài tháng là
-  // hai danh sách phẳng vài chục dòng, phải dò bằng mắt. Ở đây gom thành MỘT khung cho cả ba
-  // trang - cùng field `group` trong frontmatter, cùng nhóm mặc định, cùng cách lọc, cùng cách
-  // xếp trên điện thoại. Chép tay thành ba bản là ba bản trôi lệch nhau ngay lần sửa đầu tiên.
-  const NHOM_MD = "Chung";                     // nhóm mặc định khi file chưa khai `group`
-  const nhomCua = (x) => (x && String(x.group || "").trim()) || NHOM_MD;
-  // Ô CHỌN NHÓM trong trình sửa trợ lý đã BỎ (vì đã
-  // có phần gom nhóm rồi). Gom nhóm nay chỉ còn MỘT chỗ: thanh nhóm ở cột trái trang Cộng sự
-  // và menu "Chuyển sang nhóm" của từng mục. Hai chỗ cùng đặt một field là chỗ nào cũng có thể
-  // ghi đè chỗ kia - đúng lỗi phải vá bằng dongBoNhomForm() suốt. Server giữ nguyên
-  // nhóm cũ khi form không gửi `group` (xem main.save_agent), nên bỏ ô đi là hết hẳn lớp lỗi ấy.
+	const brainQuery = () => `brain=${encodeURIComponent(currentBrain())}`;
+	const postForm = (url, fields) => requestJson(url, { method: 'POST', body: toFormData(fields) });
 
-  // Server trả về MÃ MÁY chứ không phải câu cho người đọc (server/agent_avatar.py ném
-  // ValueError("avatar_shape"), main.py chuyển thẳng thành {"error": "avatar_shape"}). Đổ thẳng
-  // mã đó vào alert là người dùng đọc được đúng chữ "avatar_shape" - vô nghĩa và không dịch
-  // được. Ở đây dịch mã đã biết, mã lạ rơi về câu chung. Bảng tra dựng KHÔNG có prototype:
-  // `{}["__proto__"]` trả về Object.prototype chứ không phải undefined, nên một mã lạ đúng
-  // tên đó sẽ lọt qua nhánh "|| ws.save_failed".
-  const _MA_LOI_LUU = Object.assign(Object.create(null),
-    { avatar_shape: "ws.err_avatar_shape", avatar_palette: "ws.err_avatar_palette",
-      avatar_color: "ws.err_avatar_palette", avatar_eye: "ws.err_avatar_eye",
-      avatar_eye_color: "ws.err_avatar_eye", avatar_eye_size: "ws.err_avatar_eye" });
-  const loiLuu = (ma) => t(_MA_LOI_LUU[String(ma == null ? "" : ma)] || "ws.save_failed");
+	// ---------- Data behind the assistant form ----------
+	// The workspace page rebuilds the assistant form on every click to another assistant. Each
+	// build wanted the skill list and /settings (which probes every CLI binary on disk), racing
+	// the page's own requests for the browser's six connections. Between two clicks neither
+	// changes, so the pair is kept briefly, per brain; forgetFormCache() drops it after an edit.
+	const FORM_TTL = 20000;
+	let formCache = null;
 
-  // Bỏ dấu để gõ "viet email" vẫn ra "Viết email".
-  function _spNoAccent(s) {
-    s = String(s == null ? "" : s);
-    try { s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, ""); } catch (e) {}
-    return s.replace(/[\u0111\u0110]/g, "d").toLowerCase();
-  }
+	async function loadFormSources() {
+		const brain = currentBrain();
+		const fresh = formCache && formCache.brain === brain && Date.now() - formCache.at < FORM_TTL;
+		if (fresh) return formCache.sources;
+		const sources = await Promise.all([
+			requestJson(`/skills?brain=${encodeURIComponent(brain)}`),
+			requestJson('/settings'),
+		]);
+		// A failed request comes back as {}. Keeping that for 20 seconds would open a form with
+		// no skills and no models and no word about why, so only a real answer is kept.
+		const [skillData, settings] = sources;
+		if ((skillData && skillData.skills) || (settings && settings.model)) {
+			formCache = { brain, at: Date.now(), sources };
+		}
+		return sources;
+	}
 
-  function demNhom(items) {
-    const m = {};
-    (items || []).forEach(x => { const g = nhomCua(x); m[g] = (m[g] || 0) + 1; });
-    return m;
-  }
+	function forgetFormCache() {
+		formCache = null;
+	}
 
-  // TAG của AGENT (agent-tags): agent mang nhiều tag thay cho một nhóm; quy trình
-  // và skill vẫn dùng nhóm. Cột phân loại của trang agent liệt kê tag (agent nhiều tag được đếm ở
-  // mỗi tag nhưng chỉ hiện MỘT lần trong danh sách) và "Chưa gắn tag". Gắn/bỏ tag làm ở trang Cộng sự.
-  // Giá trị lọc "Chưa gắn tag": bắt đầu bằng dấu cách nên không bao giờ trùng tên tag thật (server cắt
-  // khoảng trắng hai đầu), và đi qua thuộc tính data-cat mà không bị trình duyệt đổi (khác ký tự NUL).
-  const TAG_NONE = " none";
-  const tagsCua = (x) => (x && Array.isArray(x.tags)) ? x.tags.map(String)
-    : ((g) => (g && g !== NHOM_MD ? [g] : []))(String((x && x.group) || "").trim());
-  // Khoá định danh do HOST cấp (`tag_keys`, Unicode casefold ở server), cùng định nghĩa với trang Cộng sự và
-  // server. NFC + toLowerCase chỉ là đường lùi cho server cũ chưa trả `tag_keys`.
-  // `state.cat` của trang agent giữ KHOÁ; "ALL" viết hoa không thể là khoá casefold nên không trùng tag thật.
-  const khoaTag = (s) => { let v = String(s == null ? "" : s); try { v = v.normalize("NFC"); } catch (e) {} return v.toLowerCase(); };
-  const tagCap = (x) => {
-    const tg = tagsCua(x);
-    const ks = x && Array.isArray(x.tag_keys) && x.tag_keys.length === tg.length ? x.tag_keys.map(String) : null;
-    return tg.map((g, i) => ({ ten: g, key: ks ? ks[i] : khoaTag(g) }));
-  };
-  function demTag(items) {
-    const m = new Map(); let khong = 0;
-    (items || []).forEach(x => {
-      const cap = tagCap(x);
-      if (!cap.length) khong++;
-      cap.forEach(p => { if (!m.has(p.key)) m.set(p.key, { ten: p.ten, key: p.key, n: 0 }); m.get(p.key).n++; });
-    });
-    return { tags: [...m.values()].sort((a, b) => a.ten.localeCompare(b.ten, LOC())), khong };
-  }
+	// Lists ask for the light assistant entries (`/agents?prompt=0`, a few KB instead of
+	// hundreds), so the editor fetches the one assistant it opens, prompt included.
+	// Returns null for a new assistant, the entry itself when it already has a prompt, and
+	// false when the fetch failed: an empty prompt box would look like an assistant without a
+	// prompt, and one click on Save would silently wipe the real one.
+	async function fetchFullAgent(agent) {
+		if (!agent || !agent.slug) return null;
+		if (typeof agent.prompt === 'string') return agent;
+		const url = `/agents/get?slug=${encodeURIComponent(agent.slug)}&${brainQuery()}`;
+		let full = await requestJson(url);
+		// A bare {} is a timeout or dropped connection, unlike {error}, where the server says
+		// the assistant does not exist. A server busy with one chat turn is enough to miss the
+		// first try, so one retry comes before the error message.
+		if (full && !full.error && typeof full.prompt !== 'string') full = await requestJson(url);
+		if (!full || typeof full.prompt !== 'string') return false;
+		return { ...agent, ...full };
+	}
 
-  // HTML của khung: cột nhóm + ô tìm + một chỗ trống (id=bodyId) để mỗi trang tự vẽ danh sách
-  // theo kiểu riêng của nó (thẻ agent, hàng workflow, thẻ skill). `o.laTag`: cột là TAG (trang agent).
-  function khungNhomHtml(items, state, o) {
-    let cats, ten = (c) => c, so;
-    if (o.laTag) {
-      const d = demTag(items);
-      cats = ["ALL", TAG_NONE].concat(d.tags.map(g => g.key));
-      const n = new Map(d.tags.map(g => [g.key, g]));
-      so = (c) => c === TAG_NONE ? d.khong : (n.get(c) || { n: 0 }).n;
-      ten = (c) => c === TAG_NONE ? t("ws.tag_none") : (n.get(c) || { ten: c }).ten;
-    } else {
-      const dem = demNhom(items);
-      cats = ["ALL"].concat(Object.keys(dem).sort((a, b) => a.localeCompare(b, LOC())));
-      so = (c) => dem[c];
-    }
-    const tatCa = o.laTag ? t("ws.tag_all") : t("studio.all");
-    const catHtml = cats.map(c => `<div class="gr-cat ${state.cat === c ? "sel" : ""}" data-cat="${esc(c)}"><span>${c === "ALL" ? esc(tatCa) : esc(ten(c))}</span><span class="n">${c === "ALL" ? items.length : so(c)}</span></div>`).join("");
-    // Phone (<=860px): one dropdown instead of the chip row, which ran off the screen past three groups.
-    const tieuDe = o.laTag ? t("studio.tags") : t("studio.groups");
-    const selHtml = `<label class="gr-pick"><span>${esc(tieuDe)}</span><select class="gr-sel" aria-label="${esc(tieuDe)}">${
-      cats.map(c => `<option value="${esc(c)}"${state.cat === c ? " selected" : ""}>${c === "ALL" ? esc(tatCa) : esc(ten(c))} (${c === "ALL" ? items.length : so(c)})</option>`).join("")
-    }</select></label>`;
-    return `<div class="gr">
-      <div class="gr-side"><div class="sec">${esc(tieuDe)}</div>${selHtml}${catHtml}</div>
-      <div class="gr-main">
-        <div class="gr-bar"><h4>${state.cat === "ALL" ? esc(tatCa) : esc(ten(state.cat))}</h4><span class="cnt"></span>
-          <input id="${o.searchId}" placeholder="${esc(o.searchPh)}" value="${esc(state.q)}"></div>
-        <div class="${o.bodyCls || ""}" id="${o.bodyId}"></div>
-      </div></div>`;
-  }
+	// Switching brain makes the cached form data wrong at once.
+	const brainSelect = document.getElementById('graphSource');
+	if (brainSelect) brainSelect.addEventListener('change', forgetFormCache);
 
-  // Lọc theo nhóm (hay tag, khi `laTag`) đang chọn + ô tìm. `blob` trả chuỗi dùng để dò của một mục.
-  function locTheoNhom(items, state, blob, laTag) {
-    let list = items || [];
-    if (laTag) {
-      if (state.cat === TAG_NONE) list = list.filter(x => !tagsCua(x).length);
-      else if (state.cat !== "ALL") list = list.filter(x => tagCap(x).some(p => p.key === state.cat));
-    } else if (state.cat !== "ALL") list = list.filter(x => nhomCua(x) === state.cat);
-    const nq = _spNoAccent((state.q || "").trim());
-    if (nq) list = list.filter(x => nq.split(/\s+/).every(word => _spNoAccent(blob(x)).includes(word)));
-    return list;
-  }
+	// ---------- Export and import ----------
+	// One slug or a list: the server packs everything into a single .zip either way.
+	function exportUrl(kind, slug) {
+		const slugs = Array.isArray(slug) ? slug.join(',') : slug;
+		return `/export?kind=${kind}&slug=${encodeURIComponent(slugs)}&${brainQuery()}&deps=1`;
+	}
 
-  // Bấm nhóm thì vẽ lại CẢ trang (cột nhóm và tiêu đề đổi theo); gõ tìm thì chỉ vẽ lại danh
-  // sách, để con trỏ không bị nhảy ra khỏi ô tìm giữa lúc đang gõ.
-  function ganKhungNhom(panel, state, o) {
-    panel.querySelectorAll(".gr-side .gr-cat").forEach(c => {
-      c.onclick = () => { state.cat = c.dataset.cat; o.veLai(); };
-    });
-    const sel = panel.querySelector(".gr-side .gr-sel");
-    if (sel) sel.onchange = () => { state.cat = sel.value; o.veLai(); };
-    const s = panel.querySelector("#" + o.searchId);
-    if (s) s.oninput = () => { state.q = s.value; o.veDanhSach(); };
-  }
+	function exportItem(kind, slug) {
+		window.open(exportUrl(kind, slug), '_blank');
+	}
 
-  function datSoLuong(panel, chu) {
-    const el = panel.querySelector(".gr-bar .cnt");
-    if (el) el.textContent = chu;
-  }
+	// Ticked items per kind, exported together as one package.
+	const picked = { workflow: new Set(), agent: new Set(), skill: new Set() };
 
-  // Gợi ý nhóm ĐANG CÓ cho ô nhập trong form, để khỏi đẻ "Marketing" và "marketing" song song.
-  function nhomDatalist(items, id) {
-    const gs = [...new Set((items || []).map(nhomCua))].sort((a, b) => a.localeCompare(b, LOC()));
-    return `<datalist id="${id}">${gs.map(g => `<option value="${esc(g)}">`).join("")}</datalist>`;
-  }
+	function downloadPicked(kind) {
+		const slugs = [...picked[kind]];
+		if (slugs.length) window.open(exportUrl(kind, slugs), '_blank');
+	}
 
-  // (Hàm switchTab của Studio ba-tab cũ đã bỏ: Studio không còn là MỘT trang ba tab, mỗi phần
-  // là một trang riêng của rail, nên nó chỉ còn là đoạn code chết trỏ vào ba panel không tồn
-  // tại. Đổi trang bây giờ đi qua openStudio/NaotaNav.)
+	function refreshDownloadButton(kind, buttonId) {
+		const button = document.getElementById(buttonId);
+		if (!button) return;
+		const count = picked[kind].size;
+		button.disabled = !count;
+		button.textContent = t('studio.dl_sel') + (count ? ` (${count})` : '');
+	}
 
-  // ===== Workflows =====
-  // Biến workflow đọc thành lời cho ô bước: thay "…" (cũ) vì "Nhận …, tạo project folder"
-  // đọc lên cụt nghĩa. Biến lạ thì hiện thẳng tên biến, đừng nuốt thành dấu ba chấm.
-  const WF_VARS = { input: "studio.var_input", prev: "studio.var_prev" };   // tên KHOÁ i18n, tra lúc vẽ
-  function renderPipeline(steps) {
-    return (steps || []).map((s, i) => {
-      const task = (s.task || "").replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (m, v) => (WF_VARS[v] ? t(WF_VARS[v]) : v));
-      return `<div class="wf-pstep" data-i="${i}">
-          <div class="wps-num">${String(i + 1).padStart(2, "0")}</div>
-          ${task ? `<div class="wps-task" title="${esc(task)}">${esc(task)}</div>` : ''}
-          <div class="wps-name">${esc(s.agent)}</div>
-        </div>`;
-    }).join('');
-  }
+	function bindPickBox(kind, buttonId, box, slug) {
+		box.onchange = () => {
+			if (box.checked) picked[kind].add(slug);
+			else picked[kind].delete(slug);
+			refreshDownloadButton(kind, buttonId);
+		};
+		box.checked = picked[kind].has(slug);
+	}
 
-  const _wfState = { cat: "ALL", q: "", wfs: [] };
+	// Select all, or clear when everything shown is already ticked. `boxClass` finds every
+	// tick box of the page so they all follow.
+	function togglePickAll(kind, buttonId, boxClass, visibleSlugs) {
+		const allTicked = visibleSlugs.length && visibleSlugs.every((slug) => picked[kind].has(slug));
+		picked[kind] = new Set(allTicked ? [] : visibleSlugs);
+		for (const box of document.querySelectorAll('.' + boxClass)) {
+			box.checked = picked[kind].has(box.dataset.slug);
+		}
+		refreshDownloadButton(kind, buttonId);
+	}
 
-  async function loadWorkflows() {
-    _injectStudioCss();
-    const panel = document.getElementById("panel-workflows");
-    // Trang "Quy trình" riêng đã gộp vào trang Cộng sự, nên panel này thường KHÔNG có trong
-    // DOM. Không chặn ở đây thì mọi lời gọi còn sót (nút cũ, onSaved mặc định) ném TypeError
-    // giữa chừng và nuốt luôn phần việc đứng sau nó.
-    if (!panel) return;
-    panel.innerHTML = `<div class="empty pg-loading">${esc(t("common.loading"))}</div>`;
-    const d = await api(`/workflows?brain=${encodeURIComponent(brain())}`);
-    _wfState.wfs = d.workflows || [];
-    _sel.workflow.clear();   // nạp lại trang là làm mới lựa chọn (danh sách có thể đã đổi)
-    refreshStats();
-    renderWorkflowUI();
-  }
+	function importSummary(result) {
+		const listOrNone = (names) => (names && names.length ? names.join(', ') : t('studio.none'));
+		let text =
+			`${t('studio.import_done')}\n` +
+			`• ${t('studio.imported')} ${listOrNone(result.imported)}\n` +
+			`• ${t('studio.skipped')} ${listOrNone(result.skipped)}`;
+		if (result.errors && result.errors.length) {
+			text += `\n• ${t('studio.errors')} ${result.errors.join('; ')}`;
+		}
+		return text;
+	}
 
-  const _wfFiltered = () => locTheoNhom(_wfState.wfs, _wfState,
-    (w) => `${w.name} ${w.slug} ${w.description || ""}`);
+	async function uploadImport(file, reload) {
+		const overwrite = confirm(t('studio.import_confirm'));
+		const form = new FormData();
+		form.append('file', file);
+		form.append('brain', currentBrain());
+		form.append('overwrite', overwrite ? '1' : '0');
+		let result;
+		try {
+			const response = await fetch('/import', { method: 'POST', body: form });
+			result = await response.json();
+		} catch (err) {
+			alert(t('studio.upload_err') + ' ' + err.message);
+			return;
+		}
+		if (result && result.error) {
+			alert(t('studio.import_fail') + ' ' + result.error);
+			return;
+		}
+		alert(importSummary(result));
+		if (reload) reload();
+	}
 
-  function renderWorkflowUI() {
-    const panel = document.getElementById("panel-workflows");
-    const all = _wfState.wfs;
-    panel.innerHTML = `<div class="panel-bar"><h3>${esc(t("page.workspace.label"))}</h3><div class="pb-actions"><button class="s-btn-ghost" id="wfSelAll" title="${esc(t("studio.selall_title"))}">${esc(t("studio.selall"))}</button><button class="s-btn-ghost" id="wfDl" disabled title="${esc(t("studio.dl_title"))}">${esc(t("studio.dl_sel"))}</button><button class="s-btn-ghost" id="wfImport">${esc(t("studio.import"))}</button><button class="s-btn-ghost" id="seedBtn">${esc(t("studio.seed"))}</button><button class="s-btn" id="newWf">+ ${esc(t("page.workspace.label"))}</button></div></div>
-      ${all.length ? khungNhomHtml(all, _wfState, { bodyId: "wfCards", bodyCls: "wf-list",
-                                                    searchId: "wfSearch", searchPh: t("studio.wf_search_ph") })
-      : `<div class="empty">${esc(t("studio.wf_empty"))}</div>`}`;
-    document.getElementById("newWf").onclick = () => editWorkflow(null);
-    document.getElementById("wfImport").onclick = () => importItems(loadWorkflows);
-    document.getElementById("seedBtn").onclick = async () => { await api("/studio/seed", { method: "POST", body: fd({ brain: brain() }) }); loadWorkflows(); };
-    document.getElementById("wfDl").onclick = () => taiDaChon("workflow");
-    // Chọn tất cả = danh sách ĐANG HIỆN (đúng nhóm + đúng ô tìm), giống trang Skills.
-    document.getElementById("wfSelAll").onclick = () =>
-      chonTatCa("workflow", "wfDl", "wf-sel", _wfFiltered().map(w => w.slug));
-    capNhatNutTai("workflow", "wfDl");
-    if (!all.length) return;
-    ganKhungNhom(panel, _wfState, { searchId: "wfSearch", veLai: renderWorkflowUI, veDanhSach: renderWorkflowList });
-    renderWorkflowList();
-  }
+	function importItems(reload) {
+		const chooser = document.createElement('input');
+		chooser.type = 'file';
+		chooser.accept = '.zip,.md,.skill,application/zip';
+		chooser.onchange = () => {
+			if (chooser.files && chooser.files.length) uploadImport(chooser.files[0], reload);
+		};
+		chooser.click();
+	}
 
-  function renderWorkflowList() {
-    const cards = document.getElementById("wfCards"); if (!cards) return;
-    const wfs = _wfFiltered();
-    datSoLuong(document.getElementById("panel-workflows"), wfs.length + " workflow");
-    if (!wfs.length) { cards.innerHTML = `<div class="empty">${esc(t("studio.wf_no_match"))}</div>`; return; }
-    cards.innerHTML = "";
-    wfs.forEach(w => {
-      const active = w.status === "active";
-      // A long description shows two lines on the card; the full text sits behind the (i) next to the name.
-      const dai = String(w.description || "").length > 80;
-      const div = document.createElement("div");
-      div.className = "wf-row" + (active ? "" : " archived");
-      div.dataset.slug = w.slug;
-      div.innerHTML = `
-        <div class="wf-header">
-          <input type="checkbox" class="wf-sel" data-slug="${esc(w.slug)}" title="${esc(t("studio.sel_one"))}">
-          <div class="wf-name">${esc(w.name)}${dai ? infoBtn() : ""}</div>
-          <span class="wf-badge ${active ? "ready" : "off"}">${esc(active ? t("studio.ready") : t("studio.archived"))}</span>
-          <span class="wf-group">${ic("folder-open")} ${esc(nhomCua(w))}</span>
-          <span class="wf-count">${(w.steps || []).length} ${esc(t("studio.steps"))}</span>
-          <div class="wf-spacer"></div>
-          <div class="wf-actions">
-            <button class="s-btn run" ${active ? "" : "disabled"}>▶ ${esc(t("studio.run"))}</button>
-            <button class="s-btn-ghost edit">${esc(t("common.edit"))}</button>
-            <button class="s-btn-ghost archive">${esc(active ? t("studio.archived") : t("studio.activate"))}</button>
-            <button class="s-btn-ghost exp" title="${esc(t("studio.export_title"))}">${esc(t("studio.export"))}</button>
-            <button class="s-btn-ghost del">${esc(t("common.delete"))}</button>
-          </div>
-        </div>
-        ${w.description ? `<div class="wf-desc${dai ? " j-clamp2" : ""}">${esc(w.description)}</div>` : ''}
-        ${dai ? infoBody(esc(w.description)) : ""}
-        <div class="wf-pipeline">${renderPipeline(w.steps)}</div>`;
-      noiSel("workflow", "wfDl", div.querySelector(".wf-sel"), w.slug);
-      div.querySelector(".exp").onclick = () => exportItem("workflow", w.slug);
-      div.querySelector(".archive").onclick = async () => { await api("/workflows/toggle", { method: "POST", body: fd({ slug: w.slug, brain: brain() }) }); loadWorkflows(); };
-      div.querySelector(".run").onclick = () => runWorkflow(w, div);
-      div.querySelector(".edit").onclick = () => editWorkflow(w);
-      div.querySelector(".del").onclick = async () => { if (confirm(t("studio.del_wf", { ten: w.name }))) { await api("/workflows/delete", { method: "POST", body: fd({ slug: w.slug, brain: brain() }) }); loadWorkflows(); } };
-      cards.appendChild(div);
-    });
-  }
+	const refreshStats = () => {
+		if (window.loadBrainStats) window.loadBrainStats();
+	};
 
-  // ===== Run workflow (SSE) =====
-  function runWorkflow(w, card) {
-    const input = prompt(t("studio.run_input", { ten: w.name }), "");
-    if (input === null) return;
+	// The server answers a failed save with a machine code (agent_avatar.py raises
+	// ValueError("avatar_shape")). Known codes get a sentence, others the generic one. The
+	// table has no prototype, so a code named "__proto__" cannot pick up Object.prototype.
+	const SAVE_ERROR_KEYS = Object.assign(Object.create(null), {
+		avatar_shape: 'ws.err_avatar_shape',
+		avatar_palette: 'ws.err_avatar_palette',
+		avatar_color: 'ws.err_avatar_palette',
+		avatar_eye: 'ws.err_avatar_eye',
+		avatar_eye_color: 'ws.err_avatar_eye',
+		avatar_eye_size: 'ws.err_avatar_eye',
+	});
+	const saveErrorText = (code) =>
+		t(SAVE_ERROR_KEYS[String(code == null ? '' : code)] || 'ws.save_failed');
 
-    // Card chuyển sang trạng thái running
-    const badge = card && card.querySelector(".wf-badge");
-    if (card) { card.classList.add("running"); }
-    if (badge) { badge.className = "wf-badge running"; badge.innerHTML = ic("loader", { cls: "ic-spin" }) + " " + esc(t("studio.running")); }
+	// ---------- Group frame shared by the Workflows, Agents and Skills pages ----------
+	// One frame for all three: a group column, a search box and a slot each page fills with
+	// its own cards. Same `group` frontmatter field, same default group, same filtering and
+	// the same phone layout; three hand copies would drift apart at the first edit.
+	const DEFAULT_GROUP = 'Chung';
+	const groupOf = (item) => (item && String(item.group || '').trim()) || DEFAULT_GROUP;
 
-    const endRun = () => {
-      if (card) { card.classList.remove("running"); }
-      if (badge) { badge.className = "wf-badge ready"; badge.textContent = t("studio.ready"); }
-      card && card.querySelectorAll(".wf-pstep").forEach(el => el.classList.remove("active"));
-    };
+	// Lowercase without accents, so typing "viet email" finds "Viết email".
+	function foldAccents(text) {
+		let plain = String(text == null ? '' : text);
+		try {
+			plain = plain.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+		} catch (err) {
+			// No normalize(): search still works, only accented matches are missed.
+		}
+		return plain.replace(/[\u0111\u0110]/g, 'd').toLowerCase();
+	}
 
-    const drawer = document.getElementById("runDrawer");
-    const stepsEl = document.getElementById("runSteps");
-    document.getElementById("runTitle").textContent = `▶ ${w.name}`;
-    stepsEl.innerHTML = `<div class="run-info">${esc(t("studio.starting"))}</div>`;
-    drawer.classList.add("open");
-    const url = `/workflows/run?slug=${encodeURIComponent(w.slug)}&brain=${encodeURIComponent(brain())}&input=${encodeURIComponent(input)}`;
-    const es = new EventSource(url);
-    const stepDivs = {};
-    es.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      if (d.type === "start") {
-        stepsEl.innerHTML = `<div class="run-info">${d.steps} ${esc(t("studio.steps"))} · workflow ${esc(d.workflow)}</div>`;
-      } else if (d.type === "step_start") {
-        // Pipeline card: sáng bước đang chạy
-        if (card) {
-          card.querySelectorAll(".wf-pstep").forEach(el => el.classList.remove("active"));
-          const ps = card.querySelector(`.wf-pstep[data-i="${d.i}"]`);
-          if (ps) ps.classList.add("active");
-          if (badge) badge.innerHTML = `${ic("loader", { cls: "ic-spin" })} ${esc(t("studio.step_n", { a: d.i + 1, b: w.steps.length }))}`;
-        }
-        const div = document.createElement("div");
-        div.className = "run-step";
-        div.innerHTML = `<div class="rs-head"><span class="rs-num">${d.i + 1}</span><span class="rs-agent">${esc(d.agent)}</span><span class="rs-spin"></span></div><div class="rs-task">${esc(d.task)}</div><div class="rs-out" id="rs-out-${d.i}"></div>`;
-        stepsEl.appendChild(div); stepDivs[d.i] = div;
-        stepsEl.scrollTop = stepsEl.scrollHeight;
-      } else if (d.type === "step_text") {
-        const out = document.getElementById(`rs-out-${d.i}`);
-        if (out) { out.textContent += d.content; stepsEl.scrollTop = stepsEl.scrollHeight; }
-      } else if (d.type === "step_tool") {
-        const div = stepDivs[d.i];
-        if (div) div.querySelector(".rs-head").insertAdjacentHTML("beforeend", `<span class="rs-tool">${ic("settings")} ${esc(d.tool)}</span>`);
-      } else if (d.type === "step_verify") {
-        const div = stepDivs[d.i];
-        if (div) div.querySelector(".rs-head").insertAdjacentHTML("beforeend",
-          `<span class="rs-verify" id="rs-vf-${d.i}">${ic("search")} ${esc(d.agent)} ${esc(t("studio.verifying"))}${d.attempt ? ` ${esc(t("studio.attempt_n", { n: d.attempt + 1 }))}` : ""}...</span>`);
-      } else if (d.type === "step_verify_result") {
-        const vf = document.getElementById(`rs-vf-${d.i}`);
-        if (vf) { vf.className = "rs-verify " + (d.passed ? "ok" : "fail"); vf.innerHTML = (d.passed ? ic("check", { cls: "ic-ok" }) + " " + esc(t("studio.pass")) : ic("circle-x", { cls: "ic-err" }) + " " + esc(t("studio.fail"))) + (d.reason ? ": " + esc(d.reason) : ""); vf.removeAttribute("id"); }
-      } else if (d.type === "step_retry") {
-        const out = document.getElementById(`rs-out-${d.i}`);
-        if (out) out.insertAdjacentHTML("beforebegin", `<div class="rs-retry">↻ ${esc(t("studio.retry_n", { n: d.attempt }))}...</div>`);
-      } else if (d.type === "step_done") {
-        // Pipeline card: bước xong → xanh
-        if (card) {
-          const ps = card.querySelector(`.wf-pstep[data-i="${d.i}"]`);
-          if (ps) { ps.classList.remove("active"); ps.classList.add("done"); }
-        }
-        const div = stepDivs[d.i];
-        if (div) {
-          div.classList.add("done");
-          const sp = div.querySelector(".rs-spin"); if (sp) sp.outerHTML = `<span class="rs-ok">${ic("check", { cls: "ic-ok" })}</span>`;
-          if (d.verified === false) div.insertAdjacentHTML("beforeend", `<div class="rs-warn">${ic("triangle-alert", { cls: "ic-warn" })} ${esc(t("studio.verify_fail"))}</div>`);
-          const out = document.getElementById(`rs-out-${d.i}`); if (out && !out.textContent.trim()) out.textContent = d.output;
-        }
-      } else if (d.type === "step_error") {
-        const out = document.getElementById(`rs-out-${d.i}`); if (out) out.innerHTML += `<div class="rs-err">${ic("triangle-alert", { cls: "ic-warn" })} ${esc(d.content)}</div>`;
-        // Bước đã báo lỗi thì TẮT vòng quay của chính nó. Trước đây chỉ `step_done` mới thay
-        // được .rs-spin, mà bước hỏng thì không bao giờ có step_done nữa (server dừng ngay),
-        // nên bước ấy quay mãi trong khi cả lần chạy đã kết thúc.
-        const divE = stepDivs[d.i];
-        if (divE) {
-          const sp = divE.querySelector(".rs-spin");
-          if (sp) sp.outerHTML = `<span class="rs-fail">${ic("circle-x", { cls: "ic-err" })}</span>`;
-        }
-      } else if (d.type === "step_model") {
-        // Router chọn model khác model mặc định của agent - nói rõ để khỏi ngờ ngợ.
-        const div = stepDivs[d.i];
-        if (div) div.querySelector(".rs-head").insertAdjacentHTML("beforeend",
-          `<span class="rs-tool">${ic("settings")} model: ${esc(d.model)}</span>`);
-      } else if (d.type === "resume") {
-        stepsEl.insertAdjacentHTML("beforeend", `<div class="run-info">${ic("loader")} ${esc(t("studio.resume", { n: d.reused }))}</div>`);
-      } else if (d.type === "replan") {
-        stepsEl.insertAdjacentHTML("beforeend", `<div class="run-info">${ic("search")} ${esc(t("studio.replan", { n: (d.added || []).length, r: d.round }))}</div>`);
-      } else if (d.type === "wait_user") {
-        // Dừng chờ duyệt KHÔNG được trông giống bị sập: phải nói rõ đang chờ gì,
-        // và nếu duyệt được thì cho bấm ngay tại đây.
-        es.close();
-        endRun();
-        const canApprove = d.code && d.task_id;
-        stepsEl.insertAdjacentHTML("beforeend",
-          `<div class="run-info wf-wait">${ic("triangle-alert", { cls: "ic-warn" })} ` +
-          `${esc(t("studio.wait1"))} "${esc(d.node || "")}"${d.prompt ? ": " + esc(d.prompt) : ""}` +
-          (canApprove
-            ? `<div class="wf-wait-act"><button type="button" class="wf-approve" ` +
-              `data-task="${esc(d.task_id)}" data-node="${esc(d.node || "")}" ` +
-              `data-code="${esc(d.code)}">${esc(t("studio.approve"))} ${esc(d.code)}</button>` +
-              `<span class="dim">${esc(t("studio.wait_warn"))}</span></div>`
-            : "") +
-          `</div>`);
-        stepsEl.scrollTop = stepsEl.scrollHeight;
-      } else if (d.type === "escalation") {
-        stepsEl.insertAdjacentHTML("beforeend", `<div class="run-info">${ic("triangle-alert", { cls: "ic-warn" })} ${esc(t("studio.escalation"))} ${esc(d.reason || "")}</div>`);
-      } else if (d.type === "error") {
-        es.close();
-        endRun();
-        stepsEl.insertAdjacentHTML("beforeend", `<div class="run-info">${ic("circle-x", { cls: "ic-err" })} ${esc(d.content || t("studio.err_stop"))}</div>`);
-        stepsEl.scrollTop = stepsEl.scrollHeight;
-      } else if (d.type === "done") {
-        es.close();
-        endRun();
-        stepsEl.insertAdjacentHTML("beforeend", `<div class="run-info done">${ic("check", { cls: "ic-ok" })} ${esc(t("studio.done"))}</div>`);
-        stepsEl.scrollTop = stepsEl.scrollHeight;
-      }
-    };
-    es.onerror = () => { es.close(); endRun(); };
-    // Nút Duyệt: mã nằm trên chính nút, nên một cú bấm gắn với ĐÚNG node đang chờ.
-    stepsEl.onclick = (ev) => {
-      const btn = ev.target.closest ? ev.target.closest(".wf-approve") : null;
-      if (!btn || btn.disabled) return;
-      btn.disabled = true;
-      btn.textContent = t("studio.running");
-      const q = new URLSearchParams({
-        task_id: btn.dataset.task, node: btn.dataset.node, code: btn.dataset.code,
-        slug: w.slug, brain: brain(),
-      });
-      const es2 = new EventSource(`/workflows/resume?${q}`);
-      es2.onmessage = es.onmessage;
-      es2.onerror = () => { es2.close(); endRun(); };
-    };
-    document.getElementById("runClose").onclick = () => { es.close(); endRun(); drawer.classList.remove("open"); };
-  }
+	function countGroups(items) {
+		const counts = {};
+		for (const item of items || []) {
+			const group = groupOf(item);
+			counts[group] = (counts[group] || 0) + 1;
+		}
+		return counts;
+	}
 
-  // ===== Workflow editor =====
-  let agentsCache = [];
-  // `tuyChon.onSaved` thay cho loadWorkflows(): trang Cộng sự gọi hàm này lúc panel Studio
-  // không có trong DOM, gọi loadWorkflows() ở đó là ghi vào node không tồn tại. (Tên tham số
-  // KHÔNG đặt là `opts` vì thân hàm đã có một `const opts` khác - danh sách <option> của ô
-  // chọn agent.)
-  async function editWorkflow(w, tuyChon) {
-    tuyChon = tuyChon || {};
-    // Bản NHẸ: ô chọn agent của từng bước chỉ cần slug + tên (xem layAgentDay).
-    const ad = await api(`/agents?brain=${encodeURIComponent(brain())}&prompt=0`);
-    agentsCache = ad.agents || [];
-    if (!agentsCache.length) { alert(t("studio.no_agents")); return; }
-    const box = document.getElementById("editorBox");
-    box.classList.remove("agent-editor");
-    const steps = w ? JSON.parse(JSON.stringify(w.steps || [])) : [{ agent: agentsCache[0].slug, task: "" }];
-    // data-desc feeds the searchable agent picker (agent-picker.js) that replaces these selects on screen.
-    const agOpt = (a, sel) => `<option value="${a.slug}" ${a.slug === sel ? "selected" : ""} data-desc="${esc(a.role || "")}">${esc(a.name)}</option>`;
-    const opts = (sel) => agentsCache.map(a => agOpt(a, sel)).join("");
-    const optsV = (sel) => `<option value="">${esc(t("studio.no_verify"))}</option>` + agentsCache.map(a => agOpt(a, sel)).join("");
-    const agentName = (slug) => { const a = agentsCache.find(x => x.slug === slug); return a ? a.name : (slug || "?"); };
-    // Bước gập lại để thấy toàn cảnh; bấm vào bước nào thì mở bước đó ra sửa. Workflow mới
-    // chỉ có 1 bước nên mở sẵn. Các ô input VẪN nằm trong DOM khi gập (chỉ ẩn bằng CSS) -
-    // captureSteps() đọc value của chúng, render kiểu chỉ-vẽ-bước-đang-mở sẽ làm nó vỡ.
-    let openIdx = w ? null : 0;
-    // Tên/mô tả/nhóm giữ trong BIẾN, không đọc lại từ `w` mỗi lần vẽ: render() chạy lại mỗi
-    // khi thêm/xoá/đảo bước, nên lấy giá trị từ `w` là chữ vừa gõ ở ba ô này bị vẽ đè về giá
-    // trị cũ, im lặng - đúng cái bẫy mà captureSteps() đang giữ cho phần các bước.
-    let ten = w ? (w.name || "") : "";
-    let mota = w ? (w.description || "") : "";
-    let nhom = w ? nhomCua(w) : NHOM_MD;
-    function move(i, d) {
-      const j = i + d;
-      if (j < 0 || j >= steps.length) return;
-      captureSteps();
-      const t = steps[i]; steps[i] = steps[j]; steps[j] = t;
-      if (openIdx === i) openIdx = j; else if (openIdx === j) openIdx = i;
-      render();
-    }
-    function render() {
-      box.innerHTML = `
-        <h3>${esc(w ? t("studio.edit") : t("studio.create"))} Workflow</h3>
-        <label>${esc(t("studio.name"))}</label><input id="wfName" value="${esc(ten)}">
-        <label>${esc(t("studio.desc"))}</label><input id="wfDesc" value="${esc(mota)}">
-        <label>${esc(t("studio.groups"))}</label>
-        <input id="wfGroup" list="wfGroupList" value="${esc(nhom)}" placeholder="${esc(t("studio.group_ph"))}">
-        ${nhomDatalist(_wfState.wfs, "wfGroupList")}
-        <label>${esc(t("studio.steps_label"))}</label>
-        <div id="stepList"></div>
-        <button class="s-btn-ghost" id="addStep">${esc(t("studio.add_step"))}</button>
-        <div class="editor-actions"><button class="s-btn-ghost" id="cancelEd">${esc(t("common.cancel"))}</button><button class="s-btn" id="saveWf">${esc(t("common.save"))}</button></div>`;
-      const sl = box.querySelector("#stepList"); sl.innerHTML = "";
-      steps.forEach((st, i) => {
-        const open = i === openIdx;
-        const row = document.createElement("div"); row.className = "step-row" + (open ? " open" : "");
-        const sum = (st.task || "").replace(/\s+/g, " ").trim();
-        row.innerHTML = `
-          <div class="step-header">
-            <span class="step-num">${i + 1}</span>
-            <span class="step-sum">${esc(agentName(st.agent))}${sum ? ` · ${esc(sum)}` : ""}</span>
-            <select class="st-agent">${opts(st.agent)}</select>
-            <button class="st-move" data-d="-1" title="${esc(t("studio.up"))}" ${i === 0 ? "disabled" : ""}>↑</button>
-            <button class="st-move" data-d="1" title="${esc(t("studio.down"))}" ${i === steps.length - 1 ? "disabled" : ""}>↓</button>
-            <button class="st-del" title="${esc(t("studio.del_step"))}">${ic("x")}</button>
-          </div>
-          <div class="step-body">
-            <textarea class="st-task" rows="3" placeholder="${esc(t("studio.task_ph"))}">${esc(st.task)}</textarea>
-            <div class="st-verify">
-              <span class="stv-lbl">${esc(t("studio.verify_lbl"))}</span>
-              <select class="st-verify-agent">${optsV(st.verify_agent || "")}</select>
-              <input class="st-retries" type="number" min="0" max="5" value="${st.max_retries != null ? st.max_retries : 1}">
-              <span class="stv-lbl">${esc(t("studio.times"))}</span>
-            </div>
-          </div>`;
-        row.querySelector(".step-header").onclick = (e) => {
-          if (e.target.closest("button, select")) return;
-          captureSteps(); openIdx = open ? null : i; render();
-        };
-        row.querySelectorAll(".st-move").forEach(b => { b.onclick = () => move(i, parseInt(b.dataset.d, 10)); });
-        // captureSteps() TRƯỚC khi splice: thiếu nó thì chữ đang gõ dở ở các bước khác
-        // bị render() vẽ đè lại bằng giá trị cũ trong mảng steps, tức mất trắng.
-        row.querySelector(".st-del").onclick = () => {
-          captureSteps();
-          steps.splice(i, 1);
-          if (!steps.length) steps.push({ agent: agentsCache[0].slug, task: "" });
-          if (openIdx !== null) { if (openIdx === i) openIdx = null; else if (openIdx > i) openIdx--; }
-          render();
-        };
-        sl.appendChild(row);
-        if (window.NaotaAgentPicker) {
-          window.NaotaAgentPicker.enhance(row.querySelector(".st-agent"), { title: t("ap.title_step") });
-          window.NaotaAgentPicker.enhance(row.querySelector(".st-verify-agent"), { title: t("ap.title_verify") });
-        }
-      });
-      box.querySelector("#addStep").onclick = () => { captureSteps(); steps.push({ agent: agentsCache[0].slug, task: "" }); openIdx = steps.length - 1; render(); };
-      box.querySelector("#cancelEd").onclick = () => editor.classList.remove("open");
-      // Cùng luật với #saveAg: khoá nút trong lúc gửi, ĐỌC kết quả rồi mới đóng. Bản cũ đóng
-      // khung và báo onSaved() vô điều kiện, nên lưu hỏng (server 400, mất mạng) trông y hệt
-      // lưu xong - người dùng đóng tab rồi mới biết mất bài. Và onSaved phải nhận `saved`:
-      // trang Cộng sự dựa vào `saved.slug` để chọn đúng quy trình vừa tạo.
-      box.querySelector("#saveWf").onclick = async () => {
-        captureSteps();
-        if (!ten.trim()) return alert(t("studio.need_name"));
-        const nutLuu = box.querySelector("#saveWf");
-        nutLuu.disabled = true;
-        try {
-          const saved = await api("/workflows", { method: "POST", body: fd({ name: ten.trim(), description: mota,
-            group: nhom.trim() || NHOM_MD, steps: JSON.stringify(steps),
-            status: w ? w.status : "active", slug: w ? w.slug : "", brain: brain() }) });
-          if (!saved.ok) { alert(loiLuu(saved.error)); return; }
-          editor.classList.remove("open");
-          if (tuyChon.onSaved) await tuyChon.onSaved(saved); else loadWorkflows();
-        } catch (err) { alert(t("ws.save_failed")); }
-        finally { nutLuu.disabled = false; }
-      };
-    }
-    function captureSteps() {
-      const oNe = box.querySelector("#wfName"), oMo = box.querySelector("#wfDesc"), oNh = box.querySelector("#wfGroup");
-      if (oNe) ten = oNe.value;
-      if (oMo) mota = oMo.value;
-      if (oNh) nhom = oNh.value;
-      box.querySelectorAll(".step-row").forEach((r, i) => {
-        const va = r.querySelector(".st-verify-agent").value;
-        steps[i] = { agent: r.querySelector(".st-agent").value, task: r.querySelector(".st-task").value };
-        if (va) { steps[i].verify_agent = va; steps[i].max_retries = parseInt(r.querySelector(".st-retries").value, 10) || 0; }
-      });
-    }
-    render(); editor.classList.add("open");
-  }
+	// Agents carry several TAGS where workflows and skills carry one group. A tagged agent is
+	// counted under each of its tags but listed once. The "untagged" bucket starts with a
+	// space, which no real tag can (the server trims them), and survives a data attribute.
+	const TAG_NONE = ' none';
 
-  // ===== Agents =====
-  const _agState = { cat: "ALL", q: "", agents: [] };
+	function tagsOf(item) {
+		if (item && Array.isArray(item.tags)) return item.tags.map(String);
+		const group = String((item && item.group) || '').trim();
+		return group && group !== DEFAULT_GROUP ? [group] : [];
+	}
 
-  async function loadAgents() {
-    _injectStudioCss();
-    const panel = document.getElementById("panel-agents");
-    if (!panel) return;   // cùng lý do với loadWorkflows: trang Trợ lý riêng đã gộp vào Cộng sự
-    panel.innerHTML = `<div class="empty pg-loading">${esc(t("common.loading"))}</div>`;
-    // Bản NHẸ: lưới thẻ chỉ hiện tên/vai/nhóm; bấm Sửa thì layAgentDay() lấy prompt.
-    const d = await api(`/agents?brain=${encodeURIComponent(brain())}&prompt=0`);
-    _agState.agents = d.agents || [];
-    _sel.agent.clear();   // nạp lại trang là làm mới lựa chọn
-    refreshStats();
-    renderAgentUI();
-  }
+	// The server sends `tag_keys` (Unicode casefold), the same identity the workspace page
+	// uses. NFC plus toLowerCase only covers an older server that does not send them yet.
+	// "ALL" in capitals can never be a casefolded key, so it cannot collide with a tag.
+	function tagKey(name) {
+		let key = String(name == null ? '' : name);
+		try {
+			key = key.normalize('NFC');
+		} catch (err) {
+			// Without normalize() the lowercase key is still usable.
+		}
+		return key.toLowerCase();
+	}
 
-  const _agFiltered = () => locTheoNhom(_agState.agents, _agState,
-    (a) => `${a.name} ${a.slug} ${a.role || ""} ${tagsCua(a).join(" ")}`, true);
+	function tagPairs(item) {
+		const names = tagsOf(item);
+		const serverKeys =
+			item && Array.isArray(item.tag_keys) && item.tag_keys.length === names.length
+				? item.tag_keys.map(String)
+				: null;
+		return names.map((name, index) => ({
+			ten: name,
+			key: serverKeys ? serverKeys[index] : tagKey(name),
+		}));
+	}
 
-  function renderAgentUI() {
-    const panel = document.getElementById("panel-agents");
-    const all = _agState.agents;
-    panel.innerHTML = `<div class="panel-bar"><h3>${esc(t("page.workspace.label"))}</h3><div class="pb-actions"><button class="s-btn-ghost" id="agSelAll" title="${esc(t("studio.selall_title"))}">${esc(t("studio.selall"))}</button><button class="s-btn-ghost" id="agDl" disabled title="${esc(t("studio.dl_title"))}">${esc(t("studio.dl_sel"))}</button><button class="s-btn-ghost" id="agImport">${esc(t("studio.import"))}</button><button class="s-btn" id="newAgent">+ ${esc(t("page.workspace.label"))}</button></div></div>
-      ${all.length ? khungNhomHtml(all, _agState, { bodyId: "agCards", bodyCls: "cards", laTag: true,
-                                                    searchId: "agSearch", searchPh: t("studio.ag_search_ph") })
-      : `<div class="empty">${esc(t("studio.ag_empty"))}</div>`}`;
-    document.getElementById("newAgent").onclick = () => editAgent(null);
-    document.getElementById("agImport").onclick = () => importItems(loadAgents);
-    document.getElementById("agDl").onclick = () => taiDaChon("agent");
-    document.getElementById("agSelAll").onclick = () =>
-      chonTatCa("agent", "agDl", "ag-sel", _agFiltered().map(a => a.slug));
-    capNhatNutTai("agent", "agDl");
-    if (!all.length) return;
-    ganKhungNhom(panel, _agState, { searchId: "agSearch", veLai: renderAgentUI, veDanhSach: renderAgentList });
-    renderAgentList();
-  }
+	function countTags(items) {
+		const buckets = new Map();
+		let untagged = 0;
+		for (const item of items || []) {
+			const pairs = tagPairs(item);
+			if (!pairs.length) untagged++;
+			for (const pair of pairs) {
+				if (!buckets.has(pair.key)) buckets.set(pair.key, { ten: pair.ten, key: pair.key, n: 0 });
+				buckets.get(pair.key).n++;
+			}
+		}
+		const tags = [...buckets.values()].sort((x, y) => x.ten.localeCompare(y.ten, uiLocale()));
+		return { tags, khong: untagged };
+	}
 
-  function renderAgentList() {
-    const cards = document.getElementById("agCards"); if (!cards) return;
-    const list = _agFiltered();
-    datSoLuong(document.getElementById("panel-agents"), list.length + " agent");
-    if (!list.length) { cards.innerHTML = `<div class="empty">${esc(t("studio.ag_no_match"))}</div>`; return; }
-    cards.innerHTML = "";
-    list.forEach(a => {
-      const div = document.createElement("div"); div.className = "ag-card";
-      div.innerHTML = `<div class="ag-name"><input type="checkbox" class="ag-sel" data-slug="${esc(a.slug)}" title="${esc(t("studio.sel_one"))}"> ${ic("bot")} ${esc(a.name)} <span class="ag-model">${esc(a.model || "")}</span></div><div class="ag-role">${esc(a.role)}</div><div class="ag-skills">${(a.skills || []).map(s => `<span class="chip-skill">${esc(s)}</span>`).join("") || `<span class="dim">${esc(t("studio.no_skills"))}</span>`}</div><div class="ag-group">${ic("tag")} ${tagsCua(a).length ? tagsCua(a).map(g => `<span class="chip-tag">${esc(g)}</span>`).join("") : `<span class="dim">${esc(t("ws.tag_none"))}</span>`}</div><div class="wf-actions"><button class="s-btn-ghost edit">${esc(t("common.edit"))}</button><button class="s-btn-ghost exp" title="${esc(t("studio.export_title"))}">${esc(t("studio.export"))}</button><button class="s-btn-ghost del">${esc(t("common.delete"))}</button></div>`;
-      noiSel("agent", "agDl", div.querySelector(".ag-sel"), a.slug);
-      div.querySelector(".exp").onclick = () => exportItem("agent", a.slug);
-      div.querySelector(".edit").onclick = () => editAgent(a);
-      div.querySelector(".del").onclick = async () => { if (confirm(t("studio.del_ag", { ten: a.name }))) { await api("/agents/delete", { method: "POST", body: fd({ slug: a.slug, brain: brain() }) }); loadAgents(); } };
-      cards.appendChild(div);
-    });
-  }
+	// The column's categories: ALL plus groups, or ALL, untagged and tags on the agent page.
+	function frameCategories(items, byTag) {
+		if (byTag) {
+			const counted = countTags(items);
+			const byKey = new Map(counted.tags.map((tag) => [tag.key, tag]));
+			return {
+				keys: ['ALL', TAG_NONE, ...counted.tags.map((tag) => tag.key)],
+				count: (key) => (key === TAG_NONE ? counted.khong : (byKey.get(key) || { n: 0 }).n),
+				label: (key) =>
+					key === TAG_NONE ? t('ws.tag_none') : (byKey.get(key) || { ten: key }).ten,
+			};
+		}
+		const counts = countGroups(items);
+		return {
+			keys: ['ALL', ...Object.keys(counts).sort((x, y) => x.localeCompare(y, uiLocale()))],
+			count: (key) => counts[key],
+			label: (key) => key,
+		};
+	}
 
-  // Giá trị một dòng trong ô chọn model của agent: "<provider>::<model>". Phải mang theo
-  // NHÀ chứ không chỉ tên model, vì cùng một tên có ở hai nhà (gemini-2.5-pro: Gemini CLI
-  // lẫn Gemini API; claude-*: Claude Code lẫn Anthropic API) - lưu mỗi tên là server phải
-  // đoán, mà đoán sai thì chạy nhầm nhà và nhầm cả hoá đơn.
-  const MODEL_SEP = "::";
+	// The frame's HTML: group column, search box and an empty slot (o.bodyId) the page fills.
+	// `o.laTag` makes the column list tags (agent page).
+	function groupFrameHtml(items, state, o) {
+		const cats = frameCategories(items, o.laTag);
+		const allLabel = o.laTag ? t('ws.tag_all') : t('studio.all');
+		const title = o.laTag ? t('studio.tags') : t('studio.groups');
+		const nameOf = (key) => (key === 'ALL' ? escHtml(allLabel) : escHtml(cats.label(key)));
+		const countOf = (key) => (key === 'ALL' ? items.length : cats.count(key));
+		const column = cats.keys
+			.map(
+				(key) =>
+					`<div class="gr-cat ${state.cat === key ? 'sel' : ''}" data-cat="${escHtml(key)}">` +
+					`<span>${nameOf(key)}</span><span class="n">${countOf(key)}</span></div>`,
+			)
+			.join('');
+		// Phones get one dropdown instead of the column, which ran off the screen past three groups.
+		const options = cats.keys
+			.map(
+				(key) =>
+					`<option value="${escHtml(key)}"${state.cat === key ? ' selected' : ''}>` +
+					`${nameOf(key)} (${countOf(key)})</option>`,
+			)
+			.join('');
+		const dropdown =
+			`<label class="gr-pick"><span>${escHtml(title)}</span>` +
+			`<select class="gr-sel" aria-label="${escHtml(title)}">${options}</select></label>`;
+		return (
+			'<div class="gr">' +
+			`<div class="gr-side"><div class="sec">${escHtml(title)}</div>${dropdown}${column}</div>` +
+			'<div class="gr-main">' +
+			`<div class="gr-bar"><h4>${nameOf(state.cat)}</h4><span class="cnt"></span>` +
+			`<input id="${o.searchId}" placeholder="${escHtml(o.searchPh)}" value="${escHtml(state.q)}"></div>` +
+			`<div class="${o.bodyCls || ''}" id="${o.bodyId}"></div>` +
+			'</div></div>'
+		);
+	}
 
-  // `opts.host` = vẽ form thẳng vào một khung có sẵn (cột phải trang Cộng sự) thay vì bật
-  // modal #studioEditor. Vì sao cần: trang Cộng sự muốn sửa trợ lý NGAY cạnh khung chat, mà
-  // dựng bản form thứ hai ở đó là hai bản trôi lệch nhau ngay lần sửa đầu tiên (chọn model,
-  // chọn skill, avatar... đều đã nằm ở đây). `opts.onSaved` thay cho loadAgents(): trang gọi
-  // tự quyết vẽ lại cái gì, vì panel Studio có thể đang không tồn tại trong DOM.
-  // (`opts.dsNhom` của bản cũ đã bỏ cùng ô chọn nhóm - xem khối NHÓM ở đầu file.)
-  async function editAgent(a, opts) {
-    opts = opts || {};
-    // Có host thì KHÔNG đụng vào modal: mở/đóng nó sẽ che mất cả trang Cộng sự.
-    const moDong = (mo) => { if (!opts.host) editor.classList.toggle("open", mo); };
-    // Nói "đang tải" ngay: ở cột phải trang Cộng sự, khung này trống trơn suốt lúc chờ mạng
-    // trông y như app bị treo.
-    if (opts.host && opts.host.isConnected && !opts.host.childElementCount) {
-      opts.host.innerHTML = `<div class="empty pg-loading">${esc(t("common.loading"))}</div>`;
-    }
-    // Song song, không nối đuôi: hai lượt của form và một lượt lấy prompt cùng đi một nhịp.
-    const [dsForm, day] = await Promise.all([duLieuForm(), layAgentDay(a)]);
-    const [sd, st] = dsForm;
-    if (day === false) {
-      const hong = opts.host || document.getElementById("editorBox");
-      if (hong && (!opts.host || hong.isConnected)) {
-        hong.innerHTML = `<div class="empty">${esc(t("studio.ag_load_err"))}</div>` +
-          `<div class="editor-actions"><button class="s-btn" id="agRetry">${esc(t("common.retry"))}</button></div>`;
-        hong.querySelector("#agRetry").onclick = () => editAgent(a, opts);
-        moDong(true);
-      }
-      return;
-    }
-    if (day) a = day;
-    const skills = sd.skills || [];
-    // CÙNG nguồn với trình chọn model chính (/settings → model.providers), nên thêm nhà mới
-    // ở trang Models là ô này có ngay - và giờ là cùng cả THÂN BẢNG CHỌN (model-list.js).
-    // Lấy MỌI nhà chạy được agent, KỂ CẢ nhà chưa cắm key: chúng hiện ra kèm ổ khoá và một dòng
-    // chỉ chỗ mở khoá, đúng như bảng chọn model dưới khung chat. Bản cũ lọc thẳng `configured`
-    // nên nhà chưa cắm key BIẾN MẤT, người dùng không biết là có nhà đó.
-    // `agent_ok` thì vẫn lọc thật: server không dựng nổi engine agent cho nhà ngoài danh sách
-    // (AGENT_PROVIDERS), bày ra là hứa suông - agent sẽ lặng lẽ chạy Claude.
-    const provs = ((st.model || {}).providers || []).filter(p => p.agent_ok);
-    const coKetNoi = provs.some(p => p.configured);
-    const val = (pid, m) => pid + MODEL_SEP + m;
-    const provCua = (id) => provs.find(p => p.id === id) || {};
-    // Agent CŨ chỉ lưu tên model (chưa có trường `model_provider`): dò trong catalog tĩnh mà
-    // /settings đã trả về để mở form lên vẫn hiện đúng nhà, thay vì bỏ trống rồi bấm Lưu là
-    // server phải đi đoán. Không dò ra thì để rỗng - server có `_agent_model_provider` lo.
-    const doanNha = (m) => (provs.find(p => (p.models || []).includes(m)) || {}).id || "";
-    let mModel = (a && a.model) || "";
-    let mProv = mModel ? ((a && a.model_provider) || doanNha(mModel)) : "";
-    let mLoc = "", mMo = mProv || (provs.find(p => p.configured) || {}).id || "";
-    // Nhãn trên nút. Model đang lưu mà nhà đã ngắt key thì nói thẳng "(đang lưu)" chứ KHÔNG
-    // âm thầm tụt về Mặc định - đó là lựa chọn của người dùng, chỉ là tạm chưa chạy được.
-    const nhanModel = () => !mModel
-      ? t("studio.model_default")
-      : (provCua(mProv).label ? provCua(mProv).label + " · " + mModel : mModel)
-        + (mProv && !provCua(mProv).configured ? " " + t("studio.saved_suffix") : "");
-    const box = opts.host || document.getElementById("editorBox");
-    if (opts.host && !box.isConnected) return;
-    let avatar = window.NaotaAvatar ? (a ? window.NaotaAvatar.of(a) : window.NaotaAvatar.random()) : null;
-    box.classList.add("agent-editor");
-    // câu giải thích dài của Tài liệu và Model nằm sau nút i cạnh nhãn (info-tip.js); câu báo việc cần làm (chưa
-    // lưu nên chưa gắn tài liệu được, chưa kết nối nhà cung cấp nào) vẫn hiện thẳng.
-    const JI = window.NaotaInfo;
-    // the assistant's own reasoning level (default high) and, from a team, a button to message it privately.
-    // Same English level names as the main chat's effort chip (eff.*).
-    const REASONING = [["off", "eff.off"], ["low", "eff.low"], ["medium", "eff.medium"], ["high", "eff.high"],
-                       ["xhigh", "eff.xhigh"], ["ultra", "eff.ultra"]];
-    const curReason = (a && a.reasoning) || "high";
-    const CALL_VOICES = ["juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove"];
-    const selectedCallVoice = (a && a.chatgpt_voice) || "";
-    const chatBtn = opts.chatButton && a && a.slug
-      ? `<button type="button" class="s-btn-ghost ag-chat-btn" id="agChat">${ic("message-circle")} ${esc(t("studio.chat_private"))}</button>` : "";
-    box.innerHTML = `<div class="ag-head"><h3>${esc(a ? t("studio.edit") : t("studio.create"))} Agent</h3>${chatBtn}</div>
-      <div class="agent-avatar-picker" id="agAvatar"></div>
-      <label>${esc(t("studio.name"))}</label><input id="agName" value="${esc(a ? a.name : "")}">
-      <label>${esc(t("studio.role"))}</label><input id="agRole" value="${esc(a ? a.role : "")}">
-      <label for="agAssets">${esc(t("studio.assets"))}${a && a.slug && JI ? JI.btn(t("info.more")) : ""}</label>
-      <div class="ag-assets">
-        <button type="button" class="s-btn-ghost" id="agAssets"${a && a.slug ? "" : " disabled"}>${ic("paperclip")} ${esc(t("studio.assets_open"))}</button>
-        ${a && a.slug && JI ? "" : `<div class="dim ag-assets-hint">${esc(a && a.slug ? t("studio.assets_hint") : t("studio.assets_new"))}</div>`}
-      </div>
-      ${a && a.slug && JI ? JI.body(`<div class="dim ag-assets-hint">${esc(t("studio.assets_hint"))}</div>`) : ""}
-      <label>${esc(t("studio.sys_prompt"))}</label><textarea id="agPrompt" rows="4">${esc(a ? (a.prompt || "") : "")}</textarea>
-      <label>Skills</label>
-      ${skills.length ? `<div class="sp-box">
-        <div class="sp-bar"><input id="spSearch" placeholder="${esc(t("studio.sp_search_ph"))}">
-          <span class="sp-count" id="spCount"></span>
-          <button type="button" class="s-btn-ghost sp-clear" id="spClear">${esc(t("studio.sp_clear"))}</button></div>
-        <div class="sp-groups" id="skillPick"></div>
-      </div>` : `<div class="skill-pick"><span class="dim">${esc(t("studio.sp_none"))}</span></div>`}
-      <label for="agModelBtn">Model${coKetNoi && JI ? JI.btn(t("info.more")) : ""}</label>
-      <div class="ag-model-pick" id="agModelPick">
-        <button type="button" class="ag-model-btn" id="agModelBtn">
-          <span id="agModelTxt">${esc(nhanModel())}</span>${ic("chevron-down")}
-        </button>
-        <input type="hidden" id="agModel" value="${esc(mModel ? val(mProv, mModel) : "")}">
-        <div class="mb-pop ag-model-pop" id="agModelPop" hidden></div>
-      </div>
-      ${coKetNoi && JI ? JI.body(`<div class="dim" style="font-size:12px">${esc(t("studio.model_hint"))}</div>`)
-        : `<div class="dim" style="font-size:12px;margin-top:4px">${esc(coKetNoi ? t("studio.model_hint") : t("studio.model_none"))}</div>`}
-      ${a && a.system ? "" : `<label for="agCallVoice">${esc(t("studio.call_voice"))}</label>
-      <select id="agCallVoice"><option value="">${esc(t("studio.call_voice_default"))}</option>${CALL_VOICES.map(v => `<option value="${v}"${v === selectedCallVoice ? " selected" : ""}>${esc(v[0].toUpperCase() + v.slice(1))}</option>`).join("")}</select>
-      <div class="dim" style="font-size:12px;margin-top:4px">${esc(t("studio.call_voice_hint"))}</div>`}
-      <label for="agReasoning">${esc(t("studio.reasoning"))}${JI ? JI.btn(t("info.more")) : ""}</label>
-      <select id="agReasoning">${REASONING.map(([v, k]) => `<option value="${v}"${v === curReason ? " selected" : ""}>${esc(t(k))}</option>`).join("")}</select>
-      ${infoBody(`<div class="dim" style="font-size:12px">${esc(t("studio.reasoning_hint"))}</div>`)}
-      <div class="editor-actions ag-save-bar" id="agSaveBar"><span class="ag-save-state" id="agSaveState" aria-live="polite"></span><button class="s-btn-ghost" id="cancelEd"${opts.host ? ' style="display:none"' : ""}>${esc(t("common.cancel"))}</button><button class="s-btn ag-save-btn" id="saveAg" title="${esc(t("studio.save_hint"))}">${ic("save")} ${esc(a ? t("studio.save_changes") : t("studio.create_agent"))}</button></div>`;
-    // The bar stays pinned at the bottom
-    // of the form, says when something is unsaved, confirms "Saved" in place (the form beside the chat stays open after a
-    // save, so a silent save looked like nothing happened), and Ctrl/Cmd+S saves.
-    const saveState = box.querySelector("#agSaveState"), saveBar = box.querySelector("#agSaveBar");
-    let dirty = false, savedTimer = 0;
-    const datTrangThai = (kind) => {
-      clearTimeout(savedTimer);
-      saveBar.classList.toggle("dirty", kind === "dirty");
-      saveBar.classList.toggle("saved", kind === "saved");
-      saveState.textContent = kind === "dirty" ? t("studio.unsaved") : kind === "saving" ? t("studio.saving")
-        : kind === "saved" ? t("studio.saved_ok") : "";
-      if (kind === "saved") savedTimer = setTimeout(() => { if (!dirty) datTrangThai(""); }, 4000);
-    };
-    const danhDau = () => { if (!dirty) { dirty = true; datTrangThai("dirty"); } };
-    box.addEventListener("input", (e) => { if (!e.target.closest("#spSearch")) danhDau(); });
-    box.addEventListener("change", (e) => { if (!e.target.closest("#spSearch")) danhDau(); });
-    box.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) { e.preventDefault(); box.querySelector("#saveAg").click(); }
-    });
-    // The picker reports its starting value once while it draws; only later changes are edits.
-    let avatarSan = false;
-    if (window.NaotaAvatar) window.NaotaAvatar.picker(box.querySelector("#agAvatar"), avatar, v => { avatar = v; if (avatarSan) danhDau(); },
-      {title: () => box.querySelector("#agName").value});
-    avatarSan = true;
-    // TÀI LIỆU & LINK của trợ lý: mở ĐÚNG ngăn kéo mà project và cuộc trò chuyện đang dùng
-    // (sessions-ui.js), không dựng bản thứ hai ở đây. Trợ lý chưa lưu thì chưa có slug để gắn
-    // vào, nên nút đứng im kèm một câu nói vì sao - ẩn nút đi thì người dùng tưởng không có.
-    const nutTaiLieu = box.querySelector("#agAssets");
-    if (nutTaiLieu) nutTaiLieu.onclick = () => {
-      if (!(a && a.slug)) return;
-      // Ở trang Cộng sự (opts.host) thì mở ngăn có công tắc phạm vi, đứng sẵn ở "của trợ lý":
-      // bấm từ Cài đặt trợ lý là ý muốn gắn cho trợ lý. Ở Studio thì cuộc đang mở không liên
-      // quan gì tới trợ lý này, nên vẫn mở ngăn riêng của trợ lý như cũ.
-      if (opts.host && window.NaotaChatSide && window.NaotaChatSide.moTaiLieu)
-        window.NaotaChatSide.moTaiLieu(a.slug, a.name || a.slug, "agent");
-      else if (window.NaotaChatSide && window.NaotaChatSide.moKhungAgent)
-        window.NaotaChatSide.moKhungAgent(a.slug, a.name || a.slug);
-    };
-    box.querySelectorAll("label").forEach(label => { const input = label.nextElementSibling; if (input && /^(INPUT|SELECT|TEXTAREA)$/.test(input.tagName)) label.htmlFor = input.id; });
-    // ----- Bảng chọn model: CÙNG thân với bảng dưới khung chat (model-list.js) -----
-    // Danh sách model của một nhà chỉ nạp khi nhà đó được sổ ra, nên mở form sửa trợ lý không
-    // còn gọi /provider/models cho mọi nhà một lượt như bản cũ.
-    const mPop = box.querySelector("#agModelPop");
-    const mBtn = box.querySelector("#agModelBtn");
-    const dongPop = () => { if (mPop) mPop.hidden = true; };
-    async function veModelPop() {
-      if (!mPop) return;
-      const hangMacDinh = `<div class="mb-item ${mModel ? "" : "cur"}" data-prov="" data-model="">`
-        + `<span class="tick">${mModel ? "" : ic("check", { cls: "ic-ok" })}</span>`
-        + `<span>${esc(t("studio.model_default"))}</span></div>`;
-      const o = {
-        providers: provs, expanded: mMo, filter: mLoc,
-        selected: { provider: mProv, model: mModel },
-        searchId: "agModelSearch", extraTop: hangMacDinh,
-      };
-      const loc = mLoc;
-      mPop.innerHTML = await window.NaotaModelList.render(o);
-      // Tìm kiếm chạy trên MỌI nhà: nhà nào chưa tải thì model-list.js vẽ "đang tải" và trả
-      // Promise trong o.cho; tải xong thì vẽ lại, nếu người dùng chưa gõ chữ khác.
-      if (o.cho.length) Promise.all(o.cho).then(() => { if (!mPop.hidden && loc === mLoc) veModelPop(); });
-      const se = box.querySelector("#agModelSearch");
-      if (se) {
-        se.oninput = () => { mLoc = se.value; veModelPop(); };
-        se.focus(); se.selectionStart = se.selectionEnd = se.value.length;   // giữ con trỏ khi gõ
-      }
-    }
-    if (mBtn) mBtn.onclick = async () => {
-      if (!mPop.hidden) { dongPop(); return; }
-      mPop.hidden = false;
-      await veModelPop();
-      // Ô Model nằm giữa một form dài: mở ra ở gần đáy khung là bảng chọn thò ra ngoài màn.
-      // Kéo khung chứa lên vừa đủ để thấy hết bảng, không nhảy giật cả trang.
-      try { mPop.scrollIntoView({ block: "nearest" }); } catch (e) {}
-    };
-    if (mPop) mPop.onclick = (e) => {
-      const goto = e.target.closest("[data-goto]");
-      if (goto) {
-        dongPop();
-        try { if (window.Alpine) Alpine.store("nav").go(goto.dataset.goto); } catch (er) {}
-        return;
-      }
-      const it = e.target.closest(".mb-item");
-      if (it) {
-        mProv = it.dataset.prov || ""; mModel = it.dataset.model || "";
-        box.querySelector("#agModel").value = mModel ? val(mProv, mModel) : "";
-        box.querySelector("#agModelTxt").textContent = nhanModel();
-        danhDau();
-        dongPop();
-        return;
-      }
-      const pr = e.target.closest(".mb-prov");
-      if (pr && pr.dataset.prov) { mMo = mMo === pr.dataset.prov ? "" : pr.dataset.prov; veModelPop(); }   // bấm lại là thu
-    };
-    // Bấm ra ngoài / Escape thì đóng. Listener TỰ GỠ khi form bị thay (mở sửa trợ lý nhiều
-    // lần là dựng lại DOM), khỏi để lại một chồng closure chết bám vào document.
-    const mPick = box.querySelector("#agModelPick");
-    const ngoaiKhung = (e) => {
-      if (!mPop || !mPop.isConnected) { dropPopListeners(); return; }
-      // So bằng CHÍNH phần tử, không phải closest("#agModelPick"): trang Cộng sự có thể đang
-      // mở form trong cột phải trong khi Studio bật thêm form trong modal, tức hai khung cùng
-      // id trên một trang - so theo id là bấm vào khung này lại không đóng khung kia.
-      // follow the click's path, not e.target. Clicking a provider name redraws the list right away
-      // (veModelPop), so by the time this runs the clicked row has left the DOM, contains() says "outside" and the
-      // list closed instead of opening that provider. Same fix as chat-goal.js.
-      const duong = e.composedPath ? e.composedPath() : [e.target];
-      if (!mPop.hidden && !(mPick && duong.indexOf(mPick) >= 0)) dongPop();
-    };
-    const escKhung = (e) => {
-      if (!mPop || !mPop.isConnected) { dropPopListeners(); return; }
-      if (e.key === "Escape" && !mPop.hidden) { dongPop(); e.stopPropagation(); }
-    };
-    // Both go together (2026-11-12): each used to leave only on its own event, so on a phone, where no key is pressed
-    // for a long while, every form opened kept its keydown listener, and through it the whole form, alive.
-    function dropPopListeners() {
-      document.removeEventListener("click", ngoaiKhung);
-      document.removeEventListener("keydown", escKhung);
-    }
-    document.addEventListener("click", ngoaiKhung);
-    document.addEventListener("keydown", escKhung);
-    // Trạng thái chọn giữ trong Set, DOM chỉ là HÌNH CHIẾU của nó. Đây là chỗ dễ hỏng nhất của
-    // khung có bộ lọc: vẽ lại theo bộ lọc rồi lúc lưu mới đi đọc DOM thì mọi skill đang bị lọc
-    // ra khỏi màn hình sẽ mất tick, im lặng, và người dùng chỉ phát hiện sau khi agent chạy sai.
-    const chosen = new Set(a ? (a.skills || []) : []);
-    renderSkillPick(box, skills, chosen);
-    // Vẽ trong host thì nút Huỷ vô nghĩa (form nằm sẵn ở cột phải, không có gì để đóng) nên
-    // nó đã bị ẩn ở trên; giữ handler để bấm nhầm bằng bàn phím cũng không đóng modal người
-    // khác đang mở.
-    box.querySelector("#cancelEd").onclick = () => { if (opts.host) return; moDong(false); };
-    const nutChat = box.querySelector("#agChat");
-    if (nutChat) nutChat.onclick = () => {
-      moDong(false);
-      if (window.NaotaWorkspace && window.NaotaWorkspace.openCommand) window.NaotaWorkspace.openCommand("agent", a.slug);
-    };
-    box.querySelector("#saveAg").onclick = async () => {
-      const name = box.querySelector("#agName").value.trim(); if (!name) return alert(t("studio.need_name"));
-      const sk = [...chosen].join(",");
-      const raw = box.querySelector("#agModel").value;
-      const cut = raw.indexOf(MODEL_SEP);
-      const mProv = cut === -1 ? "" : raw.slice(0, cut);
-      const mName = cut === -1 ? raw : raw.slice(cut + MODEL_SEP.length);
-      const saveButton = box.querySelector("#saveAg");
-      saveButton.disabled = true;
-      datTrangThai("saving");
-      try {
-        // KHÔNG gửi `group`: form không còn ô nhóm, mà gửi một giá trị đoán ra là ghi đè nhóm
-        // người dùng vừa đổi ở cột trái. Server thấy thiếu field là giữ nguyên nhóm đang có.
-        const saved = await api("/agents", { method: "POST", body: fd({ name, role: box.querySelector("#agRole").value,
-          prompt: box.querySelector("#agPrompt").value, skills: sk, model: mName, model_provider: mProv,
-          reasoning: (box.querySelector("#agReasoning") || {}).value || "high",
-          ...(a && a.system ? {} : { chatgpt_voice: (box.querySelector("#agCallVoice") || {}).value || "" }),
-          slug: a ? a.slug : "", brain: brain(), ...(avatar ? window.NaotaAvatar.formFields(avatar) : {}) }) });
-        if (!saved.ok) { datTrangThai(dirty ? "dirty" : ""); alert(loiLuu(saved.error)); return; }
-        dirty = false;
-        datTrangThai("saved");
-        moDong(false);
-        if (opts.onSaved) await opts.onSaved(saved); else loadAgents();
-      } catch (err) { datTrangThai(dirty ? "dirty" : ""); alert(t("ws.save_failed")); }
-      finally { saveButton.disabled = false; }
-    };
-    moDong(true);
-  }
+	// The list for the chosen group (or tag, when `byTag`) and the search words. `textOf` gives
+	// the searchable text of one item.
+	function filterByGroup(items, state, textOf, byTag) {
+		let shown = items || [];
+		if (byTag && state.cat === TAG_NONE) {
+			shown = shown.filter((item) => !tagsOf(item).length);
+		} else if (byTag && state.cat !== 'ALL') {
+			shown = shown.filter((item) => tagPairs(item).some((pair) => pair.key === state.cat));
+		} else if (!byTag && state.cat !== 'ALL') {
+			shown = shown.filter((item) => groupOf(item) === state.cat);
+		}
+		const query = foldAccents((state.q || '').trim());
+		if (!query) return shown;
+		const words = query.split(/\s+/);
+		return shown.filter((item) => {
+			const haystack = foldAccents(textOf(item));
+			return words.every((word) => haystack.includes(word));
+		});
+	}
 
-  // ===== Khung chọn skill trong màn sửa Agent =====
-  // Brain thật đang có 55+ skill, nên danh sách checkbox phẳng là dò bằng mắt qua cả trang.
-  // Ở đây: ô tìm + gom nhóm theo field `group` sẵn có của skill (đúng nhóm mà trang Skills
-  // dùng, không đẻ cách phân loại thứ hai), mỗi nhóm sổ ra thu vào được.
-  function renderSkillPick(box, skills, chosen) {
-    const host = box.querySelector("#skillPick");
-    if (!host) return;
-    const countEl = box.querySelector("#spCount");
-    const searchEl = box.querySelector("#spSearch");
-    // Nhóm nào đang có skill được tick thì mở sẵn: người sửa agent quan tâm cái đang bật trước.
-    const openGroups = new Set(skills.filter(s => chosen.has(s.slug)).map(s => s.group || "Chung"));
-    let q = "";
+	// ---------- Frame wiring ----------
+	// Picking a group redraws the whole page (column and heading change); typing redraws only
+	// the list, so the caret stays in the search box.
+	function wireGroupFrame(panel, state, o) {
+		for (const cat of panel.querySelectorAll('.gr-side .gr-cat')) {
+			cat.onclick = () => {
+				state.cat = cat.dataset.cat;
+				o.redraw();
+			};
+		}
+		const dropdown = panel.querySelector('.gr-side .gr-sel');
+		if (dropdown) {
+			dropdown.onchange = () => {
+				state.cat = dropdown.value;
+				o.redraw();
+			};
+		}
+		const search = panel.querySelector('#' + o.searchId);
+		if (search) {
+			search.oninput = () => {
+				state.q = search.value;
+				o.redrawList();
+			};
+		}
+	}
 
-    const draw = () => {
-      const nq = _spNoAccent(q.trim());
-      const hop = (s) => !nq || nq.split(/\s+/).every(word => _spNoAccent(`${s.name} ${s.slug} ${s.group || ""} ${s.description || ""}`).includes(word));
-      const groups = new Map();
-      skills.forEach(s => {
-        if (!hop(s)) return;
-        const g = s.group || "Chung";
-        if (!groups.has(g)) groups.set(g, []);
-        groups.get(g).push(s);
-      });
-      if (countEl) countEl.textContent = t("studio.sp_count", { a: chosen.size, b: skills.length });
-      if (!groups.size) { host.innerHTML = `<div class="dim sp-empty">${esc(t("studio.sp_empty", { q }))}</div>`; return; }
-      host.innerHTML = "";
-      [...groups.keys()].sort((x, y) => x.localeCompare(y, LOC())).forEach(g => {
-        const list = groups.get(g);
-        const nSel = list.filter(s => chosen.has(s.slug)).length;
-        // Đang tìm thì mọi nhóm còn khớp đều sổ ra - lọc xong mà vẫn phải bấm mở từng nhóm
-        // thì ô tìm chẳng đỡ được gì.
-        const open = !!nq || openGroups.has(g);
-        const wrap = document.createElement("div");
-        wrap.className = "sp-g" + (open ? " open" : "");
-        wrap.innerHTML = `<button type="button" class="sp-g-head">
-            <span class="sp-g-caret">${ic("chevron-right")}</span>
-            <span class="sp-g-name">${esc(g)}</span>
-            <span class="sp-g-n">${nSel ? `${nSel}/${list.length}` : list.length}</span>
-          </button><div class="sp-g-body"></div>`;
-        const body = wrap.querySelector(".sp-g-body");
-        list.forEach(s => {
-          const lb = document.createElement("label");
-          lb.className = "sp";
-          lb.title = s.description || s.name;
-          lb.innerHTML = `<input type="checkbox" value="${esc(s.slug)}"${chosen.has(s.slug) ? " checked" : ""}> <span>${esc(s.name)}</span>`;
-          lb.querySelector("input").onchange = (e) => {
-            if (e.target.checked) { chosen.add(s.slug); openGroups.add(g); } else chosen.delete(s.slug);
-            // Vẽ lại để con số của nhóm và ô đếm khớp ngay; Set là nguồn sự thật nên an toàn.
-            draw();
-          };
-          body.appendChild(lb);
-        });
-        wrap.querySelector(".sp-g-head").onclick = () => {
-          if (openGroups.has(g)) openGroups.delete(g); else openGroups.add(g);
-          wrap.classList.toggle("open");
-        };
-        host.appendChild(wrap);
-      });
-    };
+	function setCountLabel(panel, text) {
+		const label = panel.querySelector('.gr-bar .cnt');
+		if (label) label.textContent = text;
+	}
 
-    if (searchEl) searchEl.oninput = () => { q = searchEl.value; draw(); };
-    const clearBtn = box.querySelector("#spClear");
-    if (clearBtn) clearBtn.onclick = () => { chosen.clear(); draw(); };
-    draw();
-  }
+	// Existing groups offered while typing one, so "Marketing" and "marketing" do not split.
+	function groupDatalist(items, id) {
+		const names = [...new Set((items || []).map(groupOf))].sort((x, y) =>
+			x.localeCompare(y, uiLocale()),
+		);
+		return `<datalist id="${id}">${names.map((name) => `<option value="${escHtml(name)}">`).join('')}</datalist>`;
+	}
 
-  // ===== Skills (cột nhóm + tìm kiếm + bật/tắt) =====
-  // thiết kế lại theo bản mẫu đã duyệt: mỗi thẻ có ô tick CHỌN ĐỂ XUẤT ở
-  // đầu và công tắc bật/tắt ở cuối (trước đây hai ô tick cùng kiểu đứng hai đầu thẻ, ô cam bật/
-  // tắt trông y như ô chọn nên bấm "chọn" là tắt luôn skill), bấm thân thẻ mở khung chi tiết,
-  // tick từ một skill trở lên thì hiện thanh xuất. Lọc theo trạng thái + sắp xếp nằm cạnh ô tìm.
-  const _skState = { cat: "ALL", q: "", skills: [], status: "all", sort: "used", page: 0,
-                     open: "", merged: [], bodies: Object.create(null) };
+	const pageHeader = (buttons) =>
+		`<div class="panel-bar"><h3>${escHtml(t('page.workspace.label'))}</h3>` +
+		`<div class="pb-actions">${buttons}</div></div>`;
 
-  // Longest skill description: server/skill_router.SKILL_DESC_MAX (1,024, the Agent Skills
-  // standard). Naota finds skills by their whole description; past the cap the tail is ignored and POST /skills
-  // refuses to save, so the form counts for the writer. tests/python/test_trang_ky_nang.py pins both numbers equal.
-  const SKILL_DESC_MAX = 1024;
-  const _doDai = (s) => [...String(s || "").trim()].length;   // đếm như len() của Python
+	const ghostButton = (id, label, titleKey, extra) =>
+		`<button class="s-btn-ghost" id="${id}"${extra || ''}` +
+		`${titleKey ? ` title="${escHtml(t(titleKey))}"` : ''}>${escHtml(label)}</button>`;
 
-  // CSS tiêm một lần cho CẢ BA trang Studio: phần `.gr*` là khung nhóm dùng chung (cột nhóm +
-  // ô tìm), phần `.sk3*`/`.ag-group`/`.wf-group` là thẻ riêng của từng trang.
-  function _injectStudioCss() {
-    if (window._skCss) return; window._skCss = true;
-    const css = `
+	const loadingHtml = () => `<div class="empty pg-loading">${escHtml(t('common.loading'))}</div>`;
+
+	// ---------- Workflows ----------
+	// Step variables read as words in the step box ("{{input}}" becomes "the input"). An
+	// unknown variable shows its own name rather than vanishing into "...".
+	const STEP_VARIABLES = { input: 'studio.var_input', prev: 'studio.var_prev' };
+
+	function readableTask(task) {
+		return (task || '').replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (whole, name) =>
+			STEP_VARIABLES[name] ? t(STEP_VARIABLES[name]) : name,
+		);
+	}
+
+	function pipelineHtml(steps) {
+		return (steps || [])
+			.map((step, index) => {
+				const task = readableTask(step.task);
+				const taskHtml = task
+					? `<div class="wps-task" title="${escHtml(task)}">${escHtml(task)}</div>`
+					: '';
+				return (
+					`<div class="wf-pstep" data-i="${index}">` +
+					`<div class="wps-num">${String(index + 1).padStart(2, '0')}</div>` +
+					taskHtml +
+					`<div class="wps-name">${escHtml(step.agent)}</div>` +
+					'</div>'
+				);
+			})
+			.join('');
+	}
+
+	const workflowView = { cat: 'ALL', q: '', wfs: [] };
+
+	async function loadWorkflows() {
+		injectStudioCss();
+		const panel = document.getElementById('panel-workflows');
+		// The separate Workflows page now lives inside the workspace page, so this panel is
+		// usually absent. Leftover callers (old buttons, default onSaved) must not throw.
+		if (!panel) return;
+		panel.innerHTML = loadingHtml();
+		const data = await requestJson(`/workflows?${brainQuery()}`);
+		workflowView.wfs = data.workflows || [];
+		// A reload starts a fresh selection: the list may have changed.
+		picked.workflow.clear();
+		refreshStats();
+		drawWorkflowPage();
+	}
+
+	const visibleWorkflows = () =>
+		filterByGroup(
+			workflowView.wfs,
+			workflowView,
+			(wf) => `${wf.name} ${wf.slug} ${wf.description || ''}`,
+		);
+
+	function drawWorkflowPage() {
+		const panel = document.getElementById('panel-workflows');
+		const all = workflowView.wfs;
+		const header = pageHeader(
+			ghostButton('wfSelAll', t('studio.selall'), 'studio.selall_title') +
+				ghostButton('wfDl', t('studio.dl_sel'), 'studio.dl_title', ' disabled') +
+				ghostButton('wfImport', t('studio.import')) +
+				ghostButton('seedBtn', t('studio.seed')) +
+				`<button class="s-btn" id="newWf">+ ${escHtml(t('page.workspace.label'))}</button>`,
+		);
+		const body = all.length
+			? groupFrameHtml(all, workflowView, {
+					bodyId: 'wfCards',
+					bodyCls: 'wf-list',
+					searchId: 'wfSearch',
+					searchPh: t('studio.wf_search_ph'),
+				})
+			: `<div class="empty">${escHtml(t('studio.wf_empty'))}</div>`;
+		panel.innerHTML = header + body;
+		const byId = (id) => document.getElementById(id);
+		byId('newWf').onclick = () => editWorkflow(null);
+		byId('wfImport').onclick = () => importItems(loadWorkflows);
+		byId('seedBtn').onclick = async () => {
+			await postForm('/studio/seed', { brain: currentBrain() });
+			loadWorkflows();
+		};
+		byId('wfDl').onclick = () => downloadPicked('workflow');
+		// "Select all" means what is shown now: the chosen group and the search words.
+		byId('wfSelAll').onclick = () =>
+			togglePickAll(
+				'workflow',
+				'wfDl',
+				'wf-sel',
+				visibleWorkflows().map((wf) => wf.slug),
+			);
+		refreshDownloadButton('workflow', 'wfDl');
+		if (!all.length) return;
+		wireGroupFrame(panel, workflowView, {
+			searchId: 'wfSearch',
+			redraw: drawWorkflowPage,
+			redrawList: drawWorkflowList,
+		});
+		drawWorkflowList();
+	}
+
+	function workflowRowHtml(wf, active, longText) {
+		const description = wf.description
+			? `<div class="wf-desc${longText ? ' j-clamp2' : ''}">${escHtml(wf.description)}</div>`
+			: '';
+		const action = (cls, label, attrs) => `<button class="${cls}"${attrs || ''}>${label}</button>`;
+		return (
+			'<div class="wf-header">' +
+			`<input type="checkbox" class="wf-sel" data-slug="${escHtml(wf.slug)}" title="${escHtml(t('studio.sel_one'))}">` +
+			`<div class="wf-name">${escHtml(wf.name)}${longText ? infoToggle() : ''}</div>` +
+			`<span class="wf-badge ${active ? 'ready' : 'off'}">${escHtml(active ? t('studio.ready') : t('studio.archived'))}</span>` +
+			`<span class="wf-group">${ic('folder-open')} ${escHtml(groupOf(wf))}</span>` +
+			`<span class="wf-count">${(wf.steps || []).length} ${escHtml(t('studio.steps'))}</span>` +
+			'<div class="wf-spacer"></div>' +
+			'<div class="wf-actions">' +
+			action('s-btn run', `▶ ${escHtml(t('studio.run'))}`, active ? ' ' : ' disabled') +
+			action('s-btn-ghost edit', escHtml(t('common.edit'))) +
+			action('s-btn-ghost archive', escHtml(active ? t('studio.archived') : t('studio.activate'))) +
+			action(
+				's-btn-ghost exp',
+				escHtml(t('studio.export')),
+				` title="${escHtml(t('studio.export_title'))}"`,
+			) +
+			action('s-btn-ghost del', escHtml(t('common.delete'))) +
+			'</div></div>' +
+			description +
+			(longText ? infoPanel(escHtml(wf.description)) : '') +
+			`<div class="wf-pipeline">${pipelineHtml(wf.steps)}</div>`
+		);
+	}
+
+	function workflowRow(wf) {
+		const active = wf.status === 'active';
+		// A long description shows two lines; the full text sits behind the (i) by the name.
+		const longText = String(wf.description || '').length > 80;
+		const row = document.createElement('div');
+		row.className = 'wf-row' + (active ? '' : ' archived');
+		row.dataset.slug = wf.slug;
+		row.innerHTML = workflowRowHtml(wf, active, longText);
+		const slugForm = () => ({ slug: wf.slug, brain: currentBrain() });
+		bindPickBox('workflow', 'wfDl', row.querySelector('.wf-sel'), wf.slug);
+		row.querySelector('.exp').onclick = () => exportItem('workflow', wf.slug);
+		row.querySelector('.archive').onclick = async () => {
+			await postForm('/workflows/toggle', slugForm());
+			loadWorkflows();
+		};
+		row.querySelector('.run').onclick = () => runWorkflow(wf, row);
+		row.querySelector('.edit').onclick = () => editWorkflow(wf);
+		row.querySelector('.del').onclick = async () => {
+			if (!confirm(t('studio.del_wf', { ten: wf.name }))) return;
+			await postForm('/workflows/delete', slugForm());
+			loadWorkflows();
+		};
+		return row;
+	}
+
+	function drawWorkflowList() {
+		const holder = document.getElementById('wfCards');
+		if (!holder) return;
+		const shown = visibleWorkflows();
+		setCountLabel(document.getElementById('panel-workflows'), shown.length + ' workflow');
+		if (!shown.length) {
+			holder.innerHTML = `<div class="empty">${escHtml(t('studio.wf_no_match'))}</div>`;
+			return;
+		}
+		holder.innerHTML = '';
+		for (const wf of shown) holder.appendChild(workflowRow(wf));
+	}
+
+	// ---------- Running a workflow (server-sent events) ----------
+	const okMark = () => ic('check', { cls: 'ic-ok' });
+	const errMark = () => ic('circle-x', { cls: 'ic-err' });
+	const warnMark = () => ic('triangle-alert', { cls: 'ic-warn' });
+	const spinner = () => ic('loader', { cls: 'ic-spin' });
+
+	// The card's badge and pipeline follow the run; `finish` puts them back.
+	function runCardTracker(card, stepTotal) {
+		const badge = card && card.querySelector('.wf-badge');
+		const clearActive = () => {
+			if (card) for (const el of card.querySelectorAll('.wf-pstep')) el.classList.remove('active');
+		};
+		const stepOf = (index) => card && card.querySelector(`.wf-pstep[data-i="${index}"]`);
+		if (card) card.classList.add('running');
+		if (badge) {
+			badge.className = 'wf-badge running';
+			badge.innerHTML = spinner() + ' ' + escHtml(t('studio.running'));
+		}
+		return {
+			finish() {
+				if (card) card.classList.remove('running');
+				if (badge) {
+					badge.className = 'wf-badge ready';
+					badge.textContent = t('studio.ready');
+				}
+				clearActive();
+			},
+			start(index) {
+				if (!card) return;
+				clearActive();
+				const step = stepOf(index);
+				if (step) step.classList.add('active');
+				if (badge) {
+					const label = t('studio.step_n', { a: index + 1, b: stepTotal });
+					badge.innerHTML = `${spinner()} ${escHtml(label)}`;
+				}
+			},
+			done(index) {
+				const step = stepOf(index);
+				if (step) {
+					step.classList.remove('active');
+					step.classList.add('done');
+				}
+			},
+		};
+	}
+
+	function waitNoticeHtml(event) {
+		const node = escHtml(event.node || '');
+		const reason = event.prompt ? ': ' + escHtml(event.prompt) : '';
+		// The code rides on the button itself, so one click approves exactly the waiting node.
+		const canApprove = event.code && event.task_id;
+		const approve = canApprove
+			? '<div class="wf-wait-act"><button type="button" class="wf-approve" ' +
+				`data-task="${escHtml(event.task_id)}" data-node="${node}" ` +
+				`data-code="${escHtml(event.code)}">${escHtml(t('studio.approve'))} ${escHtml(event.code)}</button>` +
+				`<span class="dim">${escHtml(t('studio.wait_warn'))}</span></div>`
+			: '';
+		return (
+			`<div class="run-info wf-wait">${warnMark()} ` +
+			`${escHtml(t('studio.wait1'))} "${node}"${reason}` +
+			approve +
+			'</div>'
+		);
+	}
+
+	// One handler per event type the server streams.
+	function runEventHandlers(run) {
+		const { log, steps, card, wf } = run;
+		const outputOf = (index) => document.getElementById(`rs-out-${index}`);
+		const scrollDown = () => {
+			log.scrollTop = log.scrollHeight;
+		};
+		const addInfo = (html) =>
+			log.insertAdjacentHTML('beforeend', `<div class="run-info">${html}</div>`);
+		const addToHead = (index, html) => {
+			const step = steps[index];
+			if (step) step.querySelector('.rs-head').insertAdjacentHTML('beforeend', html);
+		};
+		const stop = () => {
+			run.close();
+			card.finish();
+		};
+		return {
+			start(event) {
+				log.innerHTML = `<div class="run-info">${event.steps} ${escHtml(t('studio.steps'))} · workflow ${escHtml(event.workflow)}</div>`;
+			},
+			step_start(event) {
+				card.start(event.i);
+				const step = document.createElement('div');
+				step.className = 'run-step';
+				step.innerHTML =
+					`<div class="rs-head"><span class="rs-num">${event.i + 1}</span>` +
+					`<span class="rs-agent">${escHtml(event.agent)}</span><span class="rs-spin"></span></div>` +
+					`<div class="rs-task">${escHtml(event.task)}</div>` +
+					`<div class="rs-out" id="rs-out-${event.i}"></div>`;
+				log.appendChild(step);
+				steps[event.i] = step;
+				scrollDown();
+			},
+			step_text(event) {
+				const output = outputOf(event.i);
+				if (!output) return;
+				output.textContent += event.content;
+				scrollDown();
+			},
+			step_tool(event) {
+				addToHead(event.i, `<span class="rs-tool">${ic('settings')} ${escHtml(event.tool)}</span>`);
+			},
+			step_verify(event) {
+				const attempt = event.attempt
+					? ` ${escHtml(t('studio.attempt_n', { n: event.attempt + 1 }))}`
+					: '';
+				addToHead(
+					event.i,
+					`<span class="rs-verify" id="rs-vf-${event.i}">${ic('search')} ${escHtml(event.agent)} ` +
+						`${escHtml(t('studio.verifying'))}${attempt}...</span>`,
+				);
+			},
+			step_verify_result(event) {
+				const verdict = document.getElementById(`rs-vf-${event.i}`);
+				if (!verdict) return;
+				verdict.className = 'rs-verify ' + (event.passed ? 'ok' : 'fail');
+				const outcome = event.passed
+					? okMark() + ' ' + escHtml(t('studio.pass'))
+					: errMark() + ' ' + escHtml(t('studio.fail'));
+				verdict.innerHTML = outcome + (event.reason ? ': ' + escHtml(event.reason) : '');
+				verdict.removeAttribute('id');
+			},
+			step_retry(event) {
+				const output = outputOf(event.i);
+				if (!output) return;
+				const label = escHtml(t('studio.retry_n', { n: event.attempt }));
+				output.insertAdjacentHTML('beforebegin', `<div class="rs-retry">↻ ${label}...</div>`);
+			},
+			step_done(event) {
+				card.done(event.i);
+				const step = steps[event.i];
+				if (!step) return;
+				step.classList.add('done');
+				const spin = step.querySelector('.rs-spin');
+				if (spin) spin.outerHTML = `<span class="rs-ok">${okMark()}</span>`;
+				if (event.verified === false) {
+					step.insertAdjacentHTML(
+						'beforeend',
+						`<div class="rs-warn">${warnMark()} ${escHtml(t('studio.verify_fail'))}</div>`,
+					);
+				}
+				const output = outputOf(event.i);
+				if (output && !output.textContent.trim()) output.textContent = event.output;
+			},
+			step_error(event) {
+				const output = outputOf(event.i);
+				if (output)
+					output.innerHTML += `<div class="rs-err">${warnMark()} ${escHtml(event.content)}</div>`;
+				// A failed step never gets step_done (the server stops), so its own spinner is
+				// replaced here; it used to keep turning after the whole run had ended.
+				const step = steps[event.i];
+				const spin = step && step.querySelector('.rs-spin');
+				if (spin) spin.outerHTML = `<span class="rs-fail">${errMark()}</span>`;
+			},
+			// The router picked a model other than the agent's default: say so.
+			step_model(event) {
+				addToHead(
+					event.i,
+					`<span class="rs-tool">${ic('settings')} model: ${escHtml(event.model)}</span>`,
+				);
+			},
+			resume(event) {
+				addInfo(`${ic('loader')} ${escHtml(t('studio.resume', { n: event.reused }))}`);
+			},
+			replan(event) {
+				const label = t('studio.replan', { n: (event.added || []).length, r: event.round });
+				addInfo(`${ic('search')} ${escHtml(label)}`);
+			},
+			// Waiting for approval must not look like a crash: say what it waits for and, when
+			// it can be approved, offer the button right here.
+			wait_user(event) {
+				stop();
+				log.insertAdjacentHTML('beforeend', waitNoticeHtml(event));
+				scrollDown();
+			},
+			escalation(event) {
+				addInfo(`${warnMark()} ${escHtml(t('studio.escalation'))} ${escHtml(event.reason || '')}`);
+			},
+			error(event) {
+				stop();
+				addInfo(`${errMark()} ${escHtml(event.content || t('studio.err_stop'))}`);
+				scrollDown();
+			},
+			done() {
+				stop();
+				log.insertAdjacentHTML(
+					'beforeend',
+					`<div class="run-info done">${okMark()} ${escHtml(t('studio.done'))}</div>`,
+				);
+				scrollDown();
+			},
+		};
+	}
+
+	function runWorkflow(wf, row) {
+		const input = prompt(t('studio.run_input', { ten: wf.name }), '');
+		if (input === null) return;
+		const card = runCardTracker(row, (wf.steps || []).length);
+		const drawer = document.getElementById('runDrawer');
+		const log = document.getElementById('runSteps');
+		document.getElementById('runTitle').textContent = `▶ ${wf.name}`;
+		log.innerHTML = `<div class="run-info">${escHtml(t('studio.starting'))}</div>`;
+		drawer.classList.add('open');
+
+		const query = `slug=${encodeURIComponent(wf.slug)}&${brainQuery()}&input=${encodeURIComponent(input)}`;
+		const stream = new EventSource(`/workflows/run?${query}`);
+		const run = { log, steps: {}, card, wf, close: () => stream.close() };
+		const handlers = runEventHandlers(run);
+		const onMessage = (message) => {
+			const event = JSON.parse(message.data);
+			const known = Object.prototype.hasOwnProperty.call(handlers, event.type);
+			const handle = known ? handlers[event.type] : null;
+			if (handle) handle(event);
+		};
+		stream.onmessage = onMessage;
+		stream.onerror = () => {
+			stream.close();
+			card.finish();
+		};
+		log.onclick = (click) => {
+			const button = click.target.closest ? click.target.closest('.wf-approve') : null;
+			if (!button || button.disabled) return;
+			button.disabled = true;
+			button.textContent = t('studio.running');
+			const params = new URLSearchParams({
+				task_id: button.dataset.task,
+				node: button.dataset.node,
+				code: button.dataset.code,
+				slug: wf.slug,
+				brain: currentBrain(),
+			});
+			const resumed = new EventSource(`/workflows/resume?${params}`);
+			resumed.onmessage = onMessage;
+			resumed.onerror = () => {
+				resumed.close();
+				card.finish();
+			};
+		};
+		document.getElementById('runClose').onclick = () => {
+			stream.close();
+			card.finish();
+			drawer.classList.remove('open');
+		};
+	}
+
+	// ---------- Workflow editor ----------
+	function stepRowHtml(step, index, last, agentChoices) {
+		const summary = (step.task || '').replace(/\s+/g, ' ').trim();
+		const moveButton = (delta, titleKey, arrow, disabled) =>
+			`<button class="st-move" data-d="${delta}" title="${escHtml(t(titleKey))}" ${disabled ? 'disabled' : ''}>${arrow}</button>`;
+		const retries = step.max_retries != null ? step.max_retries : 1;
+		return (
+			'<div class="step-header">' +
+			`<span class="step-num">${index + 1}</span>` +
+			`<span class="step-sum">${escHtml(agentChoices.nameOf(step.agent))}${summary ? ` · ${escHtml(summary)}` : ''}</span>` +
+			`<select class="st-agent">${agentChoices.options(step.agent)}</select>` +
+			moveButton(-1, 'studio.up', '↑', index === 0) +
+			moveButton(1, 'studio.down', '↓', last) +
+			`<button class="st-del" title="${escHtml(t('studio.del_step'))}">${ic('x')}</button>` +
+			'</div>' +
+			'<div class="step-body">' +
+			`<textarea class="st-task" rows="3" placeholder="${escHtml(t('studio.task_ph'))}">${escHtml(step.task)}</textarea>` +
+			'<div class="st-verify">' +
+			`<span class="stv-lbl">${escHtml(t('studio.verify_lbl'))}</span>` +
+			`<select class="st-verify-agent">${agentChoices.verifierOptions(step.verify_agent || '')}</select>` +
+			`<input class="st-retries" type="number" min="0" max="5" value="${retries}">` +
+			`<span class="stv-lbl">${escHtml(t('studio.times'))}</span>` +
+			'</div></div>'
+		);
+	}
+
+	// <option> lists for the step pickers. data-desc feeds the searchable picker
+	// (agent-picker.js) that replaces these selects on screen.
+	function agentChoiceLists(agents) {
+		const option = (agent, chosen) =>
+			`<option value="${escHtml(agent.slug)}" ${agent.slug === chosen ? 'selected' : ''} ` +
+			`data-desc="${escHtml(agent.role || '')}">${escHtml(agent.name)}</option>`;
+		const options = (chosen) => agents.map((agent) => option(agent, chosen)).join('');
+		return {
+			options,
+			verifierOptions: (chosen) =>
+				`<option value="">${escHtml(t('studio.no_verify'))}</option>` + options(chosen),
+			nameOf(slug) {
+				const agent = agents.find((entry) => entry.slug === slug);
+				return agent ? agent.name : slug || '?';
+			},
+		};
+	}
+
+	// `options.onSaved` replaces loadWorkflows(): the workspace page calls this while the
+	// Studio panel is not in the page, and redrawing it there would write into nothing.
+	async function editWorkflow(wf, options) {
+		const settings = options || {};
+		// Light entries are enough: the step pickers only need slug, name and role.
+		const listing = await requestJson(`/agents?${brainQuery()}&prompt=0`);
+		const agents = listing.agents || [];
+		if (!agents.length) {
+			alert(t('studio.no_agents'));
+			return;
+		}
+		const box = document.getElementById('editorBox');
+		box.classList.remove('agent-editor');
+		const blankStep = () => ({ agent: agents[0].slug, task: '' });
+		const choices = agentChoiceLists(agents);
+		const steps = wf ? JSON.parse(JSON.stringify(wf.steps || [])) : [blankStep()];
+		// Steps fold to give an overview; a click opens one for editing. A new workflow has one
+		// step, already open. Folded steps keep their inputs in the page (hidden by CSS) because
+		// readForm() reads them.
+		let openIndex = wf ? null : 0;
+		// Name, description and group live in variables, not in `wf`: every add, delete or move
+		// redraws the form, and reading `wf` again would silently undo what was just typed.
+		const fields = {
+			name: wf ? wf.name || '' : '',
+			description: wf ? wf.description || '' : '',
+			group: wf ? groupOf(wf) : DEFAULT_GROUP,
+		};
+
+		function readForm() {
+			const nameInput = box.querySelector('#wfName');
+			const descInput = box.querySelector('#wfDesc');
+			const groupInput = box.querySelector('#wfGroup');
+			if (nameInput) fields.name = nameInput.value;
+			if (descInput) fields.description = descInput.value;
+			if (groupInput) fields.group = groupInput.value;
+			box.querySelectorAll('.step-row').forEach((row, index) => {
+				const step = {
+					agent: row.querySelector('.st-agent').value,
+					task: row.querySelector('.st-task').value,
+				};
+				const verifier = row.querySelector('.st-verify-agent').value;
+				if (verifier) {
+					step.verify_agent = verifier;
+					step.max_retries = parseInt(row.querySelector('.st-retries').value, 10) || 0;
+				}
+				steps[index] = step;
+			});
+		}
+
+		// Every structural change reads the form first, or text typed in other steps would be
+		// drawn over with the old values.
+		const change = (mutate) => {
+			readForm();
+			mutate();
+			draw();
+		};
+
+		function moveStep(index, delta) {
+			const target = index + delta;
+			if (target < 0 || target >= steps.length) return;
+			change(() => {
+				[steps[index], steps[target]] = [steps[target], steps[index]];
+				if (openIndex === index) openIndex = target;
+				else if (openIndex === target) openIndex = index;
+			});
+		}
+
+		function removeStep(index) {
+			change(() => {
+				steps.splice(index, 1);
+				if (!steps.length) steps.push(blankStep());
+				if (openIndex === index) openIndex = null;
+				else if (openIndex !== null && openIndex > index) openIndex--;
+			});
+		}
+
+		function stepRow(step, index) {
+			const isOpen = index === openIndex;
+			const row = document.createElement('div');
+			row.className = 'step-row' + (isOpen ? ' open' : '');
+			row.innerHTML = stepRowHtml(step, index, index === steps.length - 1, choices);
+			row.querySelector('.step-header').onclick = (click) => {
+				if (click.target.closest('button, select')) return;
+				change(() => {
+					openIndex = isOpen ? null : index;
+				});
+			};
+			for (const button of row.querySelectorAll('.st-move')) {
+				button.onclick = () => moveStep(index, parseInt(button.dataset.d, 10));
+			}
+			row.querySelector('.st-del').onclick = () => removeStep(index);
+			return row;
+		}
+
+		function formHtml() {
+			return (
+				`<h3>${escHtml(wf ? t('studio.edit') : t('studio.create'))} Workflow</h3>` +
+				`<label>${escHtml(t('studio.name'))}</label><input id="wfName" value="${escHtml(fields.name)}">` +
+				`<label>${escHtml(t('studio.desc'))}</label><input id="wfDesc" value="${escHtml(fields.description)}">` +
+				`<label>${escHtml(t('studio.groups'))}</label>` +
+				`<input id="wfGroup" list="wfGroupList" value="${escHtml(fields.group)}" placeholder="${escHtml(t('studio.group_ph'))}">` +
+				groupDatalist(workflowView.wfs, 'wfGroupList') +
+				`<label>${escHtml(t('studio.steps_label'))}</label>` +
+				'<div id="stepList"></div>' +
+				`<button class="s-btn-ghost" id="addStep">${escHtml(t('studio.add_step'))}</button>` +
+				'<div class="editor-actions">' +
+				`<button class="s-btn-ghost" id="cancelEd">${escHtml(t('common.cancel'))}</button>` +
+				`<button class="s-btn" id="saveWf">${escHtml(t('common.save'))}</button></div>`
+			);
+		}
+
+		// Same rule as the assistant's Save: lock the button while sending and read the answer
+		// before closing. A failed save (server 400, no network) used to close the box like a
+		// good one. onSaved gets the answer: the workspace page selects `saved.slug`.
+		async function save() {
+			readForm();
+			if (!fields.name.trim()) return alert(t('studio.need_name'));
+			const saveButton = box.querySelector('#saveWf');
+			saveButton.disabled = true;
+			try {
+				const saved = await postForm('/workflows', {
+					name: fields.name.trim(),
+					description: fields.description,
+					group: fields.group.trim() || DEFAULT_GROUP,
+					steps: JSON.stringify(steps),
+					status: wf ? wf.status : 'active',
+					slug: wf ? wf.slug : '',
+					brain: currentBrain(),
+				});
+				if (!saved.ok) {
+					alert(saveErrorText(saved.error));
+					return;
+				}
+				editor.classList.remove('open');
+				if (settings.onSaved) await settings.onSaved(saved);
+				else loadWorkflows();
+			} catch (err) {
+				alert(t('ws.save_failed'));
+			} finally {
+				saveButton.disabled = false;
+			}
+		}
+
+		function draw() {
+			box.innerHTML = formHtml();
+			const list = box.querySelector('#stepList');
+			list.innerHTML = '';
+			steps.forEach((step, index) => {
+				const row = stepRow(step, index);
+				list.appendChild(row);
+				const picker = window.NaotaAgentPicker;
+				if (picker) {
+					picker.enhance(row.querySelector('.st-agent'), { title: t('ap.title_step') });
+					picker.enhance(row.querySelector('.st-verify-agent'), { title: t('ap.title_verify') });
+				}
+			});
+			box.querySelector('#addStep').onclick = () =>
+				change(() => {
+					steps.push(blankStep());
+					openIndex = steps.length - 1;
+				});
+			box.querySelector('#cancelEd').onclick = () => editor.classList.remove('open');
+			box.querySelector('#saveWf').onclick = save;
+		}
+
+		draw();
+		editor.classList.add('open');
+	}
+
+	// ---------- Agents ----------
+	const agentView = { cat: 'ALL', q: '', agents: [] };
+
+	async function loadAgents() {
+		injectStudioCss();
+		const panel = document.getElementById('panel-agents');
+		// Same reason as loadWorkflows: the separate Agents page moved into the workspace page.
+		if (!panel) return;
+		panel.innerHTML = loadingHtml();
+		// Light entries: the cards show name, role and tags; Edit fetches the prompt.
+		const data = await requestJson(`/agents?${brainQuery()}&prompt=0`);
+		agentView.agents = data.agents || [];
+		picked.agent.clear();
+		refreshStats();
+		drawAgentPage();
+	}
+
+	const visibleAgents = () =>
+		filterByGroup(
+			agentView.agents,
+			agentView,
+			(agent) => `${agent.name} ${agent.slug} ${agent.role || ''} ${tagsOf(agent).join(' ')}`,
+			true,
+		);
+
+	function drawAgentPage() {
+		const panel = document.getElementById('panel-agents');
+		const all = agentView.agents;
+		const header = pageHeader(
+			ghostButton('agSelAll', t('studio.selall'), 'studio.selall_title') +
+				ghostButton('agDl', t('studio.dl_sel'), 'studio.dl_title', ' disabled') +
+				ghostButton('agImport', t('studio.import')) +
+				`<button class="s-btn" id="newAgent">+ ${escHtml(t('page.workspace.label'))}</button>`,
+		);
+		const body = all.length
+			? groupFrameHtml(all, agentView, {
+					bodyId: 'agCards',
+					bodyCls: 'cards',
+					laTag: true,
+					searchId: 'agSearch',
+					searchPh: t('studio.ag_search_ph'),
+				})
+			: `<div class="empty">${escHtml(t('studio.ag_empty'))}</div>`;
+		panel.innerHTML = header + body;
+		const byId = (id) => document.getElementById(id);
+		byId('newAgent').onclick = () => editAgent(null);
+		byId('agImport').onclick = () => importItems(loadAgents);
+		byId('agDl').onclick = () => downloadPicked('agent');
+		byId('agSelAll').onclick = () =>
+			togglePickAll(
+				'agent',
+				'agDl',
+				'ag-sel',
+				visibleAgents().map((agent) => agent.slug),
+			);
+		refreshDownloadButton('agent', 'agDl');
+		if (!all.length) return;
+		wireGroupFrame(panel, agentView, {
+			searchId: 'agSearch',
+			redraw: drawAgentPage,
+			redrawList: drawAgentList,
+		});
+		drawAgentList();
+	}
+
+	function chipsOr(values, chipClass, emptyKey) {
+		if (!values.length) return `<span class="dim">${escHtml(t(emptyKey))}</span>`;
+		return values.map((value) => `<span class="${chipClass}">${escHtml(value)}</span>`).join('');
+	}
+
+	function agentCard(agent) {
+		const card = document.createElement('div');
+		card.className = 'ag-card';
+		card.innerHTML =
+			'<div class="ag-name">' +
+			`<input type="checkbox" class="ag-sel" data-slug="${escHtml(agent.slug)}" title="${escHtml(t('studio.sel_one'))}"> ` +
+			`${ic('bot')} ${escHtml(agent.name)} <span class="ag-model">${escHtml(agent.model || '')}</span></div>` +
+			`<div class="ag-role">${escHtml(agent.role)}</div>` +
+			`<div class="ag-skills">${chipsOr(agent.skills || [], 'chip-skill', 'studio.no_skills')}</div>` +
+			`<div class="ag-group">${ic('tag')} ${chipsOr(tagsOf(agent), 'chip-tag', 'ws.tag_none')}</div>` +
+			'<div class="wf-actions">' +
+			`<button class="s-btn-ghost edit">${escHtml(t('common.edit'))}</button>` +
+			`<button class="s-btn-ghost exp" title="${escHtml(t('studio.export_title'))}">${escHtml(t('studio.export'))}</button>` +
+			`<button class="s-btn-ghost del">${escHtml(t('common.delete'))}</button></div>`;
+		bindPickBox('agent', 'agDl', card.querySelector('.ag-sel'), agent.slug);
+		card.querySelector('.exp').onclick = () => exportItem('agent', agent.slug);
+		card.querySelector('.edit').onclick = () => editAgent(agent);
+		card.querySelector('.del').onclick = async () => {
+			if (!confirm(t('studio.del_ag', { ten: agent.name }))) return;
+			await postForm('/agents/delete', { slug: agent.slug, brain: currentBrain() });
+			loadAgents();
+		};
+		return card;
+	}
+
+	function drawAgentList() {
+		const holder = document.getElementById('agCards');
+		if (!holder) return;
+		const shown = visibleAgents();
+		setCountLabel(document.getElementById('panel-agents'), shown.length + ' agent');
+		if (!shown.length) {
+			holder.innerHTML = `<div class="empty">${escHtml(t('studio.ag_no_match'))}</div>`;
+			return;
+		}
+		holder.innerHTML = '';
+		for (const agent of shown) holder.appendChild(agentCard(agent));
+	}
+
+	// ---------- Assistant model choice ----------
+	// The stored value is "<provider>::<model>". The provider travels with the name because one
+	// model name exists at two providers (claude-* at Claude Code and the Anthropic API); a bare
+	// name makes the server guess, and a wrong guess runs and bills the wrong provider.
+	const MODEL_SEP = '::';
+
+	function splitModelValue(value) {
+		const cut = value.indexOf(MODEL_SEP);
+		if (cut === -1) return { provider: '', model: value };
+		return { provider: value.slice(0, cut), model: value.slice(cut + MODEL_SEP.length) };
+	}
+
+	// Every provider that can run an assistant, keys or not: unconfigured ones show with a lock
+	// and a line saying where to unlock them, as under the chat box. `agent_ok` still filters,
+	// since the server cannot build an assistant engine outside its list.
+	function modelChoice(settings, agent) {
+		const providers = ((settings.model || {}).providers || []).filter((p) => p.agent_ok);
+		const providerById = (id) => providers.find((p) => p.id === id) || {};
+		// Older assistants stored only the model name: find its provider in the catalog so the
+		// form opens on the right one. Nothing found leaves it empty for the server to resolve.
+		const providerOfModel = (model) =>
+			(providers.find((p) => (p.models || []).includes(model)) || {}).id || '';
+		const model = (agent && agent.model) || '';
+		const provider = model ? (agent && agent.model_provider) || providerOfModel(model) : '';
+		const firstReady = (providers.find((p) => p.configured) || {}).id || '';
+		return {
+			providers,
+			anyConnected: providers.some((p) => p.configured),
+			provider,
+			model,
+			filter: '',
+			expanded: provider || firstReady,
+			value() {
+				return this.model ? this.provider + MODEL_SEP + this.model : '';
+			},
+			// A saved model whose provider lost its key says "(saved)" instead of quietly
+			// falling back to Default: it is still the user's choice, only not runnable now.
+			label() {
+				if (!this.model) return t('studio.model_default');
+				const owner = providerById(this.provider);
+				const name = owner.label ? owner.label + ' · ' + this.model : this.model;
+				const parked = this.provider && !owner.configured ? ' ' + t('studio.saved_suffix') : '';
+				return name + parked;
+			},
+		};
+	}
+
+	// The pop-up is drawn by model-list.js, the same list as under the chat box. A provider's
+	// models load only when it is opened.
+	function wireModelPicker(box, choice, markDirty) {
+		const pop = box.querySelector('#agModelPop');
+		const button = box.querySelector('#agModelBtn');
+		const pickArea = box.querySelector('#agModelPick');
+		if (!pop) return;
+		const close = () => {
+			pop.hidden = true;
+		};
+
+		async function drawPop() {
+			const defaultRow =
+				`<div class="mb-item ${choice.model ? '' : 'cur'}" data-prov="" data-model="">` +
+				`<span class="tick">${choice.model ? '' : ic('check', { cls: 'ic-ok' })}</span>` +
+				`<span>${escHtml(t('studio.model_default'))}</span></div>`;
+			const request = {
+				providers: choice.providers,
+				expanded: choice.expanded,
+				filter: choice.filter,
+				selected: { provider: choice.provider, model: choice.model },
+				searchId: 'agModelSearch',
+				extraTop: defaultRow,
+			};
+			const typed = choice.filter;
+			pop.innerHTML = await window.NaotaModelList.render(request);
+			// Search covers every provider; ones still loading come back as promises in
+			// `request.cho`, and the list redraws when they land unless the user typed on.
+			if (request.cho.length) {
+				Promise.all(request.cho).then(() => {
+					if (!pop.hidden && typed === choice.filter) drawPop();
+				});
+			}
+			const search = box.querySelector('#agModelSearch');
+			if (search) {
+				search.oninput = () => {
+					choice.filter = search.value;
+					drawPop();
+				};
+				search.focus();
+				search.selectionStart = search.selectionEnd = search.value.length;
+			}
+		}
+
+		if (button) {
+			button.onclick = async () => {
+				if (!pop.hidden) {
+					close();
+					return;
+				}
+				pop.hidden = false;
+				await drawPop();
+				// The Model row sits mid-form; scroll just enough for the whole list to show.
+				try {
+					pop.scrollIntoView({ block: 'nearest' });
+				} catch (err) {
+					// Older browsers without options still show the list.
+				}
+			};
+		}
+
+		pop.onclick = (click) => {
+			const goto = click.target.closest('[data-goto]');
+			if (goto) {
+				close();
+				try {
+					if (window.Alpine) Alpine.store('nav').go(goto.dataset.goto);
+				} catch (err) {
+					// No navigation store: the list is closed, nothing else to do.
+				}
+				return;
+			}
+			const item = click.target.closest('.mb-item');
+			if (item) {
+				choice.provider = item.dataset.prov || '';
+				choice.model = item.dataset.model || '';
+				box.querySelector('#agModel').value = choice.value();
+				box.querySelector('#agModelTxt').textContent = choice.label();
+				markDirty();
+				close();
+				return;
+			}
+			const providerRow = click.target.closest('.mb-prov');
+			if (providerRow && providerRow.dataset.prov) {
+				// A second click on the open provider folds it.
+				const id = providerRow.dataset.prov;
+				choice.expanded = choice.expanded === id ? '' : id;
+				drawPop();
+			}
+		};
+
+		// A click outside or Escape closes the list. Both listeners leave together as soon as
+		// the form is replaced, so reopened forms do not pile up dead listeners on document.
+		const onOutsideClick = (click) => {
+			if (!pop.isConnected) return detachListeners();
+			// Follow the click's path, not click.target: a provider click redraws the list at
+			// once, so the clicked row has already left the page when this runs. Comparing the
+			// element itself (not an id) also keeps two open forms apart.
+			const path = click.composedPath ? click.composedPath() : [click.target];
+			if (!pop.hidden && !(pickArea && path.includes(pickArea))) close();
+		};
+		const onEscape = (key) => {
+			if (!pop.isConnected) return detachListeners();
+			if (key.key === 'Escape' && !pop.hidden) {
+				close();
+				key.stopPropagation();
+			}
+		};
+		function detachListeners() {
+			document.removeEventListener('click', onOutsideClick);
+			document.removeEventListener('keydown', onEscape);
+		}
+		document.addEventListener('click', onOutsideClick);
+		document.addEventListener('keydown', onEscape);
+	}
+
+	// ---------- Assistant editor ----------
+	// Same level names as the chat's effort chip (eff.*); assistants default to high.
+	const REASONING_LEVELS = [
+		['off', 'eff.off'],
+		['low', 'eff.low'],
+		['medium', 'eff.medium'],
+		['high', 'eff.high'],
+		['xhigh', 'eff.xhigh'],
+		['ultra', 'eff.ultra'],
+	];
+	const CALL_VOICES = [
+		'juniper',
+		'maple',
+		'spruce',
+		'ember',
+		'vale',
+		'breeze',
+		'arbor',
+		'sol',
+		'cove',
+	];
+
+	const smallHint = (text, extraStyle) =>
+		`<div class="dim" style="font-size:12px${extraStyle || ''}">${escHtml(text)}</div>`;
+
+	function skillBoxHtml(hasSkills) {
+		if (!hasSkills) {
+			return `<div class="skill-pick"><span class="dim">${escHtml(t('studio.sp_none'))}</span></div>`;
+		}
+		return (
+			'<div class="sp-box">' +
+			`<div class="sp-bar"><input id="spSearch" placeholder="${escHtml(t('studio.sp_search_ph'))}">` +
+			'<span class="sp-count" id="spCount"></span>' +
+			`<button type="button" class="s-btn-ghost sp-clear" id="spClear">${escHtml(t('studio.sp_clear'))}</button></div>` +
+			'<div class="sp-groups" id="skillPick"></div>' +
+			'</div>'
+		);
+	}
+
+	// Documents and links: the long explanation hides behind the (i); the note about what to
+	// do first (save before attaching) stays visible.
+	function assetsSectionHtml(agent, info) {
+		const saved = !!(agent && agent.slug);
+		const folded = saved && info;
+		const hintKey = saved ? 'studio.assets_hint' : 'studio.assets_new';
+		const hint = `<div class="dim ag-assets-hint">${escHtml(t(hintKey))}</div>`;
+		return (
+			`<label for="agAssets">${escHtml(t('studio.assets'))}${folded ? info.btn(t('info.more')) : ''}</label>` +
+			'<div class="ag-assets">' +
+			`<button type="button" class="s-btn-ghost" id="agAssets"${saved ? '' : ' disabled'}>${ic('paperclip')} ${escHtml(t('studio.assets_open'))}</button>` +
+			(folded ? '' : hint) +
+			'</div>' +
+			(folded ? info.body(hint) : '')
+		);
+	}
+
+	function modelSectionHtml(choice, info) {
+		const folded = choice.anyConnected && info;
+		const hint = folded
+			? info.body(smallHint(t('studio.model_hint')))
+			: smallHint(
+					choice.anyConnected ? t('studio.model_hint') : t('studio.model_none'),
+					';margin-top:4px',
+				);
+		return (
+			`<label for="agModelBtn">Model${folded ? info.btn(t('info.more')) : ''}</label>` +
+			'<div class="ag-model-pick" id="agModelPick">' +
+			'<button type="button" class="ag-model-btn" id="agModelBtn">' +
+			`<span id="agModelTxt">${escHtml(choice.label())}</span>${ic('chevron-down')}</button>` +
+			`<input type="hidden" id="agModel" value="${escHtml(choice.value())}">` +
+			'<div class="mb-pop ag-model-pop" id="agModelPop" hidden></div>' +
+			'</div>' +
+			hint
+		);
+	}
+
+	// The partner voice for calls; the built-in core assistant has none to choose.
+	function callVoiceHtml(agent) {
+		if (agent && agent.system) return '';
+		const current = (agent && agent.chatgpt_voice) || '';
+		const options = CALL_VOICES.map((voice) => {
+			const shown = voice[0].toUpperCase() + voice.slice(1);
+			return `<option value="${voice}"${voice === current ? ' selected' : ''}>${escHtml(shown)}</option>`;
+		}).join('');
+		return (
+			`<label for="agCallVoice">${escHtml(t('studio.call_voice'))}</label>` +
+			`<select id="agCallVoice"><option value="">${escHtml(t('studio.call_voice_default'))}</option>${options}</select>` +
+			smallHint(t('studio.call_voice_hint'), ';margin-top:4px')
+		);
+	}
+
+	function reasoningHtml(agent, info) {
+		const current = (agent && agent.reasoning) || 'high';
+		const options = REASONING_LEVELS.map(
+			([value, key]) =>
+				`<option value="${value}"${value === current ? ' selected' : ''}>${escHtml(t(key))}</option>`,
+		).join('');
+		return (
+			`<label for="agReasoning">${escHtml(t('studio.reasoning'))}${info ? info.btn(t('info.more')) : ''}</label>` +
+			`<select id="agReasoning">${options}</select>` +
+			infoPanel(smallHint(t('studio.reasoning_hint')))
+		);
+	}
+
+	function agentFormHtml(agent, choice, hasSkills, options) {
+		const info = window.NaotaInfo;
+		// From a team the editor offers a private chat with this assistant.
+		const chatButton =
+			options.chatButton && agent && agent.slug
+				? `<button type="button" class="s-btn-ghost ag-chat-btn" id="agChat">${ic('message-circle')} ${escHtml(t('studio.chat_private'))}</button>`
+				: '';
+		const cancelStyle = options.host ? ' style="display:none"' : '';
+		const saveLabel = agent ? t('studio.save_changes') : t('studio.create_agent');
+		return (
+			`<div class="ag-head"><h3>${escHtml(agent ? t('studio.edit') : t('studio.create'))} Agent</h3>${chatButton}</div>` +
+			'<div class="agent-avatar-picker" id="agAvatar"></div>' +
+			`<label>${escHtml(t('studio.name'))}</label><input id="agName" value="${escHtml(agent ? agent.name : '')}">` +
+			`<label>${escHtml(t('studio.role'))}</label><input id="agRole" value="${escHtml(agent ? agent.role : '')}">` +
+			assetsSectionHtml(agent, info) +
+			`<label>${escHtml(t('studio.sys_prompt'))}</label><textarea id="agPrompt" rows="4">${escHtml(agent ? agent.prompt || '' : '')}</textarea>` +
+			'<label>Skills</label>' +
+			skillBoxHtml(hasSkills) +
+			modelSectionHtml(choice, info) +
+			callVoiceHtml(agent) +
+			reasoningHtml(agent, info) +
+			'<div class="editor-actions ag-save-bar" id="agSaveBar">' +
+			'<span class="ag-save-state" id="agSaveState" aria-live="polite"></span>' +
+			`<button class="s-btn-ghost" id="cancelEd"${cancelStyle}>${escHtml(t('common.cancel'))}</button>` +
+			`<button class="s-btn ag-save-btn" id="saveAg" title="${escHtml(t('studio.save_hint'))}">${ic('save')} ${escHtml(saveLabel)}</button></div>`
+		);
+	}
+
+	// The save bar stays pinned under the form: it says when something is unsaved, confirms
+	// "Saved" in place (the form beside the chat stays open, so a silent save looked like
+	// nothing happened), and Ctrl/Cmd+S saves.
+	function createSaveState(box) {
+		const line = box.querySelector('#agSaveState');
+		const bar = box.querySelector('#agSaveBar');
+		const LINES = { dirty: 'studio.unsaved', saving: 'studio.saving', saved: 'studio.saved_ok' };
+		const state = { dirty: false, timer: 0 };
+		state.show = (kind) => {
+			clearTimeout(state.timer);
+			bar.classList.toggle('dirty', kind === 'dirty');
+			bar.classList.toggle('saved', kind === 'saved');
+			line.textContent = LINES[kind] ? t(LINES[kind]) : '';
+			if (kind === 'saved') {
+				state.timer = setTimeout(() => {
+					if (!state.dirty) state.show('');
+				}, 4000);
+			}
+		};
+		state.markDirty = () => {
+			if (state.dirty) return;
+			state.dirty = true;
+			state.show('dirty');
+		};
+		const typedInForm = (event) => {
+			// Searching the skill list is not an edit.
+			if (!event.target.closest('#spSearch')) state.markDirty();
+		};
+		box.addEventListener('input', typedInForm);
+		box.addEventListener('change', typedInForm);
+		box.addEventListener('keydown', (key) => {
+			const saveKey = (key.ctrlKey || key.metaKey) && (key.key === 's' || key.key === 'S');
+			if (!saveKey) return;
+			key.preventDefault();
+			box.querySelector('#saveAg').click();
+		});
+		return state;
+	}
+
+	// Documents and links of the assistant open the drawer the projects and chats already use
+	// (sessions-ui.js). An unsaved assistant has no slug to attach to, so the button waits
+	// with a line saying why rather than hiding.
+	function wireAssetsButton(box, agent, inWorkspace) {
+		const button = box.querySelector('#agAssets');
+		if (!button) return;
+		button.onclick = () => {
+			if (!(agent && agent.slug)) return;
+			const side = window.NaotaChatSide;
+			const title = agent.name || agent.slug;
+			// In the workspace the drawer with the scope switch opens on "this assistant"; in
+			// Studio the open chat has nothing to do with it, so the assistant's own drawer opens.
+			if (inWorkspace && side && side.moTaiLieu) side.moTaiLieu(agent.slug, title, 'agent');
+			else if (side && side.moKhungAgent) side.moKhungAgent(agent.slug, title);
+		};
+	}
+
+	// Each label points at the field right after it.
+	function linkLabels(box) {
+		for (const label of box.querySelectorAll('label')) {
+			const field = label.nextElementSibling;
+			if (field && /^(INPUT|SELECT|TEXTAREA)$/.test(field.tagName)) label.htmlFor = field.id;
+		}
+	}
+
+	function agentSaveFields(box, agent, chosen, avatar) {
+		const { provider, model } = splitModelValue(box.querySelector('#agModel').value);
+		const reasoning = (box.querySelector('#agReasoning') || {}).value || 'high';
+		// No `group`: the form has no group field, and a guessed value would overwrite the group
+		// just changed in the left column. The server keeps the current group when it is absent.
+		const fields = {
+			name: box.querySelector('#agName').value.trim(),
+			role: box.querySelector('#agRole').value,
+			prompt: box.querySelector('#agPrompt').value,
+			skills: [...chosen].join(','),
+			model,
+			model_provider: provider,
+			reasoning,
+		};
+		if (!(agent && agent.system)) {
+			fields.chatgpt_voice = (box.querySelector('#agCallVoice') || {}).value || '';
+		}
+		fields.slug = agent ? agent.slug : '';
+		fields.brain = currentBrain();
+		return avatar ? { ...fields, ...window.NaotaAvatar.formFields(avatar) } : fields;
+	}
+
+	function showLoadError(agent, options, showModal) {
+		const target = options.host || document.getElementById('editorBox');
+		if (!target || (options.host && !target.isConnected)) return;
+		target.innerHTML =
+			`<div class="empty">${escHtml(t('studio.ag_load_err'))}</div>` +
+			`<div class="editor-actions"><button class="s-btn" id="agRetry">${escHtml(t('common.retry'))}</button></div>`;
+		target.querySelector('#agRetry').onclick = () => editAgent(agent, options);
+		showModal(true);
+	}
+
+	// `options.host` draws the form into an existing frame (the workspace page's right column)
+	// instead of the #studioEditor modal, so there is one assistant form, not two drifting
+	// copies. `options.onSaved` replaces loadAgents(), since the Studio panel may be absent.
+	async function editAgent(agent, options) {
+		const settings = options || {};
+		// With a host the modal stays untouched: opening it would cover the workspace page.
+		const showModal = (open) => {
+			if (!settings.host) editor.classList.toggle('open', open);
+		};
+		// Say "Loading" at once: an empty column while waiting looks like a frozen app.
+		const host = settings.host;
+		if (host && host.isConnected && !host.childElementCount) host.innerHTML = loadingHtml();
+		// The form's two requests and the prompt fetch travel together.
+		const [sources, full] = await Promise.all([loadFormSources(), fetchFullAgent(agent)]);
+		if (full === false) {
+			showLoadError(agent, settings, showModal);
+			return;
+		}
+		if (full) agent = full;
+		const [skillData, appSettings] = sources;
+		const skills = skillData.skills || [];
+		const choice = modelChoice(appSettings, agent);
+		const box = host || document.getElementById('editorBox');
+		if (host && !box.isConnected) return;
+		let avatar = null;
+		if (window.NaotaAvatar)
+			avatar = agent ? window.NaotaAvatar.of(agent) : window.NaotaAvatar.random();
+		box.classList.add('agent-editor');
+		box.innerHTML = agentFormHtml(agent, choice, skills.length > 0, settings);
+
+		const saveState = createSaveState(box);
+		// The picker reports its starting value once while drawing; only later changes count.
+		let avatarReady = false;
+		if (window.NaotaAvatar) {
+			const onAvatar = (value) => {
+				avatar = value;
+				if (avatarReady) saveState.markDirty();
+			};
+			const nameNow = { title: () => box.querySelector('#agName').value };
+			window.NaotaAvatar.picker(box.querySelector('#agAvatar'), avatar, onAvatar, nameNow);
+		}
+		avatarReady = true;
+		wireAssetsButton(box, agent, !!host);
+		linkLabels(box);
+		wireModelPicker(box, choice, saveState.markDirty);
+		// The ticked skills live in a Set and the boxes only mirror it: reading the boxes at
+		// save time would drop every skill the search filter had hidden.
+		const chosen = new Set(agent ? agent.skills || [] : []);
+		drawSkillPicker(box, skills, chosen);
+		// In a host there is nothing to close (the button is hidden); a stray keyboard press
+		// must not close someone else's modal either.
+		box.querySelector('#cancelEd').onclick = () => {
+			if (!host) showModal(false);
+		};
+		const chatButton = box.querySelector('#agChat');
+		if (chatButton) {
+			chatButton.onclick = () => {
+				showModal(false);
+				const workspace = window.NaotaWorkspace;
+				if (workspace && workspace.openCommand) workspace.openCommand('agent', agent.slug);
+			};
+		}
+		const saveButton = box.querySelector('#saveAg');
+		saveButton.onclick = async () => {
+			const fields = agentSaveFields(box, agent, chosen, avatar);
+			if (!fields.name) return alert(t('studio.need_name'));
+			saveButton.disabled = true;
+			saveState.show('saving');
+			const settle = () => saveState.show(saveState.dirty ? 'dirty' : '');
+			try {
+				const saved = await postForm('/agents', fields);
+				if (!saved.ok) {
+					settle();
+					alert(saveErrorText(saved.error));
+					return;
+				}
+				saveState.dirty = false;
+				saveState.show('saved');
+				showModal(false);
+				if (settings.onSaved) await settings.onSaved(saved);
+				else loadAgents();
+			} catch (err) {
+				settle();
+				alert(t('ws.save_failed'));
+			} finally {
+				saveButton.disabled = false;
+			}
+		};
+		showModal(true);
+	}
+
+	// ---------- Skill picker inside the assistant form ----------
+	// Real brains hold 55+ skills, so the flat checkbox list became a page-long scan. Here:
+	// a search box and folding groups taken from each skill's own `group` field (the same
+	// groups as the Skills page, no second classification).
+	function drawSkillPicker(box, skills, chosen) {
+		const holder = box.querySelector('#skillPick');
+		if (!holder) return;
+		const counter = box.querySelector('#spCount');
+		const search = box.querySelector('#spSearch');
+		const groupName = (skill) => skill.group || 'Chung';
+		// Groups holding a ticked skill start open: what is switched on matters first.
+		const openGroups = new Set(skills.filter((skill) => chosen.has(skill.slug)).map(groupName));
+		let query = '';
+
+		const matches = (skill, words) => {
+			if (!words) return true;
+			const haystack = foldAccents(
+				`${skill.name} ${skill.slug} ${skill.group || ''} ${skill.description || ''}`,
+			);
+			return words.every((word) => haystack.includes(word));
+		};
+
+		function groupBlock(group, members, searching) {
+			const tickedCount = members.filter((skill) => chosen.has(skill.slug)).length;
+			// While searching every matching group is open: a filter that still needs a click
+			// per group would not help.
+			const open = searching || openGroups.has(group);
+			const block = document.createElement('div');
+			block.className = 'sp-g' + (open ? ' open' : '');
+			block.innerHTML =
+				'<button type="button" class="sp-g-head">' +
+				`<span class="sp-g-caret">${ic('chevron-right')}</span>` +
+				`<span class="sp-g-name">${escHtml(group)}</span>` +
+				`<span class="sp-g-n">${tickedCount ? `${tickedCount}/${members.length}` : members.length}</span>` +
+				'</button><div class="sp-g-body"></div>';
+			const body = block.querySelector('.sp-g-body');
+			for (const skill of members) {
+				const row = document.createElement('label');
+				row.className = 'sp';
+				row.title = skill.description || skill.name;
+				row.innerHTML =
+					`<input type="checkbox" value="${escHtml(skill.slug)}"${chosen.has(skill.slug) ? ' checked' : ''}> ` +
+					`<span>${escHtml(skill.name)}</span>`;
+				row.querySelector('input').onchange = (change) => {
+					if (change.target.checked) {
+						chosen.add(skill.slug);
+						openGroups.add(group);
+					} else {
+						chosen.delete(skill.slug);
+					}
+					// Redraw so the group count and the counter agree; the Set is the truth.
+					draw();
+				};
+				body.appendChild(row);
+			}
+			block.querySelector('.sp-g-head').onclick = () => {
+				if (openGroups.has(group)) openGroups.delete(group);
+				else openGroups.add(group);
+				block.classList.toggle('open');
+			};
+			return block;
+		}
+
+		function draw() {
+			const folded = foldAccents(query.trim());
+			const words = folded ? folded.split(/\s+/) : null;
+			const groups = new Map();
+			for (const skill of skills) {
+				if (!matches(skill, words)) continue;
+				const group = groupName(skill);
+				if (!groups.has(group)) groups.set(group, []);
+				groups.get(group).push(skill);
+			}
+			if (counter) counter.textContent = t('studio.sp_count', { a: chosen.size, b: skills.length });
+			if (!groups.size) {
+				holder.innerHTML = `<div class="dim sp-empty">${escHtml(t('studio.sp_empty', { q: query }))}</div>`;
+				return;
+			}
+			holder.innerHTML = '';
+			const names = [...groups.keys()].sort((x, y) => x.localeCompare(y, uiLocale()));
+			for (const group of names) holder.appendChild(groupBlock(group, groups.get(group), !!words));
+		}
+
+		if (search) {
+			search.oninput = () => {
+				query = search.value;
+				draw();
+			};
+		}
+		const clearButton = box.querySelector('#spClear');
+		if (clearButton) {
+			clearButton.onclick = () => {
+				chosen.clear();
+				draw();
+			};
+		}
+		draw();
+	}
+
+	// ---------- Skills page ----------
+	// Each card has an export tick at the start and an on/off switch at the end (two look-alike
+	// tick boxes used to switch skills off when people meant to select them). The card body
+	// opens the detail panel; one tick or more shows the export bar.
+	const skillView = {
+		cat: 'ALL',
+		q: '',
+		skills: [],
+		status: 'all',
+		sort: 'used',
+		page: 0,
+		open: '',
+		merged: [],
+		bodies: Object.create(null),
+	};
+
+	// Longest skill description, matching server/skill_router.SKILL_DESC_MAX (1,024, the Agent
+	// Skills standard). Naota routes on the whole description; past the cap the tail is ignored
+	// and POST /skills refuses to save, so the form counts for the writer.
+	// tests/python/test_trang_ky_nang.py pins both numbers equal.
+	const SKILL_DESC_MAX = 1024;
+	// Counts characters the way Python's len() does.
+	const charCount = (text) => [...String(text || '').trim()].length;
+
+	// One style sheet for all three Studio pages: `.gr*` is the shared group frame, `.sk3*`,
+	// `.ag-group` and `.wf-group` belong to each page's cards.
+	function injectStudioCss() {
+		if (window._skCss) return;
+		window._skCss = true;
+		const style = document.createElement('style');
+		style.textContent = STUDIO_CSS;
+		document.head.appendChild(style);
+	}
+
+	const STUDIO_CSS = `
     .gr{display:flex;gap:16px;align-items:flex-start}
     .gr-side{width:210px;flex:none;border:1px solid var(--hairline);border-radius:10px;padding:8px;max-height:72vh;overflow:auto}
     .gr-side .sec{font-size:12px;letter-spacing:.08em;color:var(--text3);padding:8px 10px 4px;text-transform:uppercase}
@@ -1064,17 +1773,15 @@
     .gr-bar{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
     .gr-bar h4{margin:0;font-size:17px;color:var(--text)} .gr-bar .cnt{color:var(--text3);font-size:14px}
     .gr-bar input{flex:1;min-width:160px;max-width:340px;padding:7px 11px;border-radius:8px;border:1px solid var(--hairline);background:var(--field-bg);color:var(--text);font-size:15px;outline:none}
-    /* Nhãn nhóm trên thẻ agent và hàng workflow: nhìn thẻ là biết nó thuộc nhóm nào, khỏi phải
-       mở form ra xem. Cùng biểu tượng thư mục với dòng nhóm ở thẻ skill. */
+    /* Group label on agent cards and workflow rows, with the folder icon the skill cards use. */
     .ag-group{color:var(--text3);font-size:13px;margin-top:7px;display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
     .ag-group .chip-tag{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;padding:1px 7px;border-radius:9px;background:var(--surface-2);color:var(--text2)}
     .wf-group{color:var(--text3);font-size:13px;display:inline-flex;align-items:center;gap:4px;flex:none}
     .sk2-list{display:flex;flex-direction:column;gap:8px;flex:1;min-width:0}
-    /* .sk2-list là flex cột, nên hàng phân trang phải tự căn giữa - để mặc định nó dính mép
-       trái, nhìn như rơi rớt lại chứ không ra một hàng điều khiển. */
+    /* The list is a flex column, so the pager row centres itself instead of hugging the left edge. */
     .sk2-list .nt-pager{justify-content:center}
 
-    /* ---- Trang Kỹ năng ---- một màu nhấn: cam của app, không tím, không xanh */
+    /* ---- Skills page ---- one accent: the app's orange */
     #panel-skills .gr-cat.sel{background:var(--accent-wash-2);color:var(--accent-ink);font-weight:600}
     #panel-skills .gr-cat.sel .n{color:var(--accent-ink)}
     #panel-skills .gr-cat:hover{background:var(--surface-2)}
@@ -1112,8 +1819,7 @@
     .sk3-sw[aria-checked="true"] .sk3-tr{background:var(--accent-solid)}
     .sk3-sw[aria-checked="true"] .sk3-kn{left:20px}
     .sk3-sw:disabled{opacity:.5;cursor:wait}
-    /* Thanh xuất: nền đảo màu so với trang (chữ sáng trên nền tối ở tông sáng, ngược lại ở tông
-       tối) để tách hẳn khỏi danh sách - nó là việc ĐANG làm dở, không phải một thẻ nữa. */
+    /* Export bar in inverted colours: it is work in progress, not one more card. */
     .sk3-bulk{display:flex;flex-direction:column;gap:8px;padding:12px 14px;margin-bottom:10px;border-radius:12px;background:var(--text);color:var(--bg)}
     .sk3-bulk-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
     .sk3-bulk-row strong{font-size:14.5px;margin-right:auto}
@@ -1122,9 +1828,9 @@
     .sk3-bulk button.main{border:0;background:var(--accent-solid);color:var(--on-accent);font-weight:600;height:38px;padding:0 16px;font-size:14px}
     .sk3-bulk button.link{border:0;text-decoration:underline}
     .sk3-bulk button:disabled{opacity:.55;cursor:wait}
-    .sk3-bulk .info-i{height:20px;padding:0;border:0;color:inherit;opacity:.8}   /* (i) on the dark bar, not a bar button */
+    .sk3-bulk .info-i{height:20px;padding:0;border:0;color:inherit;opacity:.8}   /* the (i) on the dark bar is not a bar button */
     .sk3-detail{flex:0 0 360px;max-width:400px;box-sizing:border-box;display:flex;flex-direction:column;gap:16px;padding:18px;border:1px solid var(--hairline);border-radius:14px;background:var(--panel-solid);box-shadow:var(--shadow-2)}
-    .sk3-detail[hidden],.sk3-scrim[hidden],#skBulk[hidden],.sk3-d-sec[hidden]{display:none}   /* display:flex đè thuộc tính hidden */
+    .sk3-detail[hidden],.sk3-scrim[hidden],#skBulk[hidden],.sk3-d-sec[hidden]{display:none}   /* display:flex would override hidden */
     .sk3-d-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
     .sk3-d-head h4{margin:0;font-size:18px;line-height:1.3;color:var(--text);word-break:break-word}
     .sk3-d-sub{font-size:13px;color:var(--text3);margin-top:4px}
@@ -1146,7 +1852,7 @@
     .sk3-d-act button.pri{border:0;background:var(--accent-solid);color:var(--on-accent);font-weight:600}
     .sk3-d-act button.del{margin-left:auto;border:0;background:transparent;color:var(--red)}
     .sk3-scrim{position:fixed;inset:0;background:var(--scrim);z-index:59;display:none}
-    /* Form sửa: một cột, nút Lưu ở cuối (trang cài đặt xếp một cột). */
+    /* Edit form: one column with Save at the end, like the settings page. */
     .sk3-form{display:flex;flex-direction:column;gap:18px;max-width:720px}
     .sk3-form .fld{display:flex;flex-direction:column;gap:6px}
     .sk3-form .fld > label,.sk3-form .lbl{font-size:14px;font-weight:600;color:var(--text)}
@@ -1161,15 +1867,14 @@
     .sk3-form .err{padding:9px 12px;border-radius:9px;background:var(--danger-wash);border:1px solid var(--danger-line);color:var(--red);font-size:13.5px}
     .sk3-form .acts{display:flex;gap:10px}
     .sk3-form .acts .s-btn{background:var(--accent-solid)}
-    /* Màn vừa (laptop nhỏ, máy tính bảng): khung chi tiết thành ngăn kéo bên phải đè lên trang
-       thay vì chen cột thứ ba bóp danh sách. */
+    /* Medium screens (small laptops, tablets): the detail panel becomes a drawer over the page
+       instead of a third column squeezing the list. */
     @media (max-width:1180px){
       .sk3-detail{position:fixed;top:0;right:0;bottom:0;z-index:60;width:min(420px,100vw);max-width:none;border-radius:0;overflow:auto}
       .sk3-scrim:not([hidden]){display:block}
     }
-    /* ===== Mobile (<=860px) ===== xep DOC: nhom thanh MOT o chon (dropdown) o tren, danh sach
-       full-width ben duoi (truoc day cot nhom 210px bop cot con lai con ~150px -> chu vo tung
-       tu; roi hang chip cuon ngang thi tran man hinh khi co nhieu nhom). */
+    /* Phones (<=860px): stacked. The group column becomes one dropdown on top and the list
+       takes the full width (the 210px column used to squeeze the list to about 150px). */
     @media (max-width:860px){
       .gr{flex-direction:column;gap:12px}
       .gr-side{width:auto;max-height:none;border:0;padding:0;overflow:visible}
@@ -1177,8 +1882,8 @@
       .gr-pick{display:flex;align-items:center;gap:10px;font-size:15px;color:var(--text2)}
       .gr-pick span{flex:none}
       .gr-sel{flex:1;min-width:0;height:44px;padding:0 10px;border:1px solid var(--hairline);border-radius:10px;
-        background:var(--field-bg);color:var(--text);font-size:16px}   /* 16px: chan iOS tu zoom */
-      .gr-bar input{max-width:none;font-size:16px}   /* 16px: chan iOS tu zoom khi focus */
+        background:var(--field-bg);color:var(--text);font-size:16px}   /* 16px keeps iOS from zooming */
+      .gr-bar input{max-width:none;font-size:16px}   /* 16px keeps iOS from zooming on focus */
       .sk3-merged{display:none}
       .sk3-top{flex-wrap:wrap;gap:10px}
       .sk3-top h3{flex:1 1 100%}
@@ -1187,445 +1892,767 @@
       .sk3-nm{font-size:16px}
       .sk3-detail{top:auto;left:0;width:100%;max-height:86vh;border-radius:16px 16px 0 0}
     }`;
-    const st = document.createElement("style"); st.textContent = css; document.head.appendChild(st);
-  }
 
-  // ---- Gộp nhóm trùng tên ----
-  // Ô Nhóm cũ là ô gõ tự do nên một brain dùng lâu có "ai" cạnh "AI", "vận-hành" cạnh "Vận hành".
-  // Gộp theo khoá bỏ dấu + chữ thường + gạch nối thành dấu cách, lấy tên
-  // của BẢN ĐÔNG NHẤT làm tên hiển thị (hoà thì ưu tiên tên có dấu, viết hoa, không gạch nối).
-  // Chỉ gộp KHI HIỂN THỊ; lưu skill qua form là file được sửa về tên chuẩn.
-  const _khoaNhom = (g) => _spNoAccent(g).replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
-  const _diemTen = (g) => (/[^\x00-\x7f]/.test(g) ? 2 : 0)
-    + (g && g[0] !== g[0].toLowerCase() ? 1 : 0) + (/[-_]/.test(g) ? 0 : 1);
-  function gopNhomSkill(skills) {
-    const theoKhoa = new Map();
-    skills.forEach(s => {
-      const g = nhomCua(s), k = _khoaNhom(g);
-      if (!theoKhoa.has(k)) theoKhoa.set(k, new Map());
-      const m = theoKhoa.get(k); m.set(g, (m.get(g) || 0) + 1);
-    });
-    const chuan = new Map(), daGop = [];
-    theoKhoa.forEach((m, k) => {
-      const ds = [...m.entries()].sort((a, b) => b[1] - a[1] || _diemTen(b[0]) - _diemTen(a[0]));
-      chuan.set(k, ds[0][0]);
-      ds.slice(1).forEach(([ten]) => daGop.push(ten + " → " + ds[0][0]));
-    });
-    skills.forEach(s => { s.groupRaw = nhomCua(s); s.group = chuan.get(_khoaNhom(s.groupRaw)); });
-    return daGop;
-  }
-  const _nhomDangCo = () => [...new Set(_skState.skills.map(nhomCua))].sort((a, b) => a.localeCompare(b, LOC()));
+	// ---------- Same-name groups ----------
+	// The old free-text group box left long-used brains with "ai" next to "AI" and "van-hanh"
+	// next to "Van hanh". Groups merge on a key without accents, case or hyphens; the most
+	// used spelling names the group (ties prefer accents, a capital, no hyphen). Only the
+	// display merges; saving a skill through the form rewrites its file to that name.
+	const groupMergeKey = (group) =>
+		foldAccents(group).replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
 
-  async function loadSkills() {
-    _injectStudioCss();
-    const panel = document.getElementById("panel-skills");
-    panel.innerHTML = `<div class="empty pg-loading">${esc(t("common.loading"))}</div>`;
-    let d; try { d = await api(`/skills?brain=${encodeURIComponent(brain())}`); } catch (e) { panel.innerHTML = `<div class="empty">${esc(t("studio.sk_load_err"))}</div>`; return; }
-    refreshStats();
-    _sel.skill.clear();   // nạp lại là làm mới lựa chọn (danh sách có thể đã đổi)
-    _skState.bodies = Object.create(null);
-    napDanhSach(d);
-    renderSkillUI();
-  }
+	function spellingScore(group) {
+		let score = 0;
+		if (/[^\x00-\x7f]/.test(group)) score += 2;
+		if (group && group[0] !== group[0].toLowerCase()) score += 1;
+		if (!/[-_]/.test(group)) score += 1;
+		return score;
+	}
 
-  function napDanhSach(d) {
-    _skState.skills = (d && d.skills) || [];
-    _skState.merged = gopNhomSkill(_skState.skills);
-    if (_skState.open && !_skState.skills.some(s => s.slug === _skState.open)) _skState.open = "";
-  }
+	function mergeSkillGroups(skills) {
+		const spellingsByKey = new Map();
+		for (const skill of skills) {
+			const group = groupOf(skill);
+			const key = groupMergeKey(group);
+			if (!spellingsByKey.has(key)) spellingsByKey.set(key, new Map());
+			const spellings = spellingsByKey.get(key);
+			spellings.set(group, (spellings.get(group) || 0) + 1);
+		}
+		const canonical = new Map();
+		const mergedNotes = [];
+		for (const [key, spellings] of spellingsByKey) {
+			const ranked = [...spellings.entries()].sort(
+				(x, y) => y[1] - x[1] || spellingScore(y[0]) - spellingScore(x[0]),
+			);
+			const winner = ranked[0][0];
+			canonical.set(key, winner);
+			for (const [loser] of ranked.slice(1)) mergedNotes.push(loser + ' → ' + winner);
+		}
+		for (const skill of skills) {
+			skill.groupRaw = groupOf(skill);
+			skill.group = canonical.get(groupMergeKey(skill.groupRaw));
+		}
+		return mergedNotes;
+	}
 
-  // Tải lại mà GIỮ trang đang xem và các ô đã tick (sau khi bật/tắt cả loạt).
-  async function taiLaiGiuViTri() {
-    const d = await api(`/skills?brain=${encodeURIComponent(brain())}`);
-    if (!d || !Array.isArray(d.skills)) return;
-    napDanhSach(d);
-    const con = new Set(_skState.skills.map(s => s.slug));
-    [..._sel.skill].forEach(sl => { if (!con.has(sl)) _sel.skill.delete(sl); });
-    renderSkillUI(); refreshStats();
-  }
+	const groupsInUse = () =>
+		[...new Set(skillView.skills.map(groupOf))].sort((x, y) => x.localeCompare(y, uiLocale()));
 
-  const _skFiltered = () => {
-    let list = locTheoNhom(_skState.skills, _skState,
-      (s) => `${s.name} ${s.slug} ${s.description || ""} ${s.group || ""}`);
-    if (_skState.status === "on") list = list.filter(s => s.enabled !== false);
-    else if (_skState.status === "off") list = list.filter(s => s.enabled === false);
-    else if (_skState.status === "system") list = list.filter(s => s.system);
-    list = list.slice();
-    if (_skState.sort === "name") list.sort((a, b) => String(a.name).localeCompare(String(b.name), LOC()));
-    else if (_skState.sort === "off") list.sort((a, b) => (a.enabled === false ? 0 : 1) - (b.enabled === false ? 0 : 1));
-    else list.sort((a, b) => (b.use_count || 0) - (a.use_count || 0));   // sort ổn định: hoà giữ thứ tự server
-    return list;
-  };
+	const skillListUrl = () => `/skills?${brainQuery()}`;
 
-  const SK_TRANG_THAI = [["all", "studio.sk_st_all"], ["on", "studio.sk_st_on"],
-                         ["off", "studio.sk_st_off"], ["system", "studio.sk_st_sys"]];
-  const SK_SAP_XEP = [["used", "studio.sk_sort_used"], ["name", "studio.sk_sort_name"], ["off", "studio.sk_sort_off"]];
+	async function loadSkills() {
+		injectStudioCss();
+		const panel = document.getElementById('panel-skills');
+		panel.innerHTML = loadingHtml();
+		let data;
+		try {
+			data = await requestJson(skillListUrl());
+		} catch (err) {
+			panel.innerHTML = `<div class="empty">${escHtml(t('studio.sk_load_err'))}</div>`;
+			return;
+		}
+		refreshStats();
+		// A reload starts a fresh selection: the list may have changed.
+		picked.skill.clear();
+		skillView.bodies = Object.create(null);
+		applySkillList(data);
+		drawSkillPage();
+	}
 
-  function renderSkillUI() {
-    const panel = document.getElementById("panel-skills");
-    if (!panel) return;
-    const all = _skState.skills;
-    const enabledN = all.filter(s => s.enabled !== false).length;
-    panel.innerHTML = `
-      <div class="panel-bar sk3-top"><h3 id="skHead">${esc(t("studio.sk_count", { n: all.length, on: enabledN }))}</h3>
-        <div class="pb-actions"><button class="s-btn-ghost" id="skImport">${ic("package")} ${esc(t("studio.sk_import"))}</button><button class="s-btn sk3-new" id="skNew">${ic("plus")} ${esc(t("studio.sk_new_btn"))}</button></div></div>
-      ${all.length ? khungNhomHtml(all, _skState, { bodyId: "skBody", bodyCls: "sk3-body",
-                                                    searchId: "skSearch", searchPh: t("studio.sk_search_ph2") })
-      : `<div class="empty">${esc(t("studio.sk_empty"))}</div>`}`;
-    document.getElementById("skNew").onclick = () => openSkillForm(null);
-    document.getElementById("skImport").onclick = () => importItems(loadSkills);
-    if (!all.length) return;
+	function applySkillList(data) {
+		skillView.skills = (data && data.skills) || [];
+		skillView.merged = mergeSkillGroups(skillView.skills);
+		const stillThere = skillView.skills.some((skill) => skill.slug === skillView.open);
+		if (skillView.open && !stillThere) skillView.open = '';
+	}
 
-    const bar = panel.querySelector(".gr-bar");
-    bar.insertAdjacentHTML("afterbegin", `<label class="sk3-all" title="${esc(t("studio.sk_selall_aria"))}"><input type="checkbox" id="skAll" aria-label="${esc(t("studio.sk_selall_aria"))}"></label>`);
-    bar.insertAdjacentHTML("beforeend", `<div class="sk3-seg" role="group" aria-label="${esc(t("studio.sk_status_aria"))}">${
-      SK_TRANG_THAI.map(([k, nhan]) => `<button type="button" data-st="${k}" class="${_skState.status === k ? "sel" : ""}" aria-pressed="${_skState.status === k}">${esc(t(nhan))}</button>`).join("")
-    }</div><label class="sk3-sort">${esc(t("studio.sk_sort"))} <select id="skSort">${
-      SK_SAP_XEP.map(([k, nhan]) => `<option value="${k}"${_skState.sort === k ? " selected" : ""}>${esc(t(nhan))}</option>`).join("")
-    }</select></label>`);
-    if (_skState.merged.length) {
-      panel.querySelector(".gr-side").insertAdjacentHTML("beforeend",
-        `<div class="sk3-merged">${esc(t("studio.sk_merged", { ds: _skState.merged.join(", ") }))}</div>`);
-    }
-    document.getElementById("skBody").innerHTML = `<div id="skBulk" hidden></div>
-      <div class="sk3-cols"><div class="sk2-list" id="skList"></div><aside class="sk3-detail" id="skDetail" aria-label="${esc(t("studio.sk_detail_aria"))}" hidden></aside></div>
-      <div class="sk3-scrim" id="skScrim" hidden></div>`;
+	// Reload while keeping the page and the ticks (after switching a batch on or off).
+	async function reloadKeepingPlace() {
+		const data = await requestJson(skillListUrl());
+		if (!data || !Array.isArray(data.skills)) return;
+		applySkillList(data);
+		const present = new Set(skillView.skills.map((skill) => skill.slug));
+		for (const slug of [...picked.skill]) {
+			if (!present.has(slug)) picked.skill.delete(slug);
+		}
+		drawSkillPage();
+		refreshStats();
+	}
 
-    // Chọn tất cả = toàn bộ danh sách ĐANG HIỆN (đúng nhóm + bộ lọc + ô tìm), trừ skill hệ
-    // thống - chúng không xuất được (server bỏ qua) vì brain nào cũng có sẵn theo app.
-    // Khác chonTatCa() của Agents/Workflows: chỉ THÊM/BỚT phần đang hiện, không thay cả tập, vì
-    // thanh xuất giữ lựa chọn xuyên nhóm (tick ở Bán hàng rồi sang Marketing chọn tất cả thì
-    // mấy skill Bán hàng vẫn còn trong gói).
-    document.getElementById("skAll").onchange = () => {
-      const ds = _skFiltered().filter(s => !s.system).map(s => s.slug);
-      const du = ds.length > 0 && ds.every(sl => _sel.skill.has(sl));
-      ds.forEach(sl => { if (du) _sel.skill.delete(sl); else _sel.skill.add(sl); });
-      document.querySelectorAll(".sk2-sel").forEach(c => { c.checked = _sel.skill.has(c.dataset.slug); });
-      veThanhChon();
-    };
-    panel.querySelectorAll(".sk3-seg [data-st]").forEach(b => {
-      b.onclick = () => { _skState.status = b.dataset.st; _skState.page = 0; renderSkillUI(); };
-    });
-    document.getElementById("skSort").onchange = (e) => { _skState.sort = e.target.value; _skState.page = 0; renderSkillList(); };
-    document.getElementById("skScrim").onclick = dongChiTiet;
-    ganKhungNhom(panel, _skState, { searchId: "skSearch",
-      veLai: () => { _skState.page = 0; renderSkillUI(); },
-      veDanhSach: () => { _skState.page = 0; renderSkillList(); } });
-    renderSkillList();
-    veThanhChon();
-    veChiTiet();
-  }
+	const isOn = (skill) => skill.enabled !== false;
 
-  const SK_MOI_TRANG = 20;   // brain dùng lâu có cả trăm skill: đổ hết ra là cuộn mãi không hết
+	const STATUS_FILTERS = {
+		on: (skill) => isOn(skill),
+		off: (skill) => !isOn(skill),
+		system: (skill) => skill.system,
+	};
 
-  function renderSkillList() {
-    const box = document.getElementById("skList"); if (!box) return;
-    const list = _skFiltered();
-    datSoLuong(document.getElementById("panel-skills"), t("studio.sk_n", { n: list.length }));
-    capNhatChonTatCa(list);
-    if (!list.length) { box.innerHTML = `<div class="empty">${esc(t("studio.sk_no_match"))}</div>`; return; }
-    const veTrang = (phan) => {
-      const fr = document.createDocumentFragment();
-      phan.forEach(s => fr.appendChild(theSkill(s)));
-      return fr;
-    };
-    // Phân trang bằng pager() dùng chung của console.js. Đổi nhóm, bộ lọc hay ô tìm thì nơi gọi
-    // đặt page về 0; bật/tắt một skill thì KHÔNG, nên người đang ở trang 3 vẫn ở trang 3.
-    if (typeof window.NaotaPager === "function") {
-      window.NaotaPager(box, list, SK_MOI_TRANG, veTrang, "",
-                        { page: _skState.page, onPage: (p) => { _skState.page = p; } });
-    } else {
-      box.innerHTML = ""; box.appendChild(veTrang(list));
-    }
-  }
+	// Sorting is stable, so ties keep the server's order.
+	const SORT_ORDERS = {
+		name: (x, y) => String(x.name).localeCompare(String(y.name), uiLocale()),
+		off: (x, y) => (isOn(x) ? 1 : 0) - (isOn(y) ? 1 : 0),
+		used: (x, y) => (y.use_count || 0) - (x.use_count || 0),
+	};
 
-  // Một thẻ skill. Tách khỏi renderSkillList để phân trang gọi lại được từng trang một, và để
-  // bật/tắt chỉ thay đúng một thẻ thay vì vẽ lại cả trang.
-  function theSkill(s) {
-    const on = s.enabled !== false;
-    const div = document.createElement("div");
-    div.className = "sk3-card" + (on ? "" : " off") + (_skState.open === s.slug ? " open" : "");
-    div.dataset.slug = s.slug;
-    const sysBadge = s.system ? ` <span class="sysb" title="${esc(t("studio.sys_title"))}">${ic("lock")} ${esc(t("studio.sk_sys_badge"))}</span>` : "";
-    // Telemetry: use_count là tín hiệu DƯƠNG một chiều. Skill nạp native qua .claude/skills
-    // không đi qua bộ đếm, nên chưa có số thì im, không in "chưa thấy dùng" lên gần hết các thẻ.
-    let usageHtml = "";
-    if (s.use_count > 0) {
-      const when = s.last_used_at ? new Date(s.last_used_at * 1000).toLocaleDateString(LOC()) : "";
-      usageHtml = `<span>${esc(t("studio.used", { n: s.use_count }))}${when ? ", " + esc(t("studio.last_used")) + " " + when : ""}</span>`;
-    }
-    const quaDai = _doDai(s.description) > SKILL_DESC_MAX
-      ? `<span class="sk3-warn">${ic("triangle-alert")} ${esc(t("studio.sk_too_long"))}</span>` : "";
-    div.innerHTML = `<label class="sk3-pick" title="${esc(s.system ? t("studio.sk_pick_sys") : t("studio.sel_one"))}"><input type="checkbox" class="sk2-sel" data-slug="${esc(s.slug)}"${s.system ? " disabled" : ""} aria-label="${esc(t("studio.sk_pick_aria", { ten: s.name }))}"></label>
-      <button type="button" class="sk3-main"><span class="sk3-nm">${esc(s.name)}${sysBadge}</span><span class="sk3-ds">${esc(s.description || "")}</span><span class="sk3-meta"><span class="sk3-chip">${esc(nhomCua(s))}</span>${usageHtml}${quaDai}</span></button>
-      <button type="button" class="sk3-sw" role="switch" aria-checked="${on}" title="${esc(on ? t("studio.tog_on") : t("studio.tog_off"))}" aria-label="${esc(t("studio.sk_sw_aria", { ten: s.name }))}"><span class="sk3-tr"><span class="sk3-kn"></span></span></button>`;
-    const selBox = div.querySelector(".sk2-sel");
-    if (!s.system) {
-      noiSel("skill", "skDl", selBox, s.slug);
-      selBox.addEventListener("change", veThanhChon);
-    }
-    div.querySelector(".sk3-main").onclick = () => moChiTiet(s.slug);
-    const sw = div.querySelector(".sk3-sw");
-    sw.onclick = () => { sw.disabled = true; toggleSkill(s, !on); };
-    return div;
-  }
+	function visibleSkills() {
+		let shown = filterByGroup(
+			skillView.skills,
+			skillView,
+			(skill) => `${skill.name} ${skill.slug} ${skill.description || ''} ${skill.group || ''}`,
+		);
+		const keep = STATUS_FILTERS[skillView.status];
+		if (keep) shown = shown.filter(keep);
+		return shown.slice().sort(SORT_ORDERS[skillView.sort] || SORT_ORDERS.used);
+	}
 
-  // Ô "Chọn tất cả": tick khi mọi skill xuất được đang hiện đều đã chọn, gạch ngang khi chọn một phần.
-  function capNhatChonTatCa(list) {
-    const el = document.getElementById("skAll"); if (!el) return;
-    const ds = (list || _skFiltered()).filter(s => !s.system);
-    const n = ds.filter(s => _sel.skill.has(s.slug)).length;
-    el.checked = ds.length > 0 && n === ds.length;
-    el.indeterminate = n > 0 && n < ds.length;
-    el.disabled = !ds.length;
-  }
+	const exportableSlugs = (skills) =>
+		skills.filter((skill) => !skill.system).map((skill) => skill.slug);
 
-  // Thanh xuất: hiện khi đã tick ít nhất một skill. Gói .zip đã sẵn cấu trúc chuẩn
-  // skills/<slug>/SKILL.md nên KHÔNG có ô chọn định dạng: cùng một gói nhập lại được vào Naota
-  // và giải nén vào .claude là Claude Code dùng ngay.
-  function veThanhChon() {
-    const bar = document.getElementById("skBulk"); if (!bar) return;
-    capNhatChonTatCa();
-    const n = _sel.skill.size;
-    if (!n) { bar.hidden = true; bar.innerHTML = ""; return; }
-    bar.hidden = false;
-    bar.innerHTML = `<div class="sk3-bulk" role="region" aria-label="${esc(t("studio.sk_picked", { n }))}">
-      <div class="sk3-bulk-row"><strong>${esc(t("studio.sk_picked", { n }))}${infoBtn()}</strong><button type="button" class="main" id="skBulkExport">${ic("download")} ${esc(t("studio.sk_export_n", { n }))}</button></div>
-      ${infoBody(esc(t("studio.sk_export_hint")))}
-      <div class="sk3-bulk-row sub"><button type="button" id="skBulkOn">${esc(t("studio.sk_bulk_on"))}</button><button type="button" id="skBulkOff">${esc(t("studio.sk_bulk_off"))}</button><button type="button" class="link" id="skBulkClear">${esc(t("studio.sk_bulk_clear"))}</button></div></div>`;
-    document.getElementById("skBulkExport").onclick = () => taiDaChon("skill");
-    document.getElementById("skBulkOn").onclick = () => batTatLoat(true);
-    document.getElementById("skBulkOff").onclick = () => batTatLoat(false);
-    document.getElementById("skBulkClear").onclick = () => {
-      _sel.skill.clear();
-      document.querySelectorAll(".sk2-sel").forEach(c => { c.checked = false; });
-      veThanhChon();
-    };
-  }
+	const STATUS_TABS = [
+		['all', 'studio.sk_st_all'],
+		['on', 'studio.sk_st_on'],
+		['off', 'studio.sk_st_off'],
+		['system', 'studio.sk_st_sys'],
+	];
+	const SORT_CHOICES = [
+		['used', 'studio.sk_sort_used'],
+		['name', 'studio.sk_sort_name'],
+		['off', 'studio.sk_sort_off'],
+	];
 
-  async function batTatLoat(enabled) {
-    const ds = _skState.skills.filter(s => _sel.skill.has(s.slug) && (s.enabled !== false) !== enabled);
-    document.querySelectorAll("#skBulk button").forEach(b => { b.disabled = true; });
-    const loi = [];
-    for (const s of ds) {   // tuần tự: mỗi lần là đổi tên thư mục + đồng bộ mirror trên đĩa
-      const r = await api("/skills/toggle", { method: "POST", body: fd({ slug: s.slug, enabled: enabled ? "1" : "0", brain: brain() }) });
-      if (!r || !r.ok) loi.push(s.name + ((r && r.error) ? ": " + r.error : ""));
-    }
-    quenForm();
-    if (loi.length) alert(t("studio.toggle_err") + "\n" + loi.join("\n"));
-    await taiLaiGiuViTri();
-  }
+	function skillToolbarHtml() {
+		const tabs = STATUS_TABS.map(([key, label]) => {
+			const on = skillView.status === key;
+			return `<button type="button" data-st="${key}" class="${on ? 'sel' : ''}" aria-pressed="${on}">${escHtml(t(label))}</button>`;
+		}).join('');
+		const sorts = SORT_CHOICES.map(
+			([key, label]) =>
+				`<option value="${key}"${skillView.sort === key ? ' selected' : ''}>${escHtml(t(label))}</option>`,
+		).join('');
+		return (
+			`<div class="sk3-seg" role="group" aria-label="${escHtml(t('studio.sk_status_aria'))}">${tabs}</div>` +
+			`<label class="sk3-sort">${escHtml(t('studio.sk_sort'))} <select id="skSort">${sorts}</select></label>`
+		);
+	}
 
-  async function toggleSkill(s, enabled) {
-    const r = await api("/skills/toggle", { method: "POST", body: fd({ slug: s.slug, enabled: enabled ? "1" : "0", brain: brain() }) });
-    quenForm();   // danh sách skill của form trợ lý vừa đổi
-    if (!r || !r.ok) {
-      alert(t("studio.toggle_err") + " " + ((r && r.error) || t("studio.sk_net_err")));
-    } else {
-      s.enabled = enabled;
-      refreshStats();
-    }
-    capNhatMotThe(s);
-  }
+	const skillHeadline = () => {
+		const all = skillView.skills;
+		return t('studio.sk_count', { n: all.length, on: all.filter(isOn).length });
+	};
 
-  // Thay đúng thẻ của một skill + số đếm đầu trang + khung chi tiết, không vẽ lại cả trang.
-  function capNhatMotThe(s) {
-    const box = document.getElementById("skList");
-    const cu = box && [...box.querySelectorAll(".sk3-card")].find(el => el.dataset.slug === s.slug);
-    if (cu) cu.replaceWith(theSkill(s));
-    const head = document.getElementById("skHead");
-    if (head) head.textContent = t("studio.sk_count", { n: _skState.skills.length,
-      on: _skState.skills.filter(x => x.enabled !== false).length });
-    if (_skState.open === s.slug) veChiTiet();
-  }
+	// "Select all" adds or removes only what is shown now (group, filter and search), never
+	// system skills, which cannot be exported. Unlike the other pages it does not replace the
+	// whole set: the export bar keeps ticks across groups.
+	function toggleShownSkills() {
+		const slugs = exportableSlugs(visibleSkills());
+		const allTicked = slugs.length > 0 && slugs.every((slug) => picked.skill.has(slug));
+		for (const slug of slugs) {
+			if (allTicked) picked.skill.delete(slug);
+			else picked.skill.add(slug);
+		}
+		for (const box of document.querySelectorAll('.sk2-sel'))
+			box.checked = picked.skill.has(box.dataset.slug);
+		drawBulkBar();
+	}
 
-  // ---- Khung chi tiết ----
-  function moChiTiet(slug) {
-    _skState.open = slug;
-    document.querySelectorAll("#skList .sk3-card").forEach(el => el.classList.toggle("open", el.dataset.slug === slug));
-    veChiTiet();
-    const x = document.querySelector("#skDetail .sk3-x"); if (x) x.focus({ preventScroll: true });
-  }
+	function drawSkillPage() {
+		const panel = document.getElementById('panel-skills');
+		if (!panel) return;
+		const all = skillView.skills;
+		const header =
+			`<div class="panel-bar sk3-top"><h3 id="skHead">${escHtml(skillHeadline())}</h3>` +
+			'<div class="pb-actions">' +
+			`<button class="s-btn-ghost" id="skImport">${ic('package')} ${escHtml(t('studio.sk_import'))}</button>` +
+			`<button class="s-btn sk3-new" id="skNew">${ic('plus')} ${escHtml(t('studio.sk_new_btn'))}</button></div></div>`;
+		const body = all.length
+			? groupFrameHtml(all, skillView, {
+					bodyId: 'skBody',
+					bodyCls: 'sk3-body',
+					searchId: 'skSearch',
+					searchPh: t('studio.sk_search_ph2'),
+				})
+			: `<div class="empty">${escHtml(t('studio.sk_empty'))}</div>`;
+		panel.innerHTML = header + body;
+		document.getElementById('skNew').onclick = () => openSkillForm(null);
+		document.getElementById('skImport').onclick = () => importItems(loadSkills);
+		if (!all.length) return;
 
-  function dongChiTiet() {
-    _skState.open = "";
-    document.querySelectorAll("#skList .sk3-card.open").forEach(el => el.classList.remove("open"));
-    veChiTiet();
-  }
+		const bar = panel.querySelector('.gr-bar');
+		const selectAllLabel = escHtml(t('studio.sk_selall_aria'));
+		bar.insertAdjacentHTML(
+			'afterbegin',
+			`<label class="sk3-all" title="${selectAllLabel}"><input type="checkbox" id="skAll" aria-label="${selectAllLabel}"></label>`,
+		);
+		bar.insertAdjacentHTML('beforeend', skillToolbarHtml());
+		if (skillView.merged.length) {
+			const note = t('studio.sk_merged', { ds: skillView.merged.join(', ') });
+			panel
+				.querySelector('.gr-side')
+				.insertAdjacentHTML('beforeend', `<div class="sk3-merged">${escHtml(note)}</div>`);
+		}
+		document.getElementById('skBody').innerHTML =
+			'<div id="skBulk" hidden></div>' +
+			'<div class="sk3-cols"><div class="sk2-list" id="skList"></div>' +
+			`<aside class="sk3-detail" id="skDetail" aria-label="${escHtml(t('studio.sk_detail_aria'))}" hidden></aside></div>` +
+			'<div class="sk3-scrim" id="skScrim" hidden></div>';
 
-  // Lấy các gạch đầu dòng của mục "When to use" / "Dùng khi nào" trong SKILL.md (quy ước của
-  // naota-builder: ví dụ kích hoạt nằm trong thân, mô tả chỉ 150 ký tự).
-  function phanDungKhiNao(body) {
-    const dong = String(body || "").split(/\r?\n/);
-    const i = dong.findIndex(l => /^#{1,4}\s*(when to use|dùng khi nào|khi nào dùng|khi nào nên dùng)\b/i.test(l.trim()));
-    if (i < 0) return [];
-    const out = [];
-    for (let j = i + 1; j < dong.length && out.length < 8; j++) {
-      const l = dong[j].trim();
-      if (/^#{1,4}\s/.test(l)) break;
-      const m = l.match(/^(?:[-*+]|\d+[.)])\s+(.*)$/);
-      if (m) out.push(m[1].replace(/\*\*|__|`/g, ""));
-    }
-    return out;
-  }
+		document.getElementById('skAll').onchange = toggleShownSkills;
+		for (const tab of panel.querySelectorAll('.sk3-seg [data-st]')) {
+			tab.onclick = () => {
+				skillView.status = tab.dataset.st;
+				skillView.page = 0;
+				drawSkillPage();
+			};
+		}
+		document.getElementById('skSort').onchange = (change) => {
+			skillView.sort = change.target.value;
+			skillView.page = 0;
+			drawSkillList();
+		};
+		document.getElementById('skScrim').onclick = closeDetail;
+		// A new group, filter or search goes back to page one; switching one skill does not.
+		const firstPageThen = (draw) => () => {
+			skillView.page = 0;
+			draw();
+		};
+		wireGroupFrame(panel, skillView, {
+			searchId: 'skSearch',
+			redraw: firstPageThen(drawSkillPage),
+			redrawList: firstPageThen(drawSkillList),
+		});
+		drawSkillList();
+		drawBulkBar();
+		drawDetail();
+	}
 
-  function veChiTiet() {
-    const box = document.getElementById("skDetail"), scrim = document.getElementById("skScrim");
-    if (!box) return;
-    const s = _skState.skills.find(x => x.slug === _skState.open);
-    if (!s) { box.hidden = true; box.innerHTML = ""; if (scrim) scrim.hidden = true; return; }
-    box.hidden = false; if (scrim) scrim.hidden = false;
-    const on = s.enabled !== false;
-    const desc = String(s.description || "").trim();
-    const len = _doDai(desc), chu = [...desc];
-    const giu = chu.slice(0, SKILL_DESC_MAX).join(""), cat = chu.slice(SKILL_DESC_MAX).join("");
-    const used = s.use_count > 0
-      ? t("studio.used", { n: s.use_count }) + (s.last_used_at ? ", " + t("studio.last_used") + " " + new Date(s.last_used_at * 1000).toLocaleDateString(LOC()) : "")
-      : t("studio.sk_no_usage");
-    const duongDan = (s.source === ".agents" ? ".agents/skills/" : "skills/") + s.slug + "/SKILL.md";
-    box.innerHTML = `
-      <div class="sk3-d-head"><div><h4>${esc(s.name)}</h4><div class="sk3-d-sub">${esc(nhomCua(s))} · ${esc(s.system ? t("studio.sk_system_lbl") : t("studio.sk_by_you"))}${s.system ? infoBtn() : ""}</div></div>
-        <button type="button" class="sk3-x" aria-label="${esc(t("studio.sk_close"))}">${ic("x")}</button></div>
-      ${s.system ? infoBody(esc(t("studio.sk_sys_note"))) : ""}
-      <div class="sk3-d-state"><span>${esc(on ? t("studio.sk_state_on") : t("studio.sk_state_off"))}</span>
-        <button type="button" class="sk3-sw" role="switch" aria-checked="${on}" aria-label="${esc(t("studio.sk_sw_aria", { ten: s.name }))}"><span class="sk3-tr"><span class="sk3-kn"></span></span></button></div>
-      <section class="sk3-d-sec"><h5><span>${esc(t("studio.sk_desc_h"))}</span><span class="sk3-n${len > SKILL_DESC_MAX ? " over" : ""}">${esc(t("studio.sk_chars", { n: len, max: SKILL_DESC_MAX }))}</span></h5>
-        <p>${esc(giu)}${cat ? `<span class="sk3-cut">${esc(cat)}</span>` : ""}</p>
-        ${cat ? `<p class="sk3-note">${esc(t("studio.sk_cut_note", { max: SKILL_DESC_MAX }))}</p>` : ""}</section>
-      <section class="sk3-d-sec" id="skWhen" hidden><h5>${esc(t("studio.sk_when_h"))}</h5><ul></ul></section>
-      <section class="sk3-d-sec"><h5>${esc(t("studio.sk_activity_h"))}</h5><p>${esc(used)}</p>
-        <p class="sk3-path">${esc(t("studio.sk_file"))}: <code>${esc(duongDan)}</code></p></section>
-      <details class="sk3-full"><summary>${esc(t("studio.sk_full"))}</summary><div class="sk3-md" id="skMd"><div class="pg-loading">${esc(t("common.loading"))}</div></div></details>
-      <div class="sk3-d-act"><button type="button" class="pri" id="skDEdit">${ic("pencil")} ${esc(t("common.edit"))}</button>${s.system
-        ? ""
-        : `<button type="button" id="skDExp" title="${esc(t("studio.export_title"))}">${ic("download")} ${esc(t("studio.sk_export_one"))}</button><button type="button" class="del" id="skDDel">${ic("trash-2")} ${esc(t("common.delete"))}</button>`}</div>`;
-    box.querySelector(".sk3-x").onclick = dongChiTiet;
-    const sw = box.querySelector(".sk3-sw");
-    sw.onclick = () => { sw.disabled = true; toggleSkill(s, !on); };
-    box.querySelector("#skDEdit").onclick = () => openSkillForm(s.slug);
-    if (on && !s.system && s.source !== ".agents" && window.NaotaImprovementCandidates) {
-      const improve = document.createElement("button");
-      improve.type = "button";
-      improve.textContent = t("improve.title");
-      improve.onclick = () => window.NaotaImprovementCandidates.open({brain:brain(), slug:s.slug,
-        isCurrent:() => _skState.open === s.slug && _skState.skills.some(x => x.slug === s.slug && x.enabled !== false && !x.system)});
-      box.querySelector(".sk3-d-act").append(improve);
-    }
-    const exp = box.querySelector("#skDExp"); if (exp) exp.onclick = () => exportItem("skill", s.slug);
-    const del = box.querySelector("#skDDel"); if (del) del.onclick = () => deleteSkill(s.slug, s.name);
-    napThanSkill(s.slug);
-  }
+	// Long-used brains hold a hundred skills; one page at a time instead of endless scrolling.
+	const SKILLS_PER_PAGE = 20;
 
-  // Thân SKILL.md cho mục "Dùng khi nào" + "Xem toàn bộ": tải một lần mỗi skill rồi nhớ lại.
-  async function napThanSkill(slug) {
-    let body = _skState.bodies[slug];
-    if (body == null) {
-      const r = await api(`/skills/get?slug=${encodeURIComponent(slug)}&brain=${encodeURIComponent(brain())}`);
-      body = (r && typeof r.body === "string") ? r.body : "";
-      _skState.bodies[slug] = body;
-    }
-    if (_skState.open !== slug) return;   // người dùng đã bấm sang skill khác trong lúc chờ
-    const when = phanDungKhiNao(body), sec = document.getElementById("skWhen");
-    if (sec && when.length) {
-      sec.querySelector("ul").innerHTML = when.map(w => `<li>${esc(w)}</li>`).join("");
-      sec.hidden = false;
-    }
-    const md = document.getElementById("skMd");
-    if (md) md.innerHTML = body.trim()
-      ? (window.mdToHtml ? window.mdToHtml(body, null) : `<pre>${esc(body)}</pre>`)
-      : esc(t("studio.sk_empty_body"));
-  }
+	function drawSkillList() {
+		const holder = document.getElementById('skList');
+		if (!holder) return;
+		const shown = visibleSkills();
+		setCountLabel(document.getElementById('panel-skills'), t('studio.sk_n', { n: shown.length }));
+		syncSelectAll(shown);
+		if (!shown.length) {
+			holder.innerHTML = `<div class="empty">${escHtml(t('studio.sk_no_match'))}</div>`;
+			return;
+		}
+		const cardsFor = (slice) => {
+			const fragment = document.createDocumentFragment();
+			for (const skill of slice) fragment.appendChild(skillCard(skill));
+			return fragment;
+		};
+		// The shared pager from console.js keeps the current page across a single switch.
+		if (typeof window.NaotaPager === 'function') {
+			window.NaotaPager(holder, shown, SKILLS_PER_PAGE, cardsFor, '', {
+				page: skillView.page,
+				onPage: (page) => {
+					skillView.page = page;
+				},
+			});
+		} else {
+			holder.innerHTML = '';
+			holder.appendChild(cardsFor(shown));
+		}
+	}
 
-  if (!window._skEscGan) {
-    window._skEscGan = true;
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && _skState.open && document.getElementById("skDetail")) dongChiTiet();
-    });
-  }
+	const usedOnText = (skill) =>
+		skill.last_used_at ? new Date(skill.last_used_at * 1000).toLocaleDateString(uiLocale()) : '';
 
-  // ---- Form tạo / sửa ----
-  async function openSkillForm(slug) {
-    const panel = document.getElementById("panel-skills");
-    let sk = { slug: "", name: "", group: "Chung", description: "", body: "" };
-    if (slug) { try { sk = await api(`/skills/get?slug=${encodeURIComponent(slug)}&brain=${encodeURIComponent(brain())}`); } catch (e) {} }
-    // Nhóm trong file có thể là bản "trùng tên" (vd "ai"): chọn sẵn tên chuẩn đang hiện ở cột
-    // nhóm, lưu lại là file được sửa luôn.
-    const nhoms = _nhomDangCo();
-    const khoa = _khoaNhom(sk.group || NHOM_MD);
-    const nhomChon = nhoms.find(g => _khoaNhom(g) === khoa) || "";
-    const opts = nhoms.map(g => `<option value="${esc(g)}"${g === nhomChon ? " selected" : ""}>${esc(g)}</option>`).join("")
-      + `<option value="__new__"${nhomChon ? "" : " selected"}>${esc(t("studio.group_new"))}</option>`;
-    panel.innerHTML = `<div class="panel-bar"><h3>${esc(slug ? t("studio.sk_edit") : t("studio.sk_new"))}</h3></div>
-      <div class="sk3-form">
-        <div class="fld"><label for="skName">${esc(t("studio.sk_name"))}</label><input id="skName" class="js-input" value="${esc(sk.name)}" placeholder="${esc(t("studio.sk_name_ph"))}"></div>
-        <div class="fld"><label for="skGroupSel">${esc(t("studio.groups"))}</label>
-          <select id="skGroupSel" class="js-input">${opts}</select>
-          <input id="skGroupNew" class="js-input" placeholder="${esc(t("studio.sk_group_ph"))}" value="${esc(nhomChon ? "" : (sk.group || ""))}"${nhomChon ? " hidden" : ""}>
-          <span class="hint">${esc(t("studio.sk_group_hint"))}</span></div>
-        <div class="fld"><div class="row"><label for="skDesc">${esc(t("studio.sk_desc_lbl"))}${infoBtn()}</label><span class="hint" id="skDescN"></span></div>
-          <textarea id="skDesc" class="js-input" style="min-height:76px">${esc(sk.description || "")}</textarea>
-          ${infoBody(esc(t("studio.sk_desc_hint", { max: SKILL_DESC_MAX })))}
-          <span class="hint" id="skDescHint" hidden></span></div>
-        <div class="fld"><div class="row"><span class="lbl">${esc(t("studio.sk_body_lbl"))}</span>
-            <div class="tabs" role="tablist"><button type="button" role="tab" class="sel" aria-selected="true" data-tab="edit">${esc(t("studio.sk_tab_edit"))}</button><button type="button" role="tab" aria-selected="false" data-tab="preview">${esc(t("studio.sk_tab_preview"))}</button></div></div>
-          <textarea id="skBody" class="js-input" aria-label="${esc(t("studio.sk_body_lbl"))}" style="min-height:260px;font-family:ui-monospace,monospace">${esc(sk.body || "")}</textarea>
-          <div class="prev" id="skPrev" hidden></div></div>
-        <div class="err" id="skErr" role="alert" hidden></div>
-        <div class="acts"><button class="s-btn" id="skSave">${ic("save")} ${esc(t("common.save"))}</button><button class="s-btn-ghost" id="skCancel">${esc(t("common.cancel"))}</button></div>
-      </div>`;
-    const $ = (sel) => panel.querySelector(sel);
-    const gSel = $("#skGroupSel"), gNew = $("#skGroupNew"), desc = $("#skDesc"), err = $("#skErr");
-    gSel.onchange = () => { gNew.hidden = gSel.value !== "__new__"; if (!gNew.hidden) gNew.focus(); };
-    const demMoTa = () => {
-      const n = _doDai(desc.value), over = n > SKILL_DESC_MAX;
-      $("#skDescN").textContent = t("studio.sk_chars", { n, max: SKILL_DESC_MAX });
-      $("#skDescN").classList.toggle("over", over);
-      desc.classList.toggle("over", over);
-      const h = $("#skDescHint");
-      h.textContent = over ? t("studio.sk_desc_over", { n, max: SKILL_DESC_MAX }) : "";
-      h.hidden = !over;
-      h.classList.toggle("over", over);
-      return over;
-    };
-    desc.oninput = demMoTa; demMoTa();
-    panel.querySelectorAll(".tabs [data-tab]").forEach(b => {
-      b.onclick = () => {
-        const xem = b.dataset.tab === "preview";
-        panel.querySelectorAll(".tabs [data-tab]").forEach(x => { x.classList.toggle("sel", x === b); x.setAttribute("aria-selected", String(x === b)); });
-        const body = $("#skBody").value;
-        $("#skPrev").innerHTML = xem ? (window.mdToHtml ? window.mdToHtml(body, null) : `<pre>${esc(body)}</pre>`) : "";
-        $("#skPrev").hidden = !xem; $("#skBody").hidden = xem;
-      };
-    });
-    $("#skCancel").onclick = () => loadSkills();
-    $("#skSave").onclick = async () => {
-      const name = $("#skName").value.trim();
-      const baoLoi = (m) => { err.textContent = m; err.hidden = false; };
-      err.hidden = true;
-      if (!name) { baoLoi(t("studio.need_sk_name")); $("#skName").focus(); return; }
-      if (demMoTa()) { desc.focus(); return; }   // câu báo đã đỏ ngay dưới ô mô tả, không lặp lại
-      const group = (gSel.value === "__new__" ? gNew.value.trim() : gSel.value) || NHOM_MD;
-      const b = $("#skSave"); b.disabled = true; b.textContent = t("settings.saving");
-      // Trước đây lỗi từ server (vd mô tả quá trần) bị nuốt: form đóng như đã lưu xong.
-      const r = await api("/skills", { method: "POST", body: fd({
-        name, group, description: desc.value, body: $("#skBody").value,
-        slug: sk.slug || "", brain: brain() }) });
-      if (!r || r.error || r.ok === false) {
-        baoLoi(t("studio.sk_save_err") + " " + ((r && r.error) || t("studio.sk_net_err")));
-        b.disabled = false; b.innerHTML = `${ic("save")} ${esc(t("common.save"))}`;
-        return;
-      }
-      quenForm();
-      if (sk.slug) delete _skState.bodies[sk.slug];
-      loadSkills();
-    };
-  }
+	const switchHtml = (skill, on, titled) =>
+		`<button type="button" class="sk3-sw" role="switch" aria-checked="${on}"` +
+		(titled ? ` title="${escHtml(on ? t('studio.tog_on') : t('studio.tog_off'))}"` : '') +
+		` aria-label="${escHtml(t('studio.sk_sw_aria', { ten: skill.name }))}"><span class="sk3-tr"><span class="sk3-kn"></span></span></button>`;
 
-  async function deleteSkill(slug, name) {
-    if (!confirm(t("studio.del_sk", { ten: name, slug }))) return;
-    await api("/skills/delete", { method: "POST", body: fd({ slug, brain: brain() }) });
-    quenForm();
-    if (_skState.open === slug) _skState.open = "";
-    loadSkills();
-  }
+	function skillCardHtml(skill, on) {
+		const systemBadge = skill.system
+			? ` <span class="sysb" title="${escHtml(t('studio.sys_title'))}">${ic('lock')} ${escHtml(t('studio.sk_sys_badge'))}</span>`
+			: '';
+		// Usage is a positive-only signal: skills loaded natively through .claude/skills bypass
+		// the counter, so no count means silence, not "never used" on most cards.
+		let usage = '';
+		if (skill.use_count > 0) {
+			const when = usedOnText(skill);
+			const last = when ? ', ' + escHtml(t('studio.last_used')) + ' ' + when : '';
+			usage = `<span>${escHtml(t('studio.used', { n: skill.use_count }))}${last}</span>`;
+		}
+		const tooLong =
+			charCount(skill.description) > SKILL_DESC_MAX
+				? `<span class="sk3-warn">${ic('triangle-alert')} ${escHtml(t('studio.sk_too_long'))}</span>`
+				: '';
+		const pickTitle = skill.system ? t('studio.sk_pick_sys') : t('studio.sel_one');
+		return (
+			`<label class="sk3-pick" title="${escHtml(pickTitle)}">` +
+			`<input type="checkbox" class="sk2-sel" data-slug="${escHtml(skill.slug)}"${skill.system ? ' disabled' : ''} aria-label="${escHtml(t('studio.sk_pick_aria', { ten: skill.name }))}"></label>` +
+			'<button type="button" class="sk3-main">' +
+			`<span class="sk3-nm">${escHtml(skill.name)}${systemBadge}</span>` +
+			`<span class="sk3-ds">${escHtml(skill.description || '')}</span>` +
+			`<span class="sk3-meta"><span class="sk3-chip">${escHtml(groupOf(skill))}</span>${usage}${tooLong}</span></button>` +
+			switchHtml(skill, on, true)
+		);
+	}
+
+	// One skill card, built alone so the pager can build a page at a time and a switch can
+	// replace just its own card.
+	function skillCard(skill) {
+		const on = isOn(skill);
+		const card = document.createElement('div');
+		card.className =
+			'sk3-card' + (on ? '' : ' off') + (skillView.open === skill.slug ? ' open' : '');
+		card.dataset.slug = skill.slug;
+		card.innerHTML = skillCardHtml(skill, on);
+		if (!skill.system) {
+			const tick = card.querySelector('.sk2-sel');
+			bindPickBox('skill', 'skDl', tick, skill.slug);
+			tick.addEventListener('change', drawBulkBar);
+		}
+		card.querySelector('.sk3-main').onclick = () => openDetail(skill.slug);
+		wireSwitch(card.querySelector('.sk3-sw'), skill, on);
+		return card;
+	}
+
+	function wireSwitch(button, skill, on) {
+		button.onclick = () => {
+			button.disabled = true;
+			toggleSkill(skill, !on);
+		};
+	}
+
+	// The select-all box: ticked when every exportable shown skill is picked, dashed when some are.
+	function syncSelectAll(shown) {
+		const box = document.getElementById('skAll');
+		if (!box) return;
+		const exportable = (shown || visibleSkills()).filter((skill) => !skill.system);
+		const pickedCount = exportable.filter((skill) => picked.skill.has(skill.slug)).length;
+		box.checked = exportable.length > 0 && pickedCount === exportable.length;
+		box.indeterminate = pickedCount > 0 && pickedCount < exportable.length;
+		box.disabled = !exportable.length;
+	}
+
+	// The export bar shows once a skill is ticked. The .zip already holds
+	// skills/<slug>/SKILL.md, so there is no format choice: Naota imports it and Claude Code
+	// reads it unpacked into .claude.
+	function drawBulkBar() {
+		const holder = document.getElementById('skBulk');
+		if (!holder) return;
+		syncSelectAll();
+		const count = picked.skill.size;
+		if (!count) {
+			holder.hidden = true;
+			holder.innerHTML = '';
+			return;
+		}
+		holder.hidden = false;
+		const title = escHtml(t('studio.sk_picked', { n: count }));
+		holder.innerHTML =
+			`<div class="sk3-bulk" role="region" aria-label="${title}">` +
+			`<div class="sk3-bulk-row"><strong>${title}${infoToggle()}</strong>` +
+			`<button type="button" class="main" id="skBulkExport">${ic('download')} ${escHtml(t('studio.sk_export_n', { n: count }))}</button></div>` +
+			infoPanel(escHtml(t('studio.sk_export_hint'))) +
+			'<div class="sk3-bulk-row sub">' +
+			`<button type="button" id="skBulkOn">${escHtml(t('studio.sk_bulk_on'))}</button>` +
+			`<button type="button" id="skBulkOff">${escHtml(t('studio.sk_bulk_off'))}</button>` +
+			`<button type="button" class="link" id="skBulkClear">${escHtml(t('studio.sk_bulk_clear'))}</button></div></div>`;
+		document.getElementById('skBulkExport').onclick = () => downloadPicked('skill');
+		document.getElementById('skBulkOn').onclick = () => switchPicked(true);
+		document.getElementById('skBulkOff').onclick = () => switchPicked(false);
+		document.getElementById('skBulkClear').onclick = () => {
+			picked.skill.clear();
+			for (const box of document.querySelectorAll('.sk2-sel')) box.checked = false;
+			drawBulkBar();
+		};
+	}
+
+	const sendToggle = (skill, enabled) =>
+		postForm('/skills/toggle', {
+			slug: skill.slug,
+			enabled: enabled ? '1' : '0',
+			brain: currentBrain(),
+		});
+
+	async function switchPicked(enabled) {
+		const targets = skillView.skills.filter(
+			(skill) => picked.skill.has(skill.slug) && isOn(skill) !== enabled,
+		);
+		for (const button of document.querySelectorAll('#skBulk button')) button.disabled = true;
+		const failures = [];
+		// One at a time: each switch renames a folder and syncs the mirror on disk.
+		for (const skill of targets) {
+			const answer = await sendToggle(skill, enabled);
+			if (!answer || !answer.ok) {
+				failures.push(skill.name + (answer && answer.error ? ': ' + answer.error : ''));
+			}
+		}
+		forgetFormCache();
+		if (failures.length) alert(t('studio.toggle_err') + '\n' + failures.join('\n'));
+		await reloadKeepingPlace();
+	}
+
+	async function toggleSkill(skill, enabled) {
+		const answer = await sendToggle(skill, enabled);
+		// The assistant form's skill list just changed.
+		forgetFormCache();
+		if (answer && answer.ok) {
+			skill.enabled = enabled;
+			refreshStats();
+		} else {
+			alert(t('studio.toggle_err') + ' ' + ((answer && answer.error) || t('studio.sk_net_err')));
+		}
+		refreshCard(skill);
+	}
+
+	// Replace one card, the page headline and the detail panel without redrawing the page.
+	function refreshCard(skill) {
+		const list = document.getElementById('skList');
+		const old =
+			list && [...list.querySelectorAll('.sk3-card')].find((el) => el.dataset.slug === skill.slug);
+		if (old) old.replaceWith(skillCard(skill));
+		const headline = document.getElementById('skHead');
+		if (headline) headline.textContent = skillHeadline();
+		if (skillView.open === skill.slug) drawDetail();
+	}
+
+	// ---------- Detail panel ----------
+	function markOpenCard() {
+		for (const card of document.querySelectorAll('#skList .sk3-card')) {
+			card.classList.toggle('open', card.dataset.slug === skillView.open);
+		}
+	}
+
+	function openDetail(slug) {
+		skillView.open = slug;
+		markOpenCard();
+		drawDetail();
+		const closeButton = document.querySelector('#skDetail .sk3-x');
+		if (closeButton) closeButton.focus({ preventScroll: true });
+	}
+
+	function closeDetail() {
+		skillView.open = '';
+		markOpenCard();
+		drawDetail();
+	}
+
+	// Bullets under the "When to use" heading of SKILL.md (the naota-builder convention puts
+	// trigger examples in the body, the description being short).
+	const WHEN_HEADING = /^#{1,4}\s*(when to use|dùng khi nào|khi nào dùng|khi nào nên dùng)\b/i;
+
+	function whenToUseItems(body) {
+		const lines = String(body || '').split(/\r?\n/);
+		const start = lines.findIndex((line) => WHEN_HEADING.test(line.trim()));
+		if (start < 0) return [];
+		const items = [];
+		for (const raw of lines.slice(start + 1)) {
+			if (items.length >= 8) break;
+			const line = raw.trim();
+			if (/^#{1,4}\s/.test(line)) break;
+			const bullet = line.match(/^(?:[-*+]|\d+[.)])\s+(.*)$/);
+			if (bullet) items.push(bullet[1].replace(/\*\*|__|`/g, ''));
+		}
+		return items;
+	}
+
+	function descriptionSectionHtml(description) {
+		const length = charCount(description);
+		const chars = [...description];
+		const kept = chars.slice(0, SKILL_DESC_MAX).join('');
+		const dropped = chars.slice(SKILL_DESC_MAX).join('');
+		const counter = escHtml(t('studio.sk_chars', { n: length, max: SKILL_DESC_MAX }));
+		return (
+			'<section class="sk3-d-sec">' +
+			`<h5><span>${escHtml(t('studio.sk_desc_h'))}</span><span class="sk3-n${length > SKILL_DESC_MAX ? ' over' : ''}">${counter}</span></h5>` +
+			`<p>${escHtml(kept)}${dropped ? `<span class="sk3-cut">${escHtml(dropped)}</span>` : ''}</p>` +
+			(dropped
+				? `<p class="sk3-note">${escHtml(t('studio.sk_cut_note', { max: SKILL_DESC_MAX }))}</p>`
+				: '') +
+			'</section>'
+		);
+	}
+
+	function detailHtml(skill, on) {
+		const usage =
+			skill.use_count > 0
+				? t('studio.used', { n: skill.use_count }) +
+					(skill.last_used_at ? ', ' + t('studio.last_used') + ' ' + usedOnText(skill) : '')
+				: t('studio.sk_no_usage');
+		const folder = skill.source === '.agents' ? '.agents/skills/' : 'skills/';
+		const owner = skill.system ? t('studio.sk_system_lbl') : t('studio.sk_by_you');
+		const actions = skill.system
+			? ''
+			: `<button type="button" id="skDExp" title="${escHtml(t('studio.export_title'))}">${ic('download')} ${escHtml(t('studio.sk_export_one'))}</button>` +
+				`<button type="button" class="del" id="skDDel">${ic('trash-2')} ${escHtml(t('common.delete'))}</button>`;
+		return (
+			'<div class="sk3-d-head">' +
+			`<div><h4>${escHtml(skill.name)}</h4><div class="sk3-d-sub">${escHtml(groupOf(skill))} · ${escHtml(owner)}${skill.system ? infoToggle() : ''}</div></div>` +
+			`<button type="button" class="sk3-x" aria-label="${escHtml(t('studio.sk_close'))}">${ic('x')}</button></div>` +
+			(skill.system ? infoPanel(escHtml(t('studio.sk_sys_note'))) : '') +
+			`<div class="sk3-d-state"><span>${escHtml(on ? t('studio.sk_state_on') : t('studio.sk_state_off'))}</span>` +
+			switchHtml(skill, on, false) +
+			'</div>' +
+			descriptionSectionHtml(String(skill.description || '').trim()) +
+			`<section class="sk3-d-sec" id="skWhen" hidden><h5>${escHtml(t('studio.sk_when_h'))}</h5><ul></ul></section>` +
+			`<section class="sk3-d-sec"><h5>${escHtml(t('studio.sk_activity_h'))}</h5><p>${escHtml(usage)}</p>` +
+			`<p class="sk3-path">${escHtml(t('studio.sk_file'))}: <code>${escHtml(folder + skill.slug + '/SKILL.md')}</code></p></section>` +
+			`<details class="sk3-full"><summary>${escHtml(t('studio.sk_full'))}</summary>` +
+			`<div class="sk3-md" id="skMd"><div class="pg-loading">${escHtml(t('common.loading'))}</div></div></details>` +
+			`<div class="sk3-d-act"><button type="button" class="pri" id="skDEdit">${ic('pencil')} ${escHtml(t('common.edit'))}</button>${actions}</div>`
+		);
+	}
+
+	// Offer the improvement review for a user skill that is switched on.
+	function addImproveButton(panel, skill, on) {
+		const review = window.NaotaImprovementCandidates;
+		if (!on || skill.system || skill.source === '.agents' || !review) return;
+		const button = document.createElement('button');
+		button.type = 'button';
+		button.textContent = t('improve.title');
+		const stillCurrent = () =>
+			skillView.open === skill.slug &&
+			skillView.skills.some((entry) => entry.slug === skill.slug && isOn(entry) && !entry.system);
+		button.onclick = () =>
+			review.open({ brain: currentBrain(), slug: skill.slug, isCurrent: stillCurrent });
+		panel.querySelector('.sk3-d-act').append(button);
+	}
+
+	function drawDetail() {
+		const panel = document.getElementById('skDetail');
+		const scrim = document.getElementById('skScrim');
+		if (!panel) return;
+		const skill = skillView.skills.find((entry) => entry.slug === skillView.open);
+		panel.hidden = !skill;
+		if (scrim) scrim.hidden = !skill;
+		if (!skill) {
+			panel.innerHTML = '';
+			return;
+		}
+		const on = isOn(skill);
+		panel.innerHTML = detailHtml(skill, on);
+		panel.querySelector('.sk3-x').onclick = closeDetail;
+		wireSwitch(panel.querySelector('.sk3-sw'), skill, on);
+		panel.querySelector('#skDEdit').onclick = () => openSkillForm(skill.slug);
+		addImproveButton(panel, skill, on);
+		const exportButton = panel.querySelector('#skDExp');
+		if (exportButton) exportButton.onclick = () => exportItem('skill', skill.slug);
+		const deleteButton = panel.querySelector('#skDDel');
+		if (deleteButton) deleteButton.onclick = () => deleteSkill(skill.slug, skill.name);
+		fillSkillBody(skill.slug);
+	}
+
+	const markdownHtml = (text) =>
+		window.mdToHtml ? window.mdToHtml(text, null) : `<pre>${escHtml(text)}</pre>`;
+
+	// The SKILL.md body feeds "When to use" and "Show all"; fetched once per skill, then kept.
+	async function fillSkillBody(slug) {
+		let body = skillView.bodies[slug];
+		if (body == null) {
+			const answer = await requestJson(
+				`/skills/get?slug=${encodeURIComponent(slug)}&${brainQuery()}`,
+			);
+			body = answer && typeof answer.body === 'string' ? answer.body : '';
+			skillView.bodies[slug] = body;
+		}
+		// The user may have opened another skill while this one loaded.
+		if (skillView.open !== slug) return;
+		const items = whenToUseItems(body);
+		const section = document.getElementById('skWhen');
+		if (section && items.length) {
+			section.querySelector('ul').innerHTML = items
+				.map((item) => `<li>${escHtml(item)}</li>`)
+				.join('');
+			section.hidden = false;
+		}
+		const full = document.getElementById('skMd');
+		if (full)
+			full.innerHTML = body.trim() ? markdownHtml(body) : escHtml(t('studio.sk_empty_body'));
+	}
+
+	if (!window._skEscGan) {
+		window._skEscGan = true;
+		document.addEventListener('keydown', (key) => {
+			if (key.key === 'Escape' && skillView.open && document.getElementById('skDetail'))
+				closeDetail();
+		});
+	}
+
+	// ---------- Skill create / edit form ----------
+	// A file may carry a duplicate spelling of its group ("ai"): the canonical name shown in
+	// the group column is preselected, and saving rewrites the file with it.
+	function groupSelectOptions(fileGroup) {
+		const groups = groupsInUse();
+		const key = groupMergeKey(fileGroup || DEFAULT_GROUP);
+		const preselected = groups.find((group) => groupMergeKey(group) === key) || '';
+		const options =
+			groups
+				.map(
+					(group) =>
+						`<option value="${escHtml(group)}"${group === preselected ? ' selected' : ''}>${escHtml(group)}</option>`,
+				)
+				.join('') +
+			`<option value="__new__"${preselected ? '' : ' selected'}>${escHtml(t('studio.group_new'))}</option>`;
+		return { options, preselected };
+	}
+
+	function skillFormHtml(slug, skill) {
+		const { options, preselected } = groupSelectOptions(skill.group);
+		const newGroupValue = preselected ? '' : skill.group || '';
+		const tab = (name, key, selected) =>
+			`<button type="button" role="tab"${selected ? ' class="sel"' : ''} aria-selected="${selected}" data-tab="${name}">${escHtml(t(key))}</button>`;
+		return (
+			`<div class="panel-bar"><h3>${escHtml(slug ? t('studio.sk_edit') : t('studio.sk_new'))}</h3></div>` +
+			'<div class="sk3-form">' +
+			`<div class="fld"><label for="skName">${escHtml(t('studio.sk_name'))}</label>` +
+			`<input id="skName" class="js-input" value="${escHtml(skill.name)}" placeholder="${escHtml(t('studio.sk_name_ph'))}"></div>` +
+			`<div class="fld"><label for="skGroupSel">${escHtml(t('studio.groups'))}</label>` +
+			`<select id="skGroupSel" class="js-input">${options}</select>` +
+			`<input id="skGroupNew" class="js-input" placeholder="${escHtml(t('studio.sk_group_ph'))}" value="${escHtml(newGroupValue)}"${preselected ? ' hidden' : ''}>` +
+			`<span class="hint">${escHtml(t('studio.sk_group_hint'))}</span></div>` +
+			`<div class="fld"><div class="row"><label for="skDesc">${escHtml(t('studio.sk_desc_lbl'))}${infoToggle()}</label><span class="hint" id="skDescN"></span></div>` +
+			`<textarea id="skDesc" class="js-input" style="min-height:76px">${escHtml(skill.description || '')}</textarea>` +
+			infoPanel(escHtml(t('studio.sk_desc_hint', { max: SKILL_DESC_MAX }))) +
+			'<span class="hint" id="skDescHint" hidden></span></div>' +
+			`<div class="fld"><div class="row"><span class="lbl">${escHtml(t('studio.sk_body_lbl'))}</span>` +
+			`<div class="tabs" role="tablist">${tab('edit', 'studio.sk_tab_edit', true)}${tab('preview', 'studio.sk_tab_preview', false)}</div></div>` +
+			`<textarea id="skBody" class="js-input" aria-label="${escHtml(t('studio.sk_body_lbl'))}" style="min-height:260px;font-family:ui-monospace,monospace">${escHtml(skill.body || '')}</textarea>` +
+			'<div class="prev" id="skPrev" hidden></div></div>' +
+			'<div class="err" id="skErr" role="alert" hidden></div>' +
+			`<div class="acts"><button class="s-btn" id="skSave">${ic('save')} ${escHtml(t('common.save'))}</button>` +
+			`<button class="s-btn-ghost" id="skCancel">${escHtml(t('common.cancel'))}</button></div>` +
+			'</div>'
+		);
+	}
+
+	async function openSkillForm(slug) {
+		const panel = document.getElementById('panel-skills');
+		let skill = { slug: '', name: '', group: 'Chung', description: '', body: '' };
+		if (slug) {
+			try {
+				skill = await requestJson(`/skills/get?slug=${encodeURIComponent(slug)}&${brainQuery()}`);
+			} catch (err) {
+				// requestJson never throws; the empty form stays as the fallback.
+			}
+		}
+		panel.innerHTML = skillFormHtml(slug, skill);
+		const find = (selector) => panel.querySelector(selector);
+		const groupSelect = find('#skGroupSel');
+		const newGroup = find('#skGroupNew');
+		const description = find('#skDesc');
+		const errorBox = find('#skErr');
+		const counter = find('#skDescN');
+		const overHint = find('#skDescHint');
+
+		groupSelect.onchange = () => {
+			newGroup.hidden = groupSelect.value !== '__new__';
+			if (!newGroup.hidden) newGroup.focus();
+		};
+		// Returns true when the description is over the cap; the warning sits under the box.
+		const checkLength = () => {
+			const length = charCount(description.value);
+			const over = length > SKILL_DESC_MAX;
+			counter.textContent = t('studio.sk_chars', { n: length, max: SKILL_DESC_MAX });
+			counter.classList.toggle('over', over);
+			description.classList.toggle('over', over);
+			overHint.textContent = over
+				? t('studio.sk_desc_over', { n: length, max: SKILL_DESC_MAX })
+				: '';
+			overHint.hidden = !over;
+			overHint.classList.toggle('over', over);
+			return over;
+		};
+		description.oninput = checkLength;
+		checkLength();
+
+		const tabs = panel.querySelectorAll('.tabs [data-tab]');
+		for (const tab of tabs) {
+			tab.onclick = () => {
+				const previewing = tab.dataset.tab === 'preview';
+				for (const other of tabs) {
+					other.classList.toggle('sel', other === tab);
+					other.setAttribute('aria-selected', String(other === tab));
+				}
+				const source = find('#skBody');
+				const preview = find('#skPrev');
+				preview.innerHTML = previewing ? markdownHtml(source.value) : '';
+				preview.hidden = !previewing;
+				source.hidden = previewing;
+			};
+		}
+		find('#skCancel').onclick = () => loadSkills();
+		find('#skSave').onclick = async () => {
+			const name = find('#skName').value.trim();
+			const showError = (message) => {
+				errorBox.textContent = message;
+				errorBox.hidden = false;
+			};
+			errorBox.hidden = true;
+			if (!name) {
+				showError(t('studio.need_sk_name'));
+				find('#skName').focus();
+				return;
+			}
+			if (checkLength()) {
+				description.focus();
+				return;
+			}
+			const chosenGroup =
+				groupSelect.value === '__new__' ? newGroup.value.trim() : groupSelect.value;
+			const saveButton = find('#skSave');
+			saveButton.disabled = true;
+			saveButton.textContent = t('settings.saving');
+			// Server errors (a description over the cap, say) used to vanish while the form
+			// closed as if saved.
+			const answer = await postForm('/skills', {
+				name,
+				group: chosenGroup || DEFAULT_GROUP,
+				description: description.value,
+				body: find('#skBody').value,
+				slug: skill.slug || '',
+				brain: currentBrain(),
+			});
+			if (!answer || answer.error || answer.ok === false) {
+				showError(
+					t('studio.sk_save_err') + ' ' + ((answer && answer.error) || t('studio.sk_net_err')),
+				);
+				saveButton.disabled = false;
+				saveButton.innerHTML = `${ic('save')} ${escHtml(t('common.save'))}`;
+				return;
+			}
+			forgetFormCache();
+			if (skill.slug) delete skillView.bodies[skill.slug];
+			loadSkills();
+		};
+	}
+
+	async function deleteSkill(slug, name) {
+		if (!confirm(t('studio.del_sk', { ten: name, slug }))) return;
+		await postForm('/skills/delete', { slug, brain: currentBrain() });
+		forgetFormCache();
+		if (skillView.open === slug) skillView.open = '';
+		loadSkills();
+	}
+
+	// Studio is split into separate rail pages. The console reaches the loaders through this
+	// object; the workspace page borrows both editors and the export button. window.openStudio
+	// and the Studio button live in app.js, because this file loads with the lazy "congviec"
+	// group and those must work from the first second.
+	window.NaotaStudio = {
+		workflows: loadWorkflows,
+		agents: loadAgents,
+		skills: loadSkills,
+		editAgent,
+		editWorkflow,
+		exportItem,
+		importItems,
+		// The Models page calls this after adding or removing a key: the assistant form's
+		// model list is built from /settings.
+		quenForm: forgetFormCache,
+		// Tag counting and filtering of the agent page, so tests run the real code.
+		tags: () => ({
+			demTag: countTags,
+			tagCap: tagPairs,
+			locTheoNhom: filterByGroup,
+			khungNhomHtml: groupFrameHtml,
+			TAG_NONE,
+		}),
+	};
 })();

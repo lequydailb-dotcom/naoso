@@ -657,7 +657,7 @@ REM_SRC, TASK_SRC, LOOP_SRC = (
 )
 check(
     'reminders still route with tag="reminder"',
-    'aux_engine.apply(self.deps, cli, mode=mq, tag="reminder")' in REM_SRC,
+    "aux_engine.apply(self.deps, engine, mode=level, tag='reminder')" in REM_SRC,
 )
 check(
     'Kanban runs still route with tag dispatch:<id>:<suffix>',

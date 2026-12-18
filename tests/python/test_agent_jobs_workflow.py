@@ -228,9 +228,9 @@ check(
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     "legacy runner sends the step's agent slug",
-    '"agent_slug": agent_slug, "task": task_f}' in main_src,
+    '"agent_slug": agent_slug, "task": task_text}' in main_src,
 )
-check('run history records slug and key', 'agent_slug=_aslug, agent_key=_akey' in main_src)
+check('run history records slug and key', 'agent_slug=agent_slug, agent_key=agent_key' in main_src)
 check(
     "graph runner sends the step's agent slug",
     '"agent": node.agent, "agent_slug": node.agent'

@@ -176,12 +176,12 @@ finally:
 # ─────────── 4. File agent lưu + đọc lại được nhà ───────────
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check('save_agent nhận model_provider', 'model_provider: str = Form("")' in src)
-check('chỉ ghi nhà hợp lệ vào file agent', 'mp if mp in AGENT_PROVIDERS else ""' in src)
+check('chỉ ghi nhà hợp lệ vào file agent', 'provider_id if provider_id in AGENT_PROVIDERS else ""' in src)
 check(
     'agents_index trả model_provider cho giao diện',
     '"model_provider": meta.get("model_provider", "")' in src,
 )
-check('_agent_sysprompt trả kèm nhà', 'ameta.get("model_provider")' in src)
+check('_agent_sysprompt trả kèm nhà', '(meta.get("model_provider") or "").strip()' in src)
 # Bốn chỗ bóc tuple và bốn chỗ dựng engine phải đi cùng nhau - lệch một chỗ là agent đó
 # âm thầm mất nhà đã chọn.
 # Chat riêng cũng dùng helper này; kiểm cấu trúc tuple ở mọi nơi gọi thay vì
@@ -206,19 +206,19 @@ check(
 )
 check(
     'mọi chỗ bóc tuple đều lấy cả provider',
-    src.count('agent_model, agent_prov = ') + src.count('v_model, v_prov = ') == 4,
+    src.count('system_text, model, provider = ') + src.count('checker_model, checker_provider = ') == 4,
 )
 check(
     'mọi chỗ dựng engine đều truyền provider xuống',
     # the step engine also gets the step's own `tools:` as a 4th argument.
     # #1302: each call continues with the assistant's own reasoning level (`**_step_reasoning_kw(...)`), so the
     # argument list no longer closes right after the provider.
-    src.count('mk(sysprompt, agent_model, agent_prov, step_extra,')
-    + src.count('mk(v_sys, v_model, v_prov,')
+    src.count('(system_text, model, provider, extra_tools,')
+    + src.count('(check_system, checker_model, checker_provider,')
     == 4,
 )
 check(
-    'router đổi model thì bỏ nhà cũ (không ép model Claude qua nhà khác)', 'agent_prov = ""' in src
+    'router đổi model thì bỏ nhà cũ (không ép model Claude qua nhà khác)', 'model = picked\n' in src and 'provider = ""' in src
 )
 
 print()
