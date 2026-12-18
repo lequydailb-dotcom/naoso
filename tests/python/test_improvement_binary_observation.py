@@ -1,4 +1,5 @@
 """Bounded read-only CLI observations; synthetic files, no native/model calls."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -25,8 +26,11 @@ class BinaryObservationTests(unittest.TestCase):
         return decorator(function)
 
     def reads(self, spy):
-        return [call for call in spy.call_args_list if call.kwargs.get('digest')
-                and call.args[0] == self.binary]
+        return [
+            call
+            for call in spy.call_args_list
+            if call.kwargs.get('digest') and call.args[0] == self.binary
+        ]
 
     def test_twelve_pins_use_two_full_reads_but_all_settings_sdk_and_profile_checks(self):
         @self.bounded
@@ -58,9 +62,11 @@ class BinaryObservationTests(unittest.TestCase):
             os.utime(self.binary, ns=(old.st_atime_ns, old.st_mtime_ns))
             return 'must not escape'
 
-        with patch.object(selection, '_identity', side_effect=unchanged_metadata), \
-                patch.object(selection, '_read_stable', wraps=selection._read_stable) as read, \
-                self.assertRaisesRegex(ValueError, 'source_changed'):
+        with (
+            patch.object(selection, '_identity', side_effect=unchanged_metadata),
+            patch.object(selection, '_read_stable', wraps=selection._read_stable) as read,
+            self.assertRaisesRegex(ValueError, 'source_changed'),
+        ):
             load()
         self.assertEqual(len(self.reads(read)), 2)
 
@@ -104,8 +110,12 @@ class BinaryObservationTests(unittest.TestCase):
             second = self.pin()
             self.assertNotEqual(first['model'], second['model'])
             self.assertEqual(second['profile_hash'], 'c' * 64)
-            with patch.object(selection.importlib.metadata, 'version', return_value='unverified-sdk'), \
-                    self.assertRaisesRegex(ValueError, 'runtime_unverified'):
+            with (
+                patch.object(
+                    selection.importlib.metadata, 'version', return_value='unverified-sdk'
+                ),
+                self.assertRaisesRegex(ValueError, 'runtime_unverified'),
+            ):
                 self.pin()
 
         load()
@@ -127,6 +137,7 @@ class BinaryObservationTests(unittest.TestCase):
 
     def test_exception_and_cancellation_discard_memo_without_masking_the_error(self):
         for error in (RuntimeError('original failure'), asyncio.CancelledError()):
+
             @self.bounded
             def fail():
                 self.pin()
@@ -156,7 +167,10 @@ class BinaryObservationTests(unittest.TestCase):
             gate.wait(timeout=10)
             return [self.pin() for _ in range(11)]
 
-        with patch.object(selection, '_read_stable', side_effect=tracked), ThreadPoolExecutor(max_workers=2) as pool:
+        with (
+            patch.object(selection, '_read_stable', side_effect=tracked),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
             results = list(pool.map(load, (1, 2)))
         self.assertEqual(sorted(reads.values()), [2, 2])
         self.assertEqual(results[0], results[1])

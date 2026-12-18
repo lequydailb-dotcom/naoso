@@ -12,6 +12,7 @@ when the database really is in WAL mode: a filesystem that refuses WAL keeps FUL
 
 Stores where one lost commit is a lost promise (the webhook inbox: an accepted delivery must survive) do not call this.
 """
+
 from __future__ import annotations
 
 import sqlite3
@@ -20,10 +21,10 @@ import sqlite3
 def wal_normal(db: sqlite3.Connection) -> bool:
     """Put `db` in WAL mode and, if that took, at synchronous=NORMAL. True when both hold."""
     try:
-        row = db.execute("PRAGMA journal_mode=WAL").fetchone()
+        row = db.execute('PRAGMA journal_mode=WAL').fetchone()
     except sqlite3.OperationalError:
         return False
-    if not row or str(row[0]).lower() != "wal":
+    if not row or str(row[0]).lower() != 'wal':
         return False
     return normal_if_wal(db)
 
@@ -31,10 +32,10 @@ def wal_normal(db: sqlite3.Connection) -> bool:
 def normal_if_wal(db: sqlite3.Connection) -> bool:
     """synchronous=NORMAL for a connection whose database is already in WAL mode. No-op in any other journal mode."""
     try:
-        row = db.execute("PRAGMA journal_mode").fetchone()
-        if not row or str(row[0]).lower() != "wal":
+        row = db.execute('PRAGMA journal_mode').fetchone()
+        if not row or str(row[0]).lower() != 'wal':
             return False
-        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute('PRAGMA synchronous=NORMAL')
         return True
     except sqlite3.OperationalError:
         return False

@@ -3,6 +3,7 @@
 The legacy oracle is frozen before extraction, not computed through the new renderer.
 All production API dependencies point at disposable fixtures; no application startup.
 """
+
 from _paths import ROOT, SERVER  # noqa: F401
 import copy
 import importlib.util
@@ -14,15 +15,21 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-SCRATCH = Path(tempfile.mkdtemp(prefix="main-rendering-"))
-for key, relative in {"NAOTA_STATE_DIR": "state", "BRAINS_DIR": "brains", "OBSIDIAN_VAULT_PATH": "vault",
-                      "BRAIN_PATH": "brain", "SOURCES_PATH": "sources", "NAOTA_SESSIONS_DB": "sessions.sqlite3"}.items():
+SCRATCH = Path(tempfile.mkdtemp(prefix='main-rendering-'))
+for key, relative in {
+    'NAOTA_STATE_DIR': 'state',
+    'BRAINS_DIR': 'brains',
+    'OBSIDIAN_VAULT_PATH': 'vault',
+    'BRAIN_PATH': 'brain',
+    'SOURCES_PATH': 'sources',
+    'NAOTA_SESSIONS_DB': 'sessions.sqlite3',
+}.items():
     os.environ[key] = str(SCRATCH / relative)
 
 import main
 import memory_control
 
-if importlib.util.find_spec("main_prompt_rendering"):
+if importlib.util.find_spec('main_prompt_rendering'):
     import main_prompt_rendering as R
 else:
     R = None
@@ -312,256 +319,411 @@ def _skill_router_block(brain: str, root: str, skills=None) -> str:
     )
     return "\n".join(lines)
 '''
-PROFILE_HEADER = ("\n\n# === HỒ SƠ NGƯỜI DÙNG (user profile: every brain, written by the user) ===\n"
-                  "How the user wants to be addressed, and the language, layout and level of detail they want. The brain's own "
-                  "memory below wins where the two differ.\n")
-MEMORY_HEADER = "\n\n# === BỘ NHỚ DÀI HẠN (long-term memory, preloaded) ===\n"
+PROFILE_HEADER = (
+    '\n\n# === HỒ SƠ NGƯỜI DÙNG (user profile: every brain, written by the user) ===\n'
+    "How the user wants to be addressed, and the language, layout and level of detail they want. The brain's own "
+    'memory below wins where the two differ.\n'
+)
+MEMORY_HEADER = '\n\n# === BỘ NHỚ DÀI HẠN (long-term memory, preloaded) ===\n'
 
 
 class MainRenderingTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(R, "The shared pure main renderer is not implemented")
-        self.brain = Path(tempfile.mkdtemp(prefix="brain-", dir=SCRATCH))
-        self.memory = self.brain / "memory"
+        self.assertIsNotNone(R, 'The shared pure main renderer is not implemented')
+        self.brain = Path(tempfile.mkdtemp(prefix='brain-', dir=SCRATCH))
+        self.memory = self.brain / 'memory'
         self.memory.mkdir()
-        self.kernel = self.brain / "kernel.md"
-        self.kernel.write_text("KERNEL: owner scope wins.\n", encoding="utf-8")
-        self.memory_text = "- [Rule](facts/rule.md) - Owner rule.\n"
-        (self.memory / "MEMORY.md").write_text(self.memory_text, encoding="utf-8")
-        memory_control._profile_path().write_text("  Use anh/em.\n", encoding="utf-8")
-        self.skills = [{"slug": "mail", "name": "Email", "description": "Write\nemail", "group": "Writing", "enabled": True},
-                       {"slug": "disabled", "name": "Disabled", "description": "Hidden", "group": "Other", "enabled": False}]
-        self.caps = {"agents": [{"name": "Editor"}], "skills": copy.deepcopy(self.skills),
-                     "workflows": [{"name": "Review", "status": "active"}],
-                     "loops": [{"name": "Daily", "enabled": False}],
-                     "plugins": [{"name": "Clock", "loaded": True, "tools": ["naota_now"]}]}
+        self.kernel = self.brain / 'kernel.md'
+        self.kernel.write_text('KERNEL: owner scope wins.\n', encoding='utf-8')
+        self.memory_text = '- [Rule](facts/rule.md) - Owner rule.\n'
+        (self.memory / 'MEMORY.md').write_text(self.memory_text, encoding='utf-8')
+        memory_control._profile_path().write_text('  Use anh/em.\n', encoding='utf-8')
+        self.skills = [
+            {
+                'slug': 'mail',
+                'name': 'Email',
+                'description': 'Write\nemail',
+                'group': 'Writing',
+                'enabled': True,
+            },
+            {
+                'slug': 'disabled',
+                'name': 'Disabled',
+                'description': 'Hidden',
+                'group': 'Other',
+                'enabled': False,
+            },
+        ]
+        self.caps = {
+            'agents': [{'name': 'Editor'}],
+            'skills': copy.deepcopy(self.skills),
+            'workflows': [{'name': 'Review', 'status': 'active'}],
+            'loops': [{'name': 'Daily', 'enabled': False}],
+            'plugins': [{'name': 'Clock', 'loaded': True, 'tools': ['naota_now']}],
+        }
 
     def fixture(self, *, caps=None, resonance=False, usage=None):
         stack = ExitStack()
-        aliases = {"CLAUDE_MD_PATH": self.kernel, "_brain_memory_dir": lambda brain: self.memory,
-                   "_brain_root": lambda brain: str(self.brain),
-                   "_agents_dir": lambda brain: self.brain / "agents",
-                   "_workflows_dir": lambda brain: self.brain / "workflows",
-                   "_skills_dir": lambda brain: self.brain / "skills",
-                   "_resonance_turn_enabled": lambda brain: resonance,
-                   "_gather_capabilities": lambda brain, skills=None: copy.deepcopy(self.caps if caps is None else caps),
-                   "_dong_lan_chay_gan_nhat": lambda brain: "Latest run: Review.",
-                   "_project_block": lambda project_id: "\n<PROJECT RULES>",
-                   "_session_block": lambda session_id: "\n<SESSION ASSET REFERENCES>",
-                   "_naota_core_block": lambda session_id: "\n<CORE ROLE>"}
+        aliases = {
+            'CLAUDE_MD_PATH': self.kernel,
+            '_brain_memory_dir': lambda brain: self.memory,
+            '_brain_root': lambda brain: str(self.brain),
+            '_agents_dir': lambda brain: self.brain / 'agents',
+            '_workflows_dir': lambda brain: self.brain / 'workflows',
+            '_skills_dir': lambda brain: self.brain / 'skills',
+            '_resonance_turn_enabled': lambda brain: resonance,
+            '_gather_capabilities': lambda brain, skills=None: copy.deepcopy(
+                self.caps if caps is None else caps
+            ),
+            '_dong_lan_chay_gan_nhat': lambda brain: 'Latest run: Review.',
+            '_project_block': lambda project_id: '\n<PROJECT RULES>',
+            '_session_block': lambda session_id: '\n<SESSION ASSET REFERENCES>',
+            '_naota_core_block': lambda session_id: '\n<CORE ROLE>',
+        }
         for name, value in aliases.items():
             stack.enter_context(patch.object(main, name, value))
-        stack.enter_context(patch.object(main.system_sync, "ensure_synced", lambda root: None))
-        stack.enter_context(patch.object(main.system_sync, "mirror_skills", lambda root: None))
-        stack.enter_context(patch.object(main.skill_router, "list_skills", lambda root, lang="": copy.deepcopy(self.skills)))
-        stack.enter_context(patch.object(main.context_compiler, "dong_ho", lambda lang="": "10:15, fixed clock"))
-        total = {"in": 1234, "out": 67, "turns": 3, "cost": 0.25} if usage is None else usage
-        stack.enter_context(patch.object(main.usage_store, "summary", lambda: {"today": {"total": total}}))
-        stack.enter_context(patch.object(memory_control, "learning_enabled", lambda path: False))
+        stack.enter_context(patch.object(main.system_sync, 'ensure_synced', lambda root: None))
+        stack.enter_context(patch.object(main.system_sync, 'mirror_skills', lambda root: None))
+        stack.enter_context(
+            patch.object(
+                main.skill_router, 'list_skills', lambda root, lang='': copy.deepcopy(self.skills)
+            )
+        )
+        stack.enter_context(
+            patch.object(main.context_compiler, 'dong_ho', lambda lang='': '10:15, fixed clock')
+        )
+        total = {'in': 1234, 'out': 67, 'turns': 3, 'cost': 0.25} if usage is None else usage
+        stack.enter_context(
+            patch.object(main.usage_store, 'summary', lambda: {'today': {'total': total}})
+        )
+        stack.enter_context(patch.object(memory_control, 'learning_enabled', lambda path: False))
         self.addCleanup(stack.close)
         return stack
 
     @staticmethod
     def legacy_namespace():
         namespace = dict(vars(main))
-        namespace["_MEM_ITEM_RE"] = re.compile(r'^(\s*-\s*\[[^\]]*\]\([^)]*\))\s*[-–—]?\s*(.*)$')
-        exec(compile(LEGACY_SOURCE, "<frozen-pre-extraction-main>", "exec"), namespace)
+        namespace['_MEM_ITEM_RE'] = re.compile(r'^(\s*-\s*\[[^\]]*\]\([^)]*\))\s*[-–—]?\s*(.*)$')
+        exec(compile(LEGACY_SOURCE, '<frozen-pre-extraction-main>', 'exec'), namespace)
         return namespace
 
     def test_actual_production_main_matches_frozen_legacy_for_all_include_flags(self):
         self.fixture()
-        old = self.legacy_namespace()["build_system_prompt"]
+        old = self.legacy_namespace()['build_system_prompt']
         for memory in (False, True):
             for skills in (False, True):
-                for language in ("vi", "en", main.lang_mod.LangDecision("en", "setting", 1.0, True)):
+                for language in (
+                    'vi',
+                    'en',
+                    main.lang_mod.LangDecision('en', 'setting', 1.0, True),
+                ):
                     with self.subTest(memory=memory, skills=skills, language=language):
-                        args = dict(include_memory=memory, include_skills=skills, lang=language,
-                                    project_id="project-1", session_id="session-1")
-                        self.assertEqual(main.build_system_prompt(str(self.brain), **args), old(str(self.brain), **args))
+                        args = dict(
+                            include_memory=memory,
+                            include_skills=skills,
+                            lang=language,
+                            project_id='project-1',
+                            session_id='session-1',
+                        )
+                        self.assertEqual(
+                            main.build_system_prompt(str(self.brain), **args),
+                            old(str(self.brain), **args),
+                        )
 
-    def test_actual_production_preserves_block_precedence_and_learning_off_with_memory_disabled(self):
+    def test_actual_production_preserves_block_precedence_and_learning_off_with_memory_disabled(
+        self,
+    ):
         self.fixture(resonance=True)
-        prompt = main.build_system_prompt(str(self.brain), project_id="project-1", session_id="session-1")
-        blocks = ["KERNEL:", "HỒ SƠ NGƯỜI DÙNG", "BỘ NHỚ DÀI HẠN", "GHI NHỚ MỚI ĐANG TẮT", "<PROJECT RULES>",
-                  "<SESSION ASSET REFERENCES>", "<CORE ROLE>", "LỚP AGENTIC", main._RESONANCE_GOAL_HINT,
-                  "NĂNG LỰC NAOTA HIỆN CÓ", "SKILL KHẢ DỤNG", "BÂY GIỜ", "NGÔN NGỮ", "MỨC DÙNG HÔM NAY"]
-        self.assertEqual([prompt.index(block) for block in blocks], sorted(prompt.index(block) for block in blocks))
+        prompt = main.build_system_prompt(
+            str(self.brain), project_id='project-1', session_id='session-1'
+        )
+        blocks = [
+            'KERNEL:',
+            'HỒ SƠ NGƯỜI DÙNG',
+            'BỘ NHỚ DÀI HẠN',
+            'GHI NHỚ MỚI ĐANG TẮT',
+            '<PROJECT RULES>',
+            '<SESSION ASSET REFERENCES>',
+            '<CORE ROLE>',
+            'LỚP AGENTIC',
+            main._RESONANCE_GOAL_HINT,
+            'NĂNG LỰC NAOTA HIỆN CÓ',
+            'SKILL KHẢ DỤNG',
+            'BÂY GIỜ',
+            'NGÔN NGỮ',
+            'MỨC DÙNG HÔM NAY',
+        ]
+        self.assertEqual(
+            [prompt.index(block) for block in blocks],
+            sorted(prompt.index(block) for block in blocks),
+        )
         without_memory = main.build_system_prompt(str(self.brain), include_memory=False)
         # #1349: the profile is a behaviour contract and stays; only the brain's memory index is left out.
-        self.assertIn("Use anh/em", without_memory)
-        self.assertLess(without_memory.index("HỒ SƠ NGƯỜI DÙNG"), without_memory.index("GHI NHỚ MỚI ĐANG TẮT"))
-        self.assertNotIn("Owner rule.", without_memory)
-        self.assertIn("GHI NHỚ MỚI ĐANG TẮT", without_memory)
+        self.assertIn('Use anh/em', without_memory)
+        self.assertLess(
+            without_memory.index('HỒ SƠ NGƯỜI DÙNG'), without_memory.index('GHI NHỚ MỚI ĐANG TẮT')
+        )
+        self.assertNotIn('Owner rule.', without_memory)
+        self.assertIn('GHI NHỚ MỚI ĐANG TẮT', without_memory)
 
     def test_profile_default_matches_real_profile_api_and_cap(self):
-        raw = " \r\n" + "Owner preference. " * 500 + "TAIL\r\n "
-        with patch.object(memory_control, "read_profile", return_value=raw.strip()[:memory_control.PROFILE_MAX]):
+        raw = ' \r\n' + 'Owner preference. ' * 500 + 'TAIL\r\n '
+        with patch.object(
+            memory_control, 'read_profile', return_value=raw.strip()[: memory_control.PROFILE_MAX]
+        ):
             self.assertEqual(R.render_profile_block(raw), memory_control.profile_block())
-        self.assertEqual(R.render_profile_block("  Rule.\n", profile_max=4), PROFILE_HEADER + "Rule")
-        self.assertEqual(R.render_profile_block("\r\n \t"), "")
+        self.assertEqual(
+            R.render_profile_block('  Rule.\n', profile_max=4), PROFILE_HEADER + 'Rule'
+        )
+        self.assertEqual(R.render_profile_block('\r\n \t'), '')
 
     def test_full_protected_profile_keeps_leading_crlf_and_tail(self):
-        raw = " \r\n" + "Owner preference. " * 500 + "TAIL\r\n "
+        raw = ' \r\n' + 'Owner preference. ' * 500 + 'TAIL\r\n '
         full = R.render_profile_block(raw, preserve_full_protected=True)
         self.assertEqual(full, PROFILE_HEADER + raw)
-        self.assertNotIn("TAIL", R.render_profile_block(raw))
-        self.assertEqual(R.render_profile_block("Rule"), R.render_profile_block("Rule", preserve_full_protected=True))
+        self.assertNotIn('TAIL', R.render_profile_block(raw))
+        self.assertEqual(
+            R.render_profile_block('Rule'),
+            R.render_profile_block('Rule', preserve_full_protected=True),
+        )
 
     def test_production_profile_does_not_strip_a_second_time_after_its_cap(self):
-        raw = "X" * (memory_control.PROFILE_MAX - 1) + " " + "beyond cap"
-        memory_control._profile_path().write_text(raw, encoding="utf-8")
-        self.assertEqual(memory_control.profile_block(), PROFILE_HEADER + raw[:memory_control.PROFILE_MAX])
+        raw = 'X' * (memory_control.PROFILE_MAX - 1) + ' ' + 'beyond cap'
+        memory_control._profile_path().write_text(raw, encoding='utf-8')
+        self.assertEqual(
+            memory_control.profile_block(), PROFILE_HEADER + raw[: memory_control.PROFILE_MAX]
+        )
 
     def test_full_protected_mode_preserves_even_whitespace_only_source_bytes(self):
-        raw = " \r\n\t"
-        self.assertEqual(R.render_profile_block(raw, preserve_full_protected=True), PROFILE_HEADER + raw)
-        self.assertEqual(R.render_memory_block(raw, memory_cap=1, preserve_full_protected=True), MEMORY_HEADER + raw)
-        self.assertEqual(R.render_project_instructions("P", raw, instructions_max=1, preserve_full_protected=True),
-                         "\n\n# === HƯỚNG DẪN RIÊNG CỦA PROJECT: P ===\n" + raw)
+        raw = ' \r\n\t'
+        self.assertEqual(
+            R.render_profile_block(raw, preserve_full_protected=True), PROFILE_HEADER + raw
+        )
+        self.assertEqual(
+            R.render_memory_block(raw, memory_cap=1, preserve_full_protected=True),
+            MEMORY_HEADER + raw,
+        )
+        self.assertEqual(
+            R.render_project_instructions(
+                'P', raw, instructions_max=1, preserve_full_protected=True
+            ),
+            '\n\n# === HƯỚNG DẪN RIÊNG CỦA PROJECT: P ===\n' + raw,
+        )
 
     def test_memory_default_retains_each_legacy_compaction_stage(self):
         self.fixture()
-        old_fit = self.legacy_namespace()["_fit_memory_index"]
-        text = "# Memory\n" + "\n".join(f"- [Owner {i}](facts/owner-{i}.md) - " + "long detail " * 30 for i in range(90))
+        old_fit = self.legacy_namespace()['_fit_memory_index']
+        text = '# Memory\n' + '\n'.join(
+            f'- [Owner {i}](facts/owner-{i}.md) - ' + 'long detail ' * 30 for i in range(90)
+        )
         for cap in (100000, 18000, 10000, 5000, 1200):
             with self.subTest(cap=cap):
                 self.assertEqual(R.fit_memory_index(text, cap), old_fit(text, cap))
-                self.assertEqual(R.render_memory_block(text, memory_cap=cap), MEMORY_HEADER + old_fit(text, cap))
-        self.assertEqual(R.render_memory_block(" \r\n", memory_cap=1), "")
+                self.assertEqual(
+                    R.render_memory_block(text, memory_cap=cap), MEMORY_HEADER + old_fit(text, cap)
+                )
+        self.assertEqual(R.render_memory_block(' \r\n', memory_cap=1), '')
 
     def test_full_protected_memory_never_drops_last_owner_rule(self):
-        raw = "\r\n" + "\r\n".join(f"- [Rule {i}](facts/rule-{i}.md) - " + "long detail " * 30 for i in range(90)) + "\r\nTAIL OWNER RULE\r\n"
-        self.assertEqual(R.render_memory_block(raw, memory_cap=100, preserve_full_protected=True), MEMORY_HEADER + raw)
-        self.assertNotIn("TAIL OWNER RULE", R.render_memory_block(raw, memory_cap=100))
-        self.assertEqual(R.render_memory_block("Rule", memory_cap=100),
-                         R.render_memory_block("Rule", memory_cap=100, preserve_full_protected=True))
+        raw = (
+            '\r\n'
+            + '\r\n'.join(
+                f'- [Rule {i}](facts/rule-{i}.md) - ' + 'long detail ' * 30 for i in range(90)
+            )
+            + '\r\nTAIL OWNER RULE\r\n'
+        )
+        self.assertEqual(
+            R.render_memory_block(raw, memory_cap=100, preserve_full_protected=True),
+            MEMORY_HEADER + raw,
+        )
+        self.assertNotIn('TAIL OWNER RULE', R.render_memory_block(raw, memory_cap=100))
+        self.assertEqual(
+            R.render_memory_block('Rule', memory_cap=100),
+            R.render_memory_block('Rule', memory_cap=100, preserve_full_protected=True),
+        )
 
     def test_actual_production_over_cap_profile_and_memory_remain_legacy_capped(self):
         self.fixture()
-        memory_control._profile_path().write_text("PROFILE-" * 900 + "PROFILE TAIL", encoding="utf-8")
-        text = "\n".join(f"- [Owner {i}](facts/owner-{i}.md) - " + "details " * 100 for i in range(100))
-        (self.memory / "MEMORY.md").write_text(text, encoding="utf-8")
-        with patch.object(main, "MEMORY_INDEX_MAX", 1000):
-            old = self.legacy_namespace()["build_system_prompt"]
+        memory_control._profile_path().write_text(
+            'PROFILE-' * 900 + 'PROFILE TAIL', encoding='utf-8'
+        )
+        text = '\n'.join(
+            f'- [Owner {i}](facts/owner-{i}.md) - ' + 'details ' * 100 for i in range(100)
+        )
+        (self.memory / 'MEMORY.md').write_text(text, encoding='utf-8')
+        with patch.object(main, 'MEMORY_INDEX_MAX', 1000):
+            old = self.legacy_namespace()['build_system_prompt']
             actual = main.build_system_prompt(str(self.brain))
             self.assertEqual(actual, old(str(self.brain)))
-        self.assertNotIn("PROFILE TAIL", actual)
-        self.assertIn("The index is too long", actual)
+        self.assertNotIn('PROFILE TAIL', actual)
+        self.assertIn('The index is too long', actual)
 
     def test_project_instructions_default_and_full_protected_preserve_contract(self):
-        raw = " \r\n" + "Project rule. " * 500 + "TAIL\r\n "
-        header = "\n\n# === HƯỚNG DẪN RIÊNG CỦA PROJECT: Owner Project ===\n"
-        self.assertEqual(R.render_project_instructions("Owner Project", raw, instructions_max=100), header + raw.strip()[:100])
-        self.assertEqual(R.render_project_instructions("Owner Project", raw, instructions_max=100, preserve_full_protected=True), header + raw)
-        self.assertEqual(R.render_project_instructions("Owner Project", " \r\n", instructions_max=100), "")
-        self.assertEqual(R.render_project_instructions("Owner Project", "Rule", instructions_max=100),
-                         R.render_project_instructions("Owner Project", "Rule", instructions_max=100, preserve_full_protected=True))
+        raw = ' \r\n' + 'Project rule. ' * 500 + 'TAIL\r\n '
+        header = '\n\n# === HƯỚNG DẪN RIÊNG CỦA PROJECT: Owner Project ===\n'
+        self.assertEqual(
+            R.render_project_instructions('Owner Project', raw, instructions_max=100),
+            header + raw.strip()[:100],
+        )
+        self.assertEqual(
+            R.render_project_instructions(
+                'Owner Project', raw, instructions_max=100, preserve_full_protected=True
+            ),
+            header + raw,
+        )
+        self.assertEqual(
+            R.render_project_instructions('Owner Project', ' \r\n', instructions_max=100), ''
+        )
+        self.assertEqual(
+            R.render_project_instructions('Owner Project', 'Rule', instructions_max=100),
+            R.render_project_instructions(
+                'Owner Project', 'Rule', instructions_max=100, preserve_full_protected=True
+            ),
+        )
 
     def test_real_project_collector_uses_shared_instructions_without_altering_caps(self):
-        raw = " Project instruction. " * 500
+        raw = ' Project instruction. ' * 500
+
         class Store:
             def get_project_full(self, identifier):
-                return {"name": "Owner Project", "instructions": raw, "files": [], "links": []}
-        with patch.object(main, "get_store", return_value=Store()):
-            self.assertEqual(main._project_block("project-1"),
-                             R.render_project_instructions("Owner Project", raw, instructions_max=main.sessions.PROJECT_INSTRUCTIONS_MAX))
+                return {'name': 'Owner Project', 'instructions': raw, 'files': [], 'links': []}
+
+        with patch.object(main, 'get_store', return_value=Store()):
+            self.assertEqual(
+                main._project_block('project-1'),
+                R.render_project_instructions(
+                    'Owner Project', raw, instructions_max=main.sessions.PROJECT_INSTRUCTIONS_MAX
+                ),
+            )
 
     def test_capability_summary_keeps_existing_caps_and_loaded_plugin_filter(self):
         self.fixture()
-        caps = {"agents": [{"name": f"Agent-{i}"} for i in range(35)],
-                "skills": [{"group": f"Group-{i:02}", "enabled": i % 2 == 0} for i in range(30)],
-                "workflows": [{"name": f"Workflow-{i}", "status": "active" if i % 2 else "draft"} for i in range(25)],
-                "loops": [{"name": f"Loop-{i}", "enabled": bool(i % 2)} for i in range(24)],
-                "plugins": [{"name": f"Plugin-{i}", "loaded": i % 2 == 0, "tools": [f"tool-{i}"]} for i in range(30)]}
-        old = self.legacy_namespace()["_naota_capability_summary"]
-        with patch.object(main, "_gather_capabilities", return_value=caps):
-            old.__globals__["_gather_capabilities"] = main._gather_capabilities
+        caps = {
+            'agents': [{'name': f'Agent-{i}'} for i in range(35)],
+            'skills': [{'group': f'Group-{i:02}', 'enabled': i % 2 == 0} for i in range(30)],
+            'workflows': [
+                {'name': f'Workflow-{i}', 'status': 'active' if i % 2 else 'draft'}
+                for i in range(25)
+            ],
+            'loops': [{'name': f'Loop-{i}', 'enabled': bool(i % 2)} for i in range(24)],
+            'plugins': [
+                {'name': f'Plugin-{i}', 'loaded': i % 2 == 0, 'tools': [f'tool-{i}']}
+                for i in range(30)
+            ],
+        }
+        old = self.legacy_namespace()['_naota_capability_summary']
+        with patch.object(main, '_gather_capabilities', return_value=caps):
+            old.__globals__['_gather_capabilities'] = main._gather_capabilities
             expected = old(str(self.brain))
-        result = R.render_capability_summary(caps, "Latest run: Review.")
+        result = R.render_capability_summary(caps, 'Latest run: Review.')
         self.assertEqual(result, expected)
-        self.assertIn("Agent-29", result)
-        self.assertNotIn("Agent-30", result)
-        self.assertNotIn("Plugin-1,", result)
-        self.assertEqual(R.render_capability_summary({key: [] for key in caps}, "Latest run"), "")
+        self.assertIn('Agent-29', result)
+        self.assertNotIn('Agent-30', result)
+        self.assertNotIn('Plugin-1,', result)
+        self.assertEqual(R.render_capability_summary({key: [] for key in caps}, 'Latest run'), '')
 
     def test_skill_router_names_every_skill_by_group_without_descriptions(self):
         self.fixture()
-        metas = [{"slug": "zeta", "name": "Zeta", "description": "First\nsecond", "group": "Marketing"},
-                 {"slug": "alpha", "name": "Alpha", "description": "X" * 900, "group": "AI"},
-                 {"slug": "beta", "name": "Beta", "description": "Y", "group": "marketing"}]
+        metas = [
+            {'slug': 'zeta', 'name': 'Zeta', 'description': 'First\nsecond', 'group': 'Marketing'},
+            {'slug': 'alpha', 'name': 'Alpha', 'description': 'X' * 900, 'group': 'AI'},
+            {'slug': 'beta', 'name': 'Beta', 'description': 'Y', 'group': 'marketing'},
+        ]
         before = copy.deepcopy(metas)
-        actual = R.render_skill_router(metas, skills_dir="/captured/skills", hidden_count=3, description_max=10)
-        self.assertIn("6 skills, named by group", actual)
-        self.assertIn("- AI: alpha", actual)
-        self.assertNotIn("X" * 20, actual)
-        self.assertNotIn("First", actual)
-        self.assertLess(actual.index("- AI: alpha"), actual.index("zeta"))
-        self.assertIn("…(+3 more skills", actual)
-        self.assertIn("`/captured/skills/<slug>/SKILL.md`", actual)
-        self.assertIn("naota_use_skill(find=", actual)
+        actual = R.render_skill_router(
+            metas, skills_dir='/captured/skills', hidden_count=3, description_max=10
+        )
+        self.assertIn('6 skills, named by group', actual)
+        self.assertIn('- AI: alpha', actual)
+        self.assertNotIn('X' * 20, actual)
+        self.assertNotIn('First', actual)
+        self.assertLess(actual.index('- AI: alpha'), actual.index('zeta'))
+        self.assertIn('…(+3 more skills', actual)
+        self.assertIn('`/captured/skills/<slug>/SKILL.md`', actual)
+        self.assertIn('naota_use_skill(find=', actual)
         self.assertEqual(metas, before)
-        self.assertEqual(R.render_skill_router([], skills_dir="/skills"), "")
-        small = R.render_skill_router(metas, skills_dir="/s", char_budget=8)
-        self.assertIn("- AI: alpha", small)
-        self.assertIn("…(+2 more skills", small)
+        self.assertEqual(R.render_skill_router([], skills_dir='/skills'), '')
+        small = R.render_skill_router(metas, skills_dir='/s', char_budget=8)
+        self.assertIn('- AI: alpha', small)
+        self.assertIn('…(+2 more skills', small)
 
     def test_actual_production_router_ignores_usage_and_matches_frozen_legacy(self):
         self.fixture()
-        self.skills = [{"slug": f"skill-{i:02}", "name": f"Skill {i}", "description": "Do work", "enabled": True,
-                        "group": "G"} for i in range(8)]
-        (self.brain / "Naota").mkdir()
-        (self.brain / "Naota" / "skill-usage.json").write_text('{"skill-07":{"pinned":true,"use_count":9}}',
-                                                               encoding="utf-8")
-        old = self.legacy_namespace()["_skill_router_block"]
+        self.skills = [
+            {
+                'slug': f'skill-{i:02}',
+                'name': f'Skill {i}',
+                'description': 'Do work',
+                'enabled': True,
+                'group': 'G',
+            }
+            for i in range(8)
+        ]
+        (self.brain / 'Naota').mkdir()
+        (self.brain / 'Naota' / 'skill-usage.json').write_text(
+            '{"skill-07":{"pinned":true,"use_count":9}}', encoding='utf-8'
+        )
+        old = self.legacy_namespace()['_skill_router_block']
         actual = main._skill_router_block(str(self.brain), str(self.brain), self.skills)
         self.assertEqual(actual, old(str(self.brain), str(self.brain), self.skills))
-        self.assertIn("- G: " + ", ".join(f"skill-{i:02}" for i in range(8)), actual)
-        with patch.object(main.skill_router, "SKILL_LIST_CHAR_BUDGET", 30):
+        self.assertIn('- G: ' + ', '.join(f'skill-{i:02}' for i in range(8)), actual)
+        with patch.object(main.skill_router, 'SKILL_LIST_CHAR_BUDGET', 30):
             cut = main._skill_router_block(str(self.brain), str(self.brain), self.skills)
             self.assertEqual(cut, old(str(self.brain), str(self.brain), self.skills))
-        self.assertIn("skill-00", cut)
-        self.assertNotIn("skill-07", cut)
-        self.assertIn("…(+5 more skills", cut)
+        self.assertIn('skill-00', cut)
+        self.assertNotIn('skill-07', cut)
+        self.assertIn('…(+5 more skills', cut)
 
     def test_router_retains_discovery_instructions_when_all_known_skills_are_hidden(self):
         self.fixture()
-        with patch.object(main.skill_router, "SKILL_LIST_CHAR_BUDGET", 0):
-            old = self.legacy_namespace()["_skill_router_block"]
+        with patch.object(main.skill_router, 'SKILL_LIST_CHAR_BUDGET', 0):
+            old = self.legacy_namespace()['_skill_router_block']
             actual = main._skill_router_block(str(self.brain), str(self.brain), self.skills)
             self.assertEqual(actual, old(str(self.brain), str(self.brain), self.skills))
-        self.assertIn("…(+1 more skills", actual)
-        self.assertIn("HOW TO USE", actual)
+        self.assertIn('…(+1 more skills', actual)
+        self.assertIn('HOW TO USE', actual)
 
     def test_clock_language_usage_preserve_order_and_cost_conditions(self):
-        self.assertEqual(R.render_clock_language("FIXED CLOCK", "\nLANGUAGE"), "\n\n# === BÂY GIỜ ===\nFIXED CLOCK\nLANGUAGE")
-        self.assertEqual(R.render_usage_block({}), "")
-        self.assertEqual(R.render_usage_block({"in": 0, "out": 0, "turns": 2, "cost": 3.0}), "")
-        expected = ("\n\n# === MỨC DÙNG HÔM NAY (today's usage, measured by Naota) ===\n"
-                    "1,234 tokens in + 5 tokens out over 2 turns, ~$0.1200. Naota MEASURES these tokens ITSELF; they "
-                    "are NOT the subscription plan's quota (most providers do not expose account quotas through the "
-                    "API). Per-provider detail is in the 'Usage' panel of the dashboard.")
-        self.assertEqual(R.render_usage_block({"in": 1234, "out": 5, "turns": 2, "cost": 0.12}), expected)
-        self.assertNotIn("~$", R.render_usage_block({"out": 1, "cost": 0}))
-        self.assertNotIn("~$", R.render_usage_block({"in": 1, "cost": None}))
+        self.assertEqual(
+            R.render_clock_language('FIXED CLOCK', '\nLANGUAGE'),
+            '\n\n# === BÂY GIỜ ===\nFIXED CLOCK\nLANGUAGE',
+        )
+        self.assertEqual(R.render_usage_block({}), '')
+        self.assertEqual(R.render_usage_block({'in': 0, 'out': 0, 'turns': 2, 'cost': 3.0}), '')
+        expected = (
+            "\n\n# === MỨC DÙNG HÔM NAY (today's usage, measured by Naota) ===\n"
+            '1,234 tokens in + 5 tokens out over 2 turns, ~$0.1200. Naota MEASURES these tokens ITSELF; they '
+            "are NOT the subscription plan's quota (most providers do not expose account quotas through the "
+            "API). Per-provider detail is in the 'Usage' panel of the dashboard."
+        )
+        self.assertEqual(
+            R.render_usage_block({'in': 1234, 'out': 5, 'turns': 2, 'cost': 0.12}), expected
+        )
+        self.assertNotIn('~$', R.render_usage_block({'out': 1, 'cost': 0}))
+        self.assertNotIn('~$', R.render_usage_block({'in': 1, 'cost': None}))
 
     def test_renderers_do_not_read_files_call_sources_or_mutate_inputs(self):
         before = copy.deepcopy(self.caps)
-        with patch("builtins.open", side_effect=AssertionError("renderer attempted IO")), \
-                patch.object(Path, "open", side_effect=AssertionError("renderer attempted IO")), \
-                patch.object(os, "open", side_effect=AssertionError("renderer attempted IO")):
-            R.render_profile_block("Rule")
-            R.render_memory_block("Memory", memory_cap=100)
-            R.render_project_instructions("Project", "Rule", instructions_max=100)
-            paths = R.render_agentic_paths("/brain", "/brain/agents", "/brain/workflows", "/brain/Naota/loops", "/brain/skills")
+        with (
+            patch('builtins.open', side_effect=AssertionError('renderer attempted IO')),
+            patch.object(Path, 'open', side_effect=AssertionError('renderer attempted IO')),
+            patch.object(os, 'open', side_effect=AssertionError('renderer attempted IO')),
+        ):
+            R.render_profile_block('Rule')
+            R.render_memory_block('Memory', memory_cap=100)
+            R.render_project_instructions('Project', 'Rule', instructions_max=100)
+            paths = R.render_agentic_paths(
+                '/brain', '/brain/agents', '/brain/workflows', '/brain/Naota/loops', '/brain/skills'
+            )
             R.render_capability_summary(self.caps)
-            R.render_skill_router([], skills_dir="/brain/skills")
-            R.render_clock_language("clock", "language")
-            R.render_usage_block({"in": 1})
+            R.render_skill_router([], skills_dir='/brain/skills')
+            R.render_clock_language('clock', 'language')
+            R.render_usage_block({'in': 1})
         self.assertEqual(self.caps, before)
-        self.assertIn("Vault root: /brain", paths)
-        self.assertIn("`/brain/workflows/<slug>.md`", paths)
-        self.assertIn("`/brain/skills/<slug>/SKILL.md`", paths)
+        self.assertIn('Vault root: /brain', paths)
+        self.assertIn('`/brain/workflows/<slug>.md`', paths)
+        self.assertIn('`/brain/skills/<slug>/SKILL.md`', paths)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

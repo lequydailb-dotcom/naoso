@@ -5,6 +5,7 @@ late completion/drain never closes an active successful trace. Legacy target rea
 retain their existing semantics; they do not newly authenticate an entire history
 that was injected through SQL outside these append owners.
 """
+
 import hashlib
 
 import improvement_store as IM
@@ -20,9 +21,13 @@ def is_observation2(value):
 def candidate(value):
     raw = _canonical(value)
     packet = _parse(raw)
-    if (not is_observation2(packet) or type(packet.get('sequence')) is not int
-            or not 1 <= packet['sequence'] < 2 ** 63 or type(packet.get('body')) is not dict
-            or type(packet['body'].get('type')) is not str):
+    if (
+        not is_observation2(packet)
+        or type(packet.get('sequence')) is not int
+        or not 1 <= packet['sequence'] < 2**63
+        or type(packet.get('body')) is not dict
+        or type(packet['body'].get('type')) is not str
+    ):
         raise ValueError('invalid_native_trace_packet')
     return packet, raw
 
@@ -35,7 +40,9 @@ def reject_v2_history(rows, decode):
             raise IM.ConflictError('native_trace_version_mixed')
 
 
-def validate_history(rows, decode, *, kind, receipt, incoming=None, raw=None, late=False, selected=None):
+def validate_history(
+    rows, decode, *, kind, receipt, incoming=None, raw=None, late=False, selected=None
+):
     """Validate one packet at a time; never retain the full decrypted stream.
 
     Incoming late packets may fill gaps if both global and per-source order stay
@@ -58,30 +65,45 @@ def validate_history(rows, decode, *, kind, receipt, incoming=None, raw=None, la
             raise IM.ConflictError('native_trace_version_mixed')
         try:
             actual_raw = _canonical(value)
-            if stored and (hashlib.sha256(actual_raw).hexdigest() != row['payload_hash']
-                    or type(row['late']) is not int or row['late'] not in (0, 1)
-                    or value.get('sequence') != number):
+            if stored and (
+                hashlib.sha256(actual_raw).hexdigest() != row['payload_hash']
+                or type(row['late']) is not int
+                or row['late'] not in (0, 1)
+                or value.get('sequence') != number
+            ):
                 raise AssetUnavailable('native_trace_metadata_mismatch')
             if number == 1:
                 binding = observation_binding(value, kind=kind, receipt=receipt)
             source = value.get('source')
-            if source not in sources: raise ValueError('invalid_native_trace_source')
+            if source not in sources:
+                raise ValueError('invalid_native_trace_source')
             is_late = bool(row['late']) if stored else late
             if number <= last or (not is_late and number != last + 1):
                 raise IM.ConflictError('native_trace_sequence_gap')
             source_number = value.get('source_sequence')
-            if (type(source_number) is not int or source_number <= sources[source]
-                    or (not is_late and source_number != sources[source] + 1)):
+            if (
+                type(source_number) is not int
+                or source_number <= sources[source]
+                or (not is_late and source_number != sources[source] + 1)
+            ):
                 raise IM.ConflictError('native_trace_source_sequence_gap')
-            packet = validate_observation2(value, binding=binding,
-                expected_sequence=number, expected_source_sequence=source_number)
+            packet = validate_observation2(
+                value,
+                binding=binding,
+                expected_sequence=number,
+                expected_source_sequence=source_number,
+            )
             if stored and row['kind'] != packet['body']['type']:
                 raise AssetUnavailable('native_trace_metadata_mismatch')
-            if frozen and not is_late: raise IM.ConflictError('native_trace_frozen')
-            if not is_late and source == 'guardian' and packet['body']['type'] == 'drained': frozen = True
+            if frozen and not is_late:
+                raise IM.ConflictError('native_trace_frozen')
+            if not is_late and source == 'guardian' and packet['body']['type'] == 'drained':
+                frozen = True
             last, sources[source] = number, source_number
-            if number == selected: result = packet
+            if number == selected:
+                result = packet
         except (ValueError, TypeError, KeyError) as error:
-            if stored: raise AssetUnavailable('native_trace_history_unavailable') from error
+            if stored:
+                raise AssetUnavailable('native_trace_history_unavailable') from error
             raise
     return result

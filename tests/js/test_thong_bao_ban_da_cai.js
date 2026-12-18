@@ -19,22 +19,27 @@
      - thẻ trong danh sách              -> MỚI: 0  |  CŨ: 3 thẻ vẫn tô kiểu chưa đọc
      - xuất hiện 0.29.0 chưa cài        -> cả hai đều báo 1 (không được vá quá tay thành câm)
    CI chỉ có node nên file này khoá phần hợp đồng đọc được từ mã nguồn. */
-const fs = require("fs");
-const path = require("path");
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.join(__dirname, "..", "..");
-const JS = fs.readFileSync(path.join(ROOT, "dashboard", "notifications.js"), "utf8");
+const ROOT = path.join(__dirname, '..', '..');
+const JS = fs.readFileSync(path.join(ROOT, 'dashboard', 'notifications.js'), 'utf8');
 
 const fails = [];
-const check = (name, cond) => { console.log((cond ? "ok   " : "FAIL ") + name); if (!cond) fails.push(name); };
+const check = (name, cond) => {
+  console.log((cond ? 'ok   ' : 'FAIL ') + name);
+  if (!cond) fails.push(name);
+};
 
 // ============================================================
 // 1. Luật: đã cài = không còn chưa đọc
 // ============================================================
 check("có hàm quyết định 'chưa đọc'", /function chuaDoc\(item\)/.test(JS));
-check("CANARY: bản cập nhật ĐÃ CÀI thì không tính là chưa đọc",
-  /if \(item\.kind === "update" && item\.installed\) return false;/.test(JS));
-check("con số trên chuông đi qua đúng hàm đó", /return state\.items\.filter\(chuaDoc\);/.test(JS));
+check(
+  'CANARY: bản cập nhật ĐÃ CÀI thì không tính là chưa đọc',
+  /if \(item\.kind === "update" && item\.installed\) return false;/.test(JS),
+);
+check('con số trên chuông đi qua đúng hàm đó', /return state\.items\.filter\(chuaDoc\);/.test(JS));
 
 // ============================================================
 // 2. Chuông và thẻ phải dùng CHUNG một luật
@@ -42,10 +47,18 @@ check("con số trên chuông đi qua đúng hàm đó", /return state\.items\.f
 // Trước đây thẻ tự soi state.read còn chuông soi unreadItems(). Hai chỗ tính hai kiểu thì chỉ
 // cần lệch một chút là chuông báo 0 mà thẻ vẫn tô đậm - người dùng không biết tin ai.
 // Bell-panel.js draws the list; a news row is unread by the same chuaDoc the bell counts with.
-const PANEL = require("fs").readFileSync(require("path").join(__dirname, "../../dashboard/bell-panel.js"), "utf8");
-check("CANARY: thẻ trong danh sách dùng chung hàm với chuông",
-  /unread: A\.chuaDoc\(x\)/.test(PANEL) && /chuaDoc: chuaDoc/.test(JS));
-check("CANARY: thẻ KHÔNG còn tự soi state.read", !/state\.read\.has\(id\) \? "" : " unread"/.test(JS));
+const PANEL = require('fs').readFileSync(
+  require('path').join(__dirname, '../../dashboard/bell-panel.js'),
+  'utf8',
+);
+check(
+  'CANARY: thẻ trong danh sách dùng chung hàm với chuông',
+  /unread: A\.chuaDoc\(x\)/.test(PANEL) && /chuaDoc: chuaDoc/.test(JS),
+);
+check(
+  'CANARY: thẻ KHÔNG còn tự soi state.read',
+  !/state\.read\.has\(id\) \? "" : " unread"/.test(JS),
+);
 
 // ============================================================
 // 3. Không được vá quá tay thành câm hẳn
@@ -53,9 +66,15 @@ check("CANARY: thẻ KHÔNG còn tự soi state.read", !/state\.read\.has\(id\) 
 // Bản CHƯA cài vẫn phải báo - đó là toàn bộ lý do cái chuông tồn tại. Và tin cộng đồng /
 // marketing không có khái niệm "đã cài" nên vẫn theo luật đọc/chưa đọc như cũ.
 check("luật chỉ áp cho tin kiểu 'update'", /item\.kind === "update" && item\.installed/.test(JS));
-check("vẫn còn đường đánh dấu đã đọc thủ công", /function markAll\(\)/.test(JS) && /function markRead\(/.test(JS));
-check("trạng thái đã đọc vẫn được lưu lại", /localStorage\.setItem\(READ_KEY/.test(JS));
+check(
+  'vẫn còn đường đánh dấu đã đọc thủ công',
+  /function markAll\(\)/.test(JS) && /function markRead\(/.test(JS),
+);
+check('trạng thái đã đọc vẫn được lưu lại', /localStorage\.setItem\(READ_KEY/.test(JS));
 
-console.log("");
-if (fails.length) { console.log("THẤT BẠI " + fails.length + ": " + fails.join(", ")); process.exit(1); }
-console.log("OK - test_thong_bao_ban_da_cai: tất cả pass");
+console.log('');
+if (fails.length) {
+  console.log('THẤT BẠI ' + fails.length + ': ' + fails.join(', '));
+  process.exit(1);
+}
+console.log('OK - test_thong_bao_ban_da_cai: tất cả pass');

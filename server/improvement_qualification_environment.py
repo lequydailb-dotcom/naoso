@@ -5,6 +5,7 @@ HOME, contact a provider or grant launch/account authority. Production validator
 continue to reject these extra variables. Their use requires a separately scoped
 and authenticated qualification entrypoint, with isolated empty storage.
 """
+
 from __future__ import annotations
 
 import re
@@ -26,8 +27,11 @@ def _endpoint(value):
 
 def _base(value):
     _tree(value)
-    if (type(value) is not dict or not _ENV_PATHS | _ENV_FIXED.keys() <= value.keys()
-            or not value.keys() <= _ENV_PATHS | _ENV_FIXED.keys() | _ENV_OPTIONAL):
+    if (
+        type(value) is not dict
+        or not _ENV_PATHS | _ENV_FIXED.keys() <= value.keys()
+        or not value.keys() <= _ENV_PATHS | _ENV_FIXED.keys() | _ENV_OPTIONAL
+    ):
         raise ValueError('qualification_environment_invalid')
     for name, item in value.items():
         _text(item)
@@ -38,13 +42,23 @@ def _base(value):
 
 def dummy_environment(base, *, endpoint):
     """Copy a closed production base and add only the literal local dummy pair."""
-    return {**_base(base), 'ANTHROPIC_API_KEY': _DUMMY_KEY, 'ANTHROPIC_BASE_URL': _endpoint(endpoint)}
+    return {
+        **_base(base),
+        'ANTHROPIC_API_KEY': _DUMMY_KEY,
+        'ANTHROPIC_BASE_URL': _endpoint(endpoint),
+    }
 
 
 def validate_dummy_environment(value):
     """Revalidate the complete serialized environment, with no ambient fallback."""
     _tree(value)
-    if type(value) is not dict or not _EXTRAS <= value.keys() or value['ANTHROPIC_API_KEY'] != _DUMMY_KEY:
+    if (
+        type(value) is not dict
+        or not _EXTRAS <= value.keys()
+        or value['ANTHROPIC_API_KEY'] != _DUMMY_KEY
+    ):
         raise ValueError('qualification_environment_invalid')
-    return dummy_environment({key: item for key, item in value.items() if key not in _EXTRAS},
-        endpoint=value['ANTHROPIC_BASE_URL'])
+    return dummy_environment(
+        {key: item for key, item in value.items() if key not in _EXTRAS},
+        endpoint=value['ANTHROPIC_BASE_URL'],
+    )

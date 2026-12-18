@@ -1,4 +1,5 @@
 """Actual extracted Library behavior inside a disposable, checked owner root."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import ast
@@ -16,8 +17,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 TEST_ROOT = Path(tempfile.mkdtemp(prefix='recipe-tests-'))
-for key, name in {'NAOTA_STATE_DIR': 'state', 'BRAINS_DIR': 'brains', 'OBSIDIAN_VAULT_PATH': 'vault',
-                  'BRAIN_PATH': 'brain', 'SOURCES_PATH': 'sources'}.items():
+for key, name in {
+    'NAOTA_STATE_DIR': 'state',
+    'BRAINS_DIR': 'brains',
+    'OBSIDIAN_VAULT_PATH': 'vault',
+    'BRAIN_PATH': 'brain',
+    'SOURCES_PATH': 'sources',
+}.items():
     os.environ[key] = str(TEST_ROOT / name)
 
 if importlib.util.find_spec('improvement_recipe_snapshot'):
@@ -31,25 +37,43 @@ def digest(value):
 
 
 def entry(number=1, verdict='untested'):
-    return {'recipe_id': f'recipe_{number}', 'manifest_hash': digest(str(number)),
-            'cue': 'Khi cần kiểm tra', 'procedure': 'Đọc đầu vào.\nGiữ bằng chứng.\r\nXong.\n',
-            'evidence_summary': 'Only the supplied observation.', 'verdict': verdict,
-            'confidence_basis': 'Fixture observation; no causal upgrade.'}
+    return {
+        'recipe_id': f'recipe_{number}',
+        'manifest_hash': digest(str(number)),
+        'cue': 'Khi cần kiểm tra',
+        'procedure': 'Đọc đầu vào.\nGiữ bằng chứng.\r\nXong.\n',
+        'evidence_summary': 'Only the supplied observation.',
+        'verdict': verdict,
+        'confidence_basis': 'Fixture observation; no causal upgrade.',
+    }
 
 
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(RS, 'The actual Library private snapshot is not implemented')
-        self.snapshot = RS.RecipeSnapshot(brain_id='private-brain-name', scope_hash=digest('scope'),
-                                          engine_config_hash=digest('engine'), language='vi')
+        self.snapshot = RS.RecipeSnapshot(
+            brain_id='private-brain-name',
+            scope_hash=digest('scope'),
+            engine_config_hash=digest('engine'),
+            language='vi',
+        )
         self.addCleanup(self.snapshot.close)
 
     def test_actual_add_tree_index_and_unicode_are_read_back(self):
         item = entry()
         result = self.snapshot.replace([item])
         self.assertEqual(result, self.snapshot.read())
-        self.assertEqual(set(result), {'snapshot_hash', 'entries', 'index_text', 'coverage',
-                                       'authority_status', 'business_proof'})
+        self.assertEqual(
+            set(result),
+            {
+                'snapshot_hash',
+                'entries',
+                'index_text',
+                'coverage',
+                'authority_status',
+                'business_proof',
+            },
+        )
         self.assertEqual(result['coverage'], 'derived_snapshot')
         self.assertEqual(result['authority_status'], 'not_checked')
         self.assertIs(result['business_proof'], False)
@@ -57,15 +81,21 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual({key: stored[key] for key in item}, item)
         self.assertEqual(list(stored['tree'].values()), [item['procedure']])
         self.assertIn('## Transferable lesson', stored['experience_text'])
-        self.assertIn('- **lesson**: Procedure:\nĐọc đầu vào.\nGiữ bằng chứng.\nXong.\n',
-                      stored['experience_text'])
+        self.assertIn(
+            '- **lesson**: Procedure:\nĐọc đầu vào.\nGiữ bằng chứng.\nXong.\n',
+            stored['experience_text'],
+        )
         self.assertIn('untested', stored['experience_text'])
         self.assertIn('1 skills; 0 always-on chars', result['index_text'])
         self.assertIn(item['cue'], result['index_text'])
         self.assertNotIn('private-brain-name', json.dumps(result))
         self.assertNotIn(str(self.snapshot._root), json.dumps(result))
-        self.assertTrue(all(path.startswith('procedures/recipe-') and path.endswith('/SKILL.md')
-                            for path in stored['tree']))
+        self.assertTrue(
+            all(
+                path.startswith('procedures/recipe-') and path.endswith('/SKILL.md')
+                for path in stored['tree']
+            )
+        )
 
     def test_retain_one_forget_all_and_no_entry(self):
         items = [entry(n) for n in range(3)]
@@ -98,32 +128,61 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.snapshot.read(), expected)
 
     def test_identity_is_fixed_deterministic_and_scope_separated(self):
-        with RS.RecipeSnapshot(brain_id='private-brain-name', scope_hash=digest('scope'),
-                               engine_config_hash=digest('engine'), language='vi') as same:
+        with RS.RecipeSnapshot(
+            brain_id='private-brain-name',
+            scope_hash=digest('scope'),
+            engine_config_hash=digest('engine'),
+            language='vi',
+        ) as same:
             self.assertNotEqual(same._root, self.snapshot._root)
             self.assertEqual(same.replace([entry()]), self.snapshot.replace([entry()]))
-        for changed in ({'brain_id': 'other'}, {'scope_hash': digest('other')},
-                        {'engine_config_hash': digest('other')}, {'language': 'en'}):
-            args = dict(brain_id='private-brain-name', scope_hash=digest('scope'),
-                        engine_config_hash=digest('engine'), language='vi')
+        for changed in (
+            {'brain_id': 'other'},
+            {'scope_hash': digest('other')},
+            {'engine_config_hash': digest('other')},
+            {'language': 'en'},
+        ):
+            args = dict(
+                brain_id='private-brain-name',
+                scope_hash=digest('scope'),
+                engine_config_hash=digest('engine'),
+                language='vi',
+            )
             args.update(changed)
             with RS.RecipeSnapshot(**args) as other:
-                self.assertNotEqual(other.replace([entry()])['snapshot_hash'],
-                                    self.snapshot.read()['snapshot_hash'])
+                self.assertNotEqual(
+                    other.replace([entry()])['snapshot_hash'], self.snapshot.read()['snapshot_hash']
+                )
 
     def test_rejected_projection_leaves_previous_snapshot_intact(self):
         expected = self.snapshot.replace([entry()])
-        bad_entries = ['NO_ENTRY', 'Use a method', {}, [entry()] * 2,
-                       [entry(n) for n in range(4)], [dict(entry(), manifest_hash='A' * 64)],
-                       [dict(entry(), verdict='proved')], [dict(entry(), surface={})],
-                       [dict(entry(), root='C:/outside')], [dict(entry(), cue='\0')],
-                       [dict(entry(), cue='é' * 501)], [dict(entry(), procedure='a' * 16385)],
-                       [dict(entry(), evidence_summary='a' * 8193)],
-                       [dict(entry(), confidence_basis='a' * 4097)],
-                       [dict(entry(), procedure='Bearer abcdefghijklmnop')],
-                       [dict(entry(), cue='deterministic_eval_summary')],
-                       [dict(entry(), evidence_summary='"passed_count"')]]
-        for identifier in ('../out', 'C:\\escape', '\\\\host\\share', 'x:ads', '\\\\?\\C:\\x', '/tmp/x'):
+        bad_entries = [
+            'NO_ENTRY',
+            'Use a method',
+            {},
+            [entry()] * 2,
+            [entry(n) for n in range(4)],
+            [dict(entry(), manifest_hash='A' * 64)],
+            [dict(entry(), verdict='proved')],
+            [dict(entry(), surface={})],
+            [dict(entry(), root='C:/outside')],
+            [dict(entry(), cue='\0')],
+            [dict(entry(), cue='é' * 501)],
+            [dict(entry(), procedure='a' * 16385)],
+            [dict(entry(), evidence_summary='a' * 8193)],
+            [dict(entry(), confidence_basis='a' * 4097)],
+            [dict(entry(), procedure='Bearer abcdefghijklmnop')],
+            [dict(entry(), cue='deterministic_eval_summary')],
+            [dict(entry(), evidence_summary='"passed_count"')],
+        ]
+        for identifier in (
+            '../out',
+            'C:\\escape',
+            '\\\\host\\share',
+            'x:ads',
+            '\\\\?\\C:\\x',
+            '/tmp/x',
+        ):
             bad_entries.append([dict(entry(), recipe_id=identifier)])
         for invalid in bad_entries:
             with self.subTest(invalid=repr(invalid)[:100]):
@@ -132,8 +191,13 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(self.snapshot.read(), expected)
 
     def test_engineering_byte_bounds_and_empty_strings_are_literal(self):
-        item = dict(entry(), cue='é' * 500, procedure='x' * 16384,
-                    evidence_summary='x' * 8192, confidence_basis='x' * 4096)
+        item = dict(
+            entry(),
+            cue='é' * 500,
+            procedure='x' * 16384,
+            evidence_summary='x' * 8192,
+            confidence_basis='x' * 4096,
+        )
         self.assertEqual(len(self.snapshot.replace([item])['entries']), 1)
         empty = dict(entry(), cue='', procedure='', evidence_summary='', confidence_basis='')
         self.assertEqual(self.snapshot.replace([empty])['entries'][0]['procedure'], '')
@@ -154,10 +218,22 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.snapshot.read(), expected)
 
     def test_invalid_identity_and_public_path_or_surface_are_rejected(self):
-        args = dict(brain_id='brain', scope_hash=digest('scope'), engine_config_hash=digest('engine'), language='en')
-        for changed in ({'brain_id': ''}, {'brain_id': 'é' * 501}, {'brain_id': '\0'},
-                        {'scope_hash': '0' * 63}, {'engine_config_hash': 'A' * 64},
-                        {'language': 'fr'}, {'root': 'C:/outside'}, {'surface': object()}):
+        args = dict(
+            brain_id='brain',
+            scope_hash=digest('scope'),
+            engine_config_hash=digest('engine'),
+            language='en',
+        )
+        for changed in (
+            {'brain_id': ''},
+            {'brain_id': 'é' * 501},
+            {'brain_id': '\0'},
+            {'scope_hash': '0' * 63},
+            {'engine_config_hash': 'A' * 64},
+            {'language': 'fr'},
+            {'root': 'C:/outside'},
+            {'surface': object()},
+        ):
             with self.subTest(changed=changed), self.assertRaises((ValueError, TypeError)):
                 RS.RecipeSnapshot(**dict(args, **changed))
 
@@ -166,9 +242,11 @@ class SnapshotTests(unittest.TestCase):
         patches = []
         for name in ('add', 'rebuild_index', 'tree_of', 'retain', 'forget'):
             original = getattr(RS.Library, name)
+
             def observed(instance, *args, _original=original, _name=name, **kwargs):
                 calls.append(_name)
                 return _original(instance, *args, **kwargs)
+
             patches.append(patch.object(RS.Library, name, observed))
         for active in patches:
             active.start()
@@ -180,13 +258,17 @@ class SnapshotTests(unittest.TestCase):
 
     def test_actual_library_marker_tripwire_and_no_experience_keep_inventory(self):
         from improvement_harness2_context import GRADER_VERDICT_MARKERS
+
         before = self.snapshot.read()
         name = RS._name(entry())
         path = f'procedures/recipe-{name}/SKILL.md'
         for marker in GRADER_VERDICT_MARKERS:
             with self.subTest(marker=marker), self.assertRaises(ValueError):
-                self.snapshot._library.add(name, {path: marker},
-                                           experience={'cue': 'cue', 'lesson': 'lesson', 'evidence': 'evidence'})
+                self.snapshot._library.add(
+                    name,
+                    {path: marker},
+                    experience={'cue': 'cue', 'lesson': 'lesson', 'evidence': 'evidence'},
+                )
         self.assertIsNone(self.snapshot._library.add(name, {path: 'plain'}, experience='NO_ENTRY'))
         self.assertIsNone(self.snapshot._library.add(name, {path: 'plain'}, experience={}))
         self.assertEqual(self.snapshot.read(), before)
@@ -195,9 +277,11 @@ class SnapshotTests(unittest.TestCase):
     def test_mutating_vendor_failure_poisons_and_clears_projection(self):
         self.snapshot.replace([entry()])
         original = RS.Library.add
+
         def broken(instance, *args, **kwargs):
             original(instance, *args, **kwargs)
             raise OSError('injected after real vendor mutation')
+
         with patch.object(RS.Library, 'add', broken), self.assertRaises(OSError):
             self.snapshot.replace([entry(2)])
         self.assertEqual(self.snapshot._entries, [])
@@ -210,10 +294,12 @@ class SnapshotTests(unittest.TestCase):
         index = self.snapshot._library.index
         original_index = index.read_bytes()
         original = RS.Library.tree_of
+
         def changed(instance, *args, **kwargs):
             result = original(instance, *args, **kwargs)
             index.write_text('unexpected index mutation', encoding='utf-8')
             return result
+
         try:
             with patch.object(RS.Library, 'tree_of', changed):
                 with self.assertRaises(RuntimeError):
@@ -226,10 +312,12 @@ class SnapshotTests(unittest.TestCase):
         self.snapshot.replace([entry(1), entry(2)])
         prior_paths = self.snapshot._paths([entry(1), entry(2)])
         original = RS.shutil.rmtree
+
         def refuse_vendor_delete(path, *args, **kwargs):
             if kwargs.get('ignore_errors'):
                 return
             return original(path, *args, **kwargs)
+
         try:
             with patch.object(RS.shutil, 'rmtree', refuse_vendor_delete):
                 with self.assertRaises(RuntimeError):
@@ -246,13 +334,16 @@ class SnapshotTests(unittest.TestCase):
 
     def test_actual_tree_reader_refuses_non_utf8_bytes(self):
         import improvement_harness2_tree as tree
+
         self.snapshot.replace([entry()])
         procedure = next(self.snapshot._root.rglob('SKILL.md'))
         original = procedure.read_bytes()
         procedure.write_bytes(b'\xff')
         try:
             with self.assertRaises(UnicodeDecodeError):
-                tree.read_tree(RS._SURFACE, self.snapshot._library.entry_dir(RS._name(entry())) / 'harness')
+                tree.read_tree(
+                    RS._SURFACE, self.snapshot._library.entry_dir(RS._name(entry())) / 'harness'
+                )
         finally:
             procedure.write_bytes(original)
 
@@ -260,7 +351,9 @@ class SnapshotTests(unittest.TestCase):
         self.snapshot.replace([entry()])
         procedure = next(self.snapshot._root.rglob('SKILL.md'))
         procedure.write_text('unexpected mutation', encoding='utf-8')
-        with patch.object(RS.Library, 'add', side_effect=AssertionError('must reject before vendor')):
+        with patch.object(
+            RS.Library, 'add', side_effect=AssertionError('must reject before vendor')
+        ):
             with self.assertRaises(RuntimeError):
                 self.snapshot.replace([entry(2)])
         with self.assertRaises(RuntimeError):
@@ -283,26 +376,38 @@ class SnapshotTests(unittest.TestCase):
     def test_private_permissions_precede_vendor_plaintext(self):
         original = RS._private_directory
         seen = []
+
         def permissions(path):
             self.assertFalse(any(path.iterdir()))
             seen.append(path)
             return original(path)
+
         with patch.object(RS, '_private_directory', permissions):
-            with RS.RecipeSnapshot(brain_id='permissions', scope_hash=digest('scope'),
-                                   engine_config_hash=digest('engine'), language='en') as owner:
+            with RS.RecipeSnapshot(
+                brain_id='permissions',
+                scope_hash=digest('scope'),
+                engine_config_hash=digest('engine'),
+                language='en',
+            ) as owner:
                 owner.replace([entry()])
                 if os.name != 'nt':
                     self.assertEqual(owner._root.stat().st_mode & 0o777, 0o700)
         self.assertEqual(len(seen), 1)
         denied_roots = []
+
         def denied(path):
             self.assertFalse(any(path.iterdir()))
             denied_roots.append(path)
             raise OSError('permissions denied')
+
         with patch.object(RS, '_private_directory', denied):
             with self.assertRaises(OSError):
-                RS.RecipeSnapshot(brain_id='permissions', scope_hash=digest('scope'),
-                                  engine_config_hash=digest('engine'), language='en')
+                RS.RecipeSnapshot(
+                    brain_id='permissions',
+                    scope_hash=digest('scope'),
+                    engine_config_hash=digest('engine'),
+                    language='en',
+                )
         self.assertEqual(len(denied_roots), 1)
         self.assertFalse(denied_roots[0].exists())
 
@@ -341,10 +446,12 @@ class SnapshotTests(unittest.TestCase):
         self.snapshot.replace([entry()])
         index = self.snapshot._library.index
         content = index.read_bytes()
+
         def partially_removed(root):
             self.assertEqual(root, self.snapshot._root)
             index.unlink()
             raise OSError('injected partial cleanup')
+
         try:
             with patch.object(RS.shutil, 'rmtree', partially_removed):
                 with self.assertRaises(OSError):
@@ -361,22 +468,26 @@ class SnapshotTests(unittest.TestCase):
         entered, release, closed = threading.Event(), threading.Event(), threading.Event()
         results, failures = [], []
         original = RS.Library.add
+
         def blocked(instance, *args, **kwargs):
             entered.set()
             if not release.wait(15):
                 raise AssertionError('test release not received')
             return original(instance, *args, **kwargs)
+
         def replace():
             try:
                 results.append(self.snapshot.replace([entry()]))
             except BaseException as error:
                 failures.append(error)
+
         def close():
             try:
                 self.snapshot.close()
                 closed.set()
             except BaseException as error:
                 failures.append(error)
+
         with patch.object(RS.Library, 'add', blocked):
             writer = threading.Thread(target=replace)
             closer = threading.Thread(target=close)
@@ -407,13 +518,19 @@ class SnapshotTests(unittest.TestCase):
             sentinel.write_text('keep', encoding='utf-8')
             link = self.snapshot._root / 'escape'
             if junction:
-                result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), outside],
-                                        capture_output=True, text=True, check=False)
+                result = subprocess.run(
+                    ['cmd', '/c', 'mklink', '/J', str(link), outside],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             else:
                 link.symlink_to(outside, target_is_directory=True)
             try:
-                with patch.object(RS.Library, 'retain', side_effect=AssertionError('vendor reached')):
+                with patch.object(
+                    RS.Library, 'retain', side_effect=AssertionError('vendor reached')
+                ):
                     with self.assertRaises(RuntimeError):
                         self.snapshot.replace([])
                 with self.assertRaises(RuntimeError):
@@ -434,29 +551,51 @@ class SnapshotTests(unittest.TestCase):
         self._link_escape(False)
 
     def test_extracted_definitions_match_raw_and_ast_provenance(self):
-        manifest = json.loads((ROOT / 'third_party/harness2/LIBRARY-PROVENANCE.json').read_text(encoding='utf-8'))
+        manifest = json.loads(
+            (ROOT / 'third_party/harness2/LIBRARY-PROVENANCE.json').read_text(encoding='utf-8')
+        )
         for module in manifest['modules']:
             target = (ROOT / module['target']).read_bytes()
             self.assertEqual(hashlib.sha256(target).hexdigest(), module['target_sha256'])
             parsed = ast.parse(target.decode('utf-8'))
             lines = target.splitlines(keepends=True)
-            nodes = {node.name: node for node in parsed.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
-            nodes.update({node.targets[0].id: node for node in parsed.body
-                          if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)})
-            nodes.update({node.target.id: node for node in parsed.body
-                          if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)})
+            nodes = {
+                node.name: node
+                for node in parsed.body
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            }
+            nodes.update(
+                {
+                    node.targets[0].id: node
+                    for node in parsed.body
+                    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                }
+            )
+            nodes.update(
+                {
+                    node.target.id: node
+                    for node in parsed.body
+                    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+                }
+            )
             for definition in module['definitions']:
                 node = nodes[definition['name']]
                 start = min([node.lineno] + [d.lineno for d in getattr(node, 'decorator_list', [])])
-                raw = b''.join(lines[start - 1:node.end_lineno])
+                raw = b''.join(lines[start - 1 : node.end_lineno])
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), definition['adapted_raw_sha256'])
                 tree_hash = digest(ast.dump(node, include_attributes=False))
                 self.assertEqual(tree_hash, definition['adapted_ast_sha256'])
                 if not definition['boundary_diffs']:
-                    self.assertEqual(definition['source_raw_sha256'], definition['adapted_raw_sha256'])
+                    self.assertEqual(
+                        definition['source_raw_sha256'], definition['adapted_raw_sha256']
+                    )
                     self.assertEqual(definition['source_ast_sha256'], tree_hash)
-        diffs = [diff for module in manifest['modules'] for definition in module['definitions']
-                 for diff in definition['boundary_diffs']]
+        diffs = [
+            diff
+            for module in manifest['modules']
+            for definition in module['definitions']
+            for diff in definition['boundary_diffs']
+        ]
         self.assertEqual(len(diffs), 3)
 
 

@@ -16,6 +16,7 @@ The rules that keep a click from becoming "run anything":
   - no shell: the path goes to the launcher as one argument, and it always starts with "/" (or a
     drive letter), so it can never be read as a flag.
 """
+
 from __future__ import annotations
 
 import os
@@ -29,19 +30,80 @@ import winproc
 
 # Types a click OPENS with the default app. Kept to documents and media on purpose: adding a type
 # here means a link in chat can launch whatever app owns it.
-OPEN_EXTS = frozenset({
-    ".html", ".htm", ".md", ".markdown", ".txt", ".rtf", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml",
-    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp",
-    ".pages", ".numbers", ".key", ".epub",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".heic", ".bmp", ".tif", ".tiff",
-    ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac",
-})
+OPEN_EXTS = frozenset(
+    {
+        '.html',
+        '.htm',
+        '.md',
+        '.markdown',
+        '.txt',
+        '.rtf',
+        '.csv',
+        '.tsv',
+        '.json',
+        '.xml',
+        '.yaml',
+        '.yml',
+        '.pdf',
+        '.doc',
+        '.docx',
+        '.xls',
+        '.xlsx',
+        '.ppt',
+        '.pptx',
+        '.odt',
+        '.ods',
+        '.odp',
+        '.pages',
+        '.numbers',
+        '.key',
+        '.epub',
+        '.png',
+        '.jpg',
+        '.jpeg',
+        '.gif',
+        '.webp',
+        '.svg',
+        '.heic',
+        '.bmp',
+        '.tif',
+        '.tiff',
+        '.mp4',
+        '.mov',
+        '.m4v',
+        '.webm',
+        '.mkv',
+        '.avi',
+        '.mp3',
+        '.wav',
+        '.m4a',
+        '.aac',
+        '.ogg',
+        '.flac',
+    }
+)
 
 # Folders that are really programs or installers on macOS: "opening" one runs it. Only reveal.
-BUNDLE_EXTS = frozenset({
-    ".app", ".bundle", ".framework", ".pkg", ".mpkg", ".workflow", ".action", ".prefpane", ".kext",
-    ".plugin", ".appex", ".saver", ".qlgenerator", ".mdimporter", ".xpc", ".terminal",
-})
+BUNDLE_EXTS = frozenset(
+    {
+        '.app',
+        '.bundle',
+        '.framework',
+        '.pkg',
+        '.mpkg',
+        '.workflow',
+        '.action',
+        '.prefpane',
+        '.kext',
+        '.plugin',
+        '.appex',
+        '.saver',
+        '.qlgenerator',
+        '.mdimporter',
+        '.xpc',
+        '.terminal',
+    }
+)
 
 
 class LocalOpenError(ValueError):
@@ -53,13 +115,13 @@ class LocalOpenError(ValueError):
 
 
 def _clean(raw: str) -> str:
-    p = str(raw or "").strip().strip("`'\"<>")
-    if p.lower().startswith("file:"):
+    p = str(raw or '').strip().strip('`\'"<>')
+    if p.lower().startswith('file:'):
         p = urllib.parse.unquote(p[5:])
-        if p.startswith("//"):                       # file://host/path -> /path
-            cut = p.find("/", 2)
-            p = p[cut:] if cut >= 0 else ""
-        if len(p) > 2 and p[0] == "/" and p[2] == ":":   # /C:/x -> C:/x
+        if p.startswith('//'):  # file://host/path -> /path
+            cut = p.find('/', 2)
+            p = p[cut:] if cut >= 0 else ''
+        if len(p) > 2 and p[0] == '/' and p[2] == ':':  # /C:/x -> C:/x
             p = p[1:]
     return os.path.expanduser(p)
 
@@ -76,13 +138,13 @@ def resolve_target(raw: str, roots=None) -> Path:
     """
     p = _clean(raw)
     if not p or not os.path.isabs(p):
-        raise LocalOpenError("not_absolute")
+        raise LocalOpenError('not_absolute')
     target = Path(p).resolve()
     allowed = [Path(r).resolve() for r in (roots or [Path.home()]) if r]
     if not any(_inside(target, r) for r in allowed):
-        raise LocalOpenError("outside")
+        raise LocalOpenError('outside')
     if not target.exists():
-        raise LocalOpenError("missing")
+        raise LocalOpenError('missing')
     return target
 
 
@@ -90,30 +152,38 @@ def plan(target: Path) -> str:
     """'open' (default app) or 'reveal' (show it selected in Finder / Explorer)."""
     ext = target.suffix.lower()
     if target.is_dir():
-        return "reveal" if ext in BUNDLE_EXTS else "open"
-    return "open" if ext in OPEN_EXTS else "reveal"
+        return 'reveal' if ext in BUNDLE_EXTS else 'open'
+    return 'open' if ext in OPEN_EXTS else 'reveal'
 
 
 def can_launch() -> bool:
     """This machine has something to open a file with. macOS and Windows always do. A Linux box needs `xdg-open`
     AND a desktop session: a server reached over SSH has neither, and a link there would open nothing."""
-    if sys.platform == "darwin" or sys.platform.startswith("win"):
+    if sys.platform == 'darwin' or sys.platform.startswith('win'):
         return True
-    return bool(shutil.which("xdg-open")) and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return bool(shutil.which('xdg-open')) and bool(
+        os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')
+    )
 
 
 def launch(action: str, target: Path) -> None:
     """Hand the path to the OS. Returns at once; the app opens on its own."""
     s = str(target)
-    if sys.platform == "darwin":
-        cmd = ["open", "-R", s] if action == "reveal" else ["open", s]
-    elif sys.platform.startswith("win"):
-        if action == "open":
+    if sys.platform == 'darwin':
+        cmd = ['open', '-R', s] if action == 'reveal' else ['open', s]
+    elif sys.platform.startswith('win'):
+        if action == 'open':
             os.startfile(s)  # noqa: S606 - type already limited by plan()
             return
-        cmd = ["explorer", "/select," + s]
+        cmd = ['explorer', '/select,' + s]
     else:
-        cmd = ["xdg-open", s if action == "open" else str(target.parent)]
+        cmd = ['xdg-open', s if action == 'open' else str(target.parent)]
     # Naota on Windows runs with no console: without the flag a child can flash a black console window (winproc.py).
-    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     close_fds=True, creationflags=winproc.no_window())
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=winproc.no_window(),
+    )

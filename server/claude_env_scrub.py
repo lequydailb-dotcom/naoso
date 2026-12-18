@@ -10,36 +10,39 @@ claude_secret_hook.py, this wraps `ClaudeSDK._options` from outside. `claude_cli
 Claude engine, before the secret hook (that one must stay the outermost wrapper). A qualified trial profile
 (`trial_profile`) builds its own options and is left untouched.
 """
+
 from __future__ import annotations
 
-_MARK = "_naota_env_scrub"
+_MARK = '_naota_env_scrub'
 
 
 def add_to_options(opts):
     """Blank Naota's own secrets in built ClaudeAgentOptions, keeping every other override. Returns `opts`."""
-    if opts is None or not hasattr(opts, "env"):
+    if opts is None or not hasattr(opts, 'env'):
         return opts
     import child_env
+
     blank = child_env.blanked()
     if blank:
-        opts.env = {**(getattr(opts, "env", None) or {}), **blank}
+        opts.env = {**(getattr(opts, 'env', None) or {}), **blank}
     return opts
 
 
 def install() -> bool:
     """Wrap ClaudeSDK._options once. Idempotent."""
     import claude_sdk_engine as eng
+
     cls = eng.ClaudeSDK
     f = cls._options
     while f is not None:
         if getattr(f, _MARK, False):
             return True
-        f = getattr(f, "__wrapped__", None)
+        f = getattr(f, '__wrapped__', None)
     original = cls._options
 
     def _options(self):
         opts = original(self)
-        if getattr(self, "trial_profile", None) is not None:
+        if getattr(self, 'trial_profile', None) is not None:
             return opts
         try:
             return add_to_options(opts)

@@ -16,12 +16,13 @@ Stored in settings.json under "vault_tree", one entry per brain:
 - A folder renamed or deleted through Naota (/files/rename, /files/delete) takes its entries along (`moved`): a pinned
   "Wiki" renamed "03 - Wiki" stays pinned, and so does every saved folder inside it.
 """
+
 from __future__ import annotations
 
 from pathlib import Path
 
-SETTINGS_KEY = "vault_tree"
-FIELDS = ("pinned", "open")
+SETTINGS_KEY = 'vault_tree'
+FIELDS = ('pinned', 'open')
 MAX_ITEMS = 50
 MAX_PATH = 1024
 
@@ -34,11 +35,11 @@ def clean_paths(raw) -> list:
     for x in raw:
         if not isinstance(x, str):
             continue
-        path = x.strip().replace("\\", "/").strip("/")
-        if not path or len(path) > MAX_PATH or "\0" in path:
+        path = x.strip().replace('\\', '/').strip('/')
+        if not path or len(path) > MAX_PATH or '\0' in path:
             continue
-        parts = path.split("/")
-        if any(seg.strip() in ("", ".", "..") for seg in parts):
+        parts = path.split('/')
+        if any(seg.strip() in ('', '.', '..') for seg in parts):
             continue
         if path in seen:
             continue
@@ -90,10 +91,10 @@ def moved(settings, brain_root, old, new=None):
     for field in FIELDS:
         rows = []
         for path in prefs[field]:
-            if path == old_rel or path.startswith(old_rel + "/"):
+            if path == old_rel or path.startswith(old_rel + '/'):
                 changed = True
                 if new_rel:
-                    rows.append(new_rel + path[len(old_rel):])
+                    rows.append(new_rel + path[len(old_rel) :])
             else:
                 rows.append(path)
         out[field] = rows
@@ -105,8 +106,8 @@ def _rel_inside(root: Path, target) -> str:
     try:
         rel = Path(target).relative_to(root)
     except (ValueError, TypeError):
-        return ""
-    return "" if str(rel) == "." else str(rel).replace("\\", "/")
+        return ''
+    return '' if str(rel) == '.' else str(rel).replace('\\', '/')
 
 
 def _is_dir_inside(root: Path, rel: str) -> bool:

@@ -1,4 +1,5 @@
 """Real Windows executable-file guards; own files, no CLI/model/account execution."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import hashlib
@@ -14,6 +15,7 @@ from unittest.mock import patch
 class NativeImageGuardTests(unittest.TestCase):
     def setUp(self):
         import improvement_native_image as image
+
         self.image = image
         self.temp = tempfile.TemporaryDirectory(prefix='image-guard-')
         self.addCleanup(self.temp.cleanup)
@@ -28,8 +30,12 @@ class NativeImageGuardTests(unittest.TestCase):
 
     def junction(self, path, target):
         self.assertTrue(path.is_relative_to(self.root) and target.is_relative_to(self.root))
-        process = subprocess.run(['cmd.exe', '/c', 'mklink', '/J', str(path), str(target)],
-            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+        process = subprocess.run(
+            ['cmd.exe', '/c', 'mklink', '/J', str(path), str(target)],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=10,
+        )
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertTrue(path.is_junction())
 
@@ -114,8 +120,10 @@ class NativeImageGuardTests(unittest.TestCase):
             return original(path)
 
         try:
-            with patch.object(self.image, '_open', side_effect=changed), \
-                    self.assertRaisesRegex(ValueError, 'reparse'):
+            with (
+                patch.object(self.image, '_open', side_effect=changed),
+                self.assertRaisesRegex(ValueError, 'reparse'),
+            ):
                 self.guard()
         finally:
             if state['swapped']:
@@ -123,7 +131,9 @@ class NativeImageGuardTests(unittest.TestCase):
                 held.rename(parent)
 
     def test_hash_reads_the_retained_handle_instead_of_reopening_a_path(self):
-        with patch.object(Path, 'read_bytes', side_effect=AssertionError('Path hash is not retained-handle proof')):
+        with patch.object(
+            Path, 'read_bytes', side_effect=AssertionError('Path hash is not retained-handle proof')
+        ):
             with self.guard() as guard:
                 self.assertEqual(guard.snapshot()['sha256'], self.digest)
 
@@ -168,6 +178,7 @@ class NativeImageGuardTests(unittest.TestCase):
 
     def test_entry_failure_releases_handles_without_requiring_an_exit_call(self):
         import stat
+
         guard = self.guard()
         try:
             self.path.chmod(stat.S_IREAD)
@@ -182,6 +193,7 @@ class NativeImageGuardTests(unittest.TestCase):
 
     def test_entry_cleanup_failure_retains_guard_on_exception_for_retry(self):
         import stat
+
         guard = self.guard()
         try:
             self.path.chmod(stat.S_IREAD)
@@ -207,6 +219,7 @@ class NativeImageGuardTests(unittest.TestCase):
 
     def test_snapshot_detects_metadata_drift_but_does_not_claim_mutation_exclusion(self):
         import stat
+
         with self.guard() as guard:
             try:
                 self.path.chmod(stat.S_IREAD)
@@ -237,11 +250,15 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
     guard = NativeImageGuardTests.guard
 
     def compare(self, guard, handle):
-        self.assertTrue(callable(getattr(guard, 'compare_file_handle', None)), 'public borrowed-handle comparison missing')
+        self.assertTrue(
+            callable(getattr(guard, 'compare_file_handle', None)),
+            'public borrowed-handle comparison missing',
+        )
         return guard.compare_file_handle(handle)
 
     def borrowed(self, path=None):
         import msvcrt
+
         stream = open(path or self.path, 'rb', buffering=0)
         self.addCleanup(stream.close)
         return stream, msvcrt.get_osfhandle(stream.fileno())
@@ -250,10 +267,23 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
         stream, handle = self.borrowed()
         stream.seek(7)
         with self.guard() as guard:
-            with patch.object(Path, 'read_bytes', side_effect=AssertionError('comparison must not reopen bytes')):
+            with patch.object(
+                Path, 'read_bytes', side_effect=AssertionError('comparison must not reopen bytes')
+            ):
                 value = self.compare(guard, handle)
-            self.assertEqual(set(value), {'matches', 'selected', 'actual', 'proof_basis',
-                'metadata_mutation_exclusion', 'debug_event_origin', 'loaded_image_identity', 'comprehension'})
+            self.assertEqual(
+                set(value),
+                {
+                    'matches',
+                    'selected',
+                    'actual',
+                    'proof_basis',
+                    'metadata_mutation_exclusion',
+                    'debug_event_origin',
+                    'loaded_image_identity',
+                    'comprehension',
+                },
+            )
             self.assertIs(value['matches'], True)
             for item in (value['selected'], value['actual']):
                 self.assertEqual(set(item), {'volume_serial_64', 'file_id_128', 'sha256', 'size'})
@@ -261,8 +291,15 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
                 self.assertRegex(item['file_id_128'], '^[0-9a-f]{32}$')
                 self.assertEqual(item['sha256'], self.digest)
                 self.assertEqual(item['size'], 17)
-            self.assertEqual(value['proof_basis'], 'observed_borrowed_file_identity_and_reopened_sha256')
-            for key in ('metadata_mutation_exclusion', 'debug_event_origin', 'loaded_image_identity', 'comprehension'):
+            self.assertEqual(
+                value['proof_basis'], 'observed_borrowed_file_identity_and_reopened_sha256'
+            )
+            for key in (
+                'metadata_mutation_exclusion',
+                'debug_event_origin',
+                'loaded_image_identity',
+                'comprehension',
+            ):
                 self.assertEqual(value[key], 'unknown')
             value['selected']['sha256'] = 'changed'
             value['actual']['file_id_128'] = 'changed'
@@ -299,28 +336,52 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
         guard = self.guard()
         try:
             with patch.object(self.image, '_close', side_effect=OSError('close failed')):
-                with self.assertRaises(OSError): guard.close()
+                with self.assertRaises(OSError):
+                    guard.close()
             with self.assertRaisesRegex(ValueError, 'closed'):
                 self.compare(guard, handle)
-        finally: guard.close()
+        finally:
+            guard.close()
 
     def test_invalid_numeric_and_closed_handles_refuse_before_read(self):
         import ctypes
+
         stream, closed = self.borrowed()
         stream.close()
-        with self.guard() as guard, patch.object(self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')):
-            for handle in (True, False, 0, -1, None, '123', 1 << 100, ctypes.c_void_p(-1).value, closed):
+        with (
+            self.guard() as guard,
+            patch.object(
+                self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')
+            ),
+        ):
+            for handle in (
+                True,
+                False,
+                0,
+                -1,
+                None,
+                '123',
+                1 << 100,
+                ctypes.c_void_p(-1).value,
+                closed,
+            ):
                 with self.subTest(handle=handle), self.assertRaises((ValueError, OSError)):
                     self.compare(guard, handle)
 
     def test_pipe_and_character_handles_refuse_before_read(self):
         import msvcrt
+
         read_fd, write_fd = os.pipe()
         self.addCleanup(os.close, write_fd)
         self.addCleanup(os.close, read_fd)
         nul = open('NUL', 'rb', buffering=0)
         self.addCleanup(nul.close)
-        with self.guard() as guard, patch.object(self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')):
+        with (
+            self.guard() as guard,
+            patch.object(
+                self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')
+            ),
+        ):
             for handle in (msvcrt.get_osfhandle(read_fd), msvcrt.get_osfhandle(nul.fileno())):
                 with self.subTest(handle=handle), self.assertRaisesRegex(ValueError, 'kind'):
                     self.compare(guard, handle)
@@ -328,17 +389,30 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
     def test_directory_and_reparse_metadata_refuse_before_read(self):
         handle = self.image._open(self.path.parent)
         self.addCleanup(self.image._close, handle)
-        with self.guard() as guard, patch.object(self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')):
+        with (
+            self.guard() as guard,
+            patch.object(
+                self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')
+            ),
+        ):
             with self.assertRaisesRegex(ValueError, 'kind'):
                 self.compare(guard, handle)
         _, handle = self.borrowed()
         original = self.image._info
+
         def reparse(h):
             value = original(h)
-            if h == handle: value.attributes |= 0x400
+            if h == handle:
+                value.attributes |= 0x400
             return value
-        with self.guard() as guard, patch.object(self.image, '_info', side_effect=reparse), \
-                patch.object(self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')):
+
+        with (
+            self.guard() as guard,
+            patch.object(self.image, '_info', side_effect=reparse),
+            patch.object(
+                self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')
+            ),
+        ):
             with self.assertRaisesRegex(ValueError, 'reparse|kind'):
                 self.compare(guard, handle)
 
@@ -347,8 +421,12 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
         with self.guard() as guard:
             handle = kernel.CreateFileW(str(self.path), 0x80, 1, None, 3, 0x02200000, None)
             self.addCleanup(self.image._close, handle)
-            with patch.object(kernel, 'ReadFile', side_effect=AssertionError('unsafe read')), \
-                    patch.object(kernel, 'ReOpenFile', side_effect=AssertionError('must refuse before reopening')):
+            with (
+                patch.object(kernel, 'ReadFile', side_effect=AssertionError('unsafe read')),
+                patch.object(
+                    kernel, 'ReOpenFile', side_effect=AssertionError('must refuse before reopening')
+                ),
+            ):
                 with self.assertRaisesRegex((ValueError, OSError), 'read'):
                     self.compare(guard, handle)
 
@@ -358,95 +436,130 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
             handle = kernel.CreateFileW(str(self.path), 0x80000000, 1, None, 3, 0x42200000, None)
             self.addCleanup(self.image._close, handle)
             original = kernel.ReadFile
+
             def safe(h, *args):
-                if h == handle: raise AssertionError('async borrowed read is unsafe')
+                if h == handle:
+                    raise AssertionError('async borrowed read is unsafe')
                 return original(h, *args)
+
             with patch.object(kernel, 'ReadFile', side_effect=safe):
                 self.assertTrue(self.compare(guard, handle)['matches'])
 
     def test_empty_and_oversize_disk_files_refuse_before_read(self):
         for size in (0, 512 * 1024 * 1024 + 1):
             path = self.root / ('size-%d.bin' % size)
-            with path.open('wb') as stream: stream.truncate(size)
+            with path.open('wb') as stream:
+                stream.truncate(size)
             _, handle = self.borrowed(path)
-            with self.guard() as guard, patch.object(self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')):
+            with (
+                self.guard() as guard,
+                patch.object(
+                    self.image._kernel(), 'ReadFile', side_effect=AssertionError('unsafe read')
+                ),
+            ):
                 with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'size'):
                     self.compare(guard, handle)
 
     def test_read_failure_restores_cursor_and_keeps_caller_handle(self):
         import ctypes
+
         stream, handle = self.borrowed()
         stream.seek(4)
+
         def failed(*args):
             ctypes.set_last_error(5)
             return 0
-        with self.guard() as guard, patch.object(self.image._kernel(), 'ReadFile', side_effect=failed):
-            with self.assertRaises(OSError): self.compare(guard, handle)
+
+        with (
+            self.guard() as guard,
+            patch.object(self.image._kernel(), 'ReadFile', side_effect=failed),
+        ):
+            with self.assertRaises(OSError):
+                self.compare(guard, handle)
         self.assertEqual(stream.tell(), 4)
         self.assertEqual(stream.read(), b'D_INERT_BYTES')
 
     def test_private_reader_seek_failure_cannot_return_attestation_or_move_borrowed_cursor(self):
         import ctypes
+
         stream, handle = self.borrowed()
         stream.seek(7)
         with self.guard() as guard:
             kernel = self.image._kernel()
             original = kernel.SetFilePointerEx
+
             def unseekable(h, *args):
                 self.assertNotEqual(h, handle, 'borrowed cursor must never be queried or changed')
                 ctypes.set_last_error(1)
                 return 0
-            with patch.object(kernel, 'SetFilePointerEx', side_effect=unseekable), \
-                    patch.object(kernel, 'ReadFile', side_effect=AssertionError('unsafe read')):
-                with self.assertRaises(OSError): self.compare(guard, handle)
+
+            with (
+                patch.object(kernel, 'SetFilePointerEx', side_effect=unseekable),
+                patch.object(kernel, 'ReadFile', side_effect=AssertionError('unsafe read')),
+            ):
+                with self.assertRaises(OSError):
+                    self.compare(guard, handle)
         self.assertFalse(stream.closed)
         self.assertEqual(stream.tell(), 7)
 
     def test_actual_metadata_drift_during_read_refuses_and_restores_cursor(self):
         import stat
+
         foreign = self.root / 'foreign.exe'
         foreign.write_bytes(b'OWNED_INERT_BYTES')
         stream, handle = self.borrowed(foreign)
         stream.seek(3)
         kernel = self.image._kernel()
         original = kernel.ReadFile
+
         def drift(h, *args):
             value = original(h, *args)
             foreign.chmod(stat.S_IREAD)
             return value
+
         try:
             with self.guard() as guard, patch.object(kernel, 'ReadFile', side_effect=drift):
-                with self.assertRaisesRegex(ValueError, 'changed'): self.compare(guard, handle)
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    self.compare(guard, handle)
             self.assertEqual(stream.tell(), 3)
-        finally: foreign.chmod(stat.S_IREAD | stat.S_IWRITE)
+        finally:
+            foreign.chmod(stat.S_IREAD | stat.S_IWRITE)
 
     def test_guard_metadata_drift_before_or_during_comparison_refuses(self):
         import stat
+
         foreign = self.root / 'foreign.exe'
         foreign.write_bytes(b'OWNED_INERT_BYTES')
         _, handle = self.borrowed(foreign)
         kernel = self.image._kernel()
         original = kernel.ReadFile
+
         def drift(h, *args):
             value = original(h, *args)
             self.path.chmod(stat.S_IREAD)
             return value
+
         with self.guard() as guard:
             try:
                 self.path.chmod(stat.S_IREAD)
-                with self.assertRaisesRegex(ValueError, 'changed'): self.compare(guard, handle)
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    self.compare(guard, handle)
                 self.path.chmod(stat.S_IREAD | stat.S_IWRITE)
                 with patch.object(kernel, 'ReadFile', side_effect=drift):
-                    with self.assertRaisesRegex(ValueError, 'changed'): self.compare(guard, handle)
-            finally: self.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+                    with self.assertRaisesRegex(ValueError, 'changed'):
+                        self.compare(guard, handle)
+            finally:
+                self.path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
     def test_private_reader_failed_close_retains_retryable_guard_ownership(self):
         stream, handle = self.borrowed()
         guard = self.guard()
         failed = []
+
         def close_failed(h):
             failed.append(h)
             raise OSError('private_reader_close_failed')
+
         try:
             with patch.object(self.image, '_close', side_effect=close_failed):
                 with self.assertRaisesRegex(OSError, 'private_reader_close_failed') as caught:
@@ -458,24 +571,34 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
                 self.compare(guard, handle)
             guard.close()
             self.assertEqual(stream.read(), b'OWNED_INERT_BYTES')
-        finally: guard.close()
+        finally:
+            guard.close()
 
     def test_granted_access_query_failure_refuses_without_reopening(self):
         _, handle = self.borrowed()
-        with self.guard() as guard, \
-                patch.object(self.image._objects(), 'NtQueryObject', return_value=0x103), \
-                patch.object(self.image._kernel(), 'ReOpenFile', side_effect=AssertionError('unsafe reopen')):
-            with self.assertRaises(OSError): self.compare(guard, handle)
+        with (
+            self.guard() as guard,
+            patch.object(self.image._objects(), 'NtQueryObject', return_value=0x103),
+            patch.object(
+                self.image._kernel(), 'ReOpenFile', side_effect=AssertionError('unsafe reopen')
+            ),
+        ):
+            with self.assertRaises(OSError):
+                self.compare(guard, handle)
 
     def test_reopen_failure_preserves_caller_and_guard(self):
         import ctypes
+
         stream, handle = self.borrowed()
+
         def failed(*args):
             ctypes.set_last_error(5)
             return ctypes.c_void_p(-1).value
+
         with self.guard() as guard:
             with patch.object(self.image._kernel(), 'ReOpenFile', side_effect=failed):
-                with self.assertRaises(OSError): self.compare(guard, handle)
+                with self.assertRaises(OSError):
+                    self.compare(guard, handle)
             self.assertTrue(self.compare(guard, handle)['matches'])
         self.assertEqual(stream.read(), b'OWNED_INERT_BYTES')
 
@@ -485,17 +608,26 @@ class NativeBorrowedFileComparisonTests(unittest.TestCase):
         kernel = self.image._kernel()
         with self.guard() as guard:
             with patch.object(kernel, 'GetFileInformationByHandleEx', return_value=0):
-                with self.assertRaises(OSError): self.compare(guard, handle)
+                with self.assertRaises(OSError):
+                    self.compare(guard, handle)
             original_read, original_info = kernel.ReadFile, self.image._info
             state = {'read': False}
+
             def read(*args):
                 state['read'] = True
                 return original_read(*args)
+
             def info(h):
-                if h == handle and state['read']: raise OSError('post_read_metadata_failed')
+                if h == handle and state['read']:
+                    raise OSError('post_read_metadata_failed')
                 return original_info(h)
-            with patch.object(kernel, 'ReadFile', side_effect=read), patch.object(self.image, '_info', side_effect=info):
-                with self.assertRaisesRegex(OSError, 'post_read_metadata_failed'): self.compare(guard, handle)
+
+            with (
+                patch.object(kernel, 'ReadFile', side_effect=read),
+                patch.object(self.image, '_info', side_effect=info),
+            ):
+                with self.assertRaisesRegex(OSError, 'post_read_metadata_failed'):
+                    self.compare(guard, handle)
         self.assertEqual(stream.tell(), 5)
 
 

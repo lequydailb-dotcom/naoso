@@ -20,6 +20,7 @@ This module holds the pieces both paths now share:
 Section names stay Vietnamese: they are content inside the user's brain, read by people and
 models, not identifiers.
 """
+
 from __future__ import annotations
 
 import re
@@ -27,19 +28,19 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 # Owner rules: never evicted, never rewritten by self-learning. Lives in the agent's
 # memory file (memory/agents/<slug>/MEMORY.md), which is loaded into every run of the agent.
-OWNER_RULES_HEADER = "## Luật chủ dặn"
+OWNER_RULES_HEADER = '## Luật chủ dặn'
 # Additions the learn engine makes to an agent body. Naota-managed, capped.
-LEARNED_ADDITIONS_HEADER = "## Bổ sung (tự học)"
+LEARNED_ADDITIONS_HEADER = '## Bổ sung (tự học)'
 LEARNED_ADDITIONS_MAX = 20
 
-RULE_MARKER_RE = re.compile(r"^[ \t]*NAOTA_RULE:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
+RULE_MARKER_RE = re.compile(r'^[ \t]*NAOTA_RULE:[ \t]*(.+?)[ \t]*$', re.MULTILINE)
 RULES_PER_TURN = 3
 RULE_MAX_CHARS = 300
 
 
 def normalize(line: str) -> str:
     """Dedupe key: drop punctuation, spacing and bullet marks, ignore case."""
-    return re.sub(r"\W+", "", line or "").casefold()
+    return re.sub(r'\W+', '', line or '').casefold()
 
 
 def _section_end(lines: List[str], i0: int) -> int:
@@ -57,7 +58,7 @@ def _section_end(lines: List[str], i0: int) -> int:
     i, seen_bullet = i0 + 1, False
     while i < len(lines):
         s = lines[i].strip()
-        if s.startswith("- "):
+        if s.startswith('- '):
             seen_bullet = True
         elif s or seen_bullet:
             break
@@ -71,21 +72,26 @@ def split_section(text: str, header: str) -> Tuple[List[str], List[str], List[st
     See `_section_end` for where the section stops. Every line after it comes back in the third
     part untouched (leading blank lines dropped), so nothing the owner wrote there is lost.
     """
-    lines = (text or "").splitlines()
+    lines = (text or '').splitlines()
     i0 = next((i for i, l in enumerate(lines) if l.strip() == header), None)
     if i0 is None:
         return lines, [], []
     i1 = _section_end(lines, i0)
-    bullets = [l.rstrip() for l in lines[i0 + 1:i1] if l.strip().startswith("- ")]
+    bullets = [l.rstrip() for l in lines[i0 + 1 : i1] if l.strip().startswith('- ')]
     after = lines[i1:]
     while after and not after[0].strip():
         after.pop(0)
     return lines[:i0], bullets, after
 
 
-def merge_bullets(text: str, header: str, items: Iterable[str],
-                  cap: Optional[int] = None, key: Optional[Callable[[str], str]] = None,
-                  refresh: bool = False) -> str:
+def merge_bullets(
+    text: str,
+    header: str,
+    items: Iterable[str],
+    cap: Optional[int] = None,
+    key: Optional[Callable[[str], str]] = None,
+    refresh: bool = False,
+) -> str:
     """Append `items` as bullets to the `header` section, creating it at the end if absent.
 
     Duplicates (by `normalize`) are skipped. `cap=None` keeps every bullet; a number keeps
@@ -99,15 +105,15 @@ def merge_bullets(text: str, header: str, items: Iterable[str],
     before, bullets, after = split_section(text, header)
 
     def same(line: str) -> str:
-        body = line[2:] if line.startswith("- ") else line
+        body = line[2:] if line.startswith('- ') else line
         return normalize(key(body) if key else body)
 
     seen = {same(b) for b in bullets}
     for item in items:
-        item = (item or "").strip()
+        item = (item or '').strip()
         if not item:
             continue
-        b = "- " + item
+        b = '- ' + item
         k = same(b)
         if k in seen:
             if not refresh:
@@ -119,10 +125,10 @@ def merge_bullets(text: str, header: str, items: Iterable[str],
         bullets = bullets[-cap:]
     while before and not before[-1].strip():
         before.pop()
-    out = before + ([""] if before else []) + [header] + bullets
+    out = before + ([''] if before else []) + [header] + bullets
     if after:
-        out += [""] + after
-    return "\n".join(out).strip()
+        out += [''] + after
+    return '\n'.join(out).strip()
 
 
 def extract_rules(out: str) -> Tuple[List[str], str]:
@@ -131,10 +137,10 @@ def extract_rules(out: str) -> Tuple[List[str], str]:
     The marker must leave the output: it flows on into `{{prev}}` of the next workflow step,
     into the chat bubble and into the voice.
     """
-    if not out or "NAOTA_RULE" not in out:
+    if not out or 'NAOTA_RULE' not in out:
         return [], out
     rules = [m.group(1).strip()[:RULE_MAX_CHARS] for m in RULE_MARKER_RE.finditer(out)]
-    cleaned = re.sub(r"\n{3,}", "\n\n", RULE_MARKER_RE.sub("", out)).strip()
+    cleaned = re.sub(r'\n{3,}', '\n\n', RULE_MARKER_RE.sub('', out)).strip()
     return [r for r in rules if r][:RULES_PER_TURN], cleaned
 
 
@@ -145,11 +151,11 @@ def owner_lines(text: str, managed_headers: Sequence[str]) -> List[str]:
     owner wrote after its bullets counts as the owner's and the guard notices when it goes.
     """
     managed = {h.strip() for h in managed_headers}
-    lines = (text or "").splitlines()
+    lines = (text or '').splitlines()
     out, i = [], 0
     while i < len(lines):
         s = lines[i].strip()
-        if lines[i].startswith("## ") and s in managed:
+        if lines[i].startswith('## ') and s in managed:
             i = _section_end(lines, i)
             continue
         if s:

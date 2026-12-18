@@ -3,6 +3,7 @@
 The borrowed positive stream is explicitly the unexecuted storage control from
 CompositionTests. No account/model/CLI invocation or registry is introduced.
 """
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -20,12 +21,23 @@ import turn_context
 
 class ComposeMetadataTests(unittest.TestCase):
     def test_actual_usage_identity_accepts_only_the_closed_composer_purpose_pair(self):
-        value = {'experiment_id': 'compose-experiment', 'operation_id': 'compose-operation', 'attempt': 1,
-            'execution_id': 'improvement_operation:compose-operation', 'role': 'composer',
-            'purpose': 'improve_compose', 'learning_origin': 'compose'}
+        value = {
+            'experiment_id': 'compose-experiment',
+            'operation_id': 'compose-operation',
+            'attempt': 1,
+            'execution_id': 'improvement_operation:compose-operation',
+            'role': 'composer',
+            'purpose': 'improve_compose',
+            'learning_origin': 'compose',
+        }
         self.assertEqual(turn_context.execution_metadata(value), value)
-        for change in ({'purpose': 'improve_propose'}, {'purpose': 'improve_evaluate'}, {'role': 'improver'},
-                       {'trial_id': 'foreign-trial'}, {'native_ready': True}):
+        for change in (
+            {'purpose': 'improve_propose'},
+            {'purpose': 'improve_evaluate'},
+            {'role': 'improver'},
+            {'trial_id': 'foreign-trial'},
+            {'native_ready': True},
+        ):
             with self.subTest(change=change):
                 self.assertIsNone(turn_context.execution_metadata({**value, **change}))
 
@@ -47,12 +59,20 @@ class CompositionBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     def read_draft_in(self, connection, candidate):
         authoring = self.execution.plans.authoring
-        state = authoring._state(connection, self.owner, candidate['experiment_id'], candidate['target_id'],
-            candidate['base_revision_id'], candidate['base_hash'])
+        state = authoring._state(
+            connection,
+            self.owner,
+            candidate['experiment_id'],
+            candidate['target_id'],
+            candidate['base_revision_id'],
+            candidate['base_hash'],
+        )
         observed, raw = authoring.observe(self.owner, state['target'])
         return authoring.read_proposal(connection, self.owner, candidate, state, observed, raw)
 
-    async def test_missing_durable_decision_or_observation_refuses_the_composed_proposal_reader(self):
+    async def test_missing_durable_decision_or_observation_refuses_the_composed_proposal_reader(
+        self,
+    ):
         service = self.service()
         self.raw = json.dumps(self.output(), ensure_ascii=False)
         result = await self.compose(service)
@@ -60,10 +80,15 @@ class CompositionBoundaryTests(unittest.IsolatedAsyncioTestCase):
         candidate = self.rows('improvement_skill_candidates')[-1]
         self.read_draft(candidate)
         with closing(self.store._conn()) as connection:
-            event = connection.execute("SELECT result_json FROM improvement_events WHERE operation='native_image_decision' LIMIT 1").fetchone()
+            event = connection.execute(
+                "SELECT result_json FROM improvement_events WHERE operation='native_image_decision' LIMIT 1"
+            ).fetchone()
             decision = json.loads(event[0])['blob_hashes'][0]
-            observation = connection.execute('SELECT blob_hashes_json FROM improvement_operation_observations '
-                'WHERE operation_id=? ORDER BY sequence LIMIT 1', (result['operation_id'],)).fetchone()
+            observation = connection.execute(
+                'SELECT blob_hashes_json FROM improvement_operation_observations '
+                'WHERE operation_id=? ORDER BY sequence LIMIT 1',
+                (result['operation_id'],),
+            ).fetchone()
             observation = json.loads(observation[0])[0]
         for kind, digest in (('decision', decision), ('observation', observation)):
             path = self.assets.blobs._path(self.owner.brain_id, digest)
@@ -80,10 +105,23 @@ class CompositionBoundaryTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 path.write_bytes(ciphertext)
         self.read_draft(candidate)
-        class RollbackControl(Exception): pass
-        for column, value in (('mirror_ref', 'foreign-compose-call'), ('model', 'foreign-compose-model')):
-            with self.subTest(column=column), self.assertRaises(RollbackControl), self.store._Tx(self.store) as connection:
-                connection.execute('UPDATE agent_calls SET ' + column + '=? WHERE purpose=?', (value, 'improve_compose'))
+
+        class RollbackControl(Exception):
+            pass
+
+        for column, value in (
+            ('mirror_ref', 'foreign-compose-call'),
+            ('model', 'foreign-compose-model'),
+        ):
+            with (
+                self.subTest(column=column),
+                self.assertRaises(RollbackControl),
+                self.store._Tx(self.store) as connection,
+            ):
+                connection.execute(
+                    'UPDATE agent_calls SET ' + column + '=? WHERE purpose=?',
+                    (value, 'improve_compose'),
+                )
                 with self.assertRaises(admission.DENIED):
                     self.read_draft_in(connection, candidate)
                 raise RollbackControl()
@@ -102,6 +140,7 @@ class CompositionBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_close_drains_cancelled_slow_verifier_and_refuses_post_close_creation(self):
         service = self.service()
         entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+
         def slow_verifier(adapter):
             entered.set()
             try:
@@ -110,14 +149,20 @@ class CompositionBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 return {'supported': True, 'capability_hash': 'c' * 64}
             finally:
                 exited.set()
+
         with patch.object(ClaudeOperationAdapter, 'verify', slow_verifier):
             task = asyncio.create_task(self.compose(service))
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 5), 'Actual admission must reach verifier seam')
+                self.assertTrue(
+                    await asyncio.to_thread(entered.wait, 5),
+                    'Actual admission must reach verifier seam',
+                )
                 task.cancel()
                 closing_task = asyncio.create_task(service.close())
                 await asyncio.sleep(0.05)
-                self.assertFalse(closing_task.done(), 'Close must retain the actual blocked verifier owner')
+                self.assertFalse(
+                    closing_task.done(), 'Close must retain the actual blocked verifier owner'
+                )
                 self.assertFalse(exited.is_set())
             finally:
                 release.set()
@@ -131,4 +176,5 @@ class CompositionBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assert_no_composition()
 
 
-if __name__ == '__main__': unittest.main()
+if __name__ == '__main__':
+    unittest.main()

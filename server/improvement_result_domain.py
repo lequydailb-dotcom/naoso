@@ -5,7 +5,10 @@ accepted by product consumers, even if malformed or labelled production. Future
 qualification owners must also bind immutable M0 session/attempt/call records on
 publication and cold read; this preliminary marker fence cannot detect omission.
 """
-NATIVE_GATES = frozenset(('native_trace', 'native_authorization', 'native_qualification', 'native_input_delivery'))
+
+NATIVE_GATES = frozenset(
+    ('native_trace', 'native_authorization', 'native_qualification', 'native_input_delivery')
+)
 
 
 def require_product_report(report):

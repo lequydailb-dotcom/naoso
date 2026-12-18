@@ -5,6 +5,7 @@ it can attest a launch. Sharing does not exclude metadata-only mutation; a fresh
 snapshot detects observed drift but does not prove future loaded-image identity.
 No account configuration or model input enters here.
 """
+
 from __future__ import annotations
 
 import ctypes
@@ -18,10 +19,18 @@ import threading
 
 
 class _FileInfo(ctypes.Structure):
-    _fields_ = [('attributes', wintypes.DWORD), ('creation', wintypes.FILETIME),
-        ('access', wintypes.FILETIME), ('write', wintypes.FILETIME), ('volume', wintypes.DWORD),
-        ('size_high', wintypes.DWORD), ('size_low', wintypes.DWORD), ('links', wintypes.DWORD),
-        ('index_high', wintypes.DWORD), ('index_low', wintypes.DWORD)]
+    _fields_ = [
+        ('attributes', wintypes.DWORD),
+        ('creation', wintypes.FILETIME),
+        ('access', wintypes.FILETIME),
+        ('write', wintypes.FILETIME),
+        ('volume', wintypes.DWORD),
+        ('size_high', wintypes.DWORD),
+        ('size_low', wintypes.DWORD),
+        ('links', wintypes.DWORD),
+        ('index_high', wintypes.DWORD),
+        ('index_low', wintypes.DWORD),
+    ]
 
 
 class _FileIdInfo(ctypes.Structure):
@@ -30,9 +39,13 @@ class _FileIdInfo(ctypes.Structure):
 
 class _ObjectBasicInfo(ctypes.Structure):
     # PUBLIC_OBJECT_BASIC_INFORMATION, including all ten reserved ULONGs.
-    _fields_ = [('attributes', wintypes.ULONG), ('granted_access', wintypes.ULONG),
-        ('handle_count', wintypes.ULONG), ('pointer_count', wintypes.ULONG),
-        ('reserved', wintypes.ULONG * 10)]
+    _fields_ = [
+        ('attributes', wintypes.ULONG),
+        ('granted_access', wintypes.ULONG),
+        ('handle_count', wintypes.ULONG),
+        ('pointer_count', wintypes.ULONG),
+        ('reserved', wintypes.ULONG * 10),
+    ]
 
 
 @lru_cache(maxsize=1)
@@ -40,8 +53,13 @@ def _objects():
     if os.name != 'nt':
         raise OSError('native_image_windows_required')
     native = ctypes.WinDLL('ntdll')
-    native.NtQueryObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
-        wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    native.NtQueryObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
     native.NtQueryObject.restype = wintypes.LONG
     return native
 
@@ -51,31 +69,63 @@ def _kernel():
     if os.name != 'nt':
         raise OSError('native_image_windows_required')
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_FileInfo)]
     kernel.GetFileInformationByHandle.restype = wintypes.BOOL
-    kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    kernel.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
     kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    kernel.GetVolumeInformationByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
-        wintypes.LPWSTR, wintypes.DWORD]
+    kernel.GetVolumeInformationByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
     kernel.GetVolumeInformationByHandleW.restype = wintypes.BOOL
-    kernel.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    kernel.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
     kernel.ReadFile.restype = wintypes.BOOL
     kernel.GetFileType.argtypes = [wintypes.HANDLE]
     kernel.GetFileType.restype = wintypes.DWORD
-    kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int,
-        ctypes.c_void_p, wintypes.DWORD]
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
     kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
     kernel.ReOpenFile.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
     kernel.ReOpenFile.restype = wintypes.HANDLE
-    kernel.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_longlong,
-        ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD]
+    kernel.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_longlong,
+        ctypes.POINTER(ctypes.c_longlong),
+        wintypes.DWORD,
+    ]
     kernel.SetFilePointerEx.restype = wintypes.BOOL
     return kernel
 
@@ -101,13 +151,23 @@ def _info(handle):
 
 
 def _identity(value):
-    return (value.volume, value.index_high, value.index_low, value.size_high, value.size_low,
-        value.attributes, value.write.dwHighDateTime, value.write.dwLowDateTime)
+    return (
+        value.volume,
+        value.index_high,
+        value.index_low,
+        value.size_high,
+        value.size_low,
+        value.attributes,
+        value.write.dwHighDateTime,
+        value.write.dwLowDateTime,
+    )
 
 
 def _file_id(handle):
     value = _FileIdInfo()
-    if not _kernel().GetFileInformationByHandleEx(handle, 18, ctypes.byref(value), ctypes.sizeof(value)):
+    if not _kernel().GetFileInformationByHandleEx(
+        handle, 18, ctypes.byref(value), ctypes.sizeof(value)
+    ):
         raise ctypes.WinError(ctypes.get_last_error())
     return {'volume_serial_64': value.volume, 'file_id_128': bytes(value.identifier).hex()}
 
@@ -121,14 +181,20 @@ def _file_observation(handle):
     size = (value.size_high << 32) | value.size_low
     if not 0 < size <= 512 * 1024 * 1024:
         raise ValueError('native_image_size_invalid')
-    metadata = _identity(value) + (value.creation.dwHighDateTime, value.creation.dwLowDateTime, value.links)
+    metadata = _identity(value) + (
+        value.creation.dwHighDateTime,
+        value.creation.dwLowDateTime,
+        value.links,
+    )
     return {**_file_id(handle), 'size': size}, metadata
 
 
 def _require_read_access(handle):
     value, returned = _ObjectBasicInfo(), wintypes.ULONG()
     # This object metadata query has no file I/O request or IO_STATUS_BLOCK.
-    status = _objects().NtQueryObject(handle, 0, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(returned))
+    status = _objects().NtQueryObject(
+        handle, 0, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(returned)
+    )
     if status != 0 or returned.value != ctypes.sizeof(value):
         raise OSError('native_image_read_access_unavailable')
     if not value.granted_access & 1:  # FILE_READ_DATA, not just FILE_READ_ATTRIBUTES.
@@ -151,7 +217,7 @@ def _hash_synchronous_reader(handle, size):
         total += count.value
         if total > size:
             raise ValueError('native_image_size_changed')
-        digest.update(buffer.raw[:count.value])
+        digest.update(buffer.raw[: count.value])
     if total != size:
         raise ValueError('native_image_size_changed')
     return digest.hexdigest()
@@ -181,8 +247,15 @@ class ImageReadGuard:
         if type(expected_hash) is not str or re.fullmatch('[0-9a-f]{64}', expected_hash) is None:
             raise ValueError('native_image_hash_invalid')
         path = Path(path)
-        if (not path.is_absolute() or len(path.drive) != 2 or path.drive[1] != ':'
-                or any(part in ('.', '..') or part.endswith((' ', '.')) or ':' in part for part in path.parts[1:])):
+        if (
+            not path.is_absolute()
+            or len(path.drive) != 2
+            or path.drive[1] != ':'
+            or any(
+                part in ('.', '..') or part.endswith((' ', '.')) or ':' in part
+                for part in path.parts[1:]
+            )
+        ):
             raise ValueError('native_image_path_unsupported')
         self._path = path
         try:
@@ -196,12 +269,22 @@ class ImageReadGuard:
                     raise ValueError('native_image_kind_invalid')
                 if _final_path(handle) != os.path.normcase(os.path.normpath(str(component))):
                     raise ValueError('native_image_namespace_changed')
-                self._bindings.append((component, (value.volume, value.index_high, value.index_low)))
+                self._bindings.append(
+                    (component, (value.volume, value.index_high, value.index_low))
+                )
             leaf = self._handles[-1]
             filesystem = ctypes.create_unicode_buffer(260)
             serial, maximum, flags = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
-            if not _kernel().GetVolumeInformationByHandleW(leaf, None, 0, ctypes.byref(serial),
-                    ctypes.byref(maximum), ctypes.byref(flags), filesystem, len(filesystem)):
+            if not _kernel().GetVolumeInformationByHandleW(
+                leaf,
+                None,
+                0,
+                ctypes.byref(serial),
+                ctypes.byref(maximum),
+                ctypes.byref(flags),
+                filesystem,
+                len(filesystem),
+            ):
                 raise ctypes.WinError(ctypes.get_last_error())
             if filesystem.value != 'NTFS':
                 raise ValueError('native_image_filesystem_unsupported')
@@ -219,16 +302,23 @@ class ImageReadGuard:
                 total += count.value
                 if total > size:
                     raise ValueError('native_image_size_changed')
-                digest.update(buffer.raw[:count.value])
+                digest.update(buffer.raw[: count.value])
             if total != size or _identity(_info(leaf)) != _identity(before):
                 raise ValueError('native_image_identity_changed')
             if digest.hexdigest() != expected_hash:
                 raise ValueError('native_image_hash_mismatch')
-            self._snapshot = {'sha256': expected_hash, 'filesystem': filesystem.value,
-                'volume_serial': serial.value, 'identity': list(_identity(before)), 'size': size,
-                'path': str(path), 'ancestor_count': len(self._handles) - 1,
+            self._snapshot = {
+                'sha256': expected_hash,
+                'filesystem': filesystem.value,
+                'volume_serial': serial.value,
+                'identity': list(_identity(before)),
+                'size': size,
+                'path': str(path),
+                'ancestor_count': len(self._handles) - 1,
                 'proof_basis': 'retained_read_sharing_and_observed_identity',
-                'metadata_mutation_exclusion': 'unknown', 'loaded_image_identity': 'unknown'}
+                'metadata_mutation_exclusion': 'unknown',
+                'loaded_image_identity': 'unknown',
+            }
         except BaseException as error:
             try:
                 self.close()
@@ -243,8 +333,11 @@ class ImageReadGuard:
                 raise ValueError('native_image_guard_closed')
             for handle, (component, identity) in zip(self._handles, self._bindings):
                 value = _info(handle)
-                if (value.attributes & 0x400 or (value.volume, value.index_high, value.index_low) != identity
-                        or _final_path(handle) != os.path.normcase(os.path.normpath(str(component)))):
+                if (
+                    value.attributes & 0x400
+                    or (value.volume, value.index_high, value.index_low) != identity
+                    or _final_path(handle) != os.path.normcase(os.path.normpath(str(component)))
+                ):
                     raise ValueError('native_image_identity_changed')
             if list(_identity(_info(self._handles[-1]))) != self._snapshot['identity']:
                 raise ValueError('native_image_identity_changed')
@@ -276,17 +369,30 @@ class ImageReadGuard:
                 if _file_observation(reader) != actual_before:
                     raise ValueError('native_image_identity_changed')
                 digest = _hash_synchronous_reader(reader, actual_before[0]['size'])
-                if _file_observation(reader) != actual_before or _file_observation(handle) != actual_before:
+                if (
+                    _file_observation(reader) != actual_before
+                    or _file_observation(handle) != actual_before
+                ):
                     raise ValueError('native_image_identity_changed')
                 self.snapshot()
                 if _file_id(self._handles[-1]) != selected_id:
                     raise ValueError('native_image_identity_changed')
-                selected = {**selected_id, 'sha256': selected_snapshot['sha256'], 'size': selected_snapshot['size']}
+                selected = {
+                    **selected_id,
+                    'sha256': selected_snapshot['sha256'],
+                    'size': selected_snapshot['size'],
+                }
                 actual = {**actual_before[0], 'sha256': digest}
-                return {'matches': selected == actual, 'selected': selected, 'actual': actual,
+                return {
+                    'matches': selected == actual,
+                    'selected': selected,
+                    'actual': actual,
                     'proof_basis': 'observed_borrowed_file_identity_and_reopened_sha256',
-                    'metadata_mutation_exclusion': 'unknown', 'debug_event_origin': 'unknown',
-                    'loaded_image_identity': 'unknown', 'comprehension': 'unknown'}
+                    'metadata_mutation_exclusion': 'unknown',
+                    'debug_event_origin': 'unknown',
+                    'loaded_image_identity': 'unknown',
+                    'comprehension': 'unknown',
+                }
             finally:
                 try:
                     _close(reader)

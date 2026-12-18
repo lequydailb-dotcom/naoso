@@ -16,15 +16,16 @@ How it works:
 Meta allows one private reply per comment, within 7 days of it. A second try fails with error 10900 (on Instagram
 also -1 with an "already replied" message), which the transport treats as "already done" and skips quietly.
 """
+
 from __future__ import annotations
 
 import re
 from typing import Any, Optional, Tuple
 
-MARK = "[PRIVATE_REPLY: <message>]"
-MAX_LEN = 2000            # Messenger's limit for one text message
-_MARK_RE = re.compile(r"\[\s*private[ _-]?reply\s*:\s*(.*?)\]\s*(?=\n|$)", re.I | re.S)
-_LOOSE_RE = re.compile(r"\[\s*private[ _-]?reply\s*:[^\]]*\]?", re.I)
+MARK = '[PRIVATE_REPLY: <message>]'
+MAX_LEN = 2000  # Messenger's limit for one text message
+_MARK_RE = re.compile(r'\[\s*private[ _-]?reply\s*:\s*(.*?)\]\s*(?=\n|$)', re.I | re.S)
+_LOOSE_RE = re.compile(r'\[\s*private[ _-]?reply\s*:[^\]]*\]?', re.I)
 
 
 def pick(text: Any) -> Tuple[str, Optional[str]]:
@@ -32,7 +33,7 @@ def pick(text: Any) -> Tuple[str, Optional[str]]:
 
     Every marker leaves the answer, kept or not, so none is ever posted under a public comment. A marker ends at the
     `]` that closes its line, so a message may itself hold brackets, e.g. a link label."""
-    s = str(text or "")
+    s = str(text or '')
     if not _LOOSE_RE.search(s):
         return s, None
     chosen = None
@@ -40,20 +41,22 @@ def pick(text: Any) -> Tuple[str, Optional[str]]:
         msg = m.group(1).strip()
         if chosen is None and msg:
             chosen = msg[:MAX_LEN]
-    clean = _MARK_RE.sub("", s)
-    clean = _LOOSE_RE.sub("", clean)       # a malformed marker still never reaches the public
-    clean = re.sub(r"[ \t]+\n", "\n", clean)
-    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    clean = _MARK_RE.sub('', s)
+    clean = _LOOSE_RE.sub('', clean)  # a malformed marker still never reaches the public
+    clean = re.sub(r'[ \t]+\n', '\n', clean)
+    clean = re.sub(r'\n{3,}', '\n\n', clean).strip()
     return clean, chosen
 
 
 def prompt_note(instagram: bool = False) -> str:
     """What the comment note says when the Page allows private replies. Model prompt: English, one version for every
     language (docs/quy-uoc-dev.md)."""
-    inbox = "Instagram direct messages" if instagram else "Messenger"
-    return ("You MAY send this person ONE private message in " + inbox + ": add a separate line "
-            "`[PRIVATE_REPLY: <the full message>]` to your answer. That line is removed from the public reply and "
-            "delivered privately. Use it when your instructions ask you to, or when the person asks for details that "
-            "belong in a private chat (links, prices, sign-up steps). It works once per comment. Only when you "
-            "include that line may your public reply say you have messaged them; without it, never claim you sent "
-            "anything privately.")
+    inbox = 'Instagram direct messages' if instagram else 'Messenger'
+    return (
+        'You MAY send this person ONE private message in ' + inbox + ': add a separate line '
+        '`[PRIVATE_REPLY: <the full message>]` to your answer. That line is removed from the public reply and '
+        'delivered privately. Use it when your instructions ask you to, or when the person asks for details that '
+        'belong in a private chat (links, prices, sign-up steps). It works once per comment. Only when you '
+        'include that line may your public reply say you have messaged them; without it, never claim you sent '
+        'anything privately.'
+    )

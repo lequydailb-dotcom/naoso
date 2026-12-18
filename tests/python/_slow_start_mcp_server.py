@@ -8,6 +8,7 @@ seconds without reading stdin (npx is still downloading, nothing answers yet), w
 tools/call. With --hang-list it answers initialize but never answers tools/list, the shape of a
 server that is really stuck in the middle of a request.
 """
+
 import argparse
 import json
 import os
@@ -17,14 +18,14 @@ import time
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--delay", type=float, default=0.0)
-    ap.add_argument("--marker", required=True)
-    ap.add_argument("--hang-list", action="store_true")
+    ap.add_argument('--delay', type=float, default=0.0)
+    ap.add_argument('--marker', required=True)
+    ap.add_argument('--hang-list', action='store_true')
     a = ap.parse_args()
     pid = os.getpid()
-    open(os.path.join(a.marker, f"started.{pid}"), "w").close()
+    open(os.path.join(a.marker, f'started.{pid}'), 'w').close()
     time.sleep(a.delay)
-    open(os.path.join(a.marker, f"ready.{pid}"), "w").close()
+    open(os.path.join(a.marker, f'ready.{pid}'), 'w').close()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -33,25 +34,43 @@ def main():
             msg = json.loads(line)
         except ValueError:
             continue
-        method, mid = msg.get("method"), msg.get("id")
+        method, mid = msg.get('method'), msg.get('id')
         if mid is None:
             continue
-        if method == "initialize":
-            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "slow-start", "version": "1"}}
-        elif method == "tools/list":
+        if method == 'initialize':
+            result = {
+                'protocolVersion': '2025-06-18',
+                'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'slow-start', 'version': '1'},
+            }
+        elif method == 'tools/list':
             if a.hang_list:
                 continue
-            result = {"tools": [{"name": "echo", "description": "Echo a text back",
-                                 "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}
-        elif method == "tools/call":
-            text = ((msg.get("params") or {}).get("arguments") or {}).get("text", "")
-            result = {"content": [{"type": "text", "text": f"echo: {text}"}]}
+            result = {
+                'tools': [
+                    {
+                        'name': 'echo',
+                        'description': 'Echo a text back',
+                        'inputSchema': {
+                            'type': 'object',
+                            'properties': {'text': {'type': 'string'}},
+                        },
+                    }
+                ]
+            }
+        elif method == 'tools/call':
+            text = ((msg.get('params') or {}).get('arguments') or {}).get('text', '')
+            result = {'content': [{'type': 'text', 'text': f'echo: {text}'}]}
         else:
-            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}}), flush=True)
+            print(
+                json.dumps(
+                    {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': 'no'}}
+                ),
+                flush=True,
+            )
             continue
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': result}), flush=True)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

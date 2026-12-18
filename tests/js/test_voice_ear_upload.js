@@ -8,23 +8,61 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
-const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
-const tick = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+};
+const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 function setup(onTranscript = () => {}, opts = {}, ua = 'Chrome desktop') {
   class Recorder {
-    static isTypeSupported() { return true; }
-    constructor() { this.state = 'inactive'; this.mimeType = 'audio/webm'; }
-    start() { this.state = 'recording'; }
-    stop() { this.state = 'inactive'; queueMicrotask(() => { this.ondataavailable({ data: new Blob(['x'.repeat(3000)]) }); this.onstop(); }); }
+    static isTypeSupported() {
+      return true;
+    }
+    constructor() {
+      this.state = 'inactive';
+      this.mimeType = 'audio/webm';
+    }
+    start() {
+      this.state = 'recording';
+    }
+    stop() {
+      this.state = 'inactive';
+      queueMicrotask(() => {
+        this.ondataavailable({ data: new Blob(['x'.repeat(3000)]) });
+        this.onstop();
+      });
+    }
   }
   const calls = { start: 0, abort: 0 };
-  class Recognition { start() { calls.start++; } stop() {} abort() { calls.abort++; } }
+  class Recognition {
+    start() {
+      calls.start++;
+    }
+    stop() {}
+    abort() {
+      calls.abort++;
+    }
+  }
   const context = {
-    window: { SpeechRecognition: Recognition, speechSynthesis: { getVoices: () => [], cancel() {} } },
-    navigator: { userAgent: ua }, localStorage: { getItem: () => null },
-    MediaRecorder: Recorder, Blob, FormData, AbortController, console,
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    window: {
+      SpeechRecognition: Recognition,
+      speechSynthesis: { getVoices: () => [], cancel() {} },
+    },
+    navigator: { userAgent: ua },
+    localStorage: { getItem: () => null },
+    MediaRecorder: Recorder,
+    Blob,
+    FormData,
+    AbortController,
+    console,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
   };
   vm.runInNewContext(fs.readFileSync('dashboard/voice.js', 'utf8'), context);
   const voice = new context.window.NaotaVoice({ onTranscript, ...opts });
@@ -37,10 +75,15 @@ test('first desktop turn with an upload ear waits for the mic before recognition
   const { voice, calls } = setup();
   voice.sttUpload = true;
   const mic = deferred();
-  voice._startMicMeter = () => mic.promise.then(() => { voice.micStream = {}; voice._startRecorder(); });
+  voice._startMicMeter = () =>
+    mic.promise.then(() => {
+      voice.micStream = {};
+      voice._startRecorder();
+    });
   voice.startListening();
   assert.equal(calls.start, 0, 'recognition must not start before the recorder');
-  mic.resolve(); await tick();
+  mic.resolve();
+  await tick();
   assert.equal(calls.start, 1);
   assert.equal(voice._recComplete, true, 'audio covers the whole first utterance');
 });
@@ -53,7 +96,8 @@ test('a stop during the mic wait still closes the session at onstart', async () 
   voice._startMicMeter = () => mic.promise;
   voice.startListening();
   voice.stopListening();
-  mic.resolve(); await tick();
+  mic.resolve();
+  await tick();
   voice.recognition.onstart();
   assert.equal(calls.abort, 1, 'pending stop must survive the deferred start');
   assert.deepEqual(started, [], 'no listening session is announced');
@@ -73,13 +117,20 @@ test('without an ear or on a phone the start stays synchronous', () => {
 test('a near-wake draft rejected by focus is re-checked on the ear text', async () => {
   const received = [];
   const accepted = [];
-  const { voice, context } = setup(t => received.push(t), {
-    acceptTranscript: t => { accepted.push(t); return /^naota/i.test(t); },
-    wakeCandidate: t => /^nau ta/i.test(t),
+  const { voice, context } = setup((t) => received.push(t), {
+    acceptTranscript: (t) => {
+      accepted.push(t);
+      return /^naota/i.test(t);
+    },
+    wakeCandidate: (t) => /^nau ta/i.test(t),
   });
-  voice.sttUpload = true; voice._recComplete = true;
+  voice.sttUpload = true;
+  voice._recComplete = true;
   voice._stopRecorder = async () => new Blob(['x'.repeat(3000)]);
-  context.fetch = async () => ({ ok: true, json: async () => ({ ok: true, text: 'Naota ơi mở trang kết nối' }) });
+  context.fetch = async () => ({
+    ok: true,
+    json: async () => ({ ok: true, text: 'Naota ơi mở trang kết nối' }),
+  });
   voice.onTranscript('Nau ta ơi mở trang kết nối');
   await voice._sttDelivery;
   assert.deepEqual(received, ['Naota ơi mở trang kết nối']);
@@ -89,11 +140,16 @@ test('a near-wake draft rejected by focus is re-checked on the ear text', async 
 test('ordinary noise rejected by focus is never uploaded', async () => {
   const received = [];
   let fetched = 0;
-  const { voice, context } = setup(t => received.push(t), {
-    acceptTranscript: () => false, wakeCandidate: t => /^nau ta/i.test(t),
+  const { voice, context } = setup((t) => received.push(t), {
+    acceptTranscript: () => false,
+    wakeCandidate: (t) => /^nau ta/i.test(t),
   });
-  voice.sttUpload = true; voice._recComplete = true;
-  context.fetch = async () => { fetched++; return { ok: true, json: async () => ({ ok: true, text: 'x' }) }; };
+  voice.sttUpload = true;
+  voice._recComplete = true;
+  context.fetch = async () => {
+    fetched++;
+    return { ok: true, json: async () => ({ ok: true, text: 'x' }) };
+  };
   voice.onTranscript('mua ngay hôm nay giảm giá');
   await tick();
   assert.equal(fetched, 0);
@@ -102,12 +158,17 @@ test('ordinary noise rejected by focus is never uploaded', async () => {
 
 test('the ear still rejects when it also hears no wake word', async () => {
   const received = [];
-  const { voice, context } = setup(t => received.push(t), {
-    acceptTranscript: t => /^naota/i.test(t), wakeCandidate: () => true,
+  const { voice, context } = setup((t) => received.push(t), {
+    acceptTranscript: (t) => /^naota/i.test(t),
+    wakeCandidate: () => true,
   });
-  voice.sttUpload = true; voice._recComplete = true;
+  voice.sttUpload = true;
+  voice._recComplete = true;
   voice._stopRecorder = async () => new Blob(['x'.repeat(3000)]);
-  context.fetch = async () => ({ ok: true, json: async () => ({ ok: true, text: 'Nota Bene ghi chú' }) });
+  context.fetch = async () => ({
+    ok: true,
+    json: async () => ({ ok: true, text: 'Nota Bene ghi chú' }),
+  });
   voice.onTranscript('Nota Bene ghi chú');
   await voice._sttDelivery;
   assert.deepEqual(received, []);
@@ -115,10 +176,16 @@ test('the ear still rejects when it also hears no wake word', async () => {
 
 test('natural mode commit sends the recording to the ear before cancelling', async () => {
   const { voice, context } = setup();
-  voice.sttUpload = true; voice._recComplete = true;
-  voice.micStream = {}; voice.isListening = true; voice._startRecorder();
+  voice.sttUpload = true;
+  voice._recComplete = true;
+  voice.micStream = {};
+  voice.isListening = true;
+  voice._startRecorder();
   let body;
-  context.fetch = async (url, init) => { body = init.body; return { ok: true, json: async () => ({ ok: true, text: 'Mở dashboard Facebook Ads' }) }; };
+  context.fetch = async (url, init) => {
+    body = init.body;
+    return { ok: true, json: async () => ({ ok: true, text: 'Mở dashboard Facebook Ads' }) };
+  };
   const pending = voice.commitWithEar('Mở double Facebook add');
   assert.equal(voice._discardRecognition, true, 'capture is cancelled right away');
   assert.equal(voice.isTranscribing, true, 'orb shows the ear is working');
@@ -130,7 +197,10 @@ test('natural mode commit sends the recording to the ear before cancelling', asy
 test('natural mode commit without an ear returns the draft and uploads nothing', async () => {
   let fetched = 0;
   const { voice, context } = setup();
-  context.fetch = async () => { fetched++; return {}; };
+  context.fetch = async () => {
+    fetched++;
+    return {};
+  };
   assert.equal(await voice.commitWithEar('Mở Telegram'), 'Mở Telegram');
   assert.equal(fetched, 0);
 });
@@ -138,8 +208,13 @@ test('natural mode commit without an ear returns the draft and uploads nothing',
 (async () => {
   let failures = 0;
   for (const [name, fn] of tests) {
-    try { await fn(); console.log('ok', name); }
-    catch (error) { failures++; console.error('FAIL', name, error.message); }
+    try {
+      await fn();
+      console.log('ok', name);
+    } catch (error) {
+      failures++;
+      console.error('FAIL', name, error.message);
+    }
   }
   if (failures) process.exitCode = 1;
 })();

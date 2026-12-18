@@ -16,6 +16,7 @@ context, and is called on a worker thread at start-up so even the first client d
 If httpx changes its internals (the hook is not found, or its signature moves), `install()` does nothing and httpx
 keeps working as before.
 """
+
 from __future__ import annotations
 
 import os
@@ -27,7 +28,12 @@ _installed = False
 
 
 def _key(trust_env, http2):
-    return (bool(trust_env), bool(http2), os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+    return (
+        bool(trust_env),
+        bool(http2),
+        os.environ.get('SSL_CERT_FILE'),
+        os.environ.get('SSL_CERT_DIR'),
+    )
 
 
 def install() -> bool:
@@ -40,8 +46,8 @@ def install() -> bool:
         import httpx._transports.default as transports
     except Exception:  # noqa: BLE001
         return False
-    original = getattr(transports, "create_ssl_context", None)
-    if original is None or getattr(original, "_naota_shared", False):
+    original = getattr(transports, 'create_ssl_context', None)
+    if original is None or getattr(original, '_naota_shared', False):
         return bool(original)
 
     def create_ssl_context(cert=None, verify=True, trust_env=True, http2=False, *args, **kwargs):
@@ -59,7 +65,7 @@ def install() -> bool:
 
     create_ssl_context._naota_shared = True
     transports.create_ssl_context = create_ssl_context
-    if getattr(cfg, "create_ssl_context", None) is original:
+    if getattr(cfg, 'create_ssl_context', None) is original:
         cfg.create_ssl_context = create_ssl_context
     _installed = True
     return True
@@ -71,6 +77,7 @@ def warm() -> None:
         return
     try:
         import httpx._transports.default as transports
+
         transports.create_ssl_context()
     except Exception:  # noqa: BLE001 - a failure here only means the first client builds it instead
         pass

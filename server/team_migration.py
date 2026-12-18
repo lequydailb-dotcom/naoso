@@ -5,6 +5,7 @@
 kho được chép nguyên thành `<tên>.pre-<mốc>` bằng SQLite backup API (lấy cả phần còn trong WAL). Bản sao đã có thì không
 ghi đè; kho mới tinh thì không chép.
 """
+
 from __future__ import annotations
 
 import os
@@ -13,10 +14,12 @@ from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
-SNAPSHOT_SUFFIX = ".pre-team-chat"
+SNAPSHOT_SUFFIX = '.pre-team-chat'
 
 
-def snapshot_once(path: Path, table: str, marker_column: str, suffix: str = SNAPSHOT_SUFFIX) -> Optional[Path]:
+def snapshot_once(
+    path: Path, table: str, marker_column: str, suffix: str = SNAPSHOT_SUFFIX
+) -> Optional[Path]:
     """Chép kho `path` thành `<tên><suffix>` (mặc định `SNAPSHOT_SUFFIX`) nếu bảng `table` có mà chưa có cột `marker_column`.
     Trả đường dẫn bản sao vừa tạo, hay None. Lỗi chỉ in ra, không chặn việc mở kho (mất bản sao còn hơn không chạy được).
     T2 dùng một `suffix` riêng cho `team.sqlite3` (cột mới của reaction)."""
@@ -26,21 +29,27 @@ def snapshot_once(path: Path, table: str, marker_column: str, suffix: str = SNAP
         if bak.exists() or not path.is_file() or path.stat().st_size == 0:
             return None
         with closing(sqlite3.connect(str(path), timeout=10)) as src:
-            cols = {r[1] for r in src.execute(f"PRAGMA table_info({table})").fetchall()}
+            cols = {r[1] for r in src.execute(f'PRAGMA table_info({table})').fetchall()}
             if not cols or marker_column in cols:
                 return None
-            tmp = bak.with_name(bak.name + ".tmp")
+            tmp = bak.with_name(bak.name + '.tmp')
             with closing(sqlite3.connect(str(tmp))) as dst:
                 src.backup(dst)
             os.replace(tmp, bak)
         return bak
     except Exception as ex:  # noqa: BLE001
         import sys
-        print(f"[team migration] không chụp được {path.name}: {type(ex).__name__}: {ex}", file=sys.stderr)
+
+        print(
+            f'[team migration] không chụp được {path.name}: {type(ex).__name__}: {ex}',
+            file=sys.stderr,
+        )
         return None
 
 
-def snapshot_before_table(path: Path, base_table: str, marker_table: str, suffix: str) -> Optional[Path]:
+def snapshot_before_table(
+    path: Path, base_table: str, marker_table: str, suffix: str
+) -> Optional[Path]:
     """Chép kho `path` thành `<tên><suffix>` lần đầu mã mới gặp một kho cũ: bảng `base_table` có mà bảng `marker_table`
     chưa có (T2 dùng cho `conversations.db`, bảng `dm_reactions`). Cùng luật với `snapshot_once`."""
     path = Path(path)
@@ -49,15 +58,21 @@ def snapshot_before_table(path: Path, base_table: str, marker_table: str, suffix
         if bak.exists() or not path.is_file() or path.stat().st_size == 0:
             return None
         with closing(sqlite3.connect(str(path), timeout=10)) as src:
-            names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            names = {
+                r[0]
+                for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
             if base_table not in names or marker_table in names:
                 return None
-            tmp = bak.with_name(bak.name + ".tmp")
+            tmp = bak.with_name(bak.name + '.tmp')
             with closing(sqlite3.connect(str(tmp))) as dst:
                 src.backup(dst)
             os.replace(tmp, bak)
         return bak
     except Exception as ex:  # noqa: BLE001
         import sys
-        print(f"[migration] không chụp được {path.name}: {type(ex).__name__}: {ex}", file=sys.stderr)
+
+        print(
+            f'[migration] không chụp được {path.name}: {type(ex).__name__}: {ex}', file=sys.stderr
+        )
         return None

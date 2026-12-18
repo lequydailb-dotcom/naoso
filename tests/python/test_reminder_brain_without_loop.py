@@ -14,6 +14,7 @@ Covers:
 Run:
     python tests/python/test_reminder_brain_without_loop.py
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import asyncio
 import json
@@ -23,10 +24,10 @@ import tempfile
 from pathlib import Path
 
 # BRAINS_DIR and STATE_DIR must point at temp folders BEFORE main is imported (read at import).
-_STATE = tempfile.mkdtemp(prefix="naota-rem-noloop-state-")
-_BRAINS = tempfile.mkdtemp(prefix="naota-rem-noloop-brains-")
-os.environ["NAOTA_STATE_DIR"] = _STATE
-os.environ["BRAINS_DIR"] = _BRAINS
+_STATE = tempfile.mkdtemp(prefix='naota-rem-noloop-state-')
+_BRAINS = tempfile.mkdtemp(prefix='naota-rem-noloop-brains-')
+os.environ['NAOTA_STATE_DIR'] = _STATE
+os.environ['BRAINS_DIR'] = _BRAINS
 
 import main  # noqa: E402
 
@@ -34,7 +35,7 @@ fails = []
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
         fails.append(name)
 
@@ -44,7 +45,7 @@ sent = []
 
 async def fake_send(chat_id, text, *args, **kwargs):
     sent.append((chat_id, text))
-    return True, ""
+    return True, ''
 
 
 feature = main.reminders_feature
@@ -54,58 +55,70 @@ feature.deps.send_file = None
 
 
 def status_of(brain, rid):
-    data = json.loads((Path(brain) / "Naota" / "reminders.json").read_text(encoding="utf-8"))
-    return next(r for r in data["reminders"] if r["id"] == rid)["status"]
+    data = json.loads((Path(brain) / 'Naota' / 'reminders.json').read_text(encoding='utf-8'))
+    return next(r for r in data['reminders'] if r['id'] == rid)['status']
 
 
 def make_due(brain, text):
     rem = feature._create(brain, text, due_at=main.time.time() + 60, allow_no_channel=True)
     data = feature._load(brain)
-    for r in data["reminders"]:
-        if r["id"] == rem["id"]:
-            r["due_at"] = main.time.time() - 5     # already due
+    for r in data['reminders']:
+        if r['id'] == rem['id']:
+            r['due_at'] = main.time.time() - 5  # already due
     feature._save(brain, data)
-    return rem["id"]
+    return rem['id']
 
 
 # A brain inside BRAINS_DIR with no loop folder at all.
-no_loop = Path(_BRAINS) / "TEST-NoLoop"
-(no_loop / "Naota").mkdir(parents=True)
-check("setup: the loop-free brain has no loop", not main.loop_feature.list_loops(str(no_loop)))
+no_loop = Path(_BRAINS) / 'TEST-NoLoop'
+(no_loop / 'Naota').mkdir(parents=True)
+check('setup: the loop-free brain has no loop', not main.loop_feature.list_loops(str(no_loop)))
 
 # A brain folder outside BRAINS_DIR, also with no loop.
-outside = Path(tempfile.mkdtemp(prefix="naota-rem-noloop-outside-"))
-(outside / "Naota").mkdir(parents=True)
+outside = Path(tempfile.mkdtemp(prefix='naota-rem-noloop-outside-'))
+(outside / 'Naota').mkdir(parents=True)
 
-rid_in = make_due(str(no_loop), "call the supplier")
-rid_out = make_due(str(outside), "pay the rent")
-rid_def = make_due("brain", "drink water")
+rid_in = make_due(str(no_loop), 'call the supplier')
+rid_out = make_due(str(outside), 'pay the rent')
+rid_def = make_due('brain', 'drink water')
 
 asyncio.run(feature.tick())
 asyncio.run(feature.cho_viec_nen())
 
-check("a due reminder in a BRAINS_DIR brain without loops fires",
-      status_of(str(no_loop), rid_in) != "pending")
-check("a due reminder in an outside brain without loops fires",
-      status_of(str(outside), rid_out) != "pending")
-check("a due reminder in the default brain still fires",
-      status_of(main._brain_root("brain"), rid_def) != "pending")
-check("each reminder is delivered exactly once",
-      sum("call the supplier" in t for _c, t in sent) == 1
-      and sum("pay the rent" in t for _c, t in sent) == 1
-      and sum("drink water" in t for _c, t in sent) == 1)
+check(
+    'a due reminder in a BRAINS_DIR brain without loops fires',
+    status_of(str(no_loop), rid_in) != 'pending',
+)
+check(
+    'a due reminder in an outside brain without loops fires',
+    status_of(str(outside), rid_out) != 'pending',
+)
+check(
+    'a due reminder in the default brain still fires',
+    status_of(main._brain_root('brain'), rid_def) != 'pending',
+)
+check(
+    'each reminder is delivered exactly once',
+    sum('call the supplier' in t for _c, t in sent) == 1
+    and sum('pay the rent' in t for _c, t in sent) == 1
+    and sum('drink water' in t for _c, t in sent) == 1,
+)
 
 roots = {str(Path(main._brain_root(b)).resolve()) for b in main._background_brains()}
-check("the outside brain stays on the scheduler list after creating a reminder",
-      str(outside.resolve()) in roots)
-check("a BRAINS_DIR brain is not written to the loop registry",
-      str(no_loop.resolve()) not in
-      {str(Path(main._brain_root(b)).resolve()) for b in main.loop_feature.scheduler_brains()})
+check(
+    'the outside brain stays on the scheduler list after creating a reminder',
+    str(outside.resolve()) in roots,
+)
+check(
+    'a BRAINS_DIR brain is not written to the loop registry',
+    str(no_loop.resolve())
+    not in {str(Path(main._brain_root(b)).resolve()) for b in main.loop_feature.scheduler_brains()},
+)
 ticked = [str(Path(main._brain_root(b)).resolve()) for b in feature._tick_brains()]
-check("one tick visits each brain root once", len(ticked) == len(set(ticked)))
+check('one tick visits each brain root once', len(ticked) == len(set(ticked)))
 
 print()
 if fails:
-    print(f"FAILED {len(fails)}: {fails}")
+    print(f'FAILED {len(fails)}: {fails}')
     sys.exit(1)
-print("all passed")
+print('all passed')

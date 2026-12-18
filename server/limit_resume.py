@@ -23,6 +23,7 @@ Ba ranh giới có chủ ý:
 
 Module KHÔNG import FastAPI hay main: chỉ asyncio, để test được bằng một event loop trần.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -48,14 +49,14 @@ Runner = Callable[[int], Awaitable[Any]]
 @dataclass
 class PendingResume:
     session_id: str
-    resume_at: float            # epoch giây; 0 = nhà cung cấp không nói
+    resume_at: float  # epoch giây; 0 = nhà cung cấp không nói
     engine: str
-    notice: str                 # câu tiếng Việt đã hiện cho người dùng
+    notice: str  # câu tiếng Việt đã hiện cho người dùng
     runner: Runner
-    attempt: int = 0            # lượt vừa vấp là lần chạy lại thứ mấy (0 = lượt gốc)
-    auto: bool = True           # còn hẹn tự chạy lại không
-    reason: str = ""            # vì sao KHÔNG tự chạy: no_reset | too_far | max_attempts | off | partial
-    scope: str = ""
+    attempt: int = 0  # lượt vừa vấp là lần chạy lại thứ mấy (0 = lượt gốc)
+    auto: bool = True  # còn hẹn tự chạy lại không
+    reason: str = ''  # vì sao KHÔNG tự chạy: no_reset | too_far | max_attempts | off | partial
+    scope: str = ''
     created: float = field(default_factory=time.time)
     task: Optional[asyncio.Task] = None
 
@@ -63,55 +64,76 @@ class PendingResume:
         """Dạng gửi cho dashboard. Không kèm closure."""
         ts = time.time() if now is None else float(now)
         return {
-            "session_id": self.session_id,
-            "resume_at": self.resume_at,
-            "wait_seconds": max(0, int(self.resume_at - ts)) if self.resume_at else 0,
-            "engine": self.engine,
-            "scope": self.scope,
-            "auto": bool(self.auto),
-            "reason": self.reason,
-            "attempt": self.attempt,
-            "max_attempts": MAX_ATTEMPTS,
-            "notice": self.notice,
+            'session_id': self.session_id,
+            'resume_at': self.resume_at,
+            'wait_seconds': max(0, int(self.resume_at - ts)) if self.resume_at else 0,
+            'engine': self.engine,
+            'scope': self.scope,
+            'auto': bool(self.auto),
+            'reason': self.reason,
+            'attempt': self.attempt,
+            'max_attempts': MAX_ATTEMPTS,
+            'notice': self.notice,
         }
 
 
 class LimitResumeRegistry:
     """Sổ các lượt đang chờ chạy lại, mỗi phiên tối đa một mục."""
 
-    def __init__(self, grace: float = GRACE_SECONDS, max_wait: float = MAX_WAIT_SECONDS,
-                 max_attempts: int = MAX_ATTEMPTS) -> None:
+    def __init__(
+        self,
+        grace: float = GRACE_SECONDS,
+        max_wait: float = MAX_WAIT_SECONDS,
+        max_attempts: int = MAX_ATTEMPTS,
+    ) -> None:
         self._items: dict[str, PendingResume] = {}
         self.grace = float(grace)
         self.max_wait = float(max_wait)
         self.max_attempts = int(max_attempts)
 
     # ---- ghi ----
-    def schedule(self, session_id: str, resume_at: float, runner: Runner, *,
-                 engine: str = "", notice: str = "", scope: str = "",
-                 attempt: int = 0, auto_default: bool = True,
-                 now: Optional[float] = None, partial: bool = False) -> PendingResume:
+    def schedule(
+        self,
+        session_id: str,
+        resume_at: float,
+        runner: Runner,
+        *,
+        engine: str = '',
+        notice: str = '',
+        scope: str = '',
+        attempt: int = 0,
+        auto_default: bool = True,
+        now: Optional[float] = None,
+        partial: bool = False,
+    ) -> PendingResume:
         """Ghi một mục chờ cho phiên. Mục cũ của cùng phiên bị thay.
 
         `auto_default` là ý người dùng đã chọn (ô "tự tiếp tục"); các rào bên dưới chỉ có
         thể TẮT thêm chứ không bật lại được, và mỗi rào để lại `reason` để thẻ nói ra."""
         ts = time.time() if now is None else float(now)
         self.cancel(session_id)
-        item = PendingResume(session_id=session_id, resume_at=float(resume_at or 0),
-                             engine=engine, notice=notice, runner=runner,
-                             attempt=int(attempt or 0), scope=scope, auto=bool(auto_default))
+        item = PendingResume(
+            session_id=session_id,
+            resume_at=float(resume_at or 0),
+            engine=engine,
+            notice=notice,
+            runner=runner,
+            attempt=int(attempt or 0),
+            scope=scope,
+            auto=bool(auto_default),
+        )
         if partial:
             # out of quota halfway through an answer. Never runs by itself (a tool may already have acted);
             # the card only offers "Run again", which goes to the route that has quota now.
-            item.auto, item.reason = False, "partial"
+            item.auto, item.reason = False, 'partial'
         elif not item.resume_at:
-            item.auto, item.reason = False, "no_reset"
+            item.auto, item.reason = False, 'no_reset'
         elif item.resume_at - ts > self.max_wait:
-            item.auto, item.reason = False, "too_far"
+            item.auto, item.reason = False, 'too_far'
         elif item.attempt >= self.max_attempts:
-            item.auto, item.reason = False, "max_attempts"
+            item.auto, item.reason = False, 'max_attempts'
         elif not item.auto:
-            item.reason = "off"
+            item.reason = 'off'
         self._items[session_id] = item
         if item.auto:
             self._arm(item)
@@ -123,16 +145,16 @@ class LimitResumeRegistry:
         if not item:
             return None
         if enabled:
-            if item.reason in ("no_reset", "too_far", "max_attempts", "partial"):
-                return item      # rào cứng, không bật được; giữ nguyên lý do để thẻ nói
+            if item.reason in ('no_reset', 'too_far', 'max_attempts', 'partial'):
+                return item  # rào cứng, không bật được; giữ nguyên lý do để thẻ nói
             if not item.auto:
-                item.auto, item.reason = True, ""
+                item.auto, item.reason = True, ''
                 # Mốc đã qua trong lúc tắt thì `_wait_then_run` ngủ đúng phần trừ hao rồi
                 # chạy luôn, không hẹn một thời điểm trong quá khứ.
                 self._arm(item)
         else:
             self._disarm(item)
-            item.auto, item.reason = False, "off"
+            item.auto, item.reason = False, 'off'
         return item
 
     def cancel(self, session_id: str) -> Optional[PendingResume]:
@@ -174,7 +196,7 @@ class LimitResumeRegistry:
         except RuntimeError:
             # Không có event loop (gọi từ luồng đồng bộ/test): không hẹn được, nói rõ.
             item.task = None
-            item.auto, item.reason = False, "no_loop"
+            item.auto, item.reason = False, 'no_loop'
 
     @staticmethod
     def _disarm(item: PendingResume) -> None:
@@ -195,10 +217,14 @@ class LimitResumeRegistry:
         item.task = None
         try:
             await item.runner(item.attempt + 1)
-        except Exception as exc:   # noqa: BLE001 - task nền, không có ai bắt phía trên
+        except Exception as exc:  # noqa: BLE001 - task nền, không có ai bắt phía trên
             import sys
-            print(f"[limit_resume] chạy lại {item.session_id[:12]} lỗi: "
-                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+
+            print(
+                f'[limit_resume] chạy lại {item.session_id[:12]} lỗi: '
+                f'{type(exc).__name__}: {exc}',
+                file=sys.stderr,
+            )
 
 
 REGISTRY = LimitResumeRegistry()

@@ -20,9 +20,14 @@ REJECTED = (
 
 def _composio():
     return {
-        "id": "composio-test", "connector_id": "composio", "label": "Composio",
-        "auth": "apikey", "transport": "http", "url": "https://connect.composio.dev/mcp",
-        "headers": {"x-consumer-api-key": "ck_invalid"}, "perm": "readonly",
+        'id': 'composio-test',
+        'connector_id': 'composio',
+        'label': 'Composio',
+        'auth': 'apikey',
+        'transport': 'http',
+        'url': 'https://connect.composio.dev/mcp',
+        'headers': {'x-consumer-api-key': 'ck_invalid'},
+        'perm': 'readonly',
     }
 
 
@@ -33,36 +38,36 @@ class _RejectedPool:
 
 def test_health_names_rejected_composio_consumer_key():
     rec = asyncio.run(connect_health.check_one(_composio(), _RejectedPool()))
-    assert rec["ok"] is False and rec["kind"] == "auth"
-    assert "consumer key" in rec["message"].lower()
-    assert "Connect my agent" in rec["message"]
-    assert "Naota" in rec["message"]
-    assert "Kết nối hoặc Kết nối lại" in rec["message"]
-    assert "Hết phiên đăng nhập" not in rec["message"]
+    assert rec['ok'] is False and rec['kind'] == 'auth'
+    assert 'consumer key' in rec['message'].lower()
+    assert 'Connect my agent' in rec['message']
+    assert 'Naota' in rec['message']
+    assert 'Kết nối hoặc Kết nối lại' in rec['message']
+    assert 'Hết phiên đăng nhập' not in rec['message']
 
 
 def test_connect_test_names_rejected_composio_consumer_key(monkeypatch):
-    monkeypatch.setattr(mcp_store, "resolved", lambda enabled_only=False: [_composio()])
-    monkeypatch.setattr(mcp_client, "pool", _RejectedPool())
-    result = asyncio.run(mcp_hub.validate_connection("composio-test"))
-    assert result["ok"] is False
-    assert "consumer key" in result["error"].lower()
-    assert "Connect my agent" in result["error"]
-    assert "Kết nối hoặc Kết nối lại" in result["error"]
+    monkeypatch.setattr(mcp_store, 'resolved', lambda enabled_only=False: [_composio()])
+    monkeypatch.setattr(mcp_client, 'pool', _RejectedPool())
+    result = asyncio.run(mcp_hub.validate_connection('composio-test'))
+    assert result['ok'] is False
+    assert 'consumer key' in result['error'].lower()
+    assert 'Connect my agent' in result['error']
+    assert 'Kết nối hoặc Kết nối lại' in result['error']
 
 
 def test_catalog_uses_consumer_connect_instructions():
-    catalog = json.loads((ROOT / "system" / "mcp-catalog.json").read_text(encoding="utf-8"))
-    composio = next(c for c in catalog["connectors"] if c["id"] == "composio")
-    guide = composio["auth"]["guide"]
-    assert "Connect my agent" in guide
-    assert "x-consumer-api-key" in guide
-    assert "platform.composio.dev" not in guide
+    catalog = json.loads((ROOT / 'system' / 'mcp-catalog.json').read_text(encoding='utf-8'))
+    composio = next(c for c in catalog['connectors'] if c['id'] == 'composio')
+    guide = composio['auth']['guide']
+    assert 'Connect my agent' in guide
+    assert 'x-consumer-api-key' in guide
+    assert 'platform.composio.dev' not in guide
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     import sys
 
     import pytest
 
-    sys.exit(pytest.main([__file__, "-q"]))
+    sys.exit(pytest.main([__file__, '-q']))

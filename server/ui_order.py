@@ -6,10 +6,11 @@ file and each team row, so their order is a list of tag KEYS per page, in settin
 brain order (brain_order.py): every device that opens this Naota shows the same order. A tag not in the list comes
 after the ordered ones, by name.
 """
+
 from __future__ import annotations
 
-SETTINGS_KEY = "ui_order"
-SCOPES = ("tags_agents", "tags_teams")
+SETTINGS_KEY = 'ui_order'
+SCOPES = ('tags_agents', 'tags_teams')
 MAX_ITEMS = 500
 MAX_KEY = 120
 

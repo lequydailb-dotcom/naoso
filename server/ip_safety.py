@@ -5,6 +5,7 @@
 IPv4-compatible `::127.0.0.1`. Every guard that refuses a link pointing into the machine or the home network reads the
 address through `is_public_ip` so these forms are judged by the IPv4 they carry.
 """
+
 # Adapted from Hermes Agent (MIT, Nous Research): utils/url_safety.py (_embedded_ipv4, _rfc6052_ipv4,
 # _floor_ipv4_readings).
 from __future__ import annotations
@@ -12,14 +13,14 @@ from __future__ import annotations
 import ipaddress
 
 # RFC 6052 NAT64 well-known prefix: the last 32 bits are the IPv4 address.
-_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_WELL_KNOWN = ipaddress.ip_network('64:ff9b::/96')
 # RFC 6145 IPv4-translated `::ffff:0:a.b.c.d`.
-_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
+_IPV4_TRANSLATED = ipaddress.ip_network('::ffff:0:0:0/96')
 # RFC 8215 local-use NAT64 block; the prefix length a network carves from it is not visible in the address.
-_NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
+_NAT64_LOCAL_USE = ipaddress.ip_network('64:ff9b:1::/48')
 _NAT64_LOCAL_USE_PREFIX_LENGTHS = (48, 56, 64, 96)
 # RFC 4291 IPv4-compatible `::a.b.c.d` (deprecated, still routed by some stacks).
-_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+_IPV4_COMPATIBLE = ipaddress.ip_network('::/96')
 
 
 def _rfc6052_ipv4(ip: ipaddress.IPv6Address, prefix_len: int) -> ipaddress.IPv4Address:
@@ -34,7 +35,7 @@ def _rfc6052_ipv4(ip: ipaddress.IPv6Address, prefix_len: int) -> ipaddress.IPv4A
 def _parse(addr):
     if isinstance(addr, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
         return addr
-    return ipaddress.ip_address(str(addr or "").strip().strip("[]").split("%", 1)[0])
+    return ipaddress.ip_address(str(addr or '').strip().strip('[]').split('%', 1)[0])
 
 
 def unwrap_ipv4(addr):

@@ -16,6 +16,7 @@ Gói dựng ngay trong test chứ không đọc từ đĩa. Trước đây nó �
 gói thật đã dọn sang repo kho riêng (`vuongtex/naota-store`) - và một test của NAOTA thì
 không được phụ thuộc vào nội dung một repo khác, càng không phụ thuộc vào mạng.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import io
@@ -31,8 +32,8 @@ import pack_vault
 import packs
 import plugins_host
 
-PACK_ID = "naota.tinh-gia"
-TOOL = "naota_tinh_gia_ban"
+PACK_ID = 'naota.tinh-gia'
+TOOL = 'naota_tinh_gia_ban'
 
 MANIFEST = """format: naota-pack
 spec: 1
@@ -58,7 +59,7 @@ hooks: []
 
 # Giữ đúng phần lõi của gói thật trong kho: nhận giá vốn cộng biên, làm tròn LÊN giá cuối, rồi
 # trả về BIÊN THỰC TẾ sau khi tròn. Con số kỳ vọng bên dưới tính từ đúng công thức này.
-PLUGIN_PY = '''import json, math
+PLUGIN_PY = """import json, math
 
 
 def _tinh(args, ctx):
@@ -89,7 +90,7 @@ def register(ctx):
                       schema={"type": "object",
                               "properties": {"gia_von": {"type": "number"}},
                               "required": ["gia_von"]})
-'''
+"""
 
 SKILL_MD = """---
 name: Đặt giá bán
@@ -106,39 +107,45 @@ _fails = []
 
 
 def check(ten, cond):
-    print(("ok   " if cond else "FAIL ") + ten)
+    print(('ok   ' if cond else 'FAIL ') + ten)
     if not cond:
         _fails.append(ten)
 
 
 def dung_zip() -> bytes:
     b = io.BytesIO()
-    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("naota-pack.yaml", MANIFEST)
-        z.writestr("plugins/tinh-gia/plugin.yaml", PLUGIN_YAML)
-        z.writestr("plugins/tinh-gia/plugin.py", PLUGIN_PY)
-        z.writestr("skills/dat-gia-ban/SKILL.md", SKILL_MD)
+    with zipfile.ZipFile(b, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('naota-pack.yaml', MANIFEST)
+        z.writestr('plugins/tinh-gia/plugin.yaml', PLUGIN_YAML)
+        z.writestr('plugins/tinh-gia/plugin.py', PLUGIN_PY)
+        z.writestr('skills/dat-gia-ban/SKILL.md', SKILL_MD)
     return b.getvalue()
 
 
 def route_co(ten):
     plugins_host.invalidate()
-    _, route = plugins_host.plugin_tools("full", None)
+    _, route = plugins_host.plugin_tools('full', None)
     return ten in route
 
 
 with tempfile.TemporaryDirectory() as td:
     tmp = Path(td)
-    goc = (packs.PACKS_DIR, packs.LEDGER, pack_install.LEDGER, pack_install.STAGING,
-           plugins_host._STATE_PATH, pack_vault.HIEU_UNG_DIR)
-    packs.PACKS_DIR = tmp / "packs"
-    packs.LEDGER = pack_install.LEDGER = tmp / "packs.json"
-    pack_install.STAGING = tmp / "packs-staging"
-    plugins_host._STATE_PATH = tmp / "plugins.json"
-    pack_vault.HIEU_UNG_DIR = tmp / "packs-state"
+    goc = (
+        packs.PACKS_DIR,
+        packs.LEDGER,
+        pack_install.LEDGER,
+        pack_install.STAGING,
+        plugins_host._STATE_PATH,
+        pack_vault.HIEU_UNG_DIR,
+    )
+    packs.PACKS_DIR = tmp / 'packs'
+    packs.LEDGER = pack_install.LEDGER = tmp / 'packs.json'
+    pack_install.STAGING = tmp / 'packs-staging'
+    plugins_host._STATE_PATH = tmp / 'plugins.json'
+    pack_vault.HIEU_UNG_DIR = tmp / 'packs-state'
     packs.PACKS_DIR.mkdir()
-    brain = tmp / "brain"
-    (brain / "skills").mkdir(parents=True)
+    brain = tmp / 'brain'
+    (brain / 'skills').mkdir(parents=True)
     try:
         packs.invalidate()
         plugins_host.invalidate()
@@ -146,69 +153,89 @@ with tempfile.TemporaryDirectory() as td:
         du = dung_zip()
 
         # --------------- 1. Soi: nói đúng gói có gì, TRƯỚC khi cài gì ---------------
-        r = pack_install.soi(du, "naota-tinh-gia.zip")
-        check("gói đọc được bằng bản Naota hiện tại", r.get("ok") is True)
-        check("id khớp tên khai trong manifest", r.get("id") == PACK_ID)
-        check("xếp đúng bậc code vì có tệp .py", r.get("tier") == "code")
-        check("liệt kê plugin trong gói", r.get("plugins") == ["tinh-gia"])
-        check("liệt kê kỹ năng sẽ ghi vào brain",
-              (r.get("vault") or {}).get("skills") == ["dat-gia-ban"])
-        check("không phần nào của gói bị bỏ qua vì lỗi", not r.get("error"))
-        check("tool chưa tồn tại khi mới chỉ soi", not route_co(TOOL))
+        r = pack_install.soi(du, 'naota-tinh-gia.zip')
+        check('gói đọc được bằng bản Naota hiện tại', r.get('ok') is True)
+        check('id khớp tên khai trong manifest', r.get('id') == PACK_ID)
+        check('xếp đúng bậc code vì có tệp .py', r.get('tier') == 'code')
+        check('liệt kê plugin trong gói', r.get('plugins') == ['tinh-gia'])
+        check(
+            'liệt kê kỹ năng sẽ ghi vào brain',
+            (r.get('vault') or {}).get('skills') == ['dat-gia-ban'],
+        )
+        check('không phần nào của gói bị bỏ qua vì lỗi', not r.get('error'))
+        check('tool chưa tồn tại khi mới chỉ soi', not route_co(TOOL))
 
         # --------------- 2. Cài: tool ra tới hub, kỹ năng vào brain ---------------
-        c = pack_install.cai(r["staging_id"], r["sha256"], enable=True, brain_root=str(brain))
-        check("cài xong", c.get("ok") is True)
-        check("kỹ năng được thêm vào brain đang mở",
-              [x["khoa"] for x in (c.get("vault") or {}).get("them") or []]
-              == ["skills/dat-gia-ban"])
-        sk = brain / "skills" / "dat-gia-ban" / "SKILL.md"
-        check("và tệp có thật trên đĩa", sk.is_file())
+        c = pack_install.cai(r['staging_id'], r['sha256'], enable=True, brain_root=str(brain))
+        check('cài xong', c.get('ok') is True)
+        check(
+            'kỹ năng được thêm vào brain đang mở',
+            [x['khoa'] for x in (c.get('vault') or {}).get('them') or []] == ['skills/dat-gia-ban'],
+        )
+        sk = brain / 'skills' / 'dat-gia-ban' / 'SKILL.md'
+        check('và tệp có thật trên đĩa', sk.is_file())
 
-        the = {x["slug"]: x for x in plugins_host.describe()}
-        check("thẻ plugin ghi nguồn là 'pack'", the.get("tinh-gia", {}).get("source") == "pack")
-        check("và đang nạp thật, không phải 'bật (chưa nạp)'",
-              the.get("tinh-gia", {}).get("loaded") is True)
-        check("tool ra tới hub cho mọi engine", route_co(TOOL))
+        the = {x['slug']: x for x in plugins_host.describe()}
+        check("thẻ plugin ghi nguồn là 'pack'", the.get('tinh-gia', {}).get('source') == 'pack')
+        check(
+            "và đang nạp thật, không phải 'bật (chưa nạp)'",
+            the.get('tinh-gia', {}).get('loaded') is True,
+        )
+        check('tool ra tới hub cho mọi engine', route_co(TOOL))
 
         # --------------- 3. Gọi thật: số phải đúng, không chỉ có mặt ---------------
-        _, route = plugins_host.plugin_tools("full", None)
-        d = json.loads(asyncio.run(route[TOOL]["call"]({"gia_von": 120000, "vat": 8})))
-        check("gọi tool ra giá niêm yết đã tròn và đã gồm VAT", d["gia_niem_yet"] == 186000.0)
-        check("và trả BIÊN THỰC sau khi tròn, không trả lại con số vừa nhập",
-              d["bien_loi_nhuan_thuc"] != 30.0 and 30.0 < d["bien_loi_nhuan_thuc"] < 31.0)
-        loi = asyncio.run(route[TOOL]["call"]({"gia_von": 100, "bien_loi_nhuan": 120}))
-        check("đầu vào sai trả câu ERROR đọc được chứ không ném exception",
-              isinstance(loi, str) and loi.startswith("ERROR:"))
+        _, route = plugins_host.plugin_tools('full', None)
+        d = json.loads(asyncio.run(route[TOOL]['call']({'gia_von': 120000, 'vat': 8})))
+        check('gọi tool ra giá niêm yết đã tròn và đã gồm VAT', d['gia_niem_yet'] == 186000.0)
+        check(
+            'và trả BIÊN THỰC sau khi tròn, không trả lại con số vừa nhập',
+            d['bien_loi_nhuan_thuc'] != 30.0 and 30.0 < d['bien_loi_nhuan_thuc'] < 31.0,
+        )
+        loi = asyncio.run(route[TOOL]['call']({'gia_von': 100, 'bien_loi_nhuan': 120}))
+        check(
+            'đầu vào sai trả câu ERROR đọc được chứ không ném exception',
+            isinstance(loi, str) and loi.startswith('ERROR:'),
+        )
 
         # --------------- 4. Gỡ khi người dùng ĐÃ SỬA kỹ năng: phải giữ lại ---------------
-        sk.write_bytes(sk.read_bytes() + "\n\nGhi chú riêng của tôi.\n".encode("utf-8"))
+        sk.write_bytes(sk.read_bytes() + '\n\nGhi chú riêng của tôi.\n'.encode('utf-8'))
         ke = pack_install.ke_hoach_go(PACK_ID)
-        check("hộp gỡ báo TRƯỚC là sẽ giữ mục đã sửa",
-              [x["slug"] for x in (ke.get("vault") or {}).get("giu") or []] == ["dat-gia-ban"])
+        check(
+            'hộp gỡ báo TRƯỚC là sẽ giữ mục đã sửa',
+            [x['slug'] for x in (ke.get('vault') or {}).get('giu') or []] == ['dat-gia-ban'],
+        )
 
         g = asyncio.run(pack_install.go(PACK_ID))
-        check("gỡ xong", g.get("ok") is True)
-        check("tool biến khỏi mọi engine", not route_co(TOOL))
-        check("thư mục gói không còn", not (packs.PACKS_DIR / PACK_ID).exists())
-        check("kỹ năng đã sửa thì GIỮ LẠI", sk.is_file())
+        check('gỡ xong', g.get('ok') is True)
+        check('tool biến khỏi mọi engine', not route_co(TOOL))
+        check('thư mục gói không còn', not (packs.PACKS_DIR / PACK_ID).exists())
+        check('kỹ năng đã sửa thì GIỮ LẠI', sk.is_file())
 
         # --------------- 5. Cài lại rồi gỡ khi CHƯA sửa: phải sạch bong ---------------
-        shutil.rmtree(brain / "skills" / "dat-gia-ban")
-        r2 = pack_install.soi(du, "naota-tinh-gia.zip")
-        pack_install.cai(r2["staging_id"], r2["sha256"], enable=True, brain_root=str(brain))
-        check("cài lại lần hai được", sk.is_file())
+        shutil.rmtree(brain / 'skills' / 'dat-gia-ban')
+        r2 = pack_install.soi(du, 'naota-tinh-gia.zip')
+        pack_install.cai(r2['staging_id'], r2['sha256'], enable=True, brain_root=str(brain))
+        check('cài lại lần hai được', sk.is_file())
         asyncio.run(pack_install.go(PACK_ID))
-        check("chưa sửa gì thì gỡ xoá sạch kỹ năng",
-              not (brain / "skills" / "dat-gia-ban").exists())
-        check("sổ hiệu ứng dọn theo, không để lại vết",
-              not (pack_vault.HIEU_UNG_DIR / f"{PACK_ID}.json").exists())
+        check(
+            'chưa sửa gì thì gỡ xoá sạch kỹ năng', not (brain / 'skills' / 'dat-gia-ban').exists()
+        )
+        check(
+            'sổ hiệu ứng dọn theo, không để lại vết',
+            not (pack_vault.HIEU_UNG_DIR / f'{PACK_ID}.json').exists(),
+        )
     finally:
-        (packs.PACKS_DIR, packs.LEDGER, pack_install.LEDGER, pack_install.STAGING,
-         plugins_host._STATE_PATH, pack_vault.HIEU_UNG_DIR) = goc
+        (
+            packs.PACKS_DIR,
+            packs.LEDGER,
+            pack_install.LEDGER,
+            pack_install.STAGING,
+            plugins_host._STATE_PATH,
+            pack_vault.HIEU_UNG_DIR,
+        ) = goc
 
 print()
 if _fails:
-    print(f"{len(_fails)} kiểm tra ĐỎ: " + "; ".join(_fails))
+    print(f'{len(_fails)} kiểm tra ĐỎ: ' + '; '.join(_fails))
     sys.exit(1)
-print("Gói mẫu: tất cả xanh.")
+print('Gói mẫu: tất cả xanh.')

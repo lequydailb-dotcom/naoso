@@ -27,54 +27,55 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = ROOT / "dashboard" / "icons.manifest.json"
-OUT = ROOT / "dashboard" / "vendor" / "lucide-icons.js"
-OUT_CSS = ROOT / "dashboard" / "vendor" / "lucide-icons.css"
+MANIFEST = ROOT / 'dashboard' / 'icons.manifest.json'
+OUT = ROOT / 'dashboard' / 'vendor' / 'lucide-icons.js'
+OUT_CSS = ROOT / 'dashboard' / 'vendor' / 'lucide-icons.css'
 
-LUCIDE_VERSION = "1.27.0"
+LUCIDE_VERSION = '1.27.0'
 # NAOTA draws its own look with Tabler Icons (MIT): the manifest's "tabler" map names, for each
 # key the app calls ic() with, the Tabler outline icon to draw. Keys without an entry stay Lucide.
-TABLER_VERSION = "3.31.0"
-TABLER_CDN = "https://cdn.jsdelivr.net/npm/@tabler/icons@{ver}/icons/outline/{name}.svg"
+TABLER_VERSION = '3.31.0'
+TABLER_CDN = 'https://cdn.jsdelivr.net/npm/@tabler/icons@{ver}/icons/outline/{name}.svg'
 # Tabler puts an invisible 24x24 hit box path first in every icon; the wrapper already sizes it.
 TABLER_BOX = re.compile(r'<path stroke="none" d="M0 0h24v24H0z" fill="none"\s*/>')
 TABLER: dict[str, str] = {}
-CDN = "https://cdn.jsdelivr.net/npm/lucide-static@{ver}/icons/{name}.svg"
+CDN = 'https://cdn.jsdelivr.net/npm/lucide-static@{ver}/icons/{name}.svg'
 # Dự phòng khi CDN không vào được (tường lửa công ty, proxy của agent hay chặn jsdelivr và
 # unpkg): tải thẳng gói .tgz của ĐÚNG phiên bản đó từ npm rồi đọc icon trong gói. Đây chính
 # là gói mà CDN phục vụ, nên icon lấy ra giống hệt.
 #
 # ĐỪNG thay bằng repo lucide trên GitHub: thẻ "1.27.0" ở đó là Lucide 1.x đời đầu, một bộ
 # icon KHÁC hẳn, thiếu nhiều tên mà lucide-static@1.27.0 có (circle-help chẳng hạn).
-NPM_TGZ = "https://registry.npmjs.org/lucide-static/-/lucide-static-{ver}.tgz"
+NPM_TGZ = 'https://registry.npmjs.org/lucide-static/-/lucide-static-{ver}.tgz'
 TIMEOUT = 20
-TIMEOUT_GOI = 120           # tải cả gói thì lâu hơn tải một file
+TIMEOUT_GOI = 120  # tải cả gói thì lâu hơn tải một file
 
 # Thuộc tính thẻ <svg> ngoài do icons.js dựng, nên rút bỏ khỏi phần ruột.
-OUTER_SVG = re.compile(r"^.*?<svg\b[^>]*>(.*)</svg>\s*$", re.DOTALL)
-COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-WS = re.compile(r"\s+")
+OUTER_SVG = re.compile(r'^.*?<svg\b[^>]*>(.*)</svg>\s*$', re.DOTALL)
+COMMENT = re.compile(r'<!--.*?-->', re.DOTALL)
+WS = re.compile(r'\s+')
 
 
 def load_manifest() -> tuple[list[str], list[str]]:
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    data = json.loads(MANIFEST.read_text(encoding='utf-8'))
     names: list[str] = []
-    for group, items in data.get("groups", {}).items():
+    for group, items in data.get('groups', {}).items():
         if not isinstance(items, list):
             sys.exit(f"Nhóm '{group}' trong manifest phải là một danh sách.")
         names.extend(items)
     dupes = sorted({n for n in names if names.count(n) > 1})
     if dupes:
-        sys.exit("Tên icon bị lặp trong manifest: " + ", ".join(dupes))
+        sys.exit('Tên icon bị lặp trong manifest: ' + ', '.join(dupes))
 
-    css_vars = data.get("css_vars", []) or []
+    css_vars = data.get('css_vars', []) or []
     missing = sorted(set(css_vars) - set(names))
     if missing:
         sys.exit(
-            "css_vars có tên chưa nằm trong groups: " + ", ".join(missing) +
-            "\nThêm chúng vào một nhóm trước đã."
+            'css_vars có tên chưa nằm trong groups: '
+            + ', '.join(missing)
+            + '\nThêm chúng vào một nhóm trước đã.'
         )
-    TABLER.update(data.get("tabler", {}) or {})
+    TABLER.update(data.get('tabler', {}) or {})
     return sorted(set(names)), sorted(set(css_vars))
 
 
@@ -87,17 +88,17 @@ def data_uri(body: str) -> str:
     svg = (
         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' "
         "stroke='black' stroke-width='2' stroke-linecap='round' "
-        "stroke-linejoin='round'>" + body.replace('"', "'") + "</svg>"
+        "stroke-linejoin='round'>" + body.replace('"', "'") + '</svg>'
     )
-    for ch, rep in (("%", "%25"), ("#", "%23"), ("<", "%3C"), (">", "%3E")):
+    for ch, rep in (('%', '%25'), ('#', '%23'), ('<', '%3C'), ('>', '%3E')):
         svg = svg.replace(ch, rep)
     return 'url("data:image/svg+xml,' + svg + '")'
 
 
-def _ten_sai(name: str) -> "None":
+def _ten_sai(name: str) -> 'None':
     sys.exit(
         f"Không có icon '{name}' trong lucide-static@{LUCIDE_VERSION}.\n"
-        f"Tra lại tên đúng ở https://lucide.dev/icons/ rồi sửa manifest."
+        f'Tra lại tên đúng ở https://lucide.dev/icons/ rồi sửa manifest.'
     )
 
 
@@ -109,12 +110,12 @@ def goi_npm() -> tarfile.TarFile:
     global _goi
     if _goi is None:
         url = NPM_TGZ.format(ver=LUCIDE_VERSION)
-        print(f"  (CDN không vào được, tải gói npm: {url})")
+        print(f'  (CDN không vào được, tải gói npm: {url})')
         try:
             with urllib.request.urlopen(url, timeout=TIMEOUT_GOI) as resp:
-                _goi = tarfile.open(fileobj=io.BytesIO(resp.read()), mode="r:gz")
+                _goi = tarfile.open(fileobj=io.BytesIO(resp.read()), mode='r:gz')
         except (urllib.error.URLError, OSError) as exc:
-            sys.exit(f"Không tải được gói npm ({exc}). Script này cần internet.")
+            sys.exit(f'Không tải được gói npm ({exc}). Script này cần internet.')
     return _goi
 
 
@@ -122,9 +123,11 @@ def fetch_tabler(name: str) -> str:
     url = TABLER_CDN.format(ver=TABLER_VERSION, name=name)
     try:
         with urllib.request.urlopen(url, timeout=TIMEOUT) as resp:
-            return TABLER_BOX.sub("", resp.read().decode("utf-8"))
+            return TABLER_BOX.sub('', resp.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
-        sys.exit(f"Không có icon Tabler '{name}' ({exc.code}). Tra tên đúng ở https://tabler.io/icons rồi sửa manifest.")
+        sys.exit(
+            f"Không có icon Tabler '{name}' ({exc.code}). Tra tên đúng ở https://tabler.io/icons rồi sửa manifest."
+        )
     except urllib.error.URLError as exc:
         sys.exit(f"Không tải được icon Tabler '{name}' ({exc}). Script này cần internet.")
 
@@ -139,7 +142,7 @@ def tai(name: str) -> str:
     url = CDN.format(ver=LUCIDE_VERSION, name=name)
     try:
         with urllib.request.urlopen(url, timeout=TIMEOUT) as resp:
-            return resp.read().decode("utf-8")
+            return resp.read().decode('utf-8')
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             _ten_sai(name)
@@ -147,22 +150,22 @@ def tai(name: str) -> str:
     except urllib.error.URLError:
         pass
     try:
-        f = goi_npm().extractfile(f"package/icons/{name}.svg")
+        f = goi_npm().extractfile(f'package/icons/{name}.svg')
     except KeyError:
         f = None
     if f is None:
         _ten_sai(name)
-    return f.read().decode("utf-8")
+    return f.read().decode('utf-8')
 
 
 def fetch(name: str) -> str:
     raw = tai(name)
 
-    raw = COMMENT.sub("", raw)
+    raw = COMMENT.sub('', raw)
     match = OUTER_SVG.match(raw)
     if not match:
         sys.exit(f"SVG của '{name}' không đúng khuôn mong đợi, không rút được ruột.")
-    body = WS.sub(" ", match.group(1)).strip()
+    body = WS.sub(' ', match.group(1)).strip()
     if not body:
         sys.exit(f"Icon '{name}' rút ra rỗng.")
     return body
@@ -170,52 +173,54 @@ def fetch(name: str) -> str:
 
 def main() -> None:
     names, css_vars = load_manifest()
-    print(f"Manifest có {len(names)} icon. Đang tải từ lucide-static@{LUCIDE_VERSION}...")
+    print(f'Manifest có {len(names)} icon. Đang tải từ lucide-static@{LUCIDE_VERSION}...')
 
     icons: dict[str, str] = {}
     for i, name in enumerate(names, 1):
         icons[name] = fetch(name)
-        print(f"  [{i:3d}/{len(names)}] {name}")
+        print(f'  [{i:3d}/{len(names)}] {name}')
 
     lines = [
-        "// FILE TỰ SINH - ĐỪNG SỬA TAY.",
-        f"// Nguồn: @tabler/icons@{TABLER_VERSION} (giấy phép MIT) - https://tabler.io/icons;",
-        f"// tên nào chưa có trong bảng tabler của manifest thì lấy lucide-static@{LUCIDE_VERSION} (ISC).",
-        "// Sinh lại: sửa dashboard/icons.manifest.json rồi chạy python tools/gen_icons.py",
-        "window.LucideIcons = {",
+        '// FILE TỰ SINH - ĐỪNG SỬA TAY.',
+        f'// Nguồn: @tabler/icons@{TABLER_VERSION} (giấy phép MIT) - https://tabler.io/icons;',
+        f'// tên nào chưa có trong bảng tabler của manifest thì lấy lucide-static@{LUCIDE_VERSION} (ISC).',
+        '// Sinh lại: sửa dashboard/icons.manifest.json rồi chạy python tools/gen_icons.py',
+        'window.LucideIcons = {',
     ]
     for name in names:
         lines.append(f'  {json.dumps(name)}: {json.dumps(icons[name])},')
-    lines.append("};")
+    lines.append('};')
     lines.append(f'window.LucideIconsVersion = "{LUCIDE_VERSION}";')
-    lines.append("")
+    lines.append('')
 
     # newline="\n": cả repo dùng LF. Trên Windows, Python ở text mode tự đổi \n
     # thành \r\n, làm diff thành "cả file thay đổi" và che mất sửa đổi thật.
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    OUT.write_text('\n'.join(lines), encoding='utf-8', newline='\n')
     size = OUT.stat().st_size
-    print(f"\nĐã ghi {OUT.relative_to(ROOT)} - {len(names)} icon, {size / 1024:.1f}KB.")
+    print(f'\nĐã ghi {OUT.relative_to(ROOT)} - {len(names)} icon, {size / 1024:.1f}KB.')
 
     css = [
-        "/* FILE TỰ SINH - ĐỪNG SỬA TAY. */",
-        f"/* Nguồn: lucide-static@{LUCIDE_VERSION} (giấy phép ISC) - https://lucide.dev */",
-        "/* Sinh lại: sửa css_vars trong dashboard/icons.manifest.json rồi chạy",
-        "   python tools/gen_icons.py */",
-        "",
-        "/* Icon dạng data URI cho những chỗ CHỈ CSS với tới được: content của",
-        "   ::before/::after, background... Thẻ SVG không nhét vào content: được.",
-        "   Dùng kèm lớp .ic-mask trong style.css để icon vẫn ăn currentColor. */",
-        ":root {",
+        '/* FILE TỰ SINH - ĐỪNG SỬA TAY. */',
+        f'/* Nguồn: lucide-static@{LUCIDE_VERSION} (giấy phép ISC) - https://lucide.dev */',
+        '/* Sinh lại: sửa css_vars trong dashboard/icons.manifest.json rồi chạy',
+        '   python tools/gen_icons.py */',
+        '',
+        '/* Icon dạng data URI cho những chỗ CHỈ CSS với tới được: content của',
+        '   ::before/::after, background... Thẻ SVG không nhét vào content: được.',
+        '   Dùng kèm lớp .ic-mask trong style.css để icon vẫn ăn currentColor. */',
+        ':root {',
     ]
     for name in css_vars:
-        css.append(f"  --ic-{name}: {data_uri(icons[name])};")
-    css.append("}")
-    css.append("")
-    OUT_CSS.write_text("\n".join(css), encoding="utf-8", newline="\n")
-    print(f"Đã ghi {OUT_CSS.relative_to(ROOT)} - {len(css_vars)} biến CSS, "
-          f"{OUT_CSS.stat().st_size / 1024:.1f}KB.")
+        css.append(f'  --ic-{name}: {data_uri(icons[name])};')
+    css.append('}')
+    css.append('')
+    OUT_CSS.write_text('\n'.join(css), encoding='utf-8', newline='\n')
+    print(
+        f'Đã ghi {OUT_CSS.relative_to(ROOT)} - {len(css_vars)} biến CSS, '
+        f'{OUT_CSS.stat().st_size / 1024:.1f}KB.'
+    )
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

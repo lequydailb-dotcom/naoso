@@ -7,6 +7,7 @@ Cộng hưởng, engine phán xử (`_agent_judge_ask`, chốt `NAOTA_NO_REAL_JU
 
 Không phải file test (tên bắt đầu bằng `_`).
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
@@ -14,22 +15,26 @@ import sys
 import tempfile
 from pathlib import Path
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-t4-host-")
-os.environ["NAOTA_NO_REAL_JUDGE_ENGINE"] = "1"   # chốt trung tâm (tests/run.py, _paths.py đặt sẵn; đặt lại cho chắc)
-os.environ["NAOTA_NO_REAL_REVIEW_ENGINE"] = "1"
-os.environ["NAOTA_NO_REAL_TEAM_ENGINE"] = "1"
-os.environ["NAOTA_PULSE_TICK_PAUSED"] = "1"
-os.environ["NAOTA_RESONANCE_TICK_PAUSED"] = "1"
-os.environ.pop("NAOTA_RESONANCE_CALL_CEILING", None)
-BR = Path(tempfile.mkdtemp(prefix="naota-t4-host-brain-"))
-(BR / "agents").mkdir()
-SLUGS = ("lan", "minh", "hoa", "tuan")
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-t4-host-')
+os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = (
+    '1'  # chốt trung tâm (tests/run.py, _paths.py đặt sẵn; đặt lại cho chắc)
+)
+os.environ['NAOTA_NO_REAL_REVIEW_ENGINE'] = '1'
+os.environ['NAOTA_NO_REAL_TEAM_ENGINE'] = '1'
+os.environ['NAOTA_PULSE_TICK_PAUSED'] = '1'
+os.environ['NAOTA_RESONANCE_TICK_PAUSED'] = '1'
+os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
+BR = Path(tempfile.mkdtemp(prefix='naota-t4-host-brain-'))
+(BR / 'agents').mkdir()
+SLUGS = ('lan', 'minh', 'hoa', 'tuan')
 for _slug in SLUGS:
-    (BR / "agents" / f"{_slug}.md").write_text(
-        f"---\nname: {_slug.capitalize()}\nrole: Thành viên phụ trách {_slug}\n---\nBạn là {_slug.capitalize()}.\n",
-        encoding="utf-8", newline="\n")
+    (BR / 'agents' / f'{_slug}.md').write_text(
+        f'---\nname: {_slug.capitalize()}\nrole: Thành viên phụ trách {_slug}\n---\nBạn là {_slug.capitalize()}.\n',
+        encoding='utf-8',
+        newline='\n',
+    )
 
-sys.path.insert(0, str(Path(ROOT) / "tools"))
+sys.path.insert(0, str(Path(ROOT) / 'tools'))
 import main  # noqa: E402
 import team_adaptive_bench as TAB  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -46,13 +51,17 @@ async def _publish(ev):
 main._CHAT_RUNTIME.publish = _publish
 api.deps.spawn = spawned.append
 api.deps.notify = lambda session_id, text: None
-c = TestClient(main.app, base_url="http://127.0.0.1:8080")
-Q = f"?brain={BR}"
+c = TestClient(main.app, base_url='http://127.0.0.1:8080')
+Q = f'?brain={BR}'
 fails: list = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  {str(extra)[:500]}" if extra and not cond else ""))
+def check(name, cond, extra=''):
+    print(
+        ('ok   ' if cond else 'FAIL ')
+        + name
+        + (f'  {str(extra)[:500]}' if extra and not cond else '')
+    )
     if not cond:
         fails.append(name)
 
@@ -77,6 +86,7 @@ def drain(tolerate=False):
             await api.runner().wait_jobs()
             if not spawned:
                 break
+
     asyncio.run(go())
     return errors
 
@@ -86,12 +96,12 @@ def dispatch():
     drain()
 
 
-def new_team(name, members=("lan", "minh", "hoa"), leader="lan"):
-    r = c.post(f"/teams{Q}", json={"name": name, "members": list(members), "leader_slug": leader})
+def new_team(name, members=('lan', 'minh', 'hoa'), leader='lan'):
+    r = c.post(f'/teams{Q}', json={'name': name, 'members': list(members), 'leader_slug': leader})
     assert r.status_code == 200, r.text
-    t = r.json()["team"]
-    c.post(f"/teams/{t['team_id']}/caps{Q}", json={"caps": {"daily_turns": 1000}})
-    return t, {m["slug"]: m["agent_key"] for m in t["members"]}
+    t = r.json()['team']
+    c.post(f"/teams/{t['team_id']}/caps{Q}", json={'caps': {'daily_turns': 1000}})
+    return t, {m['slug']: m['agent_key'] for m in t['members']}
 
 
 def discard_spawned():
@@ -104,8 +114,15 @@ def discard_spawned():
 
 def send(team_id, text, mentions=(), as_job=False, cm=None, run=True):
     """Chủ gửi tin qua route. `run=False`: không chạy việc nền (việc nhóm còn ở hàng chờ, lượt trả lời chưa chạy)."""
-    r = c.post(f"/teams/{team_id}/messages{Q}", json={"text": text, "mentions": list(mentions), "as_job": as_job,
-                                                       "client_msg_id": cm or f"cm-{len(sent)}-{text[:10]}"})
+    r = c.post(
+        f'/teams/{team_id}/messages{Q}',
+        json={
+            'text': text,
+            'mentions': list(mentions),
+            'as_job': as_job,
+            'client_msg_id': cm or f'cm-{len(sent)}-{text[:10]}',
+        },
+    )
     assert r.status_code == 200, r.text
     if run:
         drain()
@@ -115,7 +132,7 @@ def send(team_id, text, mentions=(), as_job=False, cm=None, run=True):
 
 
 def toggle_auto(slug, on):
-    r = c.post(f"/resonance/agents/toggle{Q}", json={"slug": slug, "enabled": bool(on)})
+    r = c.post(f'/resonance/agents/toggle{Q}', json={'slug': slug, 'enabled': bool(on)})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -126,10 +143,13 @@ def guards_ok():
 
 
 def finish():
-    check("không engine thật nào được dựng hay gọi (chốt còn nguyên)", guards_ok(),
-          (TAB.guards_hold(main), len(TAB.REAL_ATTEMPTS)))
+    check(
+        'không engine thật nào được dựng hay gọi (chốt còn nguyên)',
+        guards_ok(),
+        (TAB.guards_hold(main), len(TAB.REAL_ATTEMPTS)),
+    )
     if fails:
-        print(f"\n{len(fails)} FAIL")
+        print(f'\n{len(fails)} FAIL')
         raise SystemExit(1)
-    print("\nOK")
+    print('\nOK')
     raise SystemExit(0)

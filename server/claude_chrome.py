@@ -11,54 +11,63 @@ Lives in its own module on purpose: `claude_sdk_engine.py` is pinned byte for by
 was qualified with, so, like claude_secret_hook.py, this wraps `ClaudeSDK._options` from outside. Only
 `main._cli_chrome` turns `chrome` on; customer bots, gated runs and qualification trials never pass the flag.
 """
+
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 
-_MARK = "_naota_chrome"
+_MARK = '_naota_chrome'
 
 
 def default_on() -> bool:
     """Is "Enabled by default" on in Claude Code's `/chrome`, and does this `claude` know `--chrome`? Off when the
     config file is missing or unreadable, so a machine that never set up Chrome sees no change."""
-    d = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
-    f = Path(d).expanduser() / ".claude.json" if d else Path.home() / ".claude.json"
+    d = (os.environ.get('CLAUDE_CONFIG_DIR') or '').strip()
+    f = Path(d).expanduser() / '.claude.json' if d else Path.home() / '.claude.json'
     try:
-        on = (json.loads(f.read_text(encoding="utf-8")) or {}).get("claudeInChromeDefaultEnabled") is True
+        on = (json.loads(f.read_text(encoding='utf-8')) or {}).get(
+            'claudeInChromeDefaultEnabled'
+        ) is True
     except (OSError, ValueError, AttributeError):
         return False
     if not on:
         return False
     import claude_cli
-    return claude_cli.co_co("--chrome")
+
+    return claude_cli.co_co('--chrome')
 
 
 def add_to_options(eng, opts):
     """Put `--chrome` into the built options when `eng.chrome` is set, the turn runs at full access and the run is
     not gated. The browser tools are not hub tools, so a "suggest" or "auto" turn must not get them. Returns `opts`."""
-    if (not getattr(eng, "chrome", False) or getattr(eng, "allowed_tools", None) or not hasattr(opts, "extra_args")
-            or (getattr(eng, "naota_mode", None) or "full") != "full"):
+    if (
+        not getattr(eng, 'chrome', False)
+        or getattr(eng, 'allowed_tools', None)
+        or not hasattr(opts, 'extra_args')
+        or (getattr(eng, 'naota_mode', None) or 'full') != 'full'
+    ):
         return opts
-    opts.extra_args = {**(getattr(opts, "extra_args", None) or {}), "chrome": None}
+    opts.extra_args = {**(getattr(opts, 'extra_args', None) or {}), 'chrome': None}
     return opts
 
 
 def install() -> bool:
     """Wrap ClaudeSDK._options once. Idempotent."""
     import claude_sdk_engine as eng
+
     cls = eng.ClaudeSDK
     f = cls._options
     while f is not None:
         if getattr(f, _MARK, False):
             return True
-        f = getattr(f, "__wrapped__", None)
+        f = getattr(f, '__wrapped__', None)
     original = cls._options
 
     def _options(self):
         opts = original(self)
-        if getattr(self, "trial_profile", None) is not None:
+        if getattr(self, 'trial_profile', None) is not None:
             return opts
         try:
             return add_to_options(self, opts)

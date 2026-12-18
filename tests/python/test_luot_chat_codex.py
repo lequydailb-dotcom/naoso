@@ -19,6 +19,7 @@ File này dựng một WebSocket giả và một Codex CLI giả, rồi đẩy t
   3. Câu trả lời được LƯU vào kho phiên (`_persist_turn` nằm sau chỗ nổ, nên lỗi kia làm
      lượt biến mất khỏi lịch sử).
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
@@ -27,7 +28,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-codex-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-codex-'))
 
 from fastapi import WebSocketDisconnect  # noqa: E402
 
@@ -39,7 +40,7 @@ _fails = []
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
         _fails.append(name)
 
@@ -51,6 +52,7 @@ class _WSGia:
     ngắt sớm là máy chủ gỡ đăng ký ngay - lượt vẫn chạy nốt và vẫn lưu, nhưng không gói nào
     rơi vào đây để mà soi.
     """
+
     cookies = {}
 
     def __init__(self, payload):
@@ -70,8 +72,8 @@ class _WSGia:
         if self._payload is not None:
             value, self._payload = self._payload, None
             return value
-        for _ in range(400):        # tối đa ~8 giây, đủ rộng cho máy CI chậm
-            if any(g.get("type") == "turn_done" for g in self.sent):
+        for _ in range(400):  # tối đa ~8 giây, đủ rộng cho máy CI chậm
+            if any(g.get('type') == 'turn_done' for g in self.sent):
                 break
             await asyncio.sleep(0.02)
         raise WebSocketDisconnect()
@@ -90,50 +92,57 @@ class _CodexGia:
 
     async def query(self, prompt):
         # Codex tự thử lại giữa lượt (bug đã gặp): phải thành dòng trạng thái, không lỗi.
-        yield {"type": "retry", "content": "Reconnecting... 2/5 (stream disconnected before "
-               "completion: websocket closed by server before response.completed)"}
-        yield {"type": "text", "content": "Vâng anh, Naota đây."}
+        yield {
+            'type': 'retry',
+            'content': 'Reconnecting... 2/5 (stream disconnected before '
+            'completion: websocket closed by server before response.completed)',
+        }
+        yield {'type': 'text', 'content': 'Vâng anh, Naota đây.'}
         # Gói 'final' CÓ tokens_in chính là gói kích hoạt dòng `_ctx_in += ...`.
-        yield {"type": "final", "content": "Vâng anh, Naota đây.",
-               "session_id": "thread-codex-1", "tokens_in": 1234, "tokens_out": 56}
+        yield {
+            'type': 'final',
+            'content': 'Vâng anh, Naota đây.',
+            'session_id': 'thread-codex-1',
+            'tokens_in': 1234,
+            'tokens_out': 56,
+        }
 
 
 def _chay_mot_luot(monkeypatch, tmpdir):
     runtime = ChatRuntime()
-    store = SessionStore(tmpdir / "conversations.db")
-    ws = _WSGia({"message": "Chào buổi chiều naota", "brain": "brain",
-                 "session_id": "phien-codex"})
+    store = SessionStore(tmpdir / 'conversations.db')
+    ws = _WSGia({'message': 'Chào buổi chiều naota', 'brain': 'brain', 'session_id': 'phien-codex'})
 
-    monkeypatch.setattr(main, "_CHAT_RUNTIME", runtime)
-    monkeypatch.setattr(main, "get_store", lambda: store)
-    monkeypatch.setattr(main.cfgmod, "gate_active", lambda: False)
-    monkeypatch.setattr(main.cfgmod, "read_settings", lambda: {"model": {}})
+    monkeypatch.setattr(main, '_CHAT_RUNTIME', runtime)
+    monkeypatch.setattr(main, 'get_store', lambda: store)
+    monkeypatch.setattr(main.cfgmod, 'gate_active', lambda: False)
+    monkeypatch.setattr(main.cfgmod, 'read_settings', lambda: {'model': {}})
     # Đúng cấu hình người dùng đang gặp lỗi: gói ChatGPT, chạy qua Codex.
-    monkeypatch.setattr(main, "_chat_provider",
-                        lambda _cfg: ("openai-oauth", "oauth", "", "gpt-5.6-luna"))
-    monkeypatch.setattr(main, "_reasoning_level", lambda _cfg: "off")
-    monkeypatch.setattr(main, "_codex_safe_model", lambda m: m or "gpt-5.6-luna")
-    monkeypatch.setattr(main, "build_system_prompt", lambda *a, **k: "system")
-    monkeypatch.setattr(main.channel_context, "build_channel_block", lambda *a, **k: "")
-    monkeypatch.setattr(main, "claude_engine",
-                        lambda **_kw: SimpleNamespace(session_id=None))
-    monkeypatch.setattr(main, "CodexCLI", _CodexGia)
-    monkeypatch.setattr(main, "_apply_codex_hub", lambda *a, **k: None)
-    monkeypatch.setattr(main.openai_oauth, "write_codex_auth", lambda *a, **k: None)
-    monkeypatch.setattr(main, "_schedule_registry_discovery_shadow", lambda *a, **k: None)
-    monkeypatch.setattr(main, "log_conversation", lambda *a, **k: None)
-    monkeypatch.setattr(main.usage_store, "record", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main, '_chat_provider', lambda _cfg: ('openai-oauth', 'oauth', '', 'gpt-5.6-luna')
+    )
+    monkeypatch.setattr(main, '_reasoning_level', lambda _cfg: 'off')
+    monkeypatch.setattr(main, '_codex_safe_model', lambda m: m or 'gpt-5.6-luna')
+    monkeypatch.setattr(main, 'build_system_prompt', lambda *a, **k: 'system')
+    monkeypatch.setattr(main.channel_context, 'build_channel_block', lambda *a, **k: '')
+    monkeypatch.setattr(main, 'claude_engine', lambda **_kw: SimpleNamespace(session_id=None))
+    monkeypatch.setattr(main, 'CodexCLI', _CodexGia)
+    monkeypatch.setattr(main, '_apply_codex_hub', lambda *a, **k: None)
+    monkeypatch.setattr(main.openai_oauth, 'write_codex_auth', lambda *a, **k: None)
+    monkeypatch.setattr(main, '_schedule_registry_discovery_shadow', lambda *a, **k: None)
+    monkeypatch.setattr(main, 'log_conversation', lambda *a, **k: None)
+    monkeypatch.setattr(main.usage_store, 'record', lambda *a, **k: None)
 
     async def khong_lam_gi(*_a, **_k):
         return None
 
-    monkeypatch.setattr(main, "_schedule_cancel_action", khong_lam_gi)
-    monkeypatch.setattr(main.learn_feature, "enqueue", khong_lam_gi)
+    monkeypatch.setattr(main, '_schedule_cancel_action', khong_lam_gi)
+    monkeypatch.setattr(main.learn_feature, 'enqueue', khong_lam_gi)
 
     async def kich_ban():
         await main.websocket_endpoint(ws)
-        for _ in range(60):          # job sống tiếp sau khi socket đóng
-            if runtime.get_job("phien-codex") is None:
+        for _ in range(60):  # job sống tiếp sau khi socket đóng
+            if runtime.get_job('phien-codex') is None:
                 break
             await asyncio.sleep(0.02)
 
@@ -143,42 +152,50 @@ def _chay_mot_luot(monkeypatch, tmpdir):
 
 def main_test(monkeypatch, tmp_path):
     ws, store = _chay_mot_luot(monkeypatch, tmp_path)
-    loai = [g.get("type") for g in ws.sent]
-    loi = [g for g in ws.sent if g.get("type") == "error"]
-    resp = [g for g in ws.sent if g.get("type") == "response"]
+    loai = [g.get('type') for g in ws.sent]
+    loi = [g for g in ws.sent if g.get('type') == 'error']
+    resp = [g for g in ws.sent if g.get('type') == 'response']
 
     # 1. Không được có gói lỗi nào. Trước bản vá, đây là chỗ "Lỗi xử lý: UnboundLocalError".
-    check("lượt Codex chạy trọn, không gói lỗi nào",
-          not loi)
+    check('lượt Codex chạy trọn, không gói lỗi nào', not loi)
     if loi:
-        print("     -> " + str(loi[0].get("content"))[:200])
+        print('     -> ' + str(loi[0].get('content'))[:200])
 
     # 2. Có câu trả lời, kèm số token vào - tức bộ đếm đã cộng được thật.
     check("có gói 'response' trả về", len(resp) == 1)
     if resp:
-        check("gói response mang đúng câu trả lời",
-              resp[0].get("content") == "Vâng anh, Naota đây.")
-        check("gói response khai đúng engine codex", resp[0].get("engine") == "codex")
+        check(
+            'gói response mang đúng câu trả lời', resp[0].get('content') == 'Vâng anh, Naota đây.'
+        )
+        check('gói response khai đúng engine codex', resp[0].get('engine') == 'codex')
         # 1234 là tokens_in của gói 'final' giả. Con số này chỉ tới được đây nếu dòng
         # `_ctx_in += ...` chạy được, tức đúng dòng từng nổ UnboundLocalError.
-        check("bộ đếm token vào cộng được (ctx_in = 1234)",
-              resp[0].get("ctx_in") == 1234)
-        check("có ghi lượt này đi đường nào", bool(resp[0].get("ctx_path")))
+        check('bộ đếm token vào cộng được (ctx_in = 1234)', resp[0].get('ctx_in') == 1234)
+        check('có ghi lượt này đi đường nào', bool(resp[0].get('ctx_path')))
 
     # 3. Câu trả lời phải được LƯU. _persist_turn nằm SAU chỗ nổ, nên lỗi cũ làm cả lượt
     #    biến mất khỏi lịch sử dù chữ đã hiện trên màn hình.
-    tin = store.get_messages("phien-codex")
-    check("lượt được lưu đủ cả hỏi lẫn đáp",
-          [m["role"] for m in tin] == ["user", "assistant"])
-    check("nội dung lưu đúng là câu trả lời",
-          bool(tin) and tin[-1]["content"] == "Vâng anh, Naota đây.")
-    check("thread Codex được ghi lại để lượt sau resume",
-          (store.get_session("phien-codex") or {}).get("codex_thread_id") == "thread-codex-1")
-    check("có stream chữ ra trước khi chốt", "stream" in loai)
+    tin = store.get_messages('phien-codex')
+    check('lượt được lưu đủ cả hỏi lẫn đáp', [m['role'] for m in tin] == ['user', 'assistant'])
+    check(
+        'nội dung lưu đúng là câu trả lời',
+        bool(tin) and tin[-1]['content'] == 'Vâng anh, Naota đây.',
+    )
+    check(
+        'thread Codex được ghi lại để lượt sau resume',
+        (store.get_session('phien-codex') or {}).get('codex_thread_id') == 'thread-codex-1',
+    )
+    check('có stream chữ ra trước khi chốt', 'stream' in loai)
     # 4. Tin "Reconnecting... 2/5" của Codex là trạng thái tạm, không phải bong bóng lỗi.
-    check("tin Codex tự kết nối lại hiện thành dòng trạng thái (lần 2/5)",
-          any(g.get("type") == "status" and "kết nối lại" in (g.get("content") or "")
-              and "2/5" in (g.get("content") or "") for g in ws.sent))
+    check(
+        'tin Codex tự kết nối lại hiện thành dòng trạng thái (lần 2/5)',
+        any(
+            g.get('type') == 'status'
+            and 'kết nối lại' in (g.get('content') or '')
+            and '2/5' in (g.get('content') or '')
+            for g in ws.sent
+        ),
+    )
 
 
 def test_luot_chat_codex_khong_no(monkeypatch, tmp_path):
@@ -186,7 +203,7 @@ def test_luot_chat_codex_khong_no(monkeypatch, tmp_path):
     assert not _fails, _fails
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     # CI chạy TỪNG FILE như script. Không có pytest thì tự dựng monkeypatch/tmp_path tối
     # thiểu để test vẫn chạy thật, thay vì thoát 0 mà chưa kiểm gì.
     import pathlib
@@ -204,10 +221,10 @@ if __name__ == "__main__":
                 setattr(obj, name, old)
 
     mp = _Patch()
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="naota-codex-run-"))
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix='naota-codex-run-'))
     try:
         main_test(mp, tmp)
     finally:
         mp.undo()
-    print(("\nFAILED: " + ", ".join(_fails)) if _fails else "\nAll passed")
+    print(('\nFAILED: ' + ', '.join(_fails)) if _fails else '\nAll passed')
     sys.exit(1 if _fails else 0)

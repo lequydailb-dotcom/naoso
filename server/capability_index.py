@@ -27,6 +27,7 @@ AN TOÀN: module này chỉ đổi THỨ TỰ và ĐỀ XUẤT THÊM ứng viên
 `_hard_filter` của resolver - ứng viên do widening thêm vào vẫn phải đi qua đúng bộ lọc
 quyền, vì lọc chạy SAU khi hợp nhất. Không có đường nào ở đây nới quyền.
 """
+
 from __future__ import annotations
 
 # Hằng RRF chuẩn trong tài liệu gốc. Giá trị lớn làm phẳng ảnh hưởng của thứ hạng đầu,
@@ -67,15 +68,15 @@ def needs_widening(ranked, min_top_score: float, min_gap: float) -> str:
       - hai ứng viên đầu sát nhau (mơ hồ, không biết chọn cái nào).
     """
     if not ranked:
-        return "no_candidate"
-    top = float(ranked[0].get("score") or 0.0)
+        return 'no_candidate'
+    top = float(ranked[0].get('score') or 0.0)
     if top < float(min_top_score or 0.0):
-        return "weak_top_score"
+        return 'weak_top_score'
     if len(ranked) > 1:
-        second = float(ranked[1].get("score") or 0.0)
+        second = float(ranked[1].get('score') or 0.0)
         if (top - second) < float(min_gap or 0.0):
-            return "ambiguous_top"
-    return ""
+            return 'ambiguous_top'
+    return ''
 
 
 def source_affinity(ranked, boost: float = 0.03, top_n: int = 3) -> dict:
@@ -88,17 +89,17 @@ def source_affinity(ranked, boost: float = 0.03, top_n: int = 3) -> dict:
     if not ranked:
         return {}
     strong_sources = set()
-    for item in ranked[:max(1, int(top_n or 3))]:
-        source = str(item.get("source_id") or item.get("source_type") or "")
+    for item in ranked[: max(1, int(top_n or 3))]:
+        source = str(item.get('source_id') or item.get('source_type') or '')
         if source:
             strong_sources.add(source)
     if not strong_sources:
         return {}
     out = {}
     for item in ranked:
-        source = str(item.get("source_id") or item.get("source_type") or "")
+        source = str(item.get('source_id') or item.get('source_type') or '')
         if source and source in strong_sources:
-            out[str(item.get("capability_id"))] = float(boost)
+            out[str(item.get('capability_id'))] = float(boost)
     return out
 
 
@@ -114,9 +115,13 @@ def source_affinity(ranked, boost: float = 0.03, top_n: int = 3) -> dict:
 SEMANTIC_INFLUENCE = 0.15
 
 
-def apply_fusion(ranked, semantic_ids, semantic_weight: float = 0.6,
-                 affinity_boost: float = 0.03,
-                 influence: float = SEMANTIC_INFLUENCE) -> list:
+def apply_fusion(
+    ranked,
+    semantic_ids,
+    semantic_weight: float = 0.6,
+    affinity_boost: float = 0.03,
+    influence: float = SEMANTIC_INFLUENCE,
+) -> list:
     """Xếp lại `ranked` bằng lexical + semantic + affinity nguồn. Trả danh sách MỚI.
 
     Giữ nguyên mọi trường của từng mục và thêm `fused_score` để trace còn đọc được vì sao
@@ -140,13 +145,18 @@ def apply_fusion(ranked, semantic_ids, semantic_weight: float = 0.6,
 
     out = []
     for item in ranked:
-        cid = str(item.get("capability_id"))
+        cid = str(item.get('capability_id'))
         row = dict(item)
         hybrid = (fused.get(cid, 0.0) / top_rrf * float(influence)) if top_rrf > 0 else 0.0
-        row["fused_score"] = round(
-            float(item.get("score") or 0.0) + hybrid + affinity.get(cid, 0.0), 6
+        row['fused_score'] = round(
+            float(item.get('score') or 0.0) + hybrid + affinity.get(cid, 0.0), 6
         )
         out.append(row)
-    out.sort(key=lambda x: (-x["fused_score"], -float(x.get("score") or 0.0),
-                            str(x.get("capability_id"))))
+    out.sort(
+        key=lambda x: (
+            -x['fused_score'],
+            -float(x.get('score') or 0.0),
+            str(x.get('capability_id')),
+        )
+    )
     return out

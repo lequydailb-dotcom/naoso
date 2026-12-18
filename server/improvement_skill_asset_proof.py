@@ -3,6 +3,7 @@
 This proves an observed read only. Authorization, native image/configuration,
 tool isolation and business correctness remain separate checks.
 """
+
 from __future__ import annotations
 
 import json
@@ -14,10 +15,29 @@ from improvement_store import _hash, _json
 
 TOOL_NAME = 'mcp__skill__skill_asset_read'
 OBSERVATION_TYPE = 'skill_asset_broker_observation'
-_OBSERVATION_FIELDS = {'observation_id', 'trial_id', 'attempt', 'input_hash', 'effective_view',
-    'asset_id', 'content_hash', 'request', 'response_text', 'response_hash'}
-_RESPONSE_FIELDS = {'status', 'observation_id', 'trial_id', 'attempt', 'input_hash',
-    'effective_view', 'asset_id', 'content_hash', 'content'}
+_OBSERVATION_FIELDS = {
+    'observation_id',
+    'trial_id',
+    'attempt',
+    'input_hash',
+    'effective_view',
+    'asset_id',
+    'content_hash',
+    'request',
+    'response_text',
+    'response_hash',
+}
+_RESPONSE_FIELDS = {
+    'status',
+    'observation_id',
+    'trial_id',
+    'attempt',
+    'input_hash',
+    'effective_view',
+    'asset_id',
+    'content_hash',
+    'content',
+}
 
 
 def _out(verdict, reason, proofs=None):
@@ -27,9 +47,14 @@ def _out(verdict, reason, proofs=None):
 def _result_text(content):
     if type(content) is str:
         return content
-    if (type(content) is list and len(content) == 1 and type(content[0]) is dict
-            and set(content[0]) == {'type', 'text'} and content[0]['type'] == 'text'
-            and type(content[0]['text']) is str):
+    if (
+        type(content) is list
+        and len(content) == 1
+        and type(content[0]) is dict
+        and set(content[0]) == {'type', 'text'}
+        and content[0]['type'] == 'text'
+        and type(content[0]['text']) is str
+    ):
         return content[0]['text']
     return None
 
@@ -51,13 +76,21 @@ def correlate_asset_reads(manifest, workspace, events):
 def _correlate(manifest, workspace, events):
     if manifest['version'] not in (2, 3):
         return _out('unknown', 'legacy_asset_use_unobserved')
-    if (type(workspace) is not dict or type(workspace.get('trial_id')) is not str
-            or type(workspace.get('attempt')) is not int or workspace['attempt'] < 1
-            or workspace.get('input_hash') != _hash(manifest) or type(events) is not list
-            or any(type(event) is not dict for event in events)):
+    if (
+        type(workspace) is not dict
+        or type(workspace.get('trial_id')) is not str
+        or type(workspace.get('attempt')) is not int
+        or workspace['attempt'] < 1
+        or workspace.get('input_hash') != _hash(manifest)
+        or type(events) is not list
+        or any(type(event) is not dict for event in events)
+    ):
         return _out('fail', 'asset_read_input_binding_mismatch')
-    inits = [(index, event) for index, event in enumerate(events)
-             if event.get('type') == 'native_system' and event.get('subtype') == 'init']
+    inits = [
+        (index, event)
+        for index, event in enumerate(events)
+        if event.get('type') == 'native_system' and event.get('subtype') == 'init'
+    ]
     if len(inits) != 1:
         return _out('fail' if inits else 'unknown', 'asset_read_session_init_unavailable')
     init_index, init = inits[0]
@@ -66,8 +99,12 @@ def _correlate(manifest, workspace, events):
     if type(session) is not str or not session:
         return _out('unknown', 'asset_read_session_unobserved')
     asset, view = manifest['assets'][0], manifest['effective_view']
-    request = {'view_id': view['view_id'], 'view_hash': view['view_hash'],
-               'asset_id': asset['id'], 'content_hash': asset['hash']}
+    request = {
+        'view_id': view['view_id'],
+        'view_hash': view['view_hash'],
+        'asset_id': asset['id'],
+        'content_hash': asset['hash'],
+    }
     binding = {key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')}
     binding.update(effective_view=view, asset_id=asset['id'], content_hash=asset['hash'])
     observations, texts, calls, results = {}, {}, {}, {}
@@ -81,25 +118,39 @@ def _correlate(manifest, workspace, events):
             table[identifier] = (index, event)
         elif kind == OBSERVATION_TYPE:
             if event.get('session_id') != session:
-                return _out('unknown' if event.get('session_id') is None else 'fail', 'asset_read_session_mismatch')
+                return _out(
+                    'unknown' if event.get('session_id') is None else 'fail',
+                    'asset_read_session_mismatch',
+                )
             observation = event.get('observation')
             _fields(observation, _OBSERVATION_FIELDS)
             identifier = observation['observation_id']
-            if (type(identifier) is not str or re.fullmatch('[0-9a-f]{64}', identifier) is None
-                    or identifier in observations or type(observation['attempt']) is not int):
+            if (
+                type(identifier) is not str
+                or re.fullmatch('[0-9a-f]{64}', identifier) is None
+                or identifier in observations
+                or type(observation['attempt']) is not int
+            ):
                 return _out('fail', 'duplicate_or_invalid_broker_identity')
-            if (any(observation.get(key) != value for key, value in binding.items())
-                    or observation['request'] != request):
+            if (
+                any(observation.get(key) != value for key, value in binding.items())
+                or observation['request'] != request
+            ):
                 return _out('fail', 'broker_asset_binding_mismatch')
             text = observation['response_text']
             if type(text) is not str:
                 return _out('fail', 'invalid_broker_response')
             response = json.loads(text)
             _fields(response, _RESPONSE_FIELDS)
-            if (type(response['attempt']) is not int or response['status'] != 'skill_asset_hit'
-                    or response['observation_id'] != identifier or response['content'] != asset['content']
-                    or any(response.get(key) != value for key, value in binding.items())
-                    or _json(response) != text or _hash(response) != observation['response_hash']):
+            if (
+                type(response['attempt']) is not int
+                or response['status'] != 'skill_asset_hit'
+                or response['observation_id'] != identifier
+                or response['content'] != asset['content']
+                or any(response.get(key) != value for key, value in binding.items())
+                or _json(response) != text
+                or _hash(response) != observation['response_hash']
+            ):
                 return _out('fail', 'broker_response_mismatch')
             if text in texts:
                 return _out('fail', 'ambiguous_broker_response')
@@ -111,7 +162,9 @@ def _correlate(manifest, workspace, events):
         text = _result_text(result.get('content'))
         if text in texts and calls[identifier][1].get('name') != TOOL_NAME:
             return _out('fail', 'native_asset_response_wrong_tool')
-    asset_calls = [(identifier, item) for identifier, item in calls.items() if item[1].get('name') == TOOL_NAME]
+    asset_calls = [
+        (identifier, item) for identifier, item in calls.items() if item[1].get('name') == TOOL_NAME
+    ]
     if not asset_calls or not observations:
         return _out('unknown', 'native_asset_read_unobserved')
     used, proofs = set(), []
@@ -123,7 +176,10 @@ def _correlate(manifest, workspace, events):
             return _out('fail', 'native_asset_read_order_mismatch')
         for event in (call, result):
             if event.get('session_id') != session:
-                return _out('unknown' if event.get('session_id') is None else 'fail', 'asset_read_session_mismatch')
+                return _out(
+                    'unknown' if event.get('session_id') is None else 'fail',
+                    'asset_read_session_mismatch',
+                )
         if call.get('input') != request:
             return _out('fail', 'native_asset_request_mismatch')
         if result.get('is_error') is True or result.get('native_is_error') is True:
@@ -138,9 +194,17 @@ def _correlate(manifest, workspace, events):
             return _out('fail', 'native_asset_response_replayed')
         used.add(observation_id)
         observation = observations[observation_id]
-        proofs.append({**binding, 'effective_view': _frozen(view), 'observation_id': observation_id,
-            'tool_use_id': identifier, 'session_id': session, 'request_hash': _hash(request),
-            'response_hash': observation['response_hash']})
+        proofs.append(
+            {
+                **binding,
+                'effective_view': _frozen(view),
+                'observation_id': observation_id,
+                'tool_use_id': identifier,
+                'session_id': session,
+                'request_hash': _hash(request),
+                'response_hash': observation['response_hash'],
+            }
+        )
     if used != set(observations):
         return _out('unknown', 'broker_read_without_native_result')
     return _out('pass', 'exact_immutable_native_asset_read', proofs)

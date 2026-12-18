@@ -1,4 +1,5 @@
 """Open an ordinary skill's resolved source without following a swapped parent."""
+
 from __future__ import annotations
 
 import os
@@ -35,8 +36,12 @@ def _windows_descriptor_path(descriptor: int) -> Path:
 def _posix_open(path: Path) -> int:
     # Walk from the filesystem root using already-open directory handles. A
     # renamed/replaced parent cannot redirect a subsequent component lookup.
-    if (os.open not in os.supports_dir_fd or not hasattr(os, 'O_NOFOLLOW')
-            or not hasattr(os, 'O_DIRECTORY') or not hasattr(os, 'O_NONBLOCK')):
+    if (
+        os.open not in os.supports_dir_fd
+        or not hasattr(os, 'O_NOFOLLOW')
+        or not hasattr(os, 'O_DIRECTORY')
+        or not hasattr(os, 'O_NONBLOCK')
+    ):
         raise OSError('skill_anchored_open_unavailable')
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
     descriptors = []
@@ -46,8 +51,11 @@ def _posix_open(path: Path) -> int:
         for component in path.parts[1:-1]:
             directory = os.open(component, directory_flags, dir_fd=directory)
             descriptors.append(directory)
-        return os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                       | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
+        return os.open(
+            path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0),
+            dir_fd=directory,
+        )
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)

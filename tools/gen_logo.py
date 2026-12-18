@@ -32,31 +32,31 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT_DIR = ROOT / "dashboard"
+OUT_DIR = ROOT / 'dashboard'
 
 # Bảng màu "Hổ phách" - tông mặc định của linh vật (khớp PALETTES.amber.sun trong pet.js).
-CAM = (242, 140, 40, 255)        # #F28C28 thân
-VANH = (247, 201, 143, 255)      # #F7C98F viền ngoài
-MAT = (30, 30, 30, 255)          # #1E1E1E mắt
+CAM = (242, 140, 40, 255)  # #F28C28 thân
+VANH = (247, 201, 143, 255)  # #F7C98F viền ngoài
+MAT = (30, 30, 30, 255)  # #1E1E1E mắt
 
-SS = 8                           # hệ số vẽ phóng đại để khử răng cưa
+SS = 8  # hệ số vẽ phóng đại để khử răng cưa
 
 # Tỉ lệ theo CẠNH ảnh (ảnh vuông). Giữ khớp với pet.js.
-THAN_R = 0.425                   # bán kính thân
-VANH_R = 0.433                   # bán kính viền (nằm sát ngoài thân)
-VANH_DAY = 0.013                 # bề dày viền
+THAN_R = 0.425  # bán kính thân
+VANH_R = 0.433  # bán kính viền (nằm sát ngoài thân)
+VANH_DAY = 0.013  # bề dày viền
 
-MAT_X = 0.078                    # nửa khoảng cách giữa hai mắt
-MAT_LECH_X = 0.150               # cả cặp mắt liếc sang phải bao nhiêu
-MAT_LECH_Y = -0.125              # ... và liếc lên trên bao nhiêu
-MAT_RX = 0.037                   # bán trục ngang của mắt
-MAT_RY = 0.092                   # bán trục dọc của mắt
+MAT_X = 0.078  # nửa khoảng cách giữa hai mắt
+MAT_LECH_X = 0.150  # cả cặp mắt liếc sang phải bao nhiêu
+MAT_LECH_Y = -0.125  # ... và liếc lên trên bao nhiêu
+MAT_RX = 0.037  # bán trục ngang của mắt
+MAT_RY = 0.092  # bán trục dọc của mắt
 
 
 def ve(canh: int) -> Image.Image:
     """Vẽ linh vật trên nền trong suốt, cạnh `canh` pixel."""
     n = canh * SS
-    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    img = Image.new('RGBA', (n, n), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     cx = cy = n / 2
 
@@ -78,13 +78,17 @@ def ve(canh: int) -> Image.Image:
 
 
 def main() -> int:
-    for ten, canh in [("logo.png", 512), ("favicon.png", 64),
-                      ("icon-192.png", 192), ("icon-512.png", 512)]:
+    for ten, canh in [
+        ('logo.png', 512),
+        ('favicon.png', 64),
+        ('icon-192.png', 192),
+        ('icon-512.png', 512),
+    ]:
         p = OUT_DIR / ten
         ve(canh).save(p)
-        print(f"  {p.relative_to(ROOT)}  {canh}x{canh}")
+        print(f'  {p.relative_to(ROOT)}  {canh}x{canh}')
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())

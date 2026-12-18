@@ -1,4 +1,5 @@
 """Claude rotation must use a root request, not the sum of a tool loop."""
+
 from _paths import SERVER
 import unittest
 import tempfile
@@ -19,9 +20,16 @@ class ClaudeRequestContextTests(unittest.TestCase):
         return [e for e in events if e.get('type') == 'request_context']
 
     def test_uses_all_input_components_of_root_request(self):
-        self.assertEqual(self.event({'input_tokens': 20, 'cache_read_input_tokens': 80,
-                                     'cache_creation_input_tokens': 30}),
-                         [{'type': 'request_context', 'input_tokens': 130}])
+        self.assertEqual(
+            self.event(
+                {
+                    'input_tokens': 20,
+                    'cache_read_input_tokens': 80,
+                    'cache_creation_input_tokens': 30,
+                }
+            ),
+            [{'type': 'request_context', 'input_tokens': 130}],
+        )
 
     def test_subagent_and_invalid_usage_are_not_context(self):
         self.assertEqual(self.event({'input_tokens': 999}, parent='tool-id'), [])
@@ -34,8 +42,11 @@ class ClaudeRequestContextTests(unittest.TestCase):
         self.assertFalse(compaction.nen_mach_thue_bao(requests[-1]))
 
     def test_rotation_and_prewarm_use_same_context_with_fallback(self):
-        row = {'last_input_tokens': 1200000, 'last_context_provider': 'claude-code',
-               'last_context_input_tokens': 160000}
+        row = {
+            'last_input_tokens': 1200000,
+            'last_context_provider': 'claude-code',
+            'last_context_input_tokens': 160000,
+        }
         tokens = compaction.subscription_context_tokens(row, 'claude-code')
         self.assertEqual(tokens, 160000)
         self.assertFalse(compaction.nen_mach_thue_bao(tokens, msg_count=11, rotated_at=0))
@@ -45,11 +56,14 @@ class ClaudeRequestContextTests(unittest.TestCase):
         self.assertTrue(compaction.next_turn_rotates(1200000, 10, 0))
 
     def test_invalid_legacy_token_count_does_not_crash_rotation(self):
-        tokens = compaction.subscription_context_tokens({'last_input_tokens': 'invalid'}, 'claude-code')
+        tokens = compaction.subscription_context_tokens(
+            {'last_input_tokens': 'invalid'}, 'claude-code'
+        )
         self.assertFalse(compaction.nen_mach_thue_bao(tokens))
 
     def test_context_follows_claude_thread(self):
         from sessions import SessionStore
+
         with tempfile.TemporaryDirectory() as tmp:
             store = SessionStore(Path(tmp) / 'sessions.db')
             try:

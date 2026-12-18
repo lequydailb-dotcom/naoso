@@ -12,6 +12,7 @@ back to that foreign signature, never to the snapshot, so the step is still stop
 file (they keep entries they did not add), so this matters: an entry an agent slipped in survives the rewrite and must
 still be reported.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -23,7 +24,7 @@ MAX_PATHS = 500
 MAX_LINKS = 32
 
 _LOCK = threading.Lock()
-_LINKS: dict = {}   # normalized path -> {after signature: before signature}
+_LINKS: dict = {}  # normalized path -> {after signature: before signature}
 
 
 def _key(path) -> str:
@@ -51,7 +52,7 @@ def record(path, before: Optional[tuple], after: Optional[tuple]) -> None:
         links[after] = before
         while len(links) > MAX_LINKS:
             links.pop(next(iter(links)))
-        _LINKS[k] = links   # re-inserted last, so the oldest path is dropped first below
+        _LINKS[k] = links  # re-inserted last, so the oldest path is dropped first below
         while len(_LINKS) > MAX_PATHS:
             _LINKS.pop(next(iter(_LINKS)))
 

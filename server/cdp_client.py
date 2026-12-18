@@ -13,6 +13,7 @@ Two transports:
 
 One CdpConnection carries every session in "flat" mode: a command or event for a tab carries its sessionId.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -44,11 +45,11 @@ class _PipeReader(asyncio.Protocol):
     def data_received(self, data: bytes) -> None:
         self._buf += data
         while True:
-            end = self._buf.find(b"\0")
+            end = self._buf.find(b'\0')
             if end < 0:
                 break
             msg = bytes(self._buf[:end])
-            del self._buf[:end + 1]
+            del self._buf[: end + 1]
             if msg:
                 self._on_message(msg)
         if len(self._buf) > MAX_MESSAGE:
@@ -72,16 +73,17 @@ class PipeTransport:
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
-        rf = os.fdopen(self._read_fd, "rb", buffering=0)
-        wf = os.fdopen(self._write_fd, "wb", buffering=0)
+        rf = os.fdopen(self._read_fd, 'rb', buffering=0)
+        wf = os.fdopen(self._write_fd, 'wb', buffering=0)
         self._read_transport, _ = await loop.connect_read_pipe(
-            lambda: _PipeReader(lambda m: self.on_message(m), lambda: self.on_close()), rf)
+            lambda: _PipeReader(lambda m: self.on_message(m), lambda: self.on_close()), rf
+        )
         self._writer, _ = await loop.connect_write_pipe(asyncio.Protocol, wf)
 
     async def send(self, text: str) -> None:
         if self._writer is None or self._writer.is_closing():
-            raise CdpError("connection closed")
-        self._writer.write(text.encode("utf-8") + b"\0")
+            raise CdpError('connection closed')
+        self._writer.write(text.encode('utf-8') + b'\0')
 
     async def close(self) -> None:
         for t in (self._writer, self._read_transport):
@@ -104,14 +106,16 @@ class WebSocketTransport:
 
     async def start(self) -> None:
         import websockets
-        self._ws = await websockets.connect(self._url, max_size=MAX_MESSAGE, ping_interval=None,
-                                            open_timeout=10)
+
+        self._ws = await websockets.connect(
+            self._url, max_size=MAX_MESSAGE, ping_interval=None, open_timeout=10
+        )
         self._task = asyncio.create_task(self._pump())
 
     async def _pump(self) -> None:
         try:
             async for raw in self._ws:
-                self.on_message(raw.encode("utf-8") if isinstance(raw, str) else raw)
+                self.on_message(raw.encode('utf-8') if isinstance(raw, str) else raw)
         except Exception:  # noqa: BLE001 - any end of the socket is the end of the browser
             pass
         finally:
@@ -119,11 +123,11 @@ class WebSocketTransport:
 
     async def send(self, text: str) -> None:
         if self._ws is None:
-            raise CdpError("connection closed")
+            raise CdpError('connection closed')
         try:
             await self._ws.send(text)
         except Exception as e:  # noqa: BLE001
-            raise CdpError(f"connection closed: {type(e).__name__}") from e
+            raise CdpError(f'connection closed: {type(e).__name__}') from e
 
     async def close(self) -> None:
         try:
@@ -163,19 +167,19 @@ class CdpConnection:
             msg = json.loads(raw)
         except ValueError:
             return
-        mid = msg.get("id")
+        mid = msg.get('id')
         if mid is not None:
             fut = self._wait.pop(mid, None)
             if fut is not None and not fut.done():
                 fut.set_result(msg)
             return
-        method = msg.get("method")
+        method = msg.get('method')
         if not method or self._on_event is None:
             return
         try:
-            res = self._on_event(method, msg.get("params") or {}, msg.get("sessionId") or "")
+            res = self._on_event(method, msg.get('params') or {}, msg.get('sessionId') or '')
         except Exception as e:  # noqa: BLE001 - one bad event must not kill the reader
-            print(f"[browser] event {method} failed: {type(e).__name__}: {e}", file=sys.stderr)
+            print(f'[browser] event {method} failed: {type(e).__name__}: {e}', file=sys.stderr)
             return
         if asyncio.iscoroutine(res):
             task = asyncio.ensure_future(res)
@@ -187,7 +191,7 @@ class CdpConnection:
         if not task.cancelled() and task.exception() is not None:
             e = task.exception()
             if not isinstance(e, CdpError):
-                print(f"[browser] event handler failed: {type(e).__name__}: {e}", file=sys.stderr)
+                print(f'[browser] event handler failed: {type(e).__name__}: {e}', file=sys.stderr)
 
     def _closed(self) -> None:
         if self.closed.is_set():
@@ -195,33 +199,43 @@ class CdpConnection:
         self.closed.set()
         for fut in self._wait.values():
             if not fut.done():
-                fut.set_exception(CdpError("connection closed"))
+                fut.set_exception(CdpError('connection closed'))
         self._wait.clear()
 
-    async def call(self, method: str, params: Optional[dict] = None, session: str = "",
-                   timeout: float = DEFAULT_TIMEOUT) -> dict:
+    async def call(
+        self,
+        method: str,
+        params: Optional[dict] = None,
+        session: str = '',
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> dict:
         if self.closed.is_set():
-            raise CdpError("connection closed")
+            raise CdpError('connection closed')
         mid = next(self._ids)
-        msg = {"id": mid, "method": method, "params": params or {}}
+        msg = {'id': mid, 'method': method, 'params': params or {}}
         if session:
-            msg["sessionId"] = session
+            msg['sessionId'] = session
         fut = asyncio.get_running_loop().create_future()
         self._wait[mid] = fut
         try:
             await self._t.send(json.dumps(msg, ensure_ascii=False))
             reply = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError as e:
-            raise CdpError(f"{method}: no answer in {timeout:g}s") from e
+            raise CdpError(f'{method}: no answer in {timeout:g}s') from e
         finally:
             self._wait.pop(mid, None)
-        err = reply.get("error")
+        err = reply.get('error')
         if err:
-            raise CdpError(f"{method}: {err.get('message') or err}", int(err.get("code") or 0))
-        return reply.get("result") or {}
+            raise CdpError(f"{method}: {err.get('message') or err}", int(err.get('code') or 0))
+        return reply.get('result') or {}
 
-    async def call_quiet(self, method: str, params: Optional[dict] = None, session: str = "",
-                         timeout: float = DEFAULT_TIMEOUT) -> Optional[dict]:
+    async def call_quiet(
+        self,
+        method: str,
+        params: Optional[dict] = None,
+        session: str = '',
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> Optional[dict]:
         """Like call(), but a failure is None: for commands whose failure only means the tab is already gone."""
         try:
             return await self.call(method, params, session, timeout)
@@ -238,14 +252,14 @@ class CdpConnection:
 # Run in a fresh interpreter between fork and Chromium: move the two pipe ends onto fd 3 and fd 4, close the
 # originals, then exec the browser. Raised above 10 first so neither end is overwritten on its way to 3 or 4.
 _TRAMPOLINE = (
-    "import fcntl, os, sys\n"
-    "r, w = int(sys.argv[1]), int(sys.argv[2])\n"
-    "r2, w2 = fcntl.fcntl(r, fcntl.F_DUPFD, 10), fcntl.fcntl(w, fcntl.F_DUPFD, 10)\n"
-    "os.dup2(r2, 3)\n"
-    "os.dup2(w2, 4)\n"
-    "for fd in {r, w, r2, w2} - {3, 4}:\n"
-    "    os.close(fd)\n"
-    "os.execv(sys.argv[3], sys.argv[3:])\n"
+    'import fcntl, os, sys\n'
+    'r, w = int(sys.argv[1]), int(sys.argv[2])\n'
+    'r2, w2 = fcntl.fcntl(r, fcntl.F_DUPFD, 10), fcntl.fcntl(w, fcntl.F_DUPFD, 10)\n'
+    'os.dup2(r2, 3)\n'
+    'os.dup2(w2, 4)\n'
+    'for fd in {r, w, r2, w2} - {3, 4}:\n'
+    '    os.close(fd)\n'
+    'os.execv(sys.argv[3], sys.argv[3:])\n'
 )
 
 
@@ -261,7 +275,17 @@ def pipe_launch_args(executable: str, flags: list) -> tuple[list, int, int, int,
     Returns (argv, child_read, child_write, parent_read, parent_write). The caller passes child_read and
     child_write in pass_fds and closes them after the launch.
     """
-    cmd_r, cmd_w = os.pipe()     # parent writes commands -> child reads on fd 3
-    res_r, res_w = os.pipe()     # child writes replies on fd 4 -> parent reads
-    argv = [sys.executable, "-I", "-S", "-c", _TRAMPOLINE, str(cmd_r), str(res_w), executable, *flags]
+    cmd_r, cmd_w = os.pipe()  # parent writes commands -> child reads on fd 3
+    res_r, res_w = os.pipe()  # child writes replies on fd 4 -> parent reads
+    argv = [
+        sys.executable,
+        '-I',
+        '-S',
+        '-c',
+        _TRAMPOLINE,
+        str(cmd_r),
+        str(res_w),
+        executable,
+        *flags,
+    ]
     return argv, cmd_r, res_w, res_r, cmd_w

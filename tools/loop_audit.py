@@ -17,6 +17,7 @@ GET /health/loop (server/loop_watch.py), on the real machine.
 tests/python/test_loop_blocking_budget.py fails when a module's count goes UP against
 tests/python/loop_blocking_budget.json; `python tests/python/test_loop_blocking_budget.py --update` records a lower one.
 """
+
 from __future__ import annotations
 
 import ast
@@ -24,16 +25,17 @@ import re
 import sys
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parents[1] / "server"
+SERVER = Path(__file__).resolve().parents[1] / 'server'
 
 # Calls that block: storage (SQLite through the stores), files, directory scans, processes, sleeps.
 BLOCKING = re.compile(
-    r"(^|\.)(get_store|store|_store|_db)\.|(^|\.)(get_store)$|\.execute(many|script)?$|"
-    r"(^|\.)(read_text|write_text|read_bytes|write_bytes)$|^open$|^json\.(load|dump)$|"
-    r"(^|\.)(_read_md|_write_md|_atomic_write_text|_atomic_write)$|"
-    r"(^|\.)(glob|rglob|iterdir)$|^os\.(walk|listdir|scandir)$|^shutil\.|"
-    r"^subprocess\.|(^|\.)time\.sleep$")
-HANDED_OVER = ("to_thread", "run_in_executor", "run_io", "run_in_threadpool")
+    r'(^|\.)(get_store|store|_store|_db)\.|(^|\.)(get_store)$|\.execute(many|script)?$|'
+    r'(^|\.)(read_text|write_text|read_bytes|write_bytes)$|^open$|^json\.(load|dump)$|'
+    r'(^|\.)(_read_md|_write_md|_atomic_write_text|_atomic_write)$|'
+    r'(^|\.)(glob|rglob|iterdir)$|^os\.(walk|listdir|scandir)$|^shutil\.|'
+    r'^subprocess\.|(^|\.)time\.sleep$'
+)
+HANDED_OVER = ('to_thread', 'run_in_executor', 'run_io', 'run_in_threadpool')
 
 
 def blocking_calls(fn: ast.AsyncFunctionDef) -> list:
@@ -52,6 +54,7 @@ def blocking_calls(fn: ast.AsyncFunctionDef) -> list:
                 elif not handed and BLOCKING.search(name):
                     out.append((ch.lineno, name))
             visit(ch, here)
+
     visit(fn)
     return out
 
@@ -59,11 +62,11 @@ def blocking_calls(fn: ast.AsyncFunctionDef) -> list:
 def audit(server_dir: Path = SERVER) -> dict:
     """{module file name: [(line, function, call), ...]} for every module with at least one."""
     found = {}
-    for f in sorted(server_dir.rglob("*.py")):
-        if "__pycache__" in f.parts:
+    for f in sorted(server_dir.rglob('*.py')):
+        if '__pycache__' in f.parts:
             continue
         try:
-            tree = ast.parse(f.read_text(encoding="utf-8"))
+            tree = ast.parse(f.read_text(encoding='utf-8'))
         except (SyntaxError, UnicodeDecodeError):
             continue
         rel = f.relative_to(server_dir).as_posix()
@@ -80,20 +83,20 @@ def counts(found: dict) -> dict:
 
 def main(argv) -> int:
     found = audit()
-    only = [a for a in argv if not a.startswith("-")]
-    verbose = "-v" in argv
+    only = [a for a in argv if not a.startswith('-')]
+    verbose = '-v' in argv
     total = 0
     for mod, sites in sorted(found.items(), key=lambda kv: -len(kv[1])):
         if only and mod not in only:
             continue
         total += len(sites)
-        print(f"{len(sites):5d}  {mod}")
+        print(f'{len(sites):5d}  {mod}')
         if verbose:
             for line, fn, call in sites:
-                print(f"         {mod}:{line} {fn}: {call}")
-    print(f"{total:5d}  total")
+                print(f'         {mod}:{line} {fn}: {call}')
+    print(f'{total:5d}  total')
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main(sys.argv[1:]))

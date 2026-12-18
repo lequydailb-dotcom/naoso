@@ -24,6 +24,7 @@ also with CRLF line ends as a browser's text box may send them.
 Over budget? Shorten comments in docker-compose.hostinger.yml (the long explanations belong in
 docs/dev/hostinger-compose.md or in docker/guard.py), never the settings themselves.
 """
+
 from _paths import ROOT  # noqa: E402,F401
 import base64
 import json
@@ -33,44 +34,49 @@ FAIL = []
 
 
 def check(label, ok):
-    print(("PASS" if ok else "FAIL") + ": " + label)
+    print(('PASS' if ok else 'FAIL') + ': ' + label)
     if not ok:
         FAIL.append(label)
 
 
-HPANEL_LIMIT = 32768           # characters hPanel's compose editor accepts before it blocks Deploy
-EDIT_ROOM = 2048               # kept free for what the installer types into that editor
+HPANEL_LIMIT = 32768  # characters hPanel's compose editor accepts before it blocks Deploy
+EDIT_ROOM = 2048  # kept free for what the installer types into that editor
 BUDGET = HPANEL_LIMIT - EDIT_ROOM
 
-text = (ROOT / "docker-compose.hostinger.yml").read_text(encoding="utf-8")
-chars, size = len(text), len(text.encode("utf-8"))
-print(f"docker-compose.hostinger.yml: {chars} characters, {size} bytes (budget {BUDGET})")
+text = (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8')
+chars, size = len(text), len(text.encode('utf-8'))
+print(f'docker-compose.hostinger.yml: {chars} characters, {size} bytes (budget {BUDGET})')
 check(f"under hPanel's {HPANEL_LIMIT} characters", chars <= HPANEL_LIMIT)
-check(f"under {HPANEL_LIMIT} bytes too", size <= HPANEL_LIMIT)
+check(f'under {HPANEL_LIMIT} bytes too', size <= HPANEL_LIMIT)
 check(f"leaves {EDIT_ROOM} for the installer's edits, counted in characters", chars <= BUDGET)
 check(f"leaves {EDIT_ROOM} for the installer's edits, counted in bytes", size <= BUDGET)
 
 # Encoded for transport. JSON as JavaScript writes it keeps non-ASCII; as PHP writes it by default,
 # non-ASCII becomes \uXXXX and every "/" becomes "\/". The quotes around the string are not counted.
 js_json = len(json.dumps(text, ensure_ascii=False)) - 2
-php_json = len(json.dumps(text, ensure_ascii=True)) - 2 + text.count("/")
-print(f"JSON-encoded: {js_json} (non-ASCII kept), {php_json} (non-ASCII and slashes escaped)")
+php_json = len(json.dumps(text, ensure_ascii=True)) - 2 + text.count('/')
+print(f'JSON-encoded: {js_json} (non-ASCII kept), {php_json} (non-ASCII and slashes escaped)')
 check(f"leaves {EDIT_ROOM} for the installer's edits, JSON-encoded", js_json <= BUDGET)
-check(f"leaves {EDIT_ROOM} for the installer's edits, JSON-encoded with non-ASCII and slashes escaped",
-      php_json <= BUDGET)
+check(
+    f"leaves {EDIT_ROOM} for the installer's edits, JSON-encoded with non-ASCII and slashes escaped",
+    php_json <= BUDGET,
+)
 # Base64: four characters for every three bytes, with the line ends a browser's text box may turn into CRLF.
-b64 = len(base64.b64encode(text.encode("utf-8")))
-b64_crlf = len(base64.b64encode(text.replace("\n", "\r\n").encode("utf-8")))
-print(f"base64: {b64}, with CRLF line ends: {b64_crlf}")
+b64 = len(base64.b64encode(text.encode('utf-8')))
+b64_crlf = len(base64.b64encode(text.replace('\n', '\r\n').encode('utf-8')))
+print(f'base64: {b64}, with CRLF line ends: {b64_crlf}')
 check(f"leaves {EDIT_ROOM} for the installer's edits, base64-encoded", b64 <= BUDGET)
-check(f"leaves {EDIT_ROOM} for the installer's edits, base64-encoded with CRLF line ends", b64_crlf <= BUDGET)
+check(
+    f"leaves {EDIT_ROOM} for the installer's edits, base64-encoded with CRLF line ends",
+    b64_crlf <= BUDGET,
+)
 non_ascii = sorted({c for c in text if ord(c) > 127})
-check("ASCII only (an escaped non-ASCII character costs six)", not non_ascii)
+check('ASCII only (an escaped non-ASCII character costs six)', not non_ascii)
 if non_ascii:
-    print("non-ASCII characters:", "".join(non_ascii[:40]))
+    print('non-ASCII characters:', ''.join(non_ascii[:40]))
 
 if FAIL:
-    print("\nFAILED:", ", ".join(FAIL))
+    print('\nFAILED:', ', '.join(FAIL))
     print("Shorten comments in docker-compose.hostinger.yml; see this file's docstring.")
     sys.exit(1)
-print("\nOK - test_hostinger_compose_size: all passed")
+print('\nOK - test_hostinger_compose_size: all passed')

@@ -27,21 +27,22 @@ token là `Form(...)`, nhưng nó chỉ rỗng khi hàng token không có id, v�
 File này ghim LUẬT, để lần sau ai thêm một endpoint `Form(None)` rồi cho dashboard gửi ô rỗng
 vào đó thì còn có chỗ đọc mà hiểu vì sao trường của mình tự về mặc định.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import re
 import tempfile
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-formrong-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-formrong-'))
 
-from fastapi import FastAPI, Form   # noqa: E402
-from fastapi.testclient import TestClient   # noqa: E402
+from fastapi import FastAPI, Form  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 _fails = []
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
         _fails.append(name)
 
@@ -50,66 +51,81 @@ def check(name, cond):
 _app = FastAPI()
 
 
-@_app.post("/bat-buoc")
+@_app.post('/bat-buoc')
 def _bb(x: str = Form(...)):
-    return {"x": x}
+    return {'x': x}
 
 
-@_app.post("/mac-dinh-rong")
-def _mdr(x: str = Form("")):
-    return {"x": x}
+@_app.post('/mac-dinh-rong')
+def _mdr(x: str = Form('')):
+    return {'x': x}
 
 
-@_app.post("/mac-dinh-none")
+@_app.post('/mac-dinh-none')
 def _mdn(x: str = Form(None)):
-    return {"x": x, "la_none": x is None}
+    return {'x': x, 'la_none': x is None}
 
 
-@_app.post("/mac-dinh-chu")
-def _mdc(x: str = Form("MAC_DINH")):
-    return {"x": x}
+@_app.post('/mac-dinh-chu')
+def _mdc(x: str = Form('MAC_DINH')):
+    return {'x': x}
 
 
 _c = TestClient(_app)
 
-r = _c.post("/bat-buoc", data={"x": ""})
-check("Form(...) nhận ô rỗng -> 422, KHÔNG vào hàm", r.status_code == 422)
-check("và lý do là 'thiếu trường' chứ không phải lỗi khác",
-      r.status_code == 422 and r.json()["detail"][0]["type"] == "missing")
-check("Form(...) nhận giá trị thật thì vẫn vào hàm",
-      _c.post("/bat-buoc", data={"x": "co"}).json() == {"x": "co"})
+r = _c.post('/bat-buoc', data={'x': ''})
+check('Form(...) nhận ô rỗng -> 422, KHÔNG vào hàm', r.status_code == 422)
+check(
+    "và lý do là 'thiếu trường' chứ không phải lỗi khác",
+    r.status_code == 422 and r.json()['detail'][0]['type'] == 'missing',
+)
+check(
+    'Form(...) nhận giá trị thật thì vẫn vào hàm',
+    _c.post('/bat-buoc', data={'x': 'co'}).json() == {'x': 'co'},
+)
 
-check("Form('') nhận ô rỗng -> hàm nhận '' (mặc định trùng nên KHÔNG đổi hành vi)",
-      _c.post("/mac-dinh-rong", data={"x": ""}).json() == {"x": ""})
+check(
+    "Form('') nhận ô rỗng -> hàm nhận '' (mặc định trùng nên KHÔNG đổi hành vi)",
+    _c.post('/mac-dinh-rong', data={'x': ''}).json() == {'x': ''},
+)
 
-check("Form(None) nhận ô rỗng -> hàm nhận None, KHÔNG phải ''",
-      _c.post("/mac-dinh-none", data={"x": ""}).json().get("la_none") is True)
+check(
+    "Form(None) nhận ô rỗng -> hàm nhận None, KHÔNG phải ''",
+    _c.post('/mac-dinh-none', data={'x': ''}).json().get('la_none') is True,
+)
 
-check("Form('MAC_DINH') nhận ô rỗng -> hàm nhận 'MAC_DINH', KHÔNG phải ''",
-      _c.post("/mac-dinh-chu", data={"x": ""}).json() == {"x": "MAC_DINH"})
+check(
+    "Form('MAC_DINH') nhận ô rỗng -> hàm nhận 'MAC_DINH', KHÔNG phải ''",
+    _c.post('/mac-dinh-chu', data={'x': ''}).json() == {'x': 'MAC_DINH'},
+)
 
 # ---- 2. Chín chỗ dashboard gửi ô rỗng phải rơi vào field khai Form("") ----
 # Canary thật: nó đọc mã nguồn, nên thêm một chỗ gửi rỗng vào field Form(None) là đỏ.
-SRC = (SERVER / "main.py").read_text(encoding="utf-8", errors="replace")
+SRC = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
 
 # (đường dẫn endpoint, tên ô mà dashboard gửi rỗng)
 GUI_O_RONG = [
-    ("/files/write", "content"),
-    ("/files/mkdir", "path"),
-    ("/files/taskadd", "due"),
-    ("/ollama-local/endpoint", "endpoint"),
-    ("/sessions/{session_id}/model", "model"),
-    ("/stt", "lang"),
+    ('/files/write', 'content'),
+    ('/files/mkdir', 'path'),
+    ('/files/taskadd', 'due'),
+    ('/ollama-local/endpoint', 'endpoint'),
+    ('/sessions/{session_id}/model', 'model'),
+    ('/stt', 'lang'),
 ]
 
 
 def khai_cua(duong, o):
     """Chuỗi khai tham số `o` trong hàm ngay dưới @app.post(duong). None nếu không thấy."""
-    m = re.search(r'@app\.post\("' + re.escape(duong) + r'"\)\s*\n(?:async )?def [^(]+\((.*?)\)\s*(?:->[^:]+)?:',
-                  SRC, re.S)
+    m = re.search(
+        r'@app\.post\("'
+        + re.escape(duong)
+        + r'"\)\s*\n(?:async )?def [^(]+\((.*?)\)\s*(?:->[^:]+)?:',
+        SRC,
+        re.S,
+    )
     if not m:
         return None
-    m2 = re.search(re.escape(o) + r"\s*:\s*[^=,]+=\s*(Form\([^)]*\))", m.group(1))
+    m2 = re.search(re.escape(o) + r'\s*:\s*[^=,]+=\s*(Form\([^)]*\))', m.group(1))
     return m2.group(1) if m2 else None
 
 
@@ -117,10 +133,12 @@ for duong, o in GUI_O_RONG:
     khai = khai_cua(duong, o)
     check(f"đọc được khai báo của ô '{o}' ở {duong}", khai is not None)
     if khai is not None:
-        check(f"{duong}: ô '{o}' khai Form(\"\") nên ô rỗng vẫn là '' (đang là {khai})",
-              khai == 'Form("")')
+        check(
+            f"{duong}: ô '{o}' khai Form(\"\") nên ô rỗng vẫn là '' (đang là {khai})",
+            khai == 'Form("")',
+        )
 
 if _fails:
-    print("\nFAIL:", len(_fails), _fails)
+    print('\nFAIL:', len(_fails), _fails)
     raise SystemExit(1)
-print("\nOK - form_chuoi_rong")
+print('\nOK - form_chuoi_rong')

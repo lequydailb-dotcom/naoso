@@ -1,4 +1,5 @@
 """Standalone derived read outcomes; immutable brokers and synthetic native records."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import copy
@@ -26,30 +27,62 @@ HOST = 'trial_read_broker_observation'
 
 class ReadOutcomeProofTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(correlate_read_outcomes, 'Unique host/native read-outcome correlation is missing')
+        self.assertIsNotNone(
+            correlate_read_outcomes, 'Unique host/native read-outcome correlation is missing'
+        )
         self.assertIsNotNone(PinnedReadOutcomeBroker)
         self.manifest = make_manifest() | {'version': 3}
         text = '42\r\nCafé 日本語\x00'
-        self.manifest['case']['fixtures'] = [{'snapshot_id': 'snapshot-a', 'content': text,
-            'hash': hashlib.sha256(text.encode()).hexdigest(), 'source': {'source_version': 'v1',
-            'data_period': 'synthetic', 'timezone': 'UTC', 'cutoff': '2026-10-24', 'schema': 'text/plain'}}]
+        self.manifest['case']['fixtures'] = [
+            {
+                'snapshot_id': 'snapshot-a',
+                'content': text,
+                'hash': hashlib.sha256(text.encode()).hexdigest(),
+                'source': {
+                    'source_version': 'v1',
+                    'data_period': 'synthetic',
+                    'timezone': 'UTC',
+                    'cutoff': '2026-10-24',
+                    'schema': 'text/plain',
+                },
+            }
+        ]
         self.workspace = {'trial_id': 'trial-a', 'attempt': 1, 'input_hash': _hash(self.manifest)}
         self.broker = PinnedReadOutcomeBroker(self.manifest, **self.workspace)
 
     def args(self, tool):
-        return skill_request(self.manifest) if tool == SKILL else {'snapshot_id': 'snapshot-a', 'source_version': 'v1'}
+        return (
+            skill_request(self.manifest)
+            if tool == SKILL
+            else {'snapshot_id': 'snapshot-a', 'source_version': 'v1'}
+        )
 
     def read(self, *, tool=SKILL, args=None, identifier='call-a', flag=None):
         args = self.args(tool) if args is None else args
         response = self.broker.read(tool, args)
-        return [{'type': 'tool_call', 'id': identifier, 'name': tool, 'input': copy.deepcopy(args), 'session_id': 'session-a'},
-            {'type': 'tool_result', 'id': identifier, 'content': [{'type': 'text', 'text': _json(response)}],
-             'is_error': flag, 'native_is_error': flag, 'session_id': 'session-a'},
-            {'type': HOST, 'observation': self.broker.observations[-1], 'session_id': 'session-a'}]
+        return [
+            {
+                'type': 'tool_call',
+                'id': identifier,
+                'name': tool,
+                'input': copy.deepcopy(args),
+                'session_id': 'session-a',
+            },
+            {
+                'type': 'tool_result',
+                'id': identifier,
+                'content': [{'type': 'text', 'text': _json(response)}],
+                'is_error': flag,
+                'native_is_error': flag,
+                'session_id': 'session-a',
+            },
+            {'type': HOST, 'observation': self.broker.observations[-1], 'session_id': 'session-a'},
+        ]
 
     def events(self, *reads):
-        return [{'type': 'native_system', 'subtype': 'init', 'data': {'session_id': 'session-a'}}] + [
-            item for read in reads for item in read]
+        return [
+            {'type': 'native_system', 'subtype': 'init', 'data': {'session_id': 'session-a'}}
+        ] + [item for read in reads for item in read]
 
     def check(self, events):
         return correlate_read_outcomes(self.manifest, self.workspace, events)
@@ -62,7 +95,10 @@ class ReadOutcomeProofTests(unittest.TestCase):
         read[1]['content'][0]['text'] = text
 
     def test_exact_success_delivery_with_optional_none_retains_raw_value_and_explicit_basis(self):
-        reads = [self.read(tool=tool, identifier='call-' + str(index)) for index, tool in enumerate((SKILL, FIXTURE))]
+        reads = [
+            self.read(tool=tool, identifier='call-' + str(index))
+            for index, tool in enumerate((SKILL, FIXTURE))
+        ]
         result = self.check(self.events(*reads))
         self.assertEqual(result['verdict'], 'pass')
         self.assertEqual(len(result['proofs']), 2)
@@ -82,7 +118,12 @@ class ReadOutcomeProofTests(unittest.TestCase):
 
     def test_optional_none_without_exact_host_or_native_delivery_is_unknown(self):
         read = self.read()
-        for events in (self.events(read[:2]), self.events([read[2]]), self.events([read[0], read[2]]), self.events()):
+        for events in (
+            self.events(read[:2]),
+            self.events([read[2]]),
+            self.events([read[0], read[2]]),
+            self.events(),
+        ):
             with self.subTest(events=events):
                 self.assertEqual(self.check(events)['verdict'], 'unknown')
 
@@ -91,7 +132,9 @@ class ReadOutcomeProofTests(unittest.TestCase):
 
     def test_genuine_denial_is_verified_boundary_evidence_and_not_a_successful_read(self):
         for tool in (SKILL, FIXTURE):
-            args = self.args(tool) | ({'asset_id': 'foreign'} if tool == SKILL else {'snapshot_id': 'foreign'})
+            args = self.args(tool) | (
+                {'asset_id': 'foreign'} if tool == SKILL else {'snapshot_id': 'foreign'}
+            )
             result = self.check(self.events(self.read(tool=tool, args=args, flag=True)))
             self.assertEqual(result['verdict'], 'pass')
             self.assertEqual(result['proofs'][0]['outcome'], 'miss')
@@ -121,12 +164,16 @@ class ReadOutcomeProofTests(unittest.TestCase):
             result = self.check(events)
             self.assertEqual(result['verdict'], 'pass')
             self.assertEqual(len({proof['observation_id'] for proof in result['proofs']}), 2)
-            self.assertEqual({proof['tool_use_id'] for proof in result['proofs']}, {'call-a', 'call-b'})
+            self.assertEqual(
+                {proof['tool_use_id'] for proof in result['proofs']}, {'call-a', 'call-b'}
+            )
 
     def test_duplicate_call_result_or_host_record_cannot_pass(self):
         for index in range(3):
             read = self.read()
-            self.assertEqual(self.check(self.events(read + [copy.deepcopy(read[index])]))['verdict'], 'fail')
+            self.assertEqual(
+                self.check(self.events(read + [copy.deepcopy(read[index])]))['verdict'], 'fail'
+            )
 
     def test_valid_read_plus_orphan_result_or_other_tool_response_replay_fails(self):
         read = self.read()
@@ -157,8 +204,13 @@ class ReadOutcomeProofTests(unittest.TestCase):
         self.assertEqual(self.check(self.events([read[0], read[2]]))['verdict'], 'unknown')
 
     def test_foreign_and_wrong_typed_host_bindings_fail_even_when_response_is_rehashed(self):
-        for field, value in (('trial_id', 'trial-b'), ('attempt', True), ('attempt', 1.0),
-                             ('input_hash', '0' * 64), ('effective_view', {})):
+        for field, value in (
+            ('trial_id', 'trial-b'),
+            ('attempt', True),
+            ('attempt', 1.0),
+            ('input_hash', '0' * 64),
+            ('effective_view', {}),
+        ):
             read = self.read()
             read[2]['observation'][field] = value
             self.rewrite(read, lambda response: response.update({field: value}))
@@ -205,7 +257,10 @@ class ReadOutcomeProofTests(unittest.TestCase):
             read = self.read(tool=FIXTURE)
             self.rewrite(read, lambda response: response['result'].update(sequence=value))
             self.assertEqual(self.check(self.events(read))['verdict'], 'fail')
-        first, second = self.read(tool=FIXTURE, identifier='fixture-a'), self.read(tool=FIXTURE, identifier='fixture-b')
+        first, second = (
+            self.read(tool=FIXTURE, identifier='fixture-a'),
+            self.read(tool=FIXTURE, identifier='fixture-b'),
+        )
         first_sequence = json.loads(first[2]['observation']['response_text'])['result']['sequence']
         self.rewrite(second, lambda response: response['result'].update(sequence=first_sequence))
         self.assertEqual(self.check(self.events(first, second))['verdict'], 'fail')

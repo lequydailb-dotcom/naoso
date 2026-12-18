@@ -27,6 +27,7 @@ already indexed stay when the file goes.
 `NAOTA_CODEX_LOG_CLEANUP=0` turns it off; `NAOTA_CODEX_LOG_DAYS=0` or `NAOTA_CODEX_LOG_MAX_GB=0` turns one rule off.
 Stdlib-only, no FastAPI, no main import.
 """
+
 from __future__ import annotations
 
 import json
@@ -38,34 +39,39 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from config import STATE_DIR
 
-REPORT_PATH = STATE_DIR / "codex_log_janitor.json"
+REPORT_PATH = STATE_DIR / 'codex_log_janitor.json'
 
 DEFAULT_DAYS = 7.0
 DEFAULT_MAX_GB = 3.0
 MIN_AGE_SECONDS = 3600
 INTERVAL_SECONDS = 24 * 3600
-LOG_DIRS = ("sessions", "archived_sessions")
-LOG_PREFIX = "rollout-"
+LOG_DIRS = ('sessions', 'archived_sessions')
+LOG_PREFIX = 'rollout-'
 
 
 def enabled() -> bool:
-    return str(os.environ.get("NAOTA_CODEX_LOG_CLEANUP", "")).strip().lower() not in ("0", "false", "off", "no")
+    return str(os.environ.get('NAOTA_CODEX_LOG_CLEANUP', '')).strip().lower() not in (
+        '0',
+        'false',
+        'off',
+        'no',
+    )
 
 
 def _env_float(name: str, default: float) -> float:
     try:
-        v = float(str(os.environ.get(name, "")).strip() or default)
+        v = float(str(os.environ.get(name, '')).strip() or default)
     except ValueError:
         return default
     return v if v >= 0 else default
 
 
 def keep_days() -> float:
-    return _env_float("NAOTA_CODEX_LOG_DAYS", DEFAULT_DAYS)
+    return _env_float('NAOTA_CODEX_LOG_DAYS', DEFAULT_DAYS)
 
 
 def max_bytes() -> int:
-    return int(_env_float("NAOTA_CODEX_LOG_MAX_GB", DEFAULT_MAX_GB) * 1e9)
+    return int(_env_float('NAOTA_CODEX_LOG_MAX_GB', DEFAULT_MAX_GB) * 1e9)
 
 
 def codex_homes() -> List[Path]:
@@ -73,14 +79,15 @@ def codex_homes() -> List[Path]:
     homes: List[Path] = []
     try:
         import plan_accounts
-        homes.append(Path(plan_accounts.default_home("openai-oauth")))
+
+        homes.append(Path(plan_accounts.default_home('openai-oauth')))
         root = plan_accounts.root()
         if root.is_dir():
-            homes += sorted(p / "codex" for p in root.iterdir() if (p / "codex").is_dir())
+            homes += sorted(p / 'codex' for p in root.iterdir() if (p / 'codex').is_dir())
     except Exception as e:  # noqa: BLE001 - fall back on the CLI's own default
-        print(f"[codex logs] accounts: {type(e).__name__}: {e}", file=sys.stderr)
-        env = (os.environ.get("CODEX_HOME") or "").strip()
-        homes.append(Path(env).expanduser() if env else Path.home() / ".codex")
+        print(f'[codex logs] accounts: {type(e).__name__}: {e}', file=sys.stderr)
+        env = (os.environ.get('CODEX_HOME') or '').strip()
+        homes.append(Path(env).expanduser() if env else Path.home() / '.codex')
     out, seen = [], set()
     for h in homes:
         key = _real(h)
@@ -115,8 +122,8 @@ def _logs(home: Path) -> List[Dict[str, Any]]:
                     continue
                 if not os.path.isfile(p) or os.path.islink(p):
                     continue
-                out.append({"path": p, "bytes": int(st.st_size), "mtime": float(st.st_mtime)})
-    out.sort(key=lambda r: r["mtime"])
+                out.append({'path': p, 'bytes': int(st.st_size), 'mtime': float(st.st_mtime)})
+    out.sort(key=lambda r: r['mtime'])
     return out
 
 
@@ -130,7 +137,7 @@ def _prune_empty_dirs(home: Path) -> None:
             if Path(root) == base:
                 continue
             try:
-                os.rmdir(root)       # only succeeds when empty
+                os.rmdir(root)  # only succeeds when empty
             except OSError:
                 pass
 
@@ -138,55 +145,83 @@ def _prune_empty_dirs(home: Path) -> None:
 def plan(home: Path, *, now: float, days: float, cap: int) -> Dict[str, Any]:
     """What one folder would lose: the logs past the age, then the oldest until the rest fits under the cap."""
     logs = _logs(home)
-    total = sum(r["bytes"] for r in logs)
+    total = sum(r['bytes'] for r in logs)
     doomed: List[Dict[str, Any]] = []
     left = total
     for r in logs:
-        age = now - r["mtime"]
+        age = now - r['mtime']
         if age < MIN_AGE_SECONDS:
-            break             # sorted by age: everything after is younger still
+            break  # sorted by age: everything after is younger still
         old = days > 0 and age >= days * 86400
         over = cap > 0 and left > cap
         if not (old or over):
             break
-        doomed.append({**r, "why": "age" if old else "size"})
-        left -= r["bytes"]
-    return {"home": str(home), "files": len(logs), "bytes": total, "doomed": doomed, "bytes_after": left}
+        doomed.append({**r, 'why': 'age' if old else 'size'})
+        left -= r['bytes']
+    return {
+        'home': str(home),
+        'files': len(logs),
+        'bytes': total,
+        'doomed': doomed,
+        'bytes_after': left,
+    }
 
 
-def sweep(*, now: Optional[float] = None, dry_run: bool = False, homes: Optional[Iterable[Path]] = None,
-          days: Optional[float] = None, cap: Optional[int] = None) -> Dict[str, Any]:
+def sweep(
+    *,
+    now: Optional[float] = None,
+    dry_run: bool = False,
+    homes: Optional[Iterable[Path]] = None,
+    days: Optional[float] = None,
+    cap: Optional[int] = None,
+) -> Dict[str, Any]:
     """One run over every Codex folder. Returns (and saves, when it removed something) the report."""
     now = time.time() if now is None else now
     days = keep_days() if days is None else days
     cap = max_bytes() if cap is None else cap
     folders = []
     freed = removed = 0
-    for home in (list(homes) if homes is not None else codex_homes()):
+    for home in list(homes) if homes is not None else codex_homes():
         p = plan(Path(home), now=now, days=days, cap=cap)
         gone = 0
-        for r in p["doomed"]:
+        for r in p['doomed']:
             if dry_run:
-                gone += r["bytes"]
+                gone += r['bytes']
                 continue
             try:
-                os.remove(r["path"])
-                gone += r["bytes"]
+                os.remove(r['path'])
+                gone += r['bytes']
                 removed += 1
             except OSError as e:
                 print(f"[codex logs] {r['path']}: {e}", file=sys.stderr)
-        if p["doomed"] and not dry_run:
+        if p['doomed'] and not dry_run:
             _prune_empty_dirs(Path(home))
         freed += gone
-        folders.append({"home": p["home"], "files": p["files"], "bytes": p["bytes"],
-                        "removed": len(p["doomed"]), "freed": gone,
-                        "by_age": sum(1 for r in p["doomed"] if r["why"] == "age"),
-                        "by_size": sum(1 for r in p["doomed"] if r["why"] == "size")})
-    report = {"at": now, "dry_run": dry_run, "keep_days": days, "max_bytes": cap, "freed": freed,
-              "removed": removed if not dry_run else sum(f["removed"] for f in folders), "folders": folders}
+        folders.append(
+            {
+                'home': p['home'],
+                'files': p['files'],
+                'bytes': p['bytes'],
+                'removed': len(p['doomed']),
+                'freed': gone,
+                'by_age': sum(1 for r in p['doomed'] if r['why'] == 'age'),
+                'by_size': sum(1 for r in p['doomed'] if r['why'] == 'size'),
+            }
+        )
+    report = {
+        'at': now,
+        'dry_run': dry_run,
+        'keep_days': days,
+        'max_bytes': cap,
+        'freed': freed,
+        'removed': removed if not dry_run else sum(f['removed'] for f in folders),
+        'folders': folders,
+    }
     if removed and not dry_run:
         _save(report)
-        print(f"[codex logs] removed {removed} session log(s), freed {human(freed)}", file=sys.stderr)
+        print(
+            f'[codex logs] removed {removed} session log(s), freed {human(freed)}', file=sys.stderr
+        )
     return report
 
 
@@ -195,31 +230,38 @@ def usage() -> Dict[str, Any]:
     folders = []
     for home in codex_homes():
         logs = _logs(home)
-        folders.append({"home": str(home), "files": len(logs), "bytes": sum(r["bytes"] for r in logs)})
-    return {"enabled": enabled(), "keep_days": keep_days(), "max_gb": max_bytes() / 1e9, "folders": folders}
+        folders.append(
+            {'home': str(home), 'files': len(logs), 'bytes': sum(r['bytes'] for r in logs)}
+        )
+    return {
+        'enabled': enabled(),
+        'keep_days': keep_days(),
+        'max_gb': max_bytes() / 1e9,
+        'folders': folders,
+    }
 
 
 def _save(report: Dict[str, Any]) -> None:
     try:
         REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = REPORT_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = REPORT_PATH.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
         tmp.replace(REPORT_PATH)
     except OSError as e:
-        print(f"[codex logs] report not saved: {e}", file=sys.stderr)
+        print(f'[codex logs] report not saved: {e}', file=sys.stderr)
 
 
 def last_report() -> Dict[str, Any]:
     try:
-        return json.loads(REPORT_PATH.read_text(encoding="utf-8"))
+        return json.loads(REPORT_PATH.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
 
 
 def human(n: int) -> str:
     n = float(max(0, int(n or 0)))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
-            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if n < 1024 or unit == 'TB':
+            return f'{n:.0f} {unit}' if unit in ('B', 'KB') else f'{n:.1f} {unit}'
         n /= 1024
-    return f"{n:.1f} TB"
+    return f'{n:.1f} TB'

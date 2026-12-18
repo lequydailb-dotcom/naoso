@@ -17,35 +17,42 @@ Two tiers:
   caller adds back on top. CLI engines keep these, because an engine may run on a provider key the owner put in the
   environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`).
 """
+
 from __future__ import annotations
 
 import os
 import re
 from typing import List, Mapping, Optional
 
-OWN_SECRETS = frozenset({
-    "NAOTA_ADMIN_PASSWORD",       # docker-compose: the dashboard's admin password
-    "WATCHTOWER_TOKEN",           # docker-compose: what the Update button sends to Watchtower
-    "WATCHTOWER_HTTP_API_TOKEN",
-})
+OWN_SECRETS = frozenset(
+    {
+        'NAOTA_ADMIN_PASSWORD',  # docker-compose: the dashboard's admin password
+        'WATCHTOWER_TOKEN',  # docker-compose: what the Update button sends to Watchtower
+        'WATCHTOWER_HTTP_API_TOKEN',
+    }
+)
 # Not here on purpose: ELEVENLABS_API_KEY. config.apply_tool_env puts the key saved in Settings > Voice into the
 # environment so the engines' shell children (video-use transcription) get it; for_mcp still withholds it from
 # third-party MCP servers as a credential.
-_CREDENTIAL = re.compile(r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|COOKIE|"
-                         r"PRIVATE_KEY|ACCESS_KEY|AUTH)(?:_|$)")
+_CREDENTIAL = re.compile(
+    r'(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|COOKIE|'
+    r'PRIVATE_KEY|ACCESS_KEY|AUTH)(?:_|$)'
+)
 # Names that look like credentials but are not, and that tools started as children rely on.
-_NOT_CREDENTIAL = frozenset({"SSH_AUTH_SOCK", "GPG_AGENT_INFO", "GNUPGHOME"})
+_NOT_CREDENTIAL = frozenset({'SSH_AUTH_SOCK', 'GPG_AGENT_INFO', 'GNUPGHOME'})
 
 
 def is_own_secret(name: str) -> bool:
     """A secret of Naota or of its deploy files: never passed to any child."""
-    n = str(name or "").upper()
-    return n in OWN_SECRETS or (n.startswith("NAOTA_") and bool(_CREDENTIAL.search(n[len("NAOTA_"):])))
+    n = str(name or '').upper()
+    return n in OWN_SECRETS or (
+        n.startswith('NAOTA_') and bool(_CREDENTIAL.search(n[len('NAOTA_') :]))
+    )
 
 
 def is_credential(name: str) -> bool:
     """Any name that reads like a key, token, password or cookie."""
-    n = str(name or "").upper()
+    n = str(name or '').upper()
     return n not in _NOT_CREDENTIAL and bool(_CREDENTIAL.search(n))
 
 
@@ -64,15 +71,20 @@ def for_mcp(base: Optional[Mapping[str, str]] = None) -> dict:
     return {k: v for k, v in _source(base).items() if not is_own_secret(k) and not is_credential(k)}
 
 
-def withheld_from_mcp(base: Optional[Mapping[str, str]] = None, given: Optional[Mapping[str, str]] = None) -> List[str]:
+def withheld_from_mcp(
+    base: Optional[Mapping[str, str]] = None, given: Optional[Mapping[str, str]] = None
+) -> List[str]:
     """Names of credentials in the server's environment that a stdio MCP server does not get and its connection does
     not set either (Naota's own secrets left out): what to name in a log line when a server fails for want of one."""
     own = {str(k).upper() for k in (given or {})}
-    return sorted(k for k in _source(base)
-                  if is_credential(k) and not is_own_secret(k) and str(k).upper() not in own)
+    return sorted(
+        k
+        for k in _source(base)
+        if is_credential(k) and not is_own_secret(k) and str(k).upper() not in own
+    )
 
 
 def blanked(base: Optional[Mapping[str, str]] = None) -> dict:
     """For a launcher that always copies the server's environment and only lets the caller override names (the
     Claude Agent SDK): each of Naota's own secrets set to an empty string."""
-    return {k: "" for k in _source(base) if is_own_secret(k)}
+    return {k: '' for k in _source(base) if is_own_secret(k)}

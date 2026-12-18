@@ -7,6 +7,7 @@
 
 Trạng thái nằm trong settings.json (khối `star_nudge`), nên mọi thiết bị của chủ máy dùng chung.
 """
+
 import asyncio
 import time
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ import star_nudge as sn
 class StarNudgeDeps:
     read_settings: Callable[[], dict]
     update_settings: Callable[[dict], dict]
-    read_sql: Callable[..., list]       # SessionStore._read của kho hội thoại
+    read_sql: Callable[..., list]  # SessionStore._read của kho hội thoại
     state_dir: Path
     version: Callable[[], str]
 
@@ -32,17 +33,17 @@ _DEPS: StarNudgeDeps = None
 
 
 def _st():
-    return sn.trang_thai((_DEPS.read_settings() or {}).get("star_nudge"))
+    return sn.trang_thai((_DEPS.read_settings() or {}).get('star_nudge'))
 
 
 def _ghi(st: dict):
-    _DEPS.update_settings({"star_nudge": st})
+    _DEPS.update_settings({'star_nudge': st})
 
 
 async def _body(request: Request) -> dict:
     try:
         b = await request.json()
-    except Exception:             # noqa: BLE001 - thân rỗng hay không phải JSON: coi như không có gì
+    except Exception:  # noqa: BLE001 - thân rỗng hay không phải JSON: coi như không có gì
         return {}
     return b if isinstance(b, dict) else {}
 
@@ -50,37 +51,44 @@ async def _body(request: Request) -> dict:
 def _make_router() -> APIRouter:
     router = APIRouter()
 
-    @router.post("/star-nudge/check")
+    @router.post('/star-nudge/check')
     async def star_check(request: Request):
-        ly_do = str((await _body(request)).get("reason") or "")
+        ly_do = str((await _body(request)).get('reason') or '')
         if ly_do not in sn.LY_DO:
-            return JSONResponse({"ok": False, "error": "reason"}, status_code=400)
+            return JSONResponse({'ok': False, 'error': 'reason'}, status_code=400)
         now = time.time()
-        ver = _DEPS.version() or ""
+        ver = _DEPS.version() or ''
         st = await asyncio.to_thread(_st)
         dung = await asyncio.to_thread(sn.dem_dung, _DEPS.read_sql, now)
         kk = sn.chon_khoanh_khac(st, ly_do, dung, ver, now)
         if not kk:
             # Lần đầu mở app sau khi có tính năng này: ghi phiên bản hiện tại làm mốc, để lần
             # cập nhật SAU mới tính là "vừa có bản mới" (không coi lần cài đầu là cập nhật).
-            if ly_do == "load" and st["seen_version"] != ver:
+            if ly_do == 'load' and st['seen_version'] != ver:
                 await asyncio.to_thread(_ghi, dict(st, seen_version=ver))
-            return {"ok": True, "show": False}
+            return {'ok': True, 'show': False}
         kind, n = kk
         await asyncio.to_thread(_ghi, sn.danh_dau_da_hien(st, kind, n, ver, now))
-        sao = await asyncio.to_thread(sn.so_sao, Path(_DEPS.state_dir) / "github_stars.json", now)
-        return {"ok": True, "show": True, "kind": kind, "n": n, "url": sn.REPO_URL,
-                "count": sn.goi_sao(sao), "state": st["state"]}
+        sao = await asyncio.to_thread(sn.so_sao, Path(_DEPS.state_dir) / 'github_stars.json', now)
+        return {
+            'ok': True,
+            'show': True,
+            'kind': kind,
+            'n': n,
+            'url': sn.REPO_URL,
+            'count': sn.goi_sao(sao),
+            'state': st['state'],
+        }
 
-    @router.post("/star-nudge/action")
+    @router.post('/star-nudge/action')
     async def star_action(request: Request):
-        hd = str((await _body(request)).get("action") or "")
+        hd = str((await _body(request)).get('action') or '')
         if hd not in sn.HANH_DONG:
-            return JSONResponse({"ok": False, "error": "action"}, status_code=400)
+            return JSONResponse({'ok': False, 'error': 'action'}, status_code=400)
         st = await asyncio.to_thread(_st)
         moi = sn.ap_hanh_dong(st, hd, time.time())
         await asyncio.to_thread(_ghi, moi)
-        return {"ok": True, "state": moi["state"]}
+        return {'ok': True, 'state': moi['state']}
 
     return router
 

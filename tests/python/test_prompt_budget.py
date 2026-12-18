@@ -15,19 +15,20 @@ Ba trần, ba mục đích khác nhau:
   2. `CORE_CONTRACT` - khoá thành quả của đường biên dịch, thứ làm Groq chạy được.
   3. Schema tool hạt nhân - khoá thành quả của tầng lazy (Việc 1).
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
 import json
 import os
 import sys
 import tempfile
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-budget-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-budget-'))
 
 _fails = []
 
 
-def check(name, cond, detail=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  " + detail) if detail else ""))
+def check(name, cond, detail=''):
+    print(('ok   ' if cond else 'FAIL ') + name + (('  ' + detail) if detail else ''))
     if not cond:
         _fails.append(name)
 
@@ -81,12 +82,12 @@ def _tok(chars):
 # naota-builder skill (CLAUDE.md 33,591 -> 28,599 chars, measured 12,361 -> about 10,500 Claude tokens).
 KERNEL_MAX_CHARS = 29_200
 
-_claude_md = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+_claude_md = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
 check(
-    f"CLAUDE.md dưới trần {KERNEL_MAX_CHARS:,} ký tự",
+    f'CLAUDE.md dưới trần {KERNEL_MAX_CHARS:,} ký tự',
     len(_claude_md) <= KERNEL_MAX_CHARS,
-    f"[hiện {len(_claude_md):,} ký tự ~{_tok(len(_claude_md)):,} token, "
-    f"còn {KERNEL_MAX_CHARS - len(_claude_md):,} ký tự]",
+    f'[hiện {len(_claude_md):,} ký tự ~{_tok(len(_claude_md)):,} token, '
+    f'còn {KERNEL_MAX_CHARS - len(_claude_md):,} ký tự]',
 )
 
 # Mục "Dev conventions" đã ĐẨY RA NGOÀI (đúng cách file này dặn: chạm trần thì
@@ -94,14 +95,14 @@ check(
 # người dùng Naota không bao giờ cần, nên để trong prompt là đánh thuế mọi lượt chat. Trong
 # CLAUDE.md giờ chỉ còn một dòng trỏ sang. Hai canary dưới đây giữ cho dòng trỏ không rỗng:
 # xoá file mà quên dòng trỏ, hay đổi tên file mà quên sửa CLAUDE.md, đều đỏ ở đây.
-_QUY_UOC = ROOT / "docs" / "quy-uoc-dev.md"
+_QUY_UOC = ROOT / 'docs' / 'quy-uoc-dev.md'
 check(
-    "CLAUDE.md còn trỏ sang file quy ước dev",
-    "docs/quy-uoc-dev.md" in _claude_md,
+    'CLAUDE.md còn trỏ sang file quy ước dev',
+    'docs/quy-uoc-dev.md' in _claude_md,
 )
 check(
-    "file quy ước dev có thật và còn luật đặt xí chỗ số phiên bản",
-    _QUY_UOC.exists() and "xí chỗ" in _QUY_UOC.read_text(encoding="utf-8"),
+    'file quy ước dev có thật và còn luật đặt xí chỗ số phiên bản',
+    _QUY_UOC.exists() and 'xí chỗ' in _QUY_UOC.read_text(encoding='utf-8'),
 )
 
 # ------------------------------------------------------------
@@ -111,10 +112,10 @@ check(
 import main  # noqa: E402
 
 check(
-    "trần trong code và trần trong test vẫn khớp nhau",
+    'trần trong code và trần trong test vẫn khớp nhau',
     main.PROMPT_KERNEL_MAX_CHARS == KERNEL_MAX_CHARS,
-    f"[main.PROMPT_KERNEL_MAX_CHARS={main.PROMPT_KERNEL_MAX_CHARS:,}, "
-    f"test KERNEL_MAX_CHARS={KERNEL_MAX_CHARS:,}]",
+    f'[main.PROMPT_KERNEL_MAX_CHARS={main.PROMPT_KERNEL_MAX_CHARS:,}, '
+    f'test KERNEL_MAX_CHARS={KERNEL_MAX_CHARS:,}]',
 )
 
 # Và phép thử QUAN TRỌNG hơn cả trần: TỔNG ký tự cố định đi kèm mỗi lượt chat.
@@ -125,37 +126,40 @@ check(
 # đây là số thật chứ không phải cộng ước lượng.
 PROMPT_TONG_MAX_CHARS = 50_000
 
-_pb = main.do_phan_bo_prompt("brain")
-check("đo được bảng phân bổ prompt", "loi" not in _pb, str(_pb.get("loi", "")))
+_pb = main.do_phan_bo_prompt('brain')
+check('đo được bảng phân bổ prompt', 'loi' not in _pb, str(_pb.get('loi', '')))
 
-if "loi" not in _pb:
-    _bang = "\n".join(f"      {k['ky_tu']:>7,}  {k['phan_tram']:>5}%  {k['ten'][:58]}"
-                      for k in _pb["khoi"])
-    print(f"      {_pb['nhan_ky_tu']:>7,}  "
-          f"{_pb['nhan_ky_tu'] * 100.0 / max(1, _pb['tong_ky_tu']):>5.1f}%  "
-          f"NHÂN PROMPT (CLAUDE.md)")
+if 'loi' not in _pb:
+    _bang = '\n'.join(
+        f"      {k['ky_tu']:>7,}  {k['phan_tram']:>5}%  {k['ten'][:58]}" for k in _pb['khoi']
+    )
+    print(
+        f"      {_pb['nhan_ky_tu']:>7,}  "
+        f"{_pb['nhan_ky_tu'] * 100.0 / max(1, _pb['tong_ky_tu']):>5.1f}%  "
+        f"NHÂN PROMPT (CLAUDE.md)"
+    )
     print(_bang)
 
     check(
-        f"tổng prompt cố định dưới trần {PROMPT_TONG_MAX_CHARS:,} ký tự",
-        _pb["tong_ky_tu"] <= PROMPT_TONG_MAX_CHARS,
+        f'tổng prompt cố định dưới trần {PROMPT_TONG_MAX_CHARS:,} ký tự',
+        _pb['tong_ky_tu'] <= PROMPT_TONG_MAX_CHARS,
         f"[hiện {_pb['tong_ky_tu']:,} ký tự ~{_pb['tong_token_uoc']:,} token, "
         f"còn {PROMPT_TONG_MAX_CHARS - _pb['tong_ky_tu']:,} ký tự]",
     )
     # Bảng cộng lại phải ra đúng tổng. Đây là phép tự kiểm của chính phép đo: nếu ai đó thêm
     # một khối bằng kiểu tiêu đề khác, khối đó sẽ bị cộng nhầm vào khối đứng trước và không
     # ai biết - trừ khi con số bị lệch, mà phép này bắt đúng chỗ lệch đó.
-    _cong = _pb["nhan_ky_tu"] + sum(k["ky_tu"] for k in _pb["khoi"])
+    _cong = _pb['nhan_ky_tu'] + sum(k['ky_tu'] for k in _pb['khoi'])
     check(
-        "bảng phân bổ cộng lại đúng bằng tổng (không khối nào rơi mất)",
-        _cong == _pb["tong_ky_tu"],
+        'bảng phân bổ cộng lại đúng bằng tổng (không khối nào rơi mất)',
+        _cong == _pb['tong_ky_tu'],
         f"[cộng {_cong:,} vs tổng {_pb['tong_ky_tu']:,}]",
     )
     # Nhân prompt trong bảng phải đúng là CLAUDE.md (lệch đúng 2 ký tự xuống dòng nối khối
     # sau). Lệch nhiều hơn nghĩa là phép tách tiêu đề đã hiểu sai đâu là nhân.
     check(
         "phần 'nhân' trong bảng đúng là CLAUDE.md",
-        abs(_pb["nhan_ky_tu"] - len(_claude_md)) <= 4,
+        abs(_pb['nhan_ky_tu'] - len(_claude_md)) <= 4,
         f"[bảng {_pb['nhan_ky_tu']:,} vs file {len(_claude_md):,}]",
     )
 
@@ -171,9 +175,9 @@ import context_compiler  # noqa: E402
 
 _core = context_compiler.CORE_CONTRACT
 check(
-    f"CORE_CONTRACT dưới trần {CORE_CONTRACT_MAX_CHARS:,} ký tự",
+    f'CORE_CONTRACT dưới trần {CORE_CONTRACT_MAX_CHARS:,} ký tự',
     len(_core) <= CORE_CONTRACT_MAX_CHARS,
-    f"[hiện {len(_core):,} ký tự ~{_tok(len(_core)):,} token]",
+    f'[hiện {len(_core):,} ký tự ~{_tok(len(_core)):,} token]',
 )
 
 # Và khoá TỶ LỆ, không chỉ trị tuyệt đối: đường biên dịch phải nhỏ hơn hẳn đường legacy,
@@ -181,10 +185,9 @@ check(
 # đúng cả khi CLAUDE.md được dọn gọn lại sau này.
 _ratio = len(_core) / max(1, len(_claude_md))
 check(
-    "đường biên dịch nhỏ hơn legacy ít nhất 10 lần",
+    'đường biên dịch nhỏ hơn legacy ít nhất 10 lần',
     _ratio <= 0.10,
-    f"[CORE_CONTRACT bằng {_ratio * 100:.1f}% CLAUDE.md, "
-    f"tiết kiệm {(1 - _ratio) * 100:.0f}%]",
+    f'[CORE_CONTRACT bằng {_ratio * 100:.1f}% CLAUDE.md, ' f'tiết kiệm {(1 - _ratio) * 100:.0f}%]',
 )
 
 # ============================================================
@@ -198,33 +201,35 @@ CORE_TOOLS_MAX_CHARS = 3_000
 import mcp_hub  # noqa: E402
 import config  # noqa: E402
 
-_vault = tempfile.mkdtemp(prefix="naota-budget-vault-")
-os.makedirs(os.path.join(_vault, "skills"), exist_ok=True)
+_vault = tempfile.mkdtemp(prefix='naota-budget-vault-')
+os.makedirs(os.path.join(_vault, 'skills'), exist_ok=True)
 # 30 skill mô tả dài: mô phỏng brain thật, để bắt được đúng kiểu phình theo N.
 for _i in range(30):
-    _d = os.path.join(_vault, "skills", f"skill-{_i:02d}")
+    _d = os.path.join(_vault, 'skills', f'skill-{_i:02d}')
     os.makedirs(_d, exist_ok=True)
-    with open(os.path.join(_d, "SKILL.md"), "w", encoding="utf-8") as _fh:
-        _fh.write(f"---\nname: skill {_i:02d}\ndescription: "
-                  + ("mô tả skill dài để giống thật " * 4)
-                  + "\ngroup: Test\n---\nnội dung\n")
+    with open(os.path.join(_d, 'SKILL.md'), 'w', encoding='utf-8') as _fh:
+        _fh.write(
+            f'---\nname: skill {_i:02d}\ndescription: '
+            + ('mô tả skill dài để giống thật ' * 4)
+            + '\ngroup: Test\n---\nnội dung\n'
+        )
 
-_tools, _route = mcp_hub._builtin_tools("full", _vault)
+_tools, _route = mcp_hub._builtin_tools('full', _vault)
 _before = sum(len(json.dumps(t, ensure_ascii=False)) for t in _tools)
 
-config.read_settings = lambda: {"mcp": {"lazy_tools": True}}   # type: ignore[assignment]
+config.read_settings = lambda: {'mcp': {'lazy_tools': True}}  # type: ignore[assignment]
 _lazy_tools, _lazy_route = mcp_hub._apply_lazy(_tools, _route)
 _after = sum(len(json.dumps(t, ensure_ascii=False)) for t in _lazy_tools)
 
 check(
-    f"schema tool hiện thẳng dưới trần {CORE_TOOLS_MAX_CHARS:,} ký tự",
+    f'schema tool hiện thẳng dưới trần {CORE_TOOLS_MAX_CHARS:,} ký tự',
     _after <= CORE_TOOLS_MAX_CHARS,
-    f"[hiện {_after:,} ký tự ~{_tok(_after):,} token, {len(_lazy_tools)} tool]",
+    f'[hiện {_after:,} ký tự ~{_tok(_after):,} token, {len(_lazy_tools)} tool]',
 )
 check(
-    "tầng lazy thật sự cắt được phần phình theo số skill",
+    'tầng lazy thật sự cắt được phần phình theo số skill',
     _after < _before,
-    f"[{_before:,} → {_after:,} ký tự, giảm {(1 - _after / max(1, _before)) * 100:.0f}%]",
+    f'[{_before:,} → {_after:,} ký tự, giảm {(1 - _after / max(1, _before)) * 100:.0f}%]',
 )
 
 # ============================================================
@@ -234,18 +239,18 @@ check(
 # đường biên dịch lại, nó phải nằm gọn dưới hạn mức của gói Groq miễn phí, còn chừa chỗ
 # cho câu hỏi, lịch sử và câu trả lời.
 GROQ_FREE_TPM = 12_000
-COMPILED_FIXED_MAX_TOKENS = 3_000     # chừa hơn 9.000 token cho hội thoại + câu trả lời
+COMPILED_FIXED_MAX_TOKENS = 3_000  # chừa hơn 9.000 token cho hội thoại + câu trả lời
 
 _compiled_fixed = _tok(len(_core) + _after)
 check(
-    f"chi phí cố định đường biên dịch dưới {COMPILED_FIXED_MAX_TOKENS:,} token",
+    f'chi phí cố định đường biên dịch dưới {COMPILED_FIXED_MAX_TOKENS:,} token',
     _compiled_fixed <= COMPILED_FIXED_MAX_TOKENS,
-    f"[hiện ~{_compiled_fixed:,} token, còn ~{GROQ_FREE_TPM - _compiled_fixed:,} "
-    f"token dưới hạn mức Groq miễn phí {GROQ_FREE_TPM:,} TPM]",
+    f'[hiện ~{_compiled_fixed:,} token, còn ~{GROQ_FREE_TPM - _compiled_fixed:,} '
+    f'token dưới hạn mức Groq miễn phí {GROQ_FREE_TPM:,} TPM]',
 )
 
 print()
 if _fails:
-    print(f"THẤT BẠI {len(_fails)}: {_fails}")
+    print(f'THẤT BẠI {len(_fails)}: {_fails}')
     sys.exit(1)
-print("OK - test_prompt_budget: tất cả pass")
+print('OK - test_prompt_budget: tất cả pass')

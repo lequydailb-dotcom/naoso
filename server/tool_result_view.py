@@ -3,24 +3,59 @@
 No cache, source-file writes, result replay or tool re-execution occurs here.
 Unrecognized shapes and every detected error retain the original result.
 """
+
 from __future__ import annotations
 
 import hashlib
 import json
 
-_META = frozenset({'id', 'url', 'source', 'sources', 'source_refs', 'citations',
-                   'status', 'status_code', 'success', 'successful', 'isError',
-                   'error', 'errors', 'request_id', 'trace_id', 'next_cursor', 'has_more',
-                   'path', 'file_path', 'record_id', 'timestamp', 'created_at', 'updated_at',
-                   'verified_at', 'source_read_at', 'compiled_at', 'total_count', 'total',
-                   'next_page', 'operation', 'action', 'affected_count'})
+_META = frozenset(
+    {
+        'id',
+        'url',
+        'source',
+        'sources',
+        'source_refs',
+        'citations',
+        'status',
+        'status_code',
+        'success',
+        'successful',
+        'isError',
+        'error',
+        'errors',
+        'request_id',
+        'trace_id',
+        'next_cursor',
+        'has_more',
+        'path',
+        'file_path',
+        'record_id',
+        'timestamp',
+        'created_at',
+        'updated_at',
+        'verified_at',
+        'source_read_at',
+        'compiled_at',
+        'total_count',
+        'total',
+        'next_page',
+        'operation',
+        'action',
+        'affected_count',
+    }
+)
 
 
 def _has_error(value, depth=0):
     if depth > 50:
         return True
     if isinstance(value, dict):
-        if value.get('isError') is True or value.get('success') is False or value.get('successful') is False:
+        if (
+            value.get('isError') is True
+            or value.get('success') is False
+            or value.get('successful') is False
+        ):
             return True
         if value.get('error') or value.get('errors'):
             return True
@@ -63,7 +98,9 @@ def project_result(original, view, *, tool_name=''):
             else:
                 selected = selected[key]
         fields = view.get('fields')
-        if fields is not None and (not isinstance(fields, list) or not all(isinstance(k, str) for k in fields)):
+        if fields is not None and (
+            not isinstance(fields, list) or not all(isinstance(k, str) for k in fields)
+        ):
             return original
 
         def record(item):
@@ -77,18 +114,38 @@ def project_result(original, view, *, tool_name=''):
             return original
         if isinstance(selected, list):
             total = len(selected)
-            result = [record(item) for item in selected[offset:offset + limit]]
+            result = [record(item) for item in selected[offset : offset + limit]]
             next_offset = offset + len(result) if offset + len(result) < total else None
         elif offset:
             return original
         else:
             total, result, next_offset = None, record(selected), None
-        return json.dumps({'result_view': {'tool': tool_name, 'pointer': pointer,
-                           'fields': fields, 'offset': offset, 'total_items': total,
-                           'next_offset': next_offset, 'original_chars': len(raw),
-                           'original_sha256': hashlib.sha256(raw.encode()).hexdigest(),
-                           'note': 'Explicit view only. Omitted fields are not evidence of absence. '
-                                   'Use an authorized read to retrieve more; never repeat a write for pagination.'},
-                           'source_metadata': metadata, 'data': result}, ensure_ascii=False)
-    except (ValueError, TypeError, KeyError, IndexError, RecursionError, OverflowError, UnicodeError):
+        return json.dumps(
+            {
+                'result_view': {
+                    'tool': tool_name,
+                    'pointer': pointer,
+                    'fields': fields,
+                    'offset': offset,
+                    'total_items': total,
+                    'next_offset': next_offset,
+                    'original_chars': len(raw),
+                    'original_sha256': hashlib.sha256(raw.encode()).hexdigest(),
+                    'note': 'Explicit view only. Omitted fields are not evidence of absence. '
+                    'Use an authorized read to retrieve more; never repeat a write for pagination.',
+                },
+                'source_metadata': metadata,
+                'data': result,
+            },
+            ensure_ascii=False,
+        )
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        RecursionError,
+        OverflowError,
+        UnicodeError,
+    ):
         return original

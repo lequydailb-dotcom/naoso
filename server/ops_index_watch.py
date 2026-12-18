@@ -18,6 +18,7 @@ manifest, again and again, growing with the number of brains. So instead:
 The module knows nothing about main.py: the caller passes how to sign one brain, how to sign what all brains share,
 and how to rebuild one brain. That keeps it testable with plain folders.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -31,9 +32,9 @@ MAX_REBUILDS_PER_SWEEP = 4
 REFRESH_S = 30 * 60
 
 # Where a skill can live, same order as skill_router._READ_BASES. A disabled skill sits in <base>/.disabled/<slug>.
-SKILL_BASES = ("skills", ".claude/skills", ".agents")
+SKILL_BASES = ('skills', '.claude/skills', '.agents')
 # Files that make a folder a plugin, same set plugins_host signs.
-PLUGIN_FILES = ("plugin.yaml", "plugin.yml", "plugin.py", "__init__.py")
+PLUGIN_FILES = ('plugin.yaml', 'plugin.yml', 'plugin.py', '__init__.py')
 
 
 def _stat(parts: list, path, keep_missing: bool = True) -> None:
@@ -55,7 +56,7 @@ def _md_files(parts: list, folder) -> None:
     try:
         with os.scandir(folder) as it:
             for e in it:
-                if e.name.endswith(".md") and e.is_file():
+                if e.name.endswith('.md') and e.is_file():
                     st = e.stat()
                     rows.append((e.path, st.st_mtime_ns, st.st_size))
     except OSError:
@@ -85,22 +86,27 @@ def brain_signature(root, agents_dir, workflows_dir, plugins_dir: Optional[Path]
     _md_files(parts, agents_dir)
     _md_files(parts, workflows_dir)
     for base in SKILL_BASES:
-        _child_manifests(parts, root / base, ("SKILL.md",))
-        _child_manifests(parts, root / base / ".disabled", ("SKILL.md",))
-    _md_files(parts, root / "Naota" / "loops")
-    _stat(parts, root / "Naota" / "loop-state.json")   # a loop that paused itself shows in the index
+        _child_manifests(parts, root / base, ('SKILL.md',))
+        _child_manifests(parts, root / base / '.disabled', ('SKILL.md',))
+    _md_files(parts, root / 'Naota' / 'loops')
+    _stat(parts, root / 'Naota' / 'loop-state.json')  # a loop that paused itself shows in the index
     _child_manifests(parts, plugins_dir, PLUGIN_FILES)
-    _stat(parts, root / "Naota" / "index.md")          # deleted or edited by hand: write it again
-    return hashlib.blake2b(repr(parts).encode("utf-8"), digest_size=16).hexdigest()
+    _stat(parts, root / 'Naota' / 'index.md')  # deleted or edited by hand: write it again
+    return hashlib.blake2b(repr(parts).encode('utf-8'), digest_size=16).hexdigest()
 
 
 class IndexWatcher:
     """Remembers, per brain, the signature at its last rebuild and when that was."""
 
-    def __init__(self, signature_of: Callable[[str], str], rebuild: Callable[[str], dict],
-                 shared_signature: Callable[[], object] = lambda: None,
-                 max_rebuilds: int = MAX_REBUILDS_PER_SWEEP, refresh_s: float = REFRESH_S,
-                 clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        signature_of: Callable[[str], str],
+        rebuild: Callable[[str], dict],
+        shared_signature: Callable[[], object] = lambda: None,
+        max_rebuilds: int = MAX_REBUILDS_PER_SWEEP,
+        refresh_s: float = REFRESH_S,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         self._signature_of = signature_of
         self._rebuild = rebuild
         self._shared = shared_signature
@@ -108,7 +114,7 @@ class IndexWatcher:
         self._refresh_s = refresh_s
         self._clock = clock
         self._seen: Dict[str, Tuple[object, float]] = {}
-        self._lock = threading.Lock()   # sweeps run in a worker thread; never let two overlap
+        self._lock = threading.Lock()  # sweeps run in a worker thread; never let two overlap
 
     def _sign(self, brain: str, shared) -> Optional[tuple]:
         try:
@@ -136,19 +142,21 @@ class IndexWatcher:
                     continue
                 last = self._seen.get(b)
                 if last is None or last[0] != sig or now - last[1] >= self._refresh_s:
-                    due.append((last[1] if last else float("-inf"), b))
+                    due.append((last[1] if last else float('-inf'), b))
             for gone in set(self._seen) - live:
                 del self._seen[gone]
             due.sort(key=lambda x: x[0])
             rebuilt = []
-            for _, b in due[:self._max]:
+            for _, b in due[: self._max]:
                 try:
                     res = self._rebuild(b)
                 except Exception:
                     res = None
-                if not (isinstance(res, dict) and res.get("ok")):
-                    continue                      # not remembered: the next sweep tries again
-                sig = self._sign(b, shared)       # signed AFTER the rebuild, which may have rewritten index.md
+                if not (isinstance(res, dict) and res.get('ok')):
+                    continue  # not remembered: the next sweep tries again
+                sig = self._sign(
+                    b, shared
+                )  # signed AFTER the rebuild, which may have rewritten index.md
                 if sig is not None:
                     self._seen[b] = (sig, now)
                 rebuilt.append(b)

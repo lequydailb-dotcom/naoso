@@ -25,32 +25,44 @@
      - code MỚI: bấm nút -> danh sách hiện vX.Y.Z, /changelog được gọi 2 lần.
      - code CŨ:  bấm nút -> danh sách vẫn chỉ v0.27.2, /changelog gọi đúng 1 lần.
    CI chỉ có node nên file này khoá phần hợp đồng đọc được từ mã nguồn. */
-const fs = require("fs");
-const path = require("path");
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.join(__dirname, "..", "..");
-const CON = fs.readFileSync(path.join(ROOT, "dashboard", "console.js"), "utf8");
+const ROOT = path.join(__dirname, '..', '..');
+const CON = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
 
 const fails = [];
-const check = (name, cond) => { console.log((cond ? "ok   " : "FAIL ") + name); if (!cond) fails.push(name); };
+const check = (name, cond) => {
+  console.log((cond ? 'ok   ' : 'FAIL ') + name);
+  if (!cond) fails.push(name);
+};
 
 // ============================================================
 // 1. Nút phải nạp lại CẢ HAI phần
 // ============================================================
-check("có hàm nạp riêng cho danh sách phiên bản", /async function napTimeline\(\)/.test(CON));
-check("CANARY: hàm đó được truyền vào bộ máy nút bấm",
-  /wireUpdateManager\(el, napTimeline\)/.test(CON));
-check("CANARY: bấm 'Kiểm tra lại' gọi CẢ loadVersion LẪN nạp danh sách",
-  /check\.onclick = async \(\) => \{[\s\S]{0,700}await loadVersion\(\);[\s\S]{0,200}await napLai\(\);/.test(CON));
+check('có hàm nạp riêng cho danh sách phiên bản', /async function napTimeline\(\)/.test(CON));
+check(
+  'CANARY: hàm đó được truyền vào bộ máy nút bấm',
+  /wireUpdateManager\(el, napTimeline\)/.test(CON),
+);
+check(
+  "CANARY: bấm 'Kiểm tra lại' gọi CẢ loadVersion LẪN nạp danh sách",
+  /check\.onclick = async \(\) => \{[\s\S]{0,700}await loadVersion\(\);[\s\S]{0,200}await napLai\(\);/.test(
+    CON,
+  ),
+);
 // Server giữ bản GitHub 10 phút, nên nút phải dọn cache trang VÀ gửi refresh=1 -
 // thiếu một trong hai là bấm nút lại ra đúng dữ liệu cũ, tức lỗi cũ quay lại y nguyên.
-check("CANARY: nút dọn cache trang trước khi nạp lại",
-  /check\.onclick = async \(\) => \{[\s\S]{0,400}_clReset\(\);/.test(CON));
-check("CANARY: nút ép server bỏ cache GitHub (refresh)",
-  /_clFetchPage\(0, true\)/.test(CON));
+check(
+  'CANARY: nút dọn cache trang trước khi nạp lại',
+  /check\.onclick = async \(\) => \{[\s\S]{0,400}_clReset\(\);/.test(CON),
+);
+check('CANARY: nút ép server bỏ cache GitHub (refresh)', /_clFetchPage\(0, true\)/.test(CON));
 // Bản cũ gán thẳng loadVersion vào onclick - đó chính là cả cái lỗi.
-check("CANARY: không còn gán thẳng loadVersion vào nút",
-  !/check\.onclick = loadVersion;/.test(CON));
+check(
+  'CANARY: không còn gán thẳng loadVersion vào nút',
+  !/check\.onclick = loadVersion;/.test(CON),
+);
 
 // ============================================================
 // 2. Không được ăn bản cũ trong bộ nhớ đệm
@@ -59,25 +71,37 @@ check("CANARY: không còn gán thẳng loadVersion vào nút",
 // mà lại đúng chỗ hiển thị danh sách phiên bản.
 // Danh sách đi qua _clFetchPage (gọi THEO TRANG, dùng chung một lời gọi cho cả
 // khung trên lẫn danh sách) - no-store phải nằm ở đó.
-check("CANARY: /changelog nạp với cache no-store",
-  /fetch\(q, \{ cache: "no-store" \}\)/.test(CON)
-  || /fetch\("\/changelog", \{ cache: "no-store" \}\)/.test(CON));
-check("CANARY: không còn lời gọi /changelog trần", !/fetch\("\/changelog"\)/.test(CON));
+check(
+  'CANARY: /changelog nạp với cache no-store',
+  /fetch\(q, \{ cache: "no-store" \}\)/.test(CON) ||
+    /fetch\("\/changelog", \{ cache: "no-store" \}\)/.test(CON),
+);
+check('CANARY: không còn lời gọi /changelog trần', !/fetch\("\/changelog"\)/.test(CON));
 // Lấy cả 680 bản cho một trang vẽ 20 dòng là 923 KB mỗi lần - xem chú thích ở _clFetchPage.
-check("CANARY: danh sách lấy THEO TRANG, không lấy cả kho",
-  /\/changelog\?offset=\$\{offset\}&limit=\$\{CL_PAGE_SIZE\}/.test(CON));
+check(
+  'CANARY: danh sách lấy THEO TRANG, không lấy cả kho',
+  /\/changelog\?offset=\$\{offset\}&limit=\$\{CL_PAGE_SIZE\}/.test(CON),
+);
 // Khung trên và danh sách cùng cần những bản mới nhất; gọi mạng hai lần là trả tiền hai lần.
-check("CANARY: khung 'có gì mới' dùng chung trang 0 với danh sách",
-  /const loadChanges = async \(\) => \{[\s\S]{0,500}_clFetchPage\(0\)/.test(CON));
-check("/version vẫn giữ no-store như cũ", /fetch\("\/version", \{ cache: "no-store" \}\)/.test(CON));
+check(
+  "CANARY: khung 'có gì mới' dùng chung trang 0 với danh sách",
+  /const loadChanges = async \(\) => \{[\s\S]{0,500}_clFetchPage\(0\)/.test(CON),
+);
+check(
+  '/version vẫn giữ no-store như cũ',
+  /fetch\("\/version", \{ cache: "no-store" \}\)/.test(CON),
+);
 
 // ============================================================
 // 3. Đổi trang giữa chừng thì đừng vẽ đè
 // ============================================================
 // napTimeline chạy bất đồng bộ; người dùng bấm nút rồi đi trang khác là kết quả về muộn và vẽ
 // đè lên trang mới. Bộ đếm _renderGen có sẵn để chặn - phải giữ nó trong hàm mới.
-check("CANARY: vẫn kiểm _renderGen trước khi vẽ", /myGen !== _renderGen/.test(CON));
+check('CANARY: vẫn kiểm _renderGen trước khi vẽ', /myGen !== _renderGen/.test(CON));
 
-console.log("");
-if (fails.length) { console.log("THẤT BẠI " + fails.length + ": " + fails.join(", ")); process.exit(1); }
-console.log("OK - test_kiem_tra_lai_nhat_ky: tất cả pass");
+console.log('');
+if (fails.length) {
+  console.log('THẤT BẠI ' + fails.length + ': ' + fails.join(', '));
+  process.exit(1);
+}
+console.log('OK - test_kiem_tra_lai_nhat_ky: tất cả pass');

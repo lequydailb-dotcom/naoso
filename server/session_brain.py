@@ -13,20 +13,22 @@ usage_index đọc `mapping()` lúc index log.
 Chỉ có tác dụng cho phiên chạy TỪ LÚC bản này trở đi - phiên cũ không có gì để tra nên
 vẫn mang nhãn theo cwd như trước.
 """
+
 import os
 import sqlite3
 import threading
 
 from config import STATE_DIR
 
-DB_PATH = STATE_DIR / "session_brain.db"
+DB_PATH = STATE_DIR / 'session_brain.db'
 _LOCK = threading.Lock()
 
 
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=5)
-    conn.execute("CREATE TABLE IF NOT EXISTS session_brain("
-                 "session_id TEXT PRIMARY KEY, brain TEXT)")
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS session_brain(' 'session_id TEXT PRIMARY KEY, brain TEXT)'
+    )
     return conn
 
 
@@ -40,9 +42,10 @@ def record(session_id: str, brain: str) -> None:
             conn = _connect()
             try:
                 conn.execute(
-                    "INSERT INTO session_brain(session_id, brain) VALUES(?,?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET brain=excluded.brain",
-                    (str(session_id), str(brain)))
+                    'INSERT INTO session_brain(session_id, brain) VALUES(?,?) '
+                    'ON CONFLICT(session_id) DO UPDATE SET brain=excluded.brain',
+                    (str(session_id), str(brain)),
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -56,9 +59,9 @@ def mapping() -> dict:
     try:
         if not os.path.exists(DB_PATH):
             return out
-        conn = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, timeout=5)
+        conn = sqlite3.connect('file:%s?mode=ro' % DB_PATH, uri=True, timeout=5)
         try:
-            for sid, brain in conn.execute("SELECT session_id, brain FROM session_brain"):
+            for sid, brain in conn.execute('SELECT session_id, brain FROM session_brain'):
                 if sid and brain:
                     out[sid] = brain
         finally:

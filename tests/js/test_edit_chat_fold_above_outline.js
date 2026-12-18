@@ -9,30 +9,40 @@
 
    Both live in the same stacking context (the transcript has no z-index), so the button's z-index must stay above the
    strip's. */
-const fs = require("fs");
-const path = require("path");
+const fs = require('fs');
+const path = require('path');
 
-const D = (f) => fs.readFileSync(path.join(__dirname, "..", "..", "dashboard", f), "utf8");
-const CON = D("console.js");
-const CSS = D("style.css");
+const D = (f) => fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', f), 'utf8');
+const CON = D('console.js');
+const CSS = D('style.css');
 
 let fails = [];
 function check(name, cond) {
-  console.log((cond ? "ok   " : "FAIL ") + name);
+  console.log((cond ? 'ok   ' : 'FAIL ') + name);
   if (!cond) fails.push(name);
 }
 
 const marks = CSS.match(/#chatMarks\s*\{[^}]*z-index:\s*(\d+)/);
-check("#chatMarks has a z-index", !!marks);
-const btn = CON.match(/\.chatpage-main\.edit-on > \.chatpage-slot > \.cedit-thu-btn\{[^}]*z-index:\s*(\d+)/);
-check(".cedit-thu-btn has a z-index", !!btn);
+check('#chatMarks has a z-index', !!marks);
+const btn = CON.match(
+  /\.chatpage-main\.edit-on > \.chatpage-slot > \.cedit-thu-btn\{[^}]*z-index:\s*(\d+)/,
+);
+check('.cedit-thu-btn has a z-index', !!btn);
 if (marks && btn) {
-  check("fold button (" + btn[1] + ") sits above the outline strip (" + marks[1] + ")",
-    parseInt(btn[1], 10) > parseInt(marks[1], 10));
+  check(
+    'fold button (' + btn[1] + ') sits above the outline strip (' + marks[1] + ')',
+    parseInt(btn[1], 10) > parseInt(marks[1], 10),
+  );
 }
 // The outline list (.cm-hop) lives inside #chatMarks, whose sticky z-index makes a stacking context, so its own z-index
 // cannot lift it over the button. If someone takes that z-index off #chatMarks this test must be revisited.
-check("#chatMarks is sticky (its own stacking context)", /#chatMarks\s*\{[^}]*position:\s*sticky/.test(CSS));
+check(
+  '#chatMarks is sticky (its own stacking context)',
+  /#chatMarks\s*\{[^}]*position:\s*sticky/.test(CSS),
+);
 
-if (fails.length) { console.error("\n" + fails.length + " FAIL"); process.exit(1); }
-console.log("\nOK - the edit-mode chat fold button is clickable over the outline strip");
+if (fails.length) {
+  console.error('\n' + fails.length + ' FAIL');
+  process.exit(1);
+}
+console.log('\nOK - the edit-mode chat fold button is clickable over the outline strip');

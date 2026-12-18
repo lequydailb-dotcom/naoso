@@ -20,6 +20,7 @@ repaired by mistake): the npm cache location comes from `npm_config_cache`, `--c
 `cache=` line of ~/.npmrc only, and a package cut off after all of its own files were written
 passes the check.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -32,14 +33,28 @@ import threading
 import time
 from pathlib import Path
 
-NPX_NAMES = {"npx", "npx.cmd", "npx.exe", "npx.ps1"}
+NPX_NAMES = {'npx', 'npx.cmd', 'npx.exe', 'npx.ps1'}
 
 # npx flags that take no value. Anything else that starts with "-" and is not of the form
 # --key=value makes the parser give up: guessing which argument is the package would point the
 # check at the wrong folder.
-_FLAGS_NO_VALUE = {"-y", "--yes", "-q", "--quiet", "-s", "--silent", "--no", "-n",
-                   "--prefer-offline", "--prefer-online", "--offline", "--no-update-notifier",
-                   "--ignore-scripts", "--no-audit", "--no-fund"}
+_FLAGS_NO_VALUE = {
+    '-y',
+    '--yes',
+    '-q',
+    '--quiet',
+    '-s',
+    '--silent',
+    '--no',
+    '-n',
+    '--prefer-offline',
+    '--prefer-online',
+    '--offline',
+    '--no-update-notifier',
+    '--ignore-scripts',
+    '--no-audit',
+    '--no-fund',
+}
 
 # A folder whose newest entry is younger than this may still be mid-install by a process this
 # server does not know about (a second Naota, a terminal). Leave it alone.
@@ -54,7 +69,7 @@ _starting_lock = threading.Lock()
 def package_specs(command: str, args) -> tuple[list[str], str | None] | None:
     """(package specs, cache override) for an npx command line, or None when it is not npx or
     when the line cannot be read with certainty."""
-    if Path(str(command or "")).name.lower() not in NPX_NAMES:
+    if Path(str(command or '')).name.lower() not in NPX_NAMES:
         return None
     packages: list[str] = []
     cache = None
@@ -63,34 +78,34 @@ def package_specs(command: str, args) -> tuple[list[str], str | None] | None:
     i = 0
     while i < len(items):
         a = items[i]
-        if a == "--":
+        if a == '--':
             if i + 1 < len(items):
                 first_positional = items[i + 1]
             break
-        if a in ("-p", "--package"):
+        if a in ('-p', '--package'):
             if i + 1 >= len(items):
                 return None
             packages.append(items[i + 1])
             i += 2
             continue
-        if a.startswith("--package="):
-            packages.append(a.split("=", 1)[1])
+        if a.startswith('--package='):
+            packages.append(a.split('=', 1)[1])
             i += 1
             continue
-        if a == "--cache":
+        if a == '--cache':
             if i + 1 >= len(items):
                 return None
             cache = items[i + 1]
             i += 2
             continue
-        if a.startswith("--cache="):
-            cache = a.split("=", 1)[1]
+        if a.startswith('--cache='):
+            cache = a.split('=', 1)[1]
             i += 1
             continue
-        if a in ("-c", "--call") or a.startswith("--call="):
+        if a in ('-c', '--call') or a.startswith('--call='):
             return None
-        if a.startswith("-"):
-            if a in _FLAGS_NO_VALUE or (a.startswith("--") and "=" in a):
+        if a.startswith('-'):
+            if a in _FLAGS_NO_VALUE or (a.startswith('--') and '=' in a):
                 i += 1
                 continue
             return None
@@ -102,16 +117,16 @@ def package_specs(command: str, args) -> tuple[list[str], str | None] | None:
         packages = [first_positional]
     for p in packages:
         # npm hashes a local directory spec by its resolved absolute path; not worth mirroring.
-        if p.startswith((".", "/", "~", "file:")) or "\\" in p or (len(p) > 1 and p[1] == ":"):
+        if p.startswith(('.', '/', '~', 'file:')) or '\\' in p or (len(p) > 1 and p[1] == ':'):
             return None
     return packages, cache
 
 
 def _npmrc_cache(home: str) -> str | None:
     try:
-        for line in Path(home, ".npmrc").read_text(encoding="utf-8", errors="replace").splitlines():
-            key, sep, value = line.partition("=")
-            if sep and key.strip().lower() == "cache" and value.strip():
+        for line in Path(home, '.npmrc').read_text(encoding='utf-8', errors='replace').splitlines():
+            key, sep, value = line.partition('=')
+            if sep and key.strip().lower() == 'cache' and value.strip():
                 return value.strip()
     except OSError:
         return None
@@ -122,23 +137,25 @@ def npx_root(env: dict | None = None, cache_override: str | None = None) -> Path
     """`<npm cache>/_npx` for the given environment (the one the process will be started with)."""
     env = dict(env if env is not None else os.environ)
     low = {k.lower(): v for k, v in env.items()}
-    cache = cache_override or low.get("npm_config_cache")
-    home = env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~")
+    cache = cache_override or low.get('npm_config_cache')
+    home = env.get('HOME') or env.get('USERPROFILE') or os.path.expanduser('~')
     if not cache and home:
         cache = _npmrc_cache(home)
     if not cache:
-        if os.name == "nt":
-            base = env.get("LOCALAPPDATA") or (os.path.join(home, "AppData", "Local") if home else "")
-            cache = os.path.join(base, "npm-cache") if base else ""
+        if os.name == 'nt':
+            base = env.get('LOCALAPPDATA') or (
+                os.path.join(home, 'AppData', 'Local') if home else ''
+            )
+            cache = os.path.join(base, 'npm-cache') if base else ''
         else:
-            cache = os.path.join(home, ".npm") if home else ""
+            cache = os.path.join(home, '.npm') if home else ''
     if not cache:
         return None
-    return Path(os.path.expanduser(cache)) / "_npx"
+    return Path(os.path.expanduser(cache)) / '_npx'
 
 
 def _hash(packages: list[str]) -> str:
-    return hashlib.sha512("\n".join(packages).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha512('\n'.join(packages).encode('utf-8')).hexdigest()[:16]
 
 
 def install_dir(packages: list[str], root: Path) -> Path:
@@ -163,12 +180,12 @@ def _package_dirs(node_modules: Path):
     except OSError:
         return
     for name in names:
-        if name.startswith("."):
+        if name.startswith('.'):
             continue
         p = node_modules / name
         if p.is_symlink():
             continue
-        if name.startswith("@"):
+        if name.startswith('@'):
             try:
                 subs = sorted(os.listdir(p))
             except OSError:
@@ -177,23 +194,23 @@ def _package_dirs(node_modules: Path):
                 q = p / sub
                 if q.is_dir() and not q.is_symlink():
                     yield q
-                    yield from _package_dirs(q / "node_modules")
+                    yield from _package_dirs(q / 'node_modules')
         elif p.is_dir() and not p.is_symlink():
             yield p
-            yield from _package_dirs(p / "node_modules")
+            yield from _package_dirs(p / 'node_modules')
 
 
 def _resolve(root: Path, start: Path, dep: str) -> Path | None:
     cur = start
     while True:
-        cand = cur / "node_modules" / dep
+        cand = cur / 'node_modules' / dep
         if cand.is_dir():
             return cand
         if cur == root or root not in cur.parents:
             return None
         cur = cur.parent
         # Step out of "node_modules/<pkg>" (and "@scope") back to the folder that holds them.
-        while cur.name == "node_modules" or cur.name.startswith("@"):
+        while cur.name == 'node_modules' or cur.name.startswith('@'):
             if cur == root:
                 break
             cur = cur.parent
@@ -202,31 +219,31 @@ def _resolve(root: Path, start: Path, dep: str) -> Path | None:
 def inspect_tree(folder: Path, limit: int = 20) -> list[str]:
     """Problems that npx will not repair by itself: package folders without package.json, and
     declared dependencies that do not resolve. Empty list = healthy (or nothing installed yet)."""
-    nm = folder / "node_modules"
+    nm = folder / 'node_modules'
     if not nm.is_dir():
         return []
     problems: list[str] = []
     for pkg in _package_dirs(nm):
-        pj = pkg / "package.json"
+        pj = pkg / 'package.json'
         rel = pkg.relative_to(folder).as_posix()
         if not pj.is_file():
-            problems.append(f"{rel}: no package.json")
+            problems.append(f'{rel}: no package.json')
         else:
             try:
-                meta = json.loads(pj.read_text(encoding="utf-8-sig"))
+                meta = json.loads(pj.read_text(encoding='utf-8-sig'))
             except (OSError, ValueError):
-                problems.append(f"{rel}: unreadable package.json")
+                problems.append(f'{rel}: unreadable package.json')
                 meta = None
             if isinstance(meta, dict):
-                optional = set((meta.get("optionalDependencies") or {}).keys())
-                for dep in (meta.get("dependencies") or {}):
+                optional = set((meta.get('optionalDependencies') or {}).keys())
+                for dep in meta.get('dependencies') or {}:
                     if dep in optional:
                         continue
                     target = _resolve(folder, pkg, dep)
                     if target is None:
-                        problems.append(f"{rel}: dependency {dep} missing")
-                    elif not (target / "package.json").is_file():
-                        problems.append(f"{rel}: dependency {dep} has no package.json")
+                        problems.append(f'{rel}: dependency {dep} missing')
+                    elif not (target / 'package.json').is_file():
+                        problems.append(f'{rel}: dependency {dep} has no package.json')
         if len(problems) >= limit:
             break
     return problems
@@ -237,7 +254,7 @@ def _newest_mtime(folder: Path, limit: int = 20000) -> float:
     adds entries to the directories it writes into, so directory mtimes show recent writes
     without a stat on every file. Bounded: a huge tree only gets its first `limit` directories."""
     newest = 0.0
-    for p in (folder / "package.json", folder / "package-lock.json"):
+    for p in (folder / 'package.json', folder / 'package-lock.json'):
         try:
             newest = max(newest, p.stat().st_mtime)
         except OSError:
@@ -280,12 +297,14 @@ def _remove_old_broken(root: Path, older_than: float = 3600) -> None:
         return
     now = time.time()
     for name in names:
-        head, sep, ts = name.partition(".broken-")
+        head, sep, ts = name.partition('.broken-')
         if sep and len(head) == 16 and ts.isdigit() and now - int(ts) > older_than:
             shutil.rmtree(root / name, ignore_errors=True)
 
 
-def prepare(command: str, args, env: dict | None = None, quiet_seconds: float = QUIET_SECONDS) -> dict:
+def prepare(
+    command: str, args, env: dict | None = None, quiet_seconds: float = QUIET_SECONDS
+) -> dict:
     """Check the npx folder this command will use; move it aside when it is a broken install.
 
     Returns {"state": ..., "dir": ..., "problems": [...]} where state is:
@@ -298,33 +317,36 @@ def prepare(command: str, args, env: dict | None = None, quiet_seconds: float = 
     """
     parsed = package_specs(command, args)
     if not parsed:
-        return {"state": "skipped"}
+        return {'state': 'skipped'}
     packages, cache = parsed
     root = npx_root(env, cache)
     if root is None:
-        return {"state": "skipped"}
+        return {'state': 'skipped'}
     folder = install_dir(packages, root)
-    out = {"dir": str(folder)}
+    out = {'dir': str(folder)}
     if not folder.exists():
-        return {**out, "state": "absent"}
+        return {**out, 'state': 'absent'}
     problems = inspect_tree(folder)
     if not problems:
-        return {**out, "state": "ok"}
-    out["problems"] = problems[:5]
+        return {**out, 'state': 'ok'}
+    out['problems'] = problems[:5]
     with _starting_lock:
         in_use = str(folder) in _starting
     if in_use or time.time() - _newest_mtime(folder) < quiet_seconds:
-        return {**out, "state": "busy"}
-    aside = folder.with_name(f"{folder.name}.broken-{int(time.time())}")
+        return {**out, 'state': 'busy'}
+    aside = folder.with_name(f'{folder.name}.broken-{int(time.time())}')
     try:
         os.replace(folder, aside)
     except OSError as e:
-        return {**out, "state": "error", "error": f"{type(e).__name__}: {e}"}
+        return {**out, 'state': 'error', 'error': f'{type(e).__name__}: {e}'}
     shutil.rmtree(aside, ignore_errors=True)
     _remove_old_broken(root)
-    print(f"[npx cache] {folder.name}: broken install moved aside ({'; '.join(problems[:3])}),"
-          " npx will install it again", file=sys.stderr)
-    return {**out, "state": "repaired"}
+    print(
+        f"[npx cache] {folder.name}: broken install moved aside ({'; '.join(problems[:3])}),"
+        " npx will install it again",
+        file=sys.stderr,
+    )
+    return {**out, 'state': 'repaired'}
 
 
 # ---- stale package metadata ----
@@ -334,20 +356,20 @@ def prepare(command: str, args, env: dict | None = None, quiet_seconds: float = 
 # found" on every start, and Check only respawns the same command. One start with `--prefer-online` refreshes the
 # cached list; later starts go back to `--prefer-offline`.
 # Whole words only: a stack trace naming `deleteTarget` must not look like ETARGET, since zalo_cli reruns the command.
-_STALE_METADATA = re.compile(r"\b(?:etarget|notarget)\b|no matching version found", re.IGNORECASE)
+_STALE_METADATA = re.compile(r'\b(?:etarget|notarget)\b|no matching version found', re.IGNORECASE)
 _ONLINE_NEXT: set[str] = set()
 _online_lock = threading.Lock()
 
 
 def stale_metadata(text) -> bool:
     """npm failed because its cached package list has no version that satisfies a range."""
-    return bool(_STALE_METADATA.search(str(text or "")))
+    return bool(_STALE_METADATA.search(str(text or '')))
 
 
 def online_args(args) -> list:
     """The same command line with `--prefer-offline` turned into `--prefer-online`; unchanged without that flag (npm
     then checks how fresh its cache is on its own)."""
-    return ["--prefer-online" if str(a) == "--prefer-offline" else a for a in (args or [])]
+    return ['--prefer-online' if str(a) == '--prefer-offline' else a for a in (args or [])]
 
 
 def want_online(key: str) -> None:

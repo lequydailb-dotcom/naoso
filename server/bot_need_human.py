@@ -14,20 +14,23 @@ How it works:
 
 The phrase list stays as a quiet fallback for Agents that never write the marker.
 """
+
 from __future__ import annotations
 
 import re
 from typing import Any, Optional, Tuple
 
-TAG = "NAOTA_NEED_HUMAN"
+TAG = 'NAOTA_NEED_HUMAN'
 NOTE_MAX = 500
 # A well-formed marker: `<!-- NAOTA_NEED_HUMAN: message -->`, any case, the colon and the opener optional. It closes
 # only at `-->`, so a message holding "size M -> L" is not cut in two.
-_MARK_RE = re.compile(r"`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN\s*:?(.*?)-{2,3}>`?", re.I | re.S)
+_MARK_RE = re.compile(
+    r'`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN\s*:?(.*?)-{2,3}>`?', re.I | re.S
+)
 # What is left after the well-formed ones: a marker never closed. Everything from it to the end goes, since the
 # rest is the owner's message the model forgot to close, and the instructions put the marker last.
-_OPEN_RE = re.compile(r"`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN.*\Z", re.I | re.S)
-_HEAD_RE = re.compile(r"^`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN\s*:?", re.I)
+_OPEN_RE = re.compile(r'`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN.*\Z', re.I | re.S)
+_HEAD_RE = re.compile(r'^`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN\s*:?', re.I)
 
 PROMPT_HINT = f"""
 ## When a person must step in
@@ -43,24 +46,24 @@ answered the message fully, and do not add it again for later messages about the
 
 
 def _note(raw: str) -> str:
-    t = re.sub(r"-{1,3}>`?\s*\Z", "", str(raw or "").strip())
-    return " ".join(t.split())[:NOTE_MAX]
+    t = re.sub(r'-{1,3}>`?\s*\Z', '', str(raw or '').strip())
+    return ' '.join(t.split())[:NOTE_MAX]
 
 
 def pick(text: Any) -> Tuple[str, Optional[str]]:
     """(reply without any need-human marker, the owner's message or None when there is no marker).
 
     "" = a marker without a message. Every marker leaves the reply, well-formed or not, so none reaches a customer."""
-    s = str(text or "")
-    if not re.search(r"NAOTA[ _-]?NEED[ _-]?HUMAN", s, re.I):
+    s = str(text or '')
+    if not re.search(r'NAOTA[ _-]?NEED[ _-]?HUMAN', s, re.I):
         return s, None
     notes = [_note(m.group(1)) for m in _MARK_RE.finditer(s)]
-    clean = _MARK_RE.sub("", s)
+    clean = _MARK_RE.sub('', s)
     rest = _OPEN_RE.search(clean)
     if rest:
-        notes.append(_note(_HEAD_RE.sub("", rest.group(0).strip())))
-        clean = clean[:rest.start()]
-    clean = re.sub(r"<!-{1,3}\s*\Z", "", clean.rstrip())      # an opener left alone at the end
-    clean = re.sub(r"[ \t]+\n", "\n", clean)
-    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
-    return clean, next((n for n in notes if n), "")
+        notes.append(_note(_HEAD_RE.sub('', rest.group(0).strip())))
+        clean = clean[: rest.start()]
+    clean = re.sub(r'<!-{1,3}\s*\Z', '', clean.rstrip())  # an opener left alone at the end
+    clean = re.sub(r'[ \t]+\n', '\n', clean)
+    clean = re.sub(r'\n{3,}', '\n\n', clean).strip()
+    return clean, next((n for n in notes if n), '')

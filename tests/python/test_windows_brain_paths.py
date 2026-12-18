@@ -12,6 +12,7 @@ folder, so the Models page said "not installed" for two brains that were install
 The test lays out exactly those two files in a temp home, empties PATH, and asks the server's
 own finders.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import sys
@@ -21,44 +22,65 @@ from pathlib import Path
 _fails = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(extra) + "]") if extra and not cond else ""))
+def check(name, cond, extra=''):
+    print(
+        ('ok   ' if cond else 'FAIL ')
+        + name
+        + (('  [' + str(extra) + ']') if extra and not cond else '')
+    )
     if not cond:
         _fails.append(name)
 
 
 tmp = Path(tempfile.mkdtemp())
-home = tmp / "home"
-local = home / "AppData" / "Local"
-agy = local / "agy" / "bin" / "agy.exe"
-grok = home / ".grok" / "bin" / "grok.exe"
+home = tmp / 'home'
+local = home / 'AppData' / 'Local'
+agy = local / 'agy' / 'bin' / 'agy.exe'
+grok = home / '.grok' / 'bin' / 'grok.exe'
 for f in (agy, grok):
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_bytes(b"MZ")
+    f.write_bytes(b'MZ')
 
-os.environ.update({"USERPROFILE": str(home), "HOME": str(home), "LOCALAPPDATA": str(local),
-                   "PATH": str(tmp / "empty"), "NAOTA_STATE_DIR": str(tmp / "state")})
-for k in ("NAOTA_AGY_BIN", "NAOTA_GROK_BIN", "APPDATA"):
+os.environ.update(
+    {
+        'USERPROFILE': str(home),
+        'HOME': str(home),
+        'LOCALAPPDATA': str(local),
+        'PATH': str(tmp / 'empty'),
+        'NAOTA_STATE_DIR': str(tmp / 'state'),
+    }
+)
+for k in ('NAOTA_AGY_BIN', 'NAOTA_GROK_BIN', 'APPDATA'):
     os.environ.pop(k, None)
-(tmp / "state").mkdir()
+(tmp / 'state').mkdir()
 
 import claude_cli  # noqa: E402
 from antigravity_cli import find_antigravity_cli  # noqa: E402
 from grok_cli import find_grok_cli  # noqa: E402
 
-check("finds agy.exe in %LOCALAPPDATA%\\agy\\bin with that folder off PATH",
-      find_antigravity_cli() == str(agy), find_antigravity_cli())
-check("finds grok.exe in %USERPROFILE%\\.grok\\bin with that folder off PATH",
-      find_grok_cli() == str(grok), find_grok_cli())
-check("both folders are in the shared Windows search list (every finder uses it)",
-      r"%LOCALAPPDATA%\agy\bin" in claude_cli._THU_MUC_BIN_WINDOWS
-      and r"%USERPROFILE%\.grok\bin" in claude_cli._THU_MUC_BIN_WINDOWS)
-inst = (ROOT / "install.ps1").read_text(encoding="utf-8")
-check("install.ps1 summary looks in the same two folders",
-      '"agy\\bin"' in inst and '".grok\\bin"' in inst)
+check(
+    'finds agy.exe in %LOCALAPPDATA%\\agy\\bin with that folder off PATH',
+    find_antigravity_cli() == str(agy),
+    find_antigravity_cli(),
+)
+check(
+    'finds grok.exe in %USERPROFILE%\\.grok\\bin with that folder off PATH',
+    find_grok_cli() == str(grok),
+    find_grok_cli(),
+)
+check(
+    'both folders are in the shared Windows search list (every finder uses it)',
+    r'%LOCALAPPDATA%\agy\bin' in claude_cli._THU_MUC_BIN_WINDOWS
+    and r'%USERPROFILE%\.grok\bin' in claude_cli._THU_MUC_BIN_WINDOWS,
+)
+inst = (ROOT / 'install.ps1').read_text(encoding='utf-8')
+check(
+    'install.ps1 summary looks in the same two folders',
+    '"agy\\bin"' in inst and '".grok\\bin"' in inst,
+)
 
 print()
 if _fails:
-    print(f"{len(_fails)} FAILED: " + ", ".join(_fails))
+    print(f'{len(_fails)} FAILED: ' + ', '.join(_fails))
     sys.exit(1)
-print("All windows_brain_paths tests passed.")
+print('All windows_brain_paths tests passed.')

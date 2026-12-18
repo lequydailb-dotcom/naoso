@@ -24,6 +24,7 @@ Rules that keep the numbers honest:
 - The idle gap is one hour, the plan cache's lifetime. A Claude Code run on an API key has a five-minute cache, so its
   cold rebuilds between five and sixty minutes are not counted: the page under-reports rather than over-reports.
 """
+
 from __future__ import annotations
 
 from typing import Iterable
@@ -41,10 +42,12 @@ def _num(value) -> int:
 
 
 def _context(event: dict) -> int:
-    return _num(event.get("input")) + _num(event.get("cache_read")) + _num(event.get("cache_create"))
+    return (
+        _num(event.get('input')) + _num(event.get('cache_read')) + _num(event.get('cache_create'))
+    )
 
 
-def classify(events: Iterable[dict], start_day: str = "", end_day: str = "") -> dict:
+def classify(events: Iterable[dict], start_day: str = '', end_day: str = '') -> dict:
     """Sort Claude Code requests into the three causes above.
 
     `events` are request payloads as usage_index stores them (`ts`, `day`, `model`, `session_id`, `activity`, `input`,
@@ -52,51 +55,60 @@ def classify(events: Iterable[dict], start_day: str = "", end_day: str = "") -> 
     first one inside it, so a rebuild just after midnight on the first day of the period is not lost; they are never
     counted themselves. Empty bounds mean no bound.
     """
+
     def in_range(day: str) -> bool:
         return (not start_day or day >= start_day) and (not end_day or day <= end_day)
 
     by_session: dict = {}
     for ev in events or ():
-        if not isinstance(ev, dict) or ev.get("activity") == "subagent":
+        if not isinstance(ev, dict) or ev.get('activity') == 'subagent':
             continue
-        sid = str(ev.get("session_id") or "")
-        if not sid or _num(ev.get("ts")) <= 0:
+        sid = str(ev.get('session_id') or '')
+        if not sid or _num(ev.get('ts')) <= 0:
             continue
         by_session.setdefault(sid, []).append(ev)
 
     total = 0
     requests = 0
-    cold = {"count": 0, "tokens": 0}
-    switch = {"count": 0, "tokens": 0}
-    long_ctx = {"count": 0, "tokens": 0}
+    cold = {'count': 0, 'tokens': 0}
+    switch = {'count': 0, 'tokens': 0}
+    long_ctx = {'count': 0, 'tokens': 0}
     for items in by_session.values():
-        items.sort(key=lambda e: _num(e.get("ts")))
+        items.sort(key=lambda e: _num(e.get('ts')))
         prev = None
         for ev in items:
-            counted = in_range(str(ev.get("day") or ""))
+            counted = in_range(str(ev.get('day') or ''))
             ctx = _context(ev)
             if counted:
                 requests += 1
                 total += ctx
                 if ctx > LONG_CONTEXT_TOKENS:
-                    long_ctx["count"] += 1
-                    long_ctx["tokens"] += ctx
-            write = _num(ev.get("cache_create"))
+                    long_ctx['count'] += 1
+                    long_ctx['tokens'] += ctx
+            write = _num(ev.get('cache_create'))
             if counted and prev is not None and write >= MIN_REWRITE_TOKENS:
-                if str(ev.get("model") or "") != str(prev.get("model") or ""):
-                    switch["count"] += 1
-                    switch["tokens"] += write
-                elif _num(ev.get("ts")) - _num(prev.get("ts")) > COLD_GAP_S:
-                    cold["count"] += 1
-                    cold["tokens"] += write
+                if str(ev.get('model') or '') != str(prev.get('model') or ''):
+                    switch['count'] += 1
+                    switch['tokens'] += write
+                elif _num(ev.get('ts')) - _num(prev.get('ts')) > COLD_GAP_S:
+                    cold['count'] += 1
+                    cold['tokens'] += write
             prev = ev
 
     def share(part: int) -> float:
         return round(part * 100.0 / total, 1) if total else 0.0
 
     for bucket in (cold, switch, long_ctx):
-        bucket["pct"] = share(bucket["tokens"])
-    return {"requests": requests, "input_tokens": total,
-            "cold": cold, "model_switch": switch, "long": long_ctx,
-            "rules": {"min_rewrite_tokens": MIN_REWRITE_TOKENS, "cold_gap_min": COLD_GAP_S // 60,
-                      "long_context_tokens": LONG_CONTEXT_TOKENS}}
+        bucket['pct'] = share(bucket['tokens'])
+    return {
+        'requests': requests,
+        'input_tokens': total,
+        'cold': cold,
+        'model_switch': switch,
+        'long': long_ctx,
+        'rules': {
+            'min_rewrite_tokens': MIN_REWRITE_TOKENS,
+            'cold_gap_min': COLD_GAP_S // 60,
+            'long_context_tokens': LONG_CONTEXT_TOKENS,
+        },
+    }

@@ -15,7 +15,7 @@ const { decodeMsgpack } = require('./webcake-pke.js');
 
 const W = { desktop: 960, mobile: 420 };
 
-function loadSource(p){
+function loadSource(p) {
   const raw = fs.readFileSync(p, 'utf8').trim();
   let obj;
   if (raw.startsWith('{')) obj = JSON.parse(raw);
@@ -25,15 +25,17 @@ function loadSource(p){
   throw new Error('Khong tim thay page_source trong ' + p);
 }
 
-const px = v => (v == null ? '0' : String(v).match(/[a-z%]/i) ? String(v) : v + 'px');
-function esc(s){ return String(s == null ? '' : s).replace(/&(?![a-z#0-9]+;)/gi, '&amp;'); }
+const px = (v) => (v == null ? '0' : String(v).match(/[a-z%]/i) ? String(v) : v + 'px');
+function esc(s) {
+  return String(s == null ? '' : s).replace(/&(?![a-z#0-9]+;)/gi, '&amp;');
+}
 
-function styleCommon(st){
+function styleCommon(st) {
   let s = `position:absolute;left:${px(st.left)};top:${px(st.top)};width:${px(st.width)};`;
   if (st.zIndex != null && st.zIndex !== '') s += `z-index:${st.zIndex};`;
   return s;
 }
-function borderCss(st){
+function borderCss(st) {
   const bw = parseFloat(st.borderWidth) || 0;
   let s = '';
   if (bw) s += `border:${bw}px ${st.borderStyle || 'solid'} ${st.borderColor || 'transparent'};`;
@@ -43,7 +45,7 @@ function borderCss(st){
   return s;
 }
 
-function renderNode(node, bp, debug, relTo){
+function renderNode(node, bp, debug, relTo) {
   const st = node.responsive[bp].styles;
   const cfg = node.responsive[bp].config || {};
   const out = [];
@@ -52,36 +54,53 @@ function renderNode(node, bp, debug, relTo){
   // custom_css cua Webcake (line-height, letter-spacing, gradient, shadow...) phai duoc ve o day,
   // khong thi preview noi doi: nhin thi dep ma len that lai khac.
   const custom = (node.specials && node.specials.customAdvance && node.specials.custom_css) || '';
-  if (node.type === 'text-block'){
+  if (node.type === 'text-block') {
     const dbg = debug ? 'outline:1px dashed rgba(255,90,90,0.5);' : '';
-    out.push(`<div class="tb" ${meta} data-vh="${cfg.virtualHeight || 0}" style="${base}font-size:${px(st.fontSize)};color:${st.color};font-weight:${st.fontWeight || 'normal'};text-align:${st.textAlign || 'left'};line-height:1.5;${dbg}${custom}">${node.specials.text}</div>`);
-    if (debug && cfg.virtualHeight) out.push(`<div style="${base}height:${cfg.virtualHeight}px;outline:1px dashed rgba(80,200,255,0.45);pointer-events:none;"></div>`);
-  } else if (node.type === 'rectangle'){
-    out.push(`<div ${meta} style="${base}height:${px(st.height)};background:${st.background || 'transparent'};${borderCss(st)}${custom}"></div>`);
-  } else if (node.type === 'image-block'){
-    out.push(`<div ${meta} style="${base}height:${px(st.height)};background:${st.background};${borderCss(st)}${custom}"></div>`);
-  } else if (node.type === 'button'){
-    out.push(`<div ${meta} style="${base}height:${px(st.height)};background:${st.background};color:${st.color};font-size:${px(st.fontSize)};font-weight:bold;${borderCss(st)}display:flex;align-items:center;justify-content:center;text-align:center;padding:0 14px;box-sizing:border-box;cursor:pointer;${custom}">${node.specials.text}</div>`);
-  } else if (node.type === 'form'){
+    out.push(
+      `<div class="tb" ${meta} data-vh="${cfg.virtualHeight || 0}" style="${base}font-size:${px(st.fontSize)};color:${st.color};font-weight:${st.fontWeight || 'normal'};text-align:${st.textAlign || 'left'};line-height:1.5;${dbg}${custom}">${node.specials.text}</div>`,
+    );
+    if (debug && cfg.virtualHeight)
+      out.push(
+        `<div style="${base}height:${cfg.virtualHeight}px;outline:1px dashed rgba(80,200,255,0.45);pointer-events:none;"></div>`,
+      );
+  } else if (node.type === 'rectangle') {
+    out.push(
+      `<div ${meta} style="${base}height:${px(st.height)};background:${st.background || 'transparent'};${borderCss(st)}${custom}"></div>`,
+    );
+  } else if (node.type === 'image-block') {
+    out.push(
+      `<div ${meta} style="${base}height:${px(st.height)};background:${st.background};${borderCss(st)}${custom}"></div>`,
+    );
+  } else if (node.type === 'button') {
+    out.push(
+      `<div ${meta} style="${base}height:${px(st.height)};background:${st.background};color:${st.color};font-size:${px(st.fontSize)};font-weight:bold;${borderCss(st)}display:flex;align-items:center;justify-content:center;text-align:center;padding:0 14px;box-sizing:border-box;cursor:pointer;${custom}">${node.specials.text}</div>`,
+    );
+  } else if (node.type === 'form') {
     out.push(`<div ${meta} style="${base}height:${px(st.height)};${borderCss(st)}">`);
-    (node.children || []).forEach(ch => out.push(renderNode(ch, bp, debug, true)));
+    (node.children || []).forEach((ch) => out.push(renderNode(ch, bp, debug, true)));
     out.push('</div>');
-  } else if (node.type === 'input'){
-    out.push(`<div ${meta} style="${base}height:${px(st.height)};background:${st.background || '#fff'};${borderCss(st)}display:flex;align-items:center;padding:0 12px;box-sizing:border-box;color:#9a9a9a;font-size:14px;">${node.specials?.field_placeholder || ''}</div>`);
+  } else if (node.type === 'input') {
+    out.push(
+      `<div ${meta} style="${base}height:${px(st.height)};background:${st.background || '#fff'};${borderCss(st)}display:flex;align-items:center;padding:0 12px;box-sizing:border-box;color:#9a9a9a;font-size:14px;">${node.specials?.field_placeholder || ''}</div>`,
+    );
   } else {
-    out.push(`<div ${meta} style="${base}height:${px(st.height)};outline:1px dotted orange;font-size:10px;color:orange;">${node.type}</div>`);
+    out.push(
+      `<div ${meta} style="${base}height:${px(st.height)};outline:1px dotted orange;font-size:10px;color:orange;">${node.type}</div>`,
+    );
   }
   return out.join('\n');
 }
 
-function render(source, bp, debug){
+function render(source, bp, debug) {
   const width = (source.settings.width_section && source.settings.width_section[bp]) || W[bp];
-  const secs = (source.page || []).map((sec, i) => {
-    const st = sec.responsive[bp].styles;
-    const dbg = debug ? 'outline:1px dashed rgba(120,120,120,0.35);' : '';
-    const kids = (sec.children || []).map(n => renderNode(n, bp, debug)).join('\n');
-    return `<div class="sec" data-idx="${i}" data-name="${sec.properties?.name || ''}" style="position:relative;width:${width}px;height:${st.height}px;background:${st.background || 'transparent'};${dbg}">\n${kids}\n</div>`;
-  }).join('\n');
+  const secs = (source.page || [])
+    .map((sec, i) => {
+      const st = sec.responsive[bp].styles;
+      const dbg = debug ? 'outline:1px dashed rgba(120,120,120,0.35);' : '';
+      const kids = (sec.children || []).map((n) => renderNode(n, bp, debug)).join('\n');
+      return `<div class="sec" data-idx="${i}" data-name="${sec.properties?.name || ''}" style="position:relative;width:${width}px;height:${st.height}px;background:${st.background || 'transparent'};${dbg}">\n${kids}\n</div>`;
+    })
+    .join('\n');
   const font = source.settings.fontGeneral || 'Montserrat';
   return `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -107,14 +126,17 @@ ${secs}
 
 module.exports = { render, loadSource };
 
-if (require.main === module){
-  const args = process.argv.slice(2).filter(a => a !== '--debug');
+if (require.main === module) {
+  const args = process.argv.slice(2).filter((a) => a !== '--debug');
   const debug = process.argv.includes('--debug');
   const inp = args[0];
-  if (!inp){ console.log('Cach dung: node webcake-preview.js input(.pke|.json) [outBase] [--debug]'); process.exit(1); }
+  if (!inp) {
+    console.log('Cach dung: node webcake-preview.js input(.pke|.json) [outBase] [--debug]');
+    process.exit(1);
+  }
   const base = args[1] || inp.replace(/\.(pke|json)$/i, '') + '-preview';
   const source = loadSource(inp);
-  for (const bp of ['desktop', 'mobile']){
+  for (const bp of ['desktop', 'mobile']) {
     const out = `${base}.${bp}.html`;
     fs.writeFileSync(out, render(source, bp, debug));
     console.log('OK preview ->', out);

@@ -14,6 +14,7 @@ Bước và link cài đặt khớp với bản gốc theo VỊ TRÍ. Lệch s�
 quên bản dịch) thì bước đó giữ chữ gốc, không bao giờ lệch nghĩa sang bước khác; test
 `test_catalog_ban_dich.py` canh chuyện số lượng.
 """
+
 from __future__ import annotations
 
 import copy
@@ -23,12 +24,12 @@ from pathlib import Path
 import lang_registry
 import localefmt
 
-_THU_MUC = Path(__file__).resolve().parent.parent / "system"
-_CACHE: dict = {}   # mã -> (mtime, dữ liệu)
+_THU_MUC = Path(__file__).resolve().parent.parent / 'system'
+_CACHE: dict = {}  # mã -> (mtime, dữ liệu)
 
 
 def _doc_lop_phu(ma: str) -> dict:
-    p = _THU_MUC / f"mcp-catalog.{ma}.json"
+    p = _THU_MUC / f'mcp-catalog.{ma}.json'
     try:
         mt = p.stat().st_mtime
     except OSError:
@@ -37,9 +38,9 @@ def _doc_lop_phu(ma: str) -> dict:
     if cu and cu[0] == mt:
         return cu[1]
     try:
-        data = (json.loads(p.read_text(encoding="utf-8")) or {}).get("connectors") or {}
+        data = (json.loads(p.read_text(encoding='utf-8')) or {}).get('connectors') or {}
     except Exception:
-        data = {}   # file dịch hỏng thì hiện chữ gốc, không làm sập trang Kết nối
+        data = {}  # file dịch hỏng thì hiện chữ gốc, không làm sập trang Kết nối
     _CACHE[ma] = (mt, data)
     return data
 
@@ -50,8 +51,11 @@ def lop_phu(ma: str) -> dict:
     ma = lang_registry.chuan_hoa(ma) or lang_registry.MAC_DINH
     if ma == lang_registry.MAC_DINH:
         return {}
-    du_phong = ({} if lang_registry.DU_PHONG_GIAO_DIEN == lang_registry.MAC_DINH
-                else _doc_lop_phu(lang_registry.DU_PHONG_GIAO_DIEN))
+    du_phong = (
+        {}
+        if lang_registry.DU_PHONG_GIAO_DIEN == lang_registry.MAC_DINH
+        else _doc_lop_phu(lang_registry.DU_PHONG_GIAO_DIEN)
+    )
     rieng = _doc_lop_phu(ma)
     if not rieng or rieng is du_phong:
         return du_phong
@@ -72,25 +76,25 @@ def phu(muc: list, ma: str | None = None) -> list:
     if not ban:
         return muc
     for c in muc:
-        d = ban.get(c.get("id"))
+        d = ban.get(c.get('id'))
         if not isinstance(d, dict):
             continue
-        for k in ("name", "description", "group_line", "guide", "risk"):
+        for k in ('name', 'description', 'group_line', 'guide', 'risk'):
             _dat(d, c, k)
-        fd = d.get("fields") or {}
-        for f in c.get("fields") or []:
-            _dat(fd.get(f.get("key")) or {}, f, "label")
-            _dat(fd.get(f.get("key")) or {}, f, "placeholder")
-        for s, sd in zip(c.get("steps") or [], d.get("steps") or []):
+        fd = d.get('fields') or {}
+        for f in c.get('fields') or []:
+            _dat(fd.get(f.get('key')) or {}, f, 'label')
+            _dat(fd.get(f.get('key')) or {}, f, 'placeholder')
+        for s, sd in zip(c.get('steps') or [], d.get('steps') or []):
             if isinstance(sd, dict):
-                _dat(sd, s, "text")
-                _dat(sd, s, "link_label")
-        links_dich = ((d.get("setup") or {}).get("links")) or []
-        if links_dich and isinstance(c.get("setup"), dict) and c["setup"].get("links"):
+                _dat(sd, s, 'text')
+                _dat(sd, s, 'link_label')
+        links_dich = ((d.get('setup') or {}).get('links')) or []
+        if links_dich and isinstance(c.get('setup'), dict) and c['setup'].get('links'):
             # `setup` là tham chiếu thẳng vào catalog gốc đang cache: chép ra trước khi sửa,
             # nếu không bản tiếng Anh dính vào catalog và lần sau tiếng Việt cũng ra tiếng Anh.
-            c["setup"] = copy.deepcopy(c["setup"])
-            for l, ld in zip(c["setup"]["links"], links_dich):
+            c['setup'] = copy.deepcopy(c['setup'])
+            for l, ld in zip(c['setup']['links'], links_dich):
                 if isinstance(l, dict) and isinstance(ld, dict):
-                    _dat(ld, l, "label")
+                    _dat(ld, l, 'label')
     return muc

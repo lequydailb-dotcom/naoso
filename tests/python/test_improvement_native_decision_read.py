@@ -1,4 +1,5 @@
 """Historical decision reads use actual SQLite/encrypted bytes, not live grants."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import copy
@@ -24,10 +25,14 @@ class DecisionReadTests(unittest.TestCase):
         before = self.rows()
         with patch.object(self.blobs, 'write', side_effect=AssertionError('read wrote blob')):
             with closing(self.rs._conn()) as connection:
-                result = self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope, connection=connection)
+                result = self.decisions.read(
+                    self.owner, fixture.joined(), scope_hash=self.scope, connection=connection
+                )
             self.assertEqual(result, saved)
             result['decision'] = 'deny'
-            self.assertEqual(self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope), saved)
+            self.assertEqual(
+                self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope), saved
+            )
         self.assertEqual(self.rows(), before)
         self.assertEqual(len(self.calls), 2, 'historical read must not call live authority')
 
@@ -47,27 +52,43 @@ class DecisionReadTests(unittest.TestCase):
 
     def test_denied_decision_stays_denied_and_reader_requires_owner(self):
         result = self.persist(current=lambda connection, value: 'deny')
-        self.assertEqual(self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope), result)
+        self.assertEqual(
+            self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope), result
+        )
         agent = fixture.fixture.RS.Principal('agent', 'agent', 'brain-a')
         with self.assertRaises(PermissionError):
             self.decisions.read(agent, fixture.joined(), scope_hash=self.scope)
 
     def test_attempt_scope_binds_complete_workspace_config_identity_and_capability(self):
         scope = fixture.decisions.attempt_scope
-        args = dict(kind='trial', brain_id='brain-a', receipt={'trial_id': 'real-trial', 'attempt': 1,
-            'input_hash': 'a' * 64, 'path': 'synthetic-path'}, config_pin={'profile_hash': 'b' * 64},
-            capability_hash='c' * 64)
+        args = dict(
+            kind='trial',
+            brain_id='brain-a',
+            receipt={
+                'trial_id': 'real-trial',
+                'attempt': 1,
+                'input_hash': 'a' * 64,
+                'path': 'synthetic-path',
+            },
+            config_pin={'profile_hash': 'b' * 64},
+            capability_hash='c' * 64,
+        )
         first = scope(**args)
         self.assertEqual(first, scope(**copy.deepcopy(args)))
-        for key, replacement in [('brain_id', 'brain-b'), ('capability_hash', 'd' * 64),
-                ('config_pin', {'profile_hash': 'e' * 64}),
-                ('receipt', {**args['receipt'], 'path': 'other-workspace'}),
-                ('receipt', {**args['receipt'], 'attempt': 2})]:
+        for key, replacement in [
+            ('brain_id', 'brain-b'),
+            ('capability_hash', 'd' * 64),
+            ('config_pin', {'profile_hash': 'e' * 64}),
+            ('receipt', {**args['receipt'], 'path': 'other-workspace'}),
+            ('receipt', {**args['receipt'], 'attempt': 2}),
+        ]:
             self.assertNotEqual(first, scope(**{**args, key: replacement}))
         for identity in [True, 0]:
             with self.assertRaises(ValueError):
                 scope(**{**args, 'receipt': {**args['receipt'], 'attempt': identity}})
-        with self.assertRaises(ValueError): scope(**{**args, 'kind': 'preflight'})
+        with self.assertRaises(ValueError):
+            scope(**{**args, 'kind': 'preflight'})
 
 
-if __name__ == '__main__': unittest.main()
+if __name__ == '__main__':
+    unittest.main()

@@ -19,6 +19,7 @@ Rules that keep it cheap and quiet:
   - One lookup per account and number runs at a time; a second search for the same number waits for the first.
   - Only an explicit full number triggers it: `conversations.chuan_hoa_sdt` refuses a number still being typed.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -30,19 +31,21 @@ import conversations
 import localefmt
 import zalo_cli
 
-POS_TTL = 30 * 86400       # a number found on Zalo: owners rarely change, re-check monthly
-NEG_TTL = 86400            # "no Zalo account for this number": people sign up, re-check daily
-ERR_TTL = 600              # any other failure (rate limit, session down): do not hammer Zalo while the owner retypes
-CLI_TIMEOUT = 20           # seconds for one CLI call
-MAX_LIVE_PER_HOUR = 20     # live Zalo lookups per hour, all accounts together
-_NOT_FOUND = "No Zalo user found"   # naota-zalo `friend find` prints this when Zalo has no account for the number
+POS_TTL = 30 * 86400  # a number found on Zalo: owners rarely change, re-check monthly
+NEG_TTL = 86400  # "no Zalo account for this number": people sign up, re-check daily
+ERR_TTL = (
+    600  # any other failure (rate limit, session down): do not hammer Zalo while the owner retypes
+)
+CLI_TIMEOUT = 20  # seconds for one CLI call
+MAX_LIVE_PER_HOUR = 20  # live Zalo lookups per hour, all accounts together
+_NOT_FOUND = 'No Zalo user found'  # naota-zalo `friend find` prints this when Zalo has no account for the number
 
 _live: List[float] = []
-_running: Dict[str, "asyncio.Task"] = {}
+_running: Dict[str, 'asyncio.Task'] = {}
 
 
 def _key(conn_id: str, phone: str) -> str:
-    return f"zalo_phone:{conn_id}:{phone}"
+    return f'zalo_phone:{conn_id}:{phone}'
 
 
 def _cached(conn_id: str, phone: str, now: float) -> Optional[dict]:
@@ -53,8 +56,8 @@ def _cached(conn_id: str, phone: str, now: float) -> Optional[dict]:
         d = json.loads(raw)
     except ValueError:
         return None
-    ttl = POS_TTL if d.get("uid") else (ERR_TTL if d.get("error") else NEG_TTL)
-    if now - float(d.get("ts") or 0) > ttl:
+    ttl = POS_TTL if d.get('uid') else (ERR_TTL if d.get('error') else NEG_TTL)
+    if now - float(d.get('ts') or 0) > ttl:
         return None
     return d
 
@@ -62,12 +65,12 @@ def _cached(conn_id: str, phone: str, now: float) -> Optional[dict]:
 def parse_find(data: Any) -> Tuple[str, str]:
     """`(uid, name)` from what `friend find --json` prints: the user object itself or `{data: {...}}`."""
     u = data if isinstance(data, dict) else {}
-    if not u.get("uid") and isinstance(u.get("data"), dict):
-        u = u["data"]
-    uid = str(u.get("uid") or "").strip()
-    name = ""
-    for k in ("display_name", "displayName", "zalo_name", "zaloName"):
-        if str(u.get(k) or "").strip():
+    if not u.get('uid') and isinstance(u.get('data'), dict):
+        u = u['data']
+    uid = str(u.get('uid') or '').strip()
+    name = ''
+    for k in ('display_name', 'displayName', 'zalo_name', 'zaloName'):
+        if str(u.get(k) or '').strip():
             name = str(u[k]).strip()
             break
     return uid, name
@@ -80,33 +83,43 @@ def _over_cap(now: float) -> bool:
 
 async def _ask(conn: dict, phone: str, now: float) -> dict:
     """Ask Zalo once and remember the answer. Returns `{uid, name}`, `{}` (no account) or `{error}`."""
-    cid = str(conn.get("id") or "")
+    cid = str(conn.get('id') or '')
     home = zalo_cli.home_of(conn)
     if not home:
-        return {"error": localefmt.chu("kết nối Zalo này chưa có thư mục phiên",
-                                       "this Zalo connection has no session folder")}
+        return {
+            'error': localefmt.chu(
+                'kết nối Zalo này chưa có thư mục phiên',
+                'this Zalo connection has no session folder',
+            )
+        }
     if _over_cap(now):
         # Not remembered: the cap lifts within the hour and the owner should then get a real answer.
-        return {"error": localefmt.chu("đã tra nhiều số trong một giờ qua, Zalo giới hạn số lần tra mỗi ngày. Thử lại sau",
-                                       "many numbers were looked up in the last hour and Zalo caps lookups per day. "
-                                       "Try again later")}
+        return {
+            'error': localefmt.chu(
+                'đã tra nhiều số trong một giờ qua, Zalo giới hạn số lần tra mỗi ngày. Thử lại sau',
+                'many numbers were looked up in the last hour and Zalo caps lookups per day. '
+                'Try again later',
+            )
+        }
     _live.append(now)
-    ok, data, err = await zalo_cli.run_cli({"home": home}, ["friend", "find"], [conversations.sdt_84(phone)],
-                                           timeout=CLI_TIMEOUT)
+    ok, data, err = await zalo_cli.run_cli(
+        {'home': home}, ['friend', 'find'], [conversations.sdt_84(phone)], timeout=CLI_TIMEOUT
+    )
     if ok:
         uid, name = parse_find(data)
-        d = {"uid": uid, "name": name} if uid else {}
-    elif _NOT_FOUND in str(err or ""):
+        d = {'uid': uid, 'name': name} if uid else {}
+    elif _NOT_FOUND in str(err or ''):
         d = {}
     else:
-        d = {"error": str(err or "")[:200]}
-    conversations.ghi_trang_thai(_key(cid, phone), json.dumps({**d, "ts": now}, ensure_ascii=False))
+        d = {'error': str(err or '')[:200]}
+    conversations.ghi_trang_thai(_key(cid, phone), json.dumps({**d, 'ts': now}, ensure_ascii=False))
     return d
 
 
 async def _one(conn: dict, phone: str, now: float) -> dict:
     import zalo_personal_channel as zc
-    cid = str(conn.get("id") or "")
+
+    cid = str(conn.get('id') or '')
     d = _cached(cid, phone, now)
     cached = d is not None
     if d is None:
@@ -117,25 +130,32 @@ async def _one(conn: dict, phone: str, now: float) -> dict:
             _running[k] = t
             t.add_done_callback(lambda _t, k=k: _running.pop(k, None))
         d = await asyncio.shield(t)
-    if d.get("uid"):
-        conversations.gan_sdt_khach(zc.KENH, cid, d["uid"], phone, d.get("name") or "")
-    return {"account_id": f"{zc.KENH}:{cid}", "account_label": conn.get("label") or "Zalo",
-            "uid": d.get("uid") or "", "name": d.get("name") or "", "error": d.get("error") or "", "cached": cached}
+    if d.get('uid'):
+        conversations.gan_sdt_khach(zc.KENH, cid, d['uid'], phone, d.get('name') or '')
+    return {
+        'account_id': f'{zc.KENH}:{cid}',
+        'account_label': conn.get('label') or 'Zalo',
+        'uid': d.get('uid') or '',
+        'name': d.get('name') or '',
+        'error': d.get('error') or '',
+        'cached': cached,
+    }
 
 
-async def lookup(phone: str, account_id: str = "", now: Optional[float] = None) -> dict:
+async def lookup(phone: str, account_id: str = '', now: Optional[float] = None) -> dict:
     """Who owns `phone` on each connected personal Zalo account. `account_id` (the inbox filter, `zalo_personal:<id>`)
     narrows it to one account; a filter on another channel means no Zalo account is asked.
 
     `{"phone": "0912345678", "results": [{account_id, account_label, uid, name, error, cached}]}`; `results` is empty
     when the text is not a full number or no personal Zalo account is connected."""
     import zalo_personal_channel as zc
+
     p = conversations.chuan_hoa_sdt(phone)
     if not p:
-        return {"phone": "", "results": []}
+        return {'phone': '', 'results': []}
     conns = zc._ket_noi()
     if account_id:
         conns = [c for c in conns if f"{zc.KENH}:{c.get('id')}" == account_id]
     now = time.time() if now is None else now
     results = await asyncio.gather(*(_one(c, p, now) for c in conns)) if conns else []
-    return {"phone": p, "results": list(results)}
+    return {'phone': p, 'results': list(results)}

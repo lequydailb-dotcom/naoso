@@ -15,26 +15,46 @@ test process (`_paths` calls it on import, so `python tests/python/test_x.py` an
 A process that already went through it carries NAOTA_TEST_ENV_SCRUBBED, so a test that sets one of these on purpose
 for a child process keeps it.
 """
+
 from __future__ import annotations
 
 import os
 import tempfile
 from pathlib import Path
 
-MARK = "NAOTA_TEST_ENV_SCRUBBED"
+MARK = 'NAOTA_TEST_ENV_SCRUBBED'
 
 # Folders that hold the owner's data. Kept only when a test pointed them into the temp folder.
-DIR_VARS = ("NAOTA_STATE_DIR", "BRAINS_DIR", "BRAIN_PATH", "OBSIDIAN_VAULT_PATH", "NAOTA_SESSIONS_DB")
+DIR_VARS = (
+    'NAOTA_STATE_DIR',
+    'BRAINS_DIR',
+    'BRAIN_PATH',
+    'OBSIDIAN_VAULT_PATH',
+    'NAOTA_SESSIONS_DB',
+)
 
 # Settings of the deployed machine. A test that needs one sets it itself.
-DEPLOY_VARS = ("NAOTA_ADMIN_PASSWORD", "NAOTA_ADMIN_USER", "NAOTA_RESET_2FA", "NAOTA_REQUIRE_LOGIN", "NAOTA_SETUP_2FA",
-               "NAOTA_HOST", "NAOTA_BIND", "NAOTA_PORT", "NAOTA_HOST_PORT", "NAOTA_DEPLOY_TARGET",
-               "NAOTA_AUTO_UPDATE", "DOMAIN_NAME", "NAOTA_NAME", "WATCHTOWER_TOKEN")
+DEPLOY_VARS = (
+    'NAOTA_ADMIN_PASSWORD',
+    'NAOTA_ADMIN_USER',
+    'NAOTA_RESET_2FA',
+    'NAOTA_REQUIRE_LOGIN',
+    'NAOTA_SETUP_2FA',
+    'NAOTA_HOST',
+    'NAOTA_BIND',
+    'NAOTA_PORT',
+    'NAOTA_HOST_PORT',
+    'NAOTA_DEPLOY_TARGET',
+    'NAOTA_AUTO_UPDATE',
+    'DOMAIN_NAME',
+    'NAOTA_NAME',
+    'WATCHTOWER_TOKEN',
+)
 
 
 def _temp_roots(env) -> list:
     roots = [tempfile.gettempdir()]
-    for k in ("NAOTA_TEST_TMP", "TMP", "TEMP", "TMPDIR"):
+    for k in ('NAOTA_TEST_TMP', 'TMP', 'TEMP', 'TMPDIR'):
         if env.get(k):
             roots.append(env[k])
     out = []
@@ -67,5 +87,5 @@ def scrub(env=None, *, mark: bool = True):
     for k in DEPLOY_VARS:
         env.pop(k, None)
     if mark:
-        env[MARK] = "1"
+        env[MARK] = '1'
     return env

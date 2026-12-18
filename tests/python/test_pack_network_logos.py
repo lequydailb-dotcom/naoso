@@ -10,14 +10,15 @@ as `network_logos`, cleaned entry by entry:
 3. a bad network id, a non-dict entry, and an entry with neither name nor logo are dropped,
 4. core channels carry an empty list, and a module whose table is not a dict carries none.
 """
+
 from _paths import ROOT, SERVER  # noqa: F401
 import json
 import os
 import tempfile
 from pathlib import Path
 
-STATE = tempfile.mkdtemp(prefix="naota-pack-net-logos-")
-os.environ["NAOTA_STATE_DIR"] = STATE
+STATE = tempfile.mkdtemp(prefix='naota-pack-net-logos-')
+os.environ['NAOTA_STATE_DIR'] = STATE
 
 import main  # noqa: E402,F401
 import packs  # noqa: E402
@@ -27,13 +28,17 @@ from plugins_host import _digest_thu_muc  # noqa: E402
 fails = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(extra)[:400] + "]") if extra and not cond else ""))
+def check(name, cond, extra=''):
+    print(
+        ('ok   ' if cond else 'FAIL ')
+        + name
+        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
+    )
     if not cond:
         fails.append(name)
 
 
-DEMO = '''
+DEMO = """
 from channels import KenhSpec
 SPEC = KenhSpec(id="marketbridge", nhan="Market Bridge", kind="bot")
 
@@ -49,34 +54,60 @@ NETWORK_LOGOS = {
     "empty": {"mau": "#000"},
     "notadict": "Shopee",
 }
-'''
-d = Path(STATE) / "packs" / "market-pack"
-(d / "channels").mkdir(parents=True)
-(d / "naota-pack.yaml").write_text(
-    "format: naota-pack\nspec: 1\nid: market-pack\nversion: 1.0.0\nname: {vi: M, en: M}\ndescription: {vi: M}\n"
-    "compat: {app: \">=0.1.0\"}\nprovides:\n  channels: [channels/marketbridge.py]\n", encoding="utf-8")
-(d / "channels" / "marketbridge.py").write_text(DEMO, encoding="utf-8")
-packs.LEDGER.write_text(json.dumps({"market-pack": {"enabled": True, "code_digest": _digest_thu_muc(d)}}))
+"""
+d = Path(STATE) / 'packs' / 'market-pack'
+(d / 'channels').mkdir(parents=True)
+(d / 'naota-pack.yaml').write_text(
+    'format: naota-pack\nspec: 1\nid: market-pack\nversion: 1.0.0\nname: {vi: M, en: M}\ndescription: {vi: M}\n'
+    'compat: {app: ">=0.1.0"}\nprovides:\n  channels: [channels/marketbridge.py]\n',
+    encoding='utf-8',
+)
+(d / 'channels' / 'marketbridge.py').write_text(DEMO, encoding='utf-8')
+packs.LEDGER.write_text(
+    json.dumps({'market-pack': {'enabled': True, 'code_digest': _digest_thu_muc(d)}})
+)
 packs.invalidate()
 
-ui = {k["id"]: k for k in channels.cho_giao_dien()}
-check("0. the pack channel is listed", "marketbridge" in ui, list(ui))
-nets = {n["id"]: n for n in (ui.get("marketbridge") or {}).get("network_logos") or []}
-sh = nets.get("shopee") or {}
-check("1. a good entry keeps its filtered logo, name and color", sh.get("nhan") == "Shopee" and sh.get("mau") == "#EE4D2D"
-      and sh.get("logo_svg", "").startswith("<path") and 'd="M2 2h20v20H2z"' in sh["logo_svg"], sh)
-ts = nets.get("tiktok_shop") or {}
-check("2. a logo with a script is refused, the {vi, en} name stays", ts.get("logo_svg") == "" and ts.get("nhan") == "TikTok Shop",
-      ts)
-check("2. a color that is not a hex color is dropped", ts.get("mau") == "", ts)
-check("2. a name-only network is kept", (nets.get("tokopedia") or {}).get("nhan") == "Tokopedia"
-      and nets["tokopedia"]["logo_svg"] == "", nets.get("tokopedia"))
-check("3. bad ids, non-dicts and empty entries are dropped", set(nets) == {"shopee", "tiktok_shop", "tokopedia"},
-      sorted(nets))
-check("4. core channels carry an empty list", all(ui[k].get("network_logos") == [] for k in ui if not ui[k].get("pack")),
-      [k for k in ui if not ui[k].get("pack") and ui[k].get("network_logos")])
-check("4. a table that is not a dict gives nothing", channels._network_logos(type("M", (), {"NETWORK_LOGOS": [1]})) == [])
+ui = {k['id']: k for k in channels.cho_giao_dien()}
+check('0. the pack channel is listed', 'marketbridge' in ui, list(ui))
+nets = {n['id']: n for n in (ui.get('marketbridge') or {}).get('network_logos') or []}
+sh = nets.get('shopee') or {}
+check(
+    '1. a good entry keeps its filtered logo, name and color',
+    sh.get('nhan') == 'Shopee'
+    and sh.get('mau') == '#EE4D2D'
+    and sh.get('logo_svg', '').startswith('<path')
+    and 'd="M2 2h20v20H2z"' in sh['logo_svg'],
+    sh,
+)
+ts = nets.get('tiktok_shop') or {}
+check(
+    '2. a logo with a script is refused, the {vi, en} name stays',
+    ts.get('logo_svg') == '' and ts.get('nhan') == 'TikTok Shop',
+    ts,
+)
+check('2. a color that is not a hex color is dropped', ts.get('mau') == '', ts)
+check(
+    '2. a name-only network is kept',
+    (nets.get('tokopedia') or {}).get('nhan') == 'Tokopedia'
+    and nets['tokopedia']['logo_svg'] == '',
+    nets.get('tokopedia'),
+)
+check(
+    '3. bad ids, non-dicts and empty entries are dropped',
+    set(nets) == {'shopee', 'tiktok_shop', 'tokopedia'},
+    sorted(nets),
+)
+check(
+    '4. core channels carry an empty list',
+    all(ui[k].get('network_logos') == [] for k in ui if not ui[k].get('pack')),
+    [k for k in ui if not ui[k].get('pack') and ui[k].get('network_logos')],
+)
+check(
+    '4. a table that is not a dict gives nothing',
+    channels._network_logos(type('M', (), {'NETWORK_LOGOS': [1]})) == [],
+)
 
 print()
-print("FAILED: " + ", ".join(fails) if fails else "all ok")
+print('FAILED: ' + ', '.join(fails) if fails else 'all ok')
 raise SystemExit(1 if fails else 0)

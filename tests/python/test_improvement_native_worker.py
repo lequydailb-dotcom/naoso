@@ -1,4 +1,5 @@
 """Startup2 worker adoption; no account, CLI, SDK client, or model invocation."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -18,48 +19,90 @@ from unittest.mock import patch
 
 
 def component(test):
-    test.assertIsNotNone(importlib.util.find_spec('improvement_native_worker'), 'native worker session missing')
+    test.assertIsNotNone(
+        importlib.util.find_spec('improvement_native_worker'), 'native worker session missing'
+    )
     return importlib.import_module('improvement_native_worker')
 
 
 def packet(kind='preflight', *, scratch=r'C:\private\scratch'):
     from improvement_native_protocol import _ENV_PATHS, _ENV_FIXED
+
     environment = {**{key: scratch for key in _ENV_PATHS}, **_ENV_FIXED}
-    environment.update(TEMP=scratch + r'\tmp', TMP=scratch + r'\tmp',
-        NAOTA_STATE_DIR=scratch + r'\host-state', BRAINS_DIR=scratch + r'\empty-brains',
-        OBSIDIAN_VAULT_PATH=scratch + r'\empty-vault', BRAIN_PATH=scratch + r'\empty-brain',
-        SOURCES_PATH=scratch + r'\empty-sources')
-    config = dict(version=1, provider='anthropic-cli', engine_id='claude-sdk', model='selected', reasoning='high',
-        cli_path=r'C:\private\inert.exe', cli_hash='a' * 64, cli_version='2.1.99', sdk_version='0.2.116',
-        profile_version='unqualified-test', profile_hash='b' * 64)
+    environment.update(
+        TEMP=scratch + r'\tmp',
+        TMP=scratch + r'\tmp',
+        NAOTA_STATE_DIR=scratch + r'\host-state',
+        BRAINS_DIR=scratch + r'\empty-brains',
+        OBSIDIAN_VAULT_PATH=scratch + r'\empty-vault',
+        BRAIN_PATH=scratch + r'\empty-brain',
+        SOURCES_PATH=scratch + r'\empty-sources',
+    )
+    config = dict(
+        version=1,
+        provider='anthropic-cli',
+        engine_id='claude-sdk',
+        model='selected',
+        reasoning='high',
+        cli_path=r'C:\private\inert.exe',
+        cli_hash='a' * 64,
+        cli_version='2.1.99',
+        sdk_version='0.2.116',
+        profile_version='unqualified-test',
+        profile_hash='b' * 64,
+    )
     request = dict(version=1, config_pin=config)
     if kind != 'preflight':
         receipt = dict(path=scratch, attempt=1, input_hash='c' * 64)
-        if kind == 'trial': receipt['trial_id'] = 'owned'
-        else: receipt.update(operation_id='owned', role='improver', purpose='improve_propose')
+        if kind == 'trial':
+            receipt['trial_id'] = 'owned'
+        else:
+            receipt.update(operation_id='owned', role='improver', purpose='improve_propose')
         request.update(workspace_root=scratch, receipt=receipt, capability_hash='d' * 64)
-    purposes = ('adapter_version', 'auth_status') + (() if kind == 'preflight' else ('sdk_version', 'query'))
+    purposes = ('adapter_version', 'auth_status') + (
+        () if kind == 'preflight' else ('sdk_version', 'query')
+    )
     share = base64.b64encode(b'constructor-only').decode('ascii')
-    return dict(version=2, type='startup2', kind=kind, launch_nonce='1' * 64, worker_pid=101,
-        worker_birth=102, private_share=share, images=[dict(purpose=purpose, nonce=str(index + 2) * 64,
-        share=share) for index, purpose in enumerate(purposes)], request=request, environment=environment)
+    return dict(
+        version=2,
+        type='startup2',
+        kind=kind,
+        launch_nonce='1' * 64,
+        worker_pid=101,
+        worker_birth=102,
+        private_share=share,
+        images=[
+            dict(purpose=purpose, nonce=str(index + 2) * 64, share=share)
+            for index, purpose in enumerate(purposes)
+        ],
+        request=request,
+        environment=environment,
+    )
 
 
 class NativeWorkerContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup3_is_explicit_preflight_only_and_default_route_never_adopts_it(self):
         from test_improvement_qualification_protocol import startup
         from improvement_qualification_protocol import encode_startup3
+
         m = component(self)
         value = startup('preflight')
         # A missing platform symbol is only a no-acquisition sentinel here;
         # creating it does not simulate native endpoint adoption.
-        with patch.object(m.socket, 'fromshare', side_effect=AssertionError('no acquisition'), create=True):
-            with self.assertRaises(ValueError): m.NativeWorkerSessionV2(value, namespace='preflight')
-            with self.assertRaises(ValueError): await m.run_startup2(encode_startup3(value), entrypoint='trial')
-            with self.assertRaises(ValueError): await m.run_startup3(encode_startup3(value), entrypoint='operation')
+        with patch.object(
+            m.socket, 'fromshare', side_effect=AssertionError('no acquisition'), create=True
+        ):
+            with self.assertRaises(ValueError):
+                m.NativeWorkerSessionV2(value, namespace='preflight')
+            with self.assertRaises(ValueError):
+                await m.run_startup2(encode_startup3(value), entrypoint='trial')
+            with self.assertRaises(ValueError):
+                await m.run_startup3(encode_startup3(value), entrypoint='operation')
             for kind in ('trial', 'operation'):
-                with self.assertRaises(ValueError): m.NativeWorkerSessionV2.from_startup3(startup(kind), namespace=kind)
-                with self.assertRaises(ValueError): await m.run_startup3(encode_startup3(startup(kind)), entrypoint='trial')
+                with self.assertRaises(ValueError):
+                    m.NativeWorkerSessionV2.from_startup3(startup(kind), namespace=kind)
+                with self.assertRaises(ValueError):
+                    await m.run_startup3(encode_startup3(startup(kind)), entrypoint='trial')
             owner = m.NativeWorkerSessionV2.from_startup3(value, namespace='preflight')
             self.assertEqual(owner._packet['qualification'], value['qualification'])
             value['qualification']['run_hash'] = '0' * 64
@@ -74,7 +117,8 @@ class NativeWorkerContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(owner._packet['environment']['HOME'], 'MUTATED')
         self.assertEqual(dict(os.environ), original_env)
         self.assertFalse(owner.closed)
-        with self.assertRaises(m.NativeWorkerError): _ = owner.runtime
+        with self.assertRaises(m.NativeWorkerError):
+            _ = owner.runtime
         await owner.aclose()
         self.assertTrue(owner.closed)
 
@@ -97,7 +141,7 @@ class NativeWorkerContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(owner.closed)
 
 
-_CHILD = r'''
+_CHILD = r"""
 import asyncio,json,os,socket,sys
 sys.path.insert(0,sys.argv[1])
 from improvement_native_worker import NativeWorkerSessionV2
@@ -196,46 +240,98 @@ async def main():
    retained=owner in __import__('improvement_native_worker')._RETAINED)
  print(json.dumps(result,separators=(',',':')),flush=True)
 asyncio.run(main())
-'''
+"""
 
 
-@unittest.skipUnless(os.name == 'nt' and sys.flags.isolated, 'real fromshare fixtures require isolated Windows driver')
+@unittest.skipUnless(
+    os.name == 'nt' and sys.flags.isolated,
+    'real fromshare fixtures require isolated Windows driver',
+)
 class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
-    async def run_child(self, kind='preflight', *, change=None, mode='normal', flags=('-I', '-S', '-B'), wrong_cwd=False,
-                        qualification=False):
+    async def run_child(
+        self,
+        kind='preflight',
+        *,
+        change=None,
+        mode='normal',
+        flags=('-I', '-S', '-B'),
+        wrong_cwd=False,
+        qualification=False,
+    ):
         component(self)
         from improvement_native_capture_win32 import backend
         from improvement_native_protocol import worker_binding
         from improvement_private_channel import PrivateWorkerChannelV2, PrivateChannelError
+
         api = backend()
         with tempfile.TemporaryDirectory(prefix='native-worker-') as directory:
-            root = Path(directory); scratch = root / 'scratch'; scratch.mkdir()
-            workspace = root / 'workspace'; workspace.mkdir()
+            root = Path(directory)
+            scratch = root / 'scratch'
+            scratch.mkdir()
+            workspace = root / 'workspace'
+            workspace.mkdir()
             value = packet(kind, scratch=str(scratch))
-            login = root / 'external-empty-login'; login.mkdir()
-            value['environment'].update(HOME=str(login), USERPROFILE=str(login),
-                APPDATA=str(login / 'AppData/Roaming'), LOCALAPPDATA=str(login / 'AppData/Local'))
+            login = root / 'external-empty-login'
+            login.mkdir()
+            value['environment'].update(
+                HOME=str(login),
+                USERPROFILE=str(login),
+                APPDATA=str(login / 'AppData/Roaming'),
+                LOCALAPPDATA=str(login / 'AppData/Local'),
+            )
             if qualification:
                 from improvement_qualification_environment import dummy_environment
                 from improvement_native_protocol import _canonical
                 import hashlib
-                digest=lambda item:hashlib.sha256(_canonical(item)).hexdigest()
-                value.update(version=3,type='startup3')
-                value['request']['config_pin']['profile_version']='claude-owned-images-v3'
-                value['environment']=dummy_environment(value['environment'],endpoint='http://127.0.0.1:15432')
-                scope=dict(version=1,domain='qualification',account_ready=False,run_nonce='9'*64,
-                    root=str(root),brain_id=str(root/'brain'),pin_hash=digest(value['request']['config_pin']),
-                    release_fingerprint='8'*64,review_hash='7'*64,endpoint='http://127.0.0.1:15432',
-                    maximum_queries=4,created_at=1000.0,deadline_at=1300.0)
-                value['qualification']=dict(version=1,run_hash=digest(scope),scope=scope,
-                    environment_hash=digest(value['environment']),attempt_link=None)
-            if kind != 'preflight': value['request']['receipt']['path'] = str(workspace)
-            initial = {key: str(scratch) for key in ('HOME', 'USERPROFILE', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA')}
-            initial.update(SYSTEMROOT=os.environ.get('SYSTEMROOT', r'C:\Windows'), WINDIR=r'C:\Windows',
-                PATH=str(Path(sys._base_executable).parent))
-            child = subprocess.Popen([sys._base_executable, *flags, '-c', _CHILD, str(SERVER), mode],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=str(scratch if wrong_cwd else SERVER), env=initial, creationflags=0x08000000)
+
+                digest = lambda item: hashlib.sha256(_canonical(item)).hexdigest()
+                value.update(version=3, type='startup3')
+                value['request']['config_pin']['profile_version'] = 'claude-owned-images-v3'
+                value['environment'] = dummy_environment(
+                    value['environment'], endpoint='http://127.0.0.1:15432'
+                )
+                scope = dict(
+                    version=1,
+                    domain='qualification',
+                    account_ready=False,
+                    run_nonce='9' * 64,
+                    root=str(root),
+                    brain_id=str(root / 'brain'),
+                    pin_hash=digest(value['request']['config_pin']),
+                    release_fingerprint='8' * 64,
+                    review_hash='7' * 64,
+                    endpoint='http://127.0.0.1:15432',
+                    maximum_queries=4,
+                    created_at=1000.0,
+                    deadline_at=1300.0,
+                )
+                value['qualification'] = dict(
+                    version=1,
+                    run_hash=digest(scope),
+                    scope=scope,
+                    environment_hash=digest(value['environment']),
+                    attempt_link=None,
+                )
+            if kind != 'preflight':
+                value['request']['receipt']['path'] = str(workspace)
+            initial = {
+                key: str(scratch)
+                for key in ('HOME', 'USERPROFILE', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA')
+            }
+            initial.update(
+                SYSTEMROOT=os.environ.get('SYSTEMROOT', r'C:\Windows'),
+                WINDIR=r'C:\Windows',
+                PATH=str(Path(sys._base_executable).parent),
+            )
+            child = subprocess.Popen(
+                [sys._base_executable, *flags, '-c', _CHILD, str(SERVER), mode],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(scratch if wrong_cwd else SERVER),
+                env=initial,
+                creationflags=0x08000000,
+            )
             child_handle = int(child._handle)
             child_birth = api.birth(child_handle)
             self.assertEqual(api.process_id(child_handle), child.pid)
@@ -251,30 +347,49 @@ class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(api.wait(child_handle))
                     shares.append(base64.b64encode(endpoint.share(child.pid)).decode('ascii'))
                 value['private_share'] = shares[0]
-                for item, share in zip(value['images'], shares[1:]): item['share'] = share
-                original_value=copy.deepcopy(value)
-                if change is not None: change(value)
+                for item, share in zip(value['images'], shares[1:]):
+                    item['share'] = share
+                original_value = copy.deepcopy(value)
+                if change is not None:
+                    change(value)
                 # Host binding uses the actual retained target incarnation, even
                 # when testing an invalid worker receipt PID/birth.
-                host_value = {**original_value, 'worker_pid': child.pid, 'worker_birth': child_birth}
+                host_value = {
+                    **original_value,
+                    'worker_pid': child.pid,
+                    'worker_birth': child_birth,
+                }
                 if qualification:
                     from improvement_qualification_protocol import worker_binding3
-                    binding=worker_binding3(host_value)
-                else: binding=worker_binding(host_value)
+
+                    binding = worker_binding3(host_value)
+                else:
+                    binding = worker_binding(host_value)
                 host = PrivateWorkerChannelV2(pairs[0][0], binding=binding, role='host')
-                for _, endpoint in pairs: endpoint.close()
-                child.stdin.write(json.dumps(value).encode() + b'\n'); child.stdin.flush()
-                child.stdin.close(); child.stdin = None
-                good = (change is None and flags == ('-I', '-S', '-B') and not wrong_cwd
-                    and mode != 'cancel' and not mode.startswith('qualification_factory_'))
+                for _, endpoint in pairs:
+                    endpoint.close()
+                child.stdin.write(json.dumps(value).encode() + b'\n')
+                child.stdin.flush()
+                child.stdin.close()
+                child.stdin = None
+                good = (
+                    change is None
+                    and flags == ('-I', '-S', '-B')
+                    and not wrong_cwd
+                    and mode != 'cancel'
+                    and not mode.startswith('qualification_factory_')
+                )
                 if good:
                     observed = await host.receive(timeout=8)
                     self.assertEqual(observed['body'], {'type': 'endpoints_adopted'})
-                    if mode == 'eof': await host.aclose()
+                    if mode == 'eof':
+                        await host.aclose()
                     elif kind != 'preflight':
                         observed = await host.receive(timeout=8)
                         self.assertEqual(observed['body']['type'], 'worker_ready')
-                        await host.send({'type': 'engine_start_ack', **worker_binding(value)['identity']})
+                        await host.send(
+                            {'type': 'engine_start_ack', **worker_binding(value)['identity']}
+                        )
                 stdout, stderr = await asyncio.to_thread(child.communicate, timeout=12)
                 self.assertEqual(child.returncode, 0, stderr.decode(errors='replace')[-1000:])
                 self.assertTrue(api.wait(child_handle))
@@ -285,12 +400,15 @@ class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
                 if child.poll() is None:
                     child.terminate()
                     await asyncio.to_thread(child.wait, timeout=8)
-                if host is not None: await host.aclose()
+                if host is not None:
+                    await host.aclose()
                 for index, (first, second) in enumerate(pairs):
-                    if index != 0 or host is None: first.close()
+                    if index != 0 or host is None:
+                        first.close()
                     second.close()
                 for stream in (child.stdin, child.stdout, child.stderr):
-                    if stream is not None: stream.close()
+                    if stream is not None:
+                        stream.close()
 
     async def test_real_preflight_adoption_installs_env_before_runtime_without_cli_or_sdk(self):
         result = await self.run_child()
@@ -306,24 +424,39 @@ class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['channels_closed'])
 
     async def test_startup3_actual_adoption_constructs_sdk_only_after_exact_dummy_environment(self):
-        result=await self.run_child(qualification=True)
-        self.assertTrue(result['adopted']); self.assertTrue(result['closed']); self.assertTrue(result['env_exact'])
-        self.assertTrue(result['imports_after_env']); self.assertEqual(result['records'],3)
-        self.assertFalse(result['sdk_imported']); self.assertEqual(result['runtime_commands'],0)
+        result = await self.run_child(qualification=True)
+        self.assertTrue(result['adopted'])
+        self.assertTrue(result['closed'])
+        self.assertTrue(result['env_exact'])
+        self.assertTrue(result['imports_after_env'])
+        self.assertEqual(result['records'], 3)
+        self.assertFalse(result['sdk_imported'])
+        self.assertEqual(result['runtime_commands'], 0)
         self.assertTrue(result['channels_closed'])
 
     async def test_startup3_actual_factory_refuses_changed_environment_run_and_private_record(self):
-        for mode in ('environment','run','record'):
+        for mode in ('environment', 'run', 'record'):
             with self.subTest(mode=mode):
-                result=await self.run_child(qualification=True,mode='qualification_factory_'+mode)
-                self.assertFalse(result['adopted']); self.assertTrue(result['closed'])
-                self.assertEqual(result['records'],3); self.assertTrue(result['channels_closed'])
+                result = await self.run_child(
+                    qualification=True, mode='qualification_factory_' + mode
+                )
+                self.assertFalse(result['adopted'])
+                self.assertTrue(result['closed'])
+                self.assertEqual(result['records'], 3)
+                self.assertTrue(result['channels_closed'])
 
-    async def test_startup3_actual_fromshare_failure_retains_unknown_for_enclosing_process_drain(self):
-        def change(value):value['images'][0]['share']=base64.b64encode(b'invalid-native-share').decode('ascii')
-        result=await self.run_child(qualification=True,change=change)
-        self.assertFalse(result['adopted']); self.assertFalse(result['closed']); self.assertTrue(result['retained'])
-        self.assertTrue(result['acquisition_unknown']); self.assertTrue(result['channels_closed'])
+    async def test_startup3_actual_fromshare_failure_retains_unknown_for_enclosing_process_drain(
+        self,
+    ):
+        def change(value):
+            value['images'][0]['share'] = base64.b64encode(b'invalid-native-share').decode('ascii')
+
+        result = await self.run_child(qualification=True, change=change)
+        self.assertFalse(result['adopted'])
+        self.assertFalse(result['closed'])
+        self.assertTrue(result['retained'])
+        self.assertTrue(result['acquisition_unknown'])
+        self.assertTrue(result['channels_closed'])
 
     async def test_real_trial_and_operation_body_channels_use_closed_protocol(self):
         for kind in ('trial', 'operation'):
@@ -335,9 +468,14 @@ class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['ack']['type'], 'engine_start_ack')
                 self.assertFalse(result['sdk_imported'])
 
-    async def test_actual_self_incarnation_refuses_wrong_pid_and_birth_before_env_or_fromshare(self):
+    async def test_actual_self_incarnation_refuses_wrong_pid_and_birth_before_env_or_fromshare(
+        self,
+    ):
         for name in ('worker_pid', 'worker_birth'):
-            def change(value): value[name] += 1
+
+            def change(value):
+                value[name] += 1
+
             with self.subTest(name=name):
                 result = await self.run_child(change=change)
                 self.assertFalse(result['adopted'])
@@ -355,14 +493,20 @@ class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result['closed'])
 
     async def test_preflight_scratch_mismatch_refuses_before_environment(self):
-        def change(value): value['environment']['TEMP'] += '-foreign'
+        def change(value):
+            value['environment']['TEMP'] += '-foreign'
+
         result = await self.run_child(change=change)
         self.assertFalse(result['environment_started'])
         self.assertEqual(result['records'], 0)
         self.assertTrue(result['closed'])
 
-    async def test_real_fromshare_failure_after_private_adoption_retains_unknown_until_process_exit(self):
-        def change(value): value['images'][0]['share'] = base64.b64encode(b'invalid-native-share').decode('ascii')
+    async def test_real_fromshare_failure_after_private_adoption_retains_unknown_until_process_exit(
+        self,
+    ):
+        def change(value):
+            value['images'][0]['share'] = base64.b64encode(b'invalid-native-share').decode('ascii')
+
         result = await self.run_child(change=change)
         self.assertFalse(result['adopted'])
         self.assertTrue(result['environment_started'])
@@ -372,7 +516,9 @@ class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['channels_closed'])
 
     async def test_runtime_constructor_failure_closes_all_known_adopted_channels(self):
-        def change(value): value['request']['config_pin']['sdk_version'] = 'unsupported'
+        def change(value):
+            value['request']['config_pin']['sdk_version'] = 'unsupported'
+
         result = await self.run_child(change=change)
         self.assertFalse(result['adopted'])
         self.assertTrue(result['closed'])
@@ -397,8 +543,12 @@ class NativeWorkerWindowsTests(unittest.IsolatedAsyncioTestCase):
         result = await self.run_child(mode='dispatch_failure')
         self.assertTrue(result['adopted'])
         self.assertTrue(result['closed'])
-        self.assertFalse(result['runtime_cleanup_reentrant'], 'capture callback must unwind before worker cleanup')
+        self.assertFalse(
+            result['runtime_cleanup_reentrant'],
+            'capture callback must unwind before worker cleanup',
+        )
         self.assertEqual(result['error_type'], 'NativeWorkerError')
 
 
-if __name__ == '__main__': unittest.main()
+if __name__ == '__main__':
+    unittest.main()

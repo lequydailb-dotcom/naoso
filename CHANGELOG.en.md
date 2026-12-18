@@ -4,6 +4,10 @@
 
 NAOTA release history. Newest first.
 
+## [1.158.0] - 2026-12-18
+### Improved
+- **NAOTA source code rewritten in its own house style.** Nothing changes for you: every feature works exactly as before.
+
 ## [1.157.0] - 2026-12-18
 ### Added
 - **The morning report can go to your Zalo.** On the Stats tab of the Chatbot page, once the morning report is on, tick "Also send to Zalo" and every morning the report reaches your Zalo through your Zalo bot (Channels page), together with the bell and Telegram.

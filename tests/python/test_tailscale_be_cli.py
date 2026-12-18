@@ -11,28 +11,33 @@ Checks, with a fake binary that behaves like the app (JSON only when TAILSCALE_B
   1. tailscale_info reads the real state even though the server's environment lacks the variable.
   2. The server's own environment is not changed.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-ts-be-cli-"))
-os.environ.pop("TAILSCALE_BE_CLI", None)
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-ts-be-cli-'))
+os.environ.pop('TAILSCALE_BE_CLI', None)
 
 import remote_tunnel as rt  # noqa: E402
 
 _fails = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(extra) + "]") if extra and not cond else ""))
+def check(name, cond, extra=''):
+    print(
+        ('ok   ' if cond else 'FAIL ')
+        + name
+        + (('  [' + str(extra) + ']') if extra and not cond else '')
+    )
     if not cond:
         _fails.append(name)
 
 
-work = Path(tempfile.mkdtemp(prefix="naota-ts-app-"))
-fake = work / "Tailscale"
+work = Path(tempfile.mkdtemp(prefix='naota-ts-app-'))
+fake = work / 'Tailscale'
 fake.write_text(f"""#!{sys.executable}
 import json, os, sys
 if os.environ.get("TAILSCALE_BE_CLI") != "1":
@@ -43,17 +48,22 @@ print(json.dumps({{"BackendState": "Running",
 """)
 fake.chmod(0o755)
 
-if os.name == "nt":
-    print("skip: the fake binary needs a POSIX shebang")
+if os.name == 'nt':
+    print('skip: the fake binary needs a POSIX shebang')
 else:
     info = rt.tailscale_info(str(fake))
-    check("the app binary answers as the CLI: backend Running", info.get("backend") == "Running", info)
-    check("DNS name and IP read", info.get("dns_name") == "mac.tail1234.ts.net" and info.get("ip") == "100.64.0.7",
-          info)
-    check("the server's own environment is untouched", "TAILSCALE_BE_CLI" not in os.environ)
+    check(
+        'the app binary answers as the CLI: backend Running', info.get('backend') == 'Running', info
+    )
+    check(
+        'DNS name and IP read',
+        info.get('dns_name') == 'mac.tail1234.ts.net' and info.get('ip') == '100.64.0.7',
+        info,
+    )
+    check("the server's own environment is untouched", 'TAILSCALE_BE_CLI' not in os.environ)
 
 print()
 if _fails:
-    print(f"{len(_fails)} FAILED")
+    print(f'{len(_fails)} FAILED')
     raise SystemExit(1)
-print("all ok")
+print('all ok')

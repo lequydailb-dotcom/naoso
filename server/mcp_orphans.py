@@ -22,6 +22,7 @@ left behind, under two conditions, both required:
   - the pid still runs the very command that was recorded, so a pid the OS has handed to something
     else is left alone.
 """
+
 from __future__ import annotations
 
 import json
@@ -37,7 +38,7 @@ from typing import Dict, List
 
 import winproc
 
-_FILE = "mcp-stdio-pids.json"
+_FILE = 'mcp-stdio-pids.json'
 _lock = threading.Lock()
 _reaped = False
 # This server lifetime. A pid alone cannot tell lifetimes apart: in Docker the server is often pid 7
@@ -49,10 +50,10 @@ def _proc_start(pid: int) -> str:
     """When `pid` started, as the kernel counts it (clock ticks since boot, /proc/<pid>/stat field 22);
     "" where /proc is missing. Two processes that share a pid never share this value."""
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
-        return stat.rsplit(")", 1)[1].split()[19]
+        stat = Path(f'/proc/{int(pid)}/stat').read_text(encoding='utf-8', errors='replace')
+        return stat.rsplit(')', 1)[1].split()[19]
     except (OSError, IndexError, ValueError):
-        return ""
+        return ''
 
 
 # Start time of this server process. A recorded owner pid that is alive is only the same server when its
@@ -65,16 +66,17 @@ _SERVER_START = _proc_start(os.getpid())
 def _path() -> Path:
     try:
         from config import STATE_DIR
+
         return Path(STATE_DIR) / _FILE
-    except Exception:      # noqa: BLE001 - no config (bare test): keep it next to this module
+    except Exception:  # noqa: BLE001 - no config (bare test): keep it next to this module
         return Path(__file__).parent / _FILE
 
 
 def _load() -> Dict[str, dict]:
     try:
-        data = json.loads(_path().read_text(encoding="utf-8"))
+        data = json.loads(_path().read_text(encoding='utf-8'))
         return data if isinstance(data, dict) else {}
-    except Exception:      # noqa: BLE001 - missing or broken file = nothing recorded
+    except Exception:  # noqa: BLE001 - missing or broken file = nothing recorded
         return {}
 
 
@@ -82,11 +84,11 @@ def _save(data: Dict[str, dict]) -> None:
     p = _path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp = p.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
         os.replace(tmp, p)
     except OSError as e:
-        print(f"[mcp orphans] ghi sổ PID lỗi: {e}", file=sys.stderr)
+        print(f'[mcp orphans] ghi sổ PID lỗi: {e}', file=sys.stderr)
 
 
 def record(key: str, pid: int, args: List[str]) -> None:
@@ -95,9 +97,14 @@ def record(key: str, pid: int, args: List[str]) -> None:
         return
     with _lock:
         data = _load()
-        data[str(key)] = {"pid": int(pid), "args": [str(a) for a in (args or [])],
-                          "server_pid": os.getpid(), "server_start": _SERVER_START, "owner": _OWNER,
-                          "ts": time.time()}
+        data[str(key)] = {
+            'pid': int(pid),
+            'args': [str(a) for a in (args or [])],
+            'server_pid': os.getpid(),
+            'server_start': _SERVER_START,
+            'owner': _OWNER,
+            'ts': time.time(),
+        }
         _save(data)
 
 
@@ -108,7 +115,7 @@ def forget(key: str, pid: int) -> None:
     with _lock:
         data = _load()
         ent = data.get(str(key))
-        if ent and int(ent.get("pid") or 0) == int(pid or 0):
+        if ent and int(ent.get('pid') or 0) == int(pid or 0):
             data.pop(str(key), None)
             _save(data)
 
@@ -122,9 +129,9 @@ def _markers(args: List[str]) -> List[str]:
     if m:
         out.append(m)
     for a in args or []:
-        mm = re.match(r"https?://codeload\.github\.com/[^/]+/([^/]+)/tar\.gz/", str(a))
+        mm = re.match(r'https?://codeload\.github\.com/[^/]+/([^/]+)/tar\.gz/', str(a))
         if mm and len(mm.group(1)) >= 4:
-            out.append("/" + mm.group(1) + "/")
+            out.append('/' + mm.group(1) + '/')
     return out
 
 
@@ -132,28 +139,29 @@ def _marker(args: List[str]) -> str:
     """The argument that must appear in a process's command line for it to count as ours. The last one
     is the most specific that survives every launcher layer (`npx ... mcp start` -> node ... `start`
     is too common, so take the last argument that is not a bare sub-command word)."""
-    words = [a for a in (args or []) if a and not a.startswith("-")]
+    words = [a for a in (args or []) if a and not a.startswith('-')]
     for a in reversed(words):
         if len(a) >= 6:
             return a
-    return " ".join(words[-2:]) if words else ""
+    return ' '.join(words[-2:]) if words else ''
 
 
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    if os.name == "nt":
+    if os.name == 'nt':
         try:
             import ctypes
+
             k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
+            h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
             if not h:
                 return False
             code = ctypes.c_ulong()
             ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
             k32.CloseHandle(h)
-            return bool(ok) and code.value == 259             # STILL_ACTIVE
-        except Exception:      # noqa: BLE001 - unknown: say alive, so nothing gets reaped
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        except Exception:  # noqa: BLE001 - unknown: say alive, so nothing gets reaped
             return True
     try:
         os.kill(pid, 0)
@@ -163,52 +171,62 @@ def pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-    try:      # a zombie answers kill(0) but is dead: it only waits for its parent to collect it
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    try:  # a zombie answers kill(0) but is dead: it only waits for its parent to collect it
+        stat = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+        return stat.rsplit(')', 1)[1].split()[0] != 'Z'
     except (OSError, IndexError):
         return True
 
 
 def _cmdline_posix(pid: int) -> str:
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        return raw.replace(b"\0", b" ").decode("utf-8", "replace")
+        raw = Path(f'/proc/{pid}/cmdline').read_bytes()
+        return raw.replace(b'\0', b' ').decode('utf-8', 'replace')
     except OSError:
         pass
-    try:      # macOS and other systems without /proc
-        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
-                           text=True, timeout=5, creationflags=winproc.no_window())
-        return r.stdout or ""
-    except Exception:      # noqa: BLE001
-        return ""
+    try:  # macOS and other systems without /proc
+        r = subprocess.run(
+            ['ps', '-o', 'command=', '-p', str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=winproc.no_window(),
+        )
+        return r.stdout or ''
+    except Exception:  # noqa: BLE001
+        return ''
 
 
 def _group_members_posix(pgid: int) -> List[int]:
     """Pids whose process group is `pgid` (the launcher may already be gone, its children not)."""
     out = []
-    proc = Path("/proc")
+    proc = Path('/proc')
     if proc.is_dir():
         for d in proc.iterdir():
             if not d.name.isdigit():
                 continue
             try:
-                stat = (d / "stat").read_text(encoding="utf-8", errors="replace")
+                stat = (d / 'stat').read_text(encoding='utf-8', errors='replace')
                 # pid (comm) state ppid pgrp ...; comm may contain spaces, so split after ')'
-                fields = stat.rsplit(")", 1)[1].split()
+                fields = stat.rsplit(')', 1)[1].split()
                 if int(fields[2]) == pgid:
                     out.append(int(d.name))
             except (OSError, IndexError, ValueError):
                 continue
         return out
     try:
-        r = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True, timeout=5,
-                           creationflags=winproc.no_window())
-        for line in (r.stdout or "").splitlines():
+        r = subprocess.run(
+            ['ps', '-A', '-o', 'pid=,pgid='],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=winproc.no_window(),
+        )
+        for line in (r.stdout or '').splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[1] == str(pgid):
                 out.append(int(parts[0]))
-    except Exception:      # noqa: BLE001
+    except Exception:  # noqa: BLE001
         pass
     return out
 
@@ -216,35 +234,44 @@ def _group_members_posix(pgid: int) -> List[int]:
 def _cmdline_windows(pid: int) -> str:
     try:
         r = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
-            capture_output=True, text=True, timeout=20, creationflags=winproc.no_window())
-        return (r.stdout or "").strip()
-    except Exception:      # noqa: BLE001
-        return ""
+            [
+                'powershell',
+                '-NoProfile',
+                '-NonInteractive',
+                '-Command',
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=winproc.no_window(),
+        )
+        return (r.stdout or '').strip()
+    except Exception:  # noqa: BLE001
+        return ''
 
 
 def still_ours(ent: dict) -> bool:
     """Is the recorded process (or, on POSIX, any member of its group) still running OUR command?"""
-    pid = int(ent.get("pid") or 0)
-    marks = _markers(ent.get("args") or [])
+    pid = int(ent.get('pid') or 0)
+    marks = _markers(ent.get('args') or [])
     if pid <= 0 or not marks:
         return False
-    if os.name == "nt":
+    if os.name == 'nt':
         line = _cmdline_windows(pid)
         return any(m in line for m in marks)
     if pid == os.getpgid(0):
-        return False      # never our own server's group
+        return False  # never our own server's group
     return any(m in _cmdline_posix(p) for p in _group_members_posix(pid) for m in marks)
 
 
 def owner_alive(ent: dict) -> bool:
     """The server that recorded `ent` still runs: its pid is alive AND, where both start times are known, it is the same
     process (not a newer one that got the pid again)."""
-    spid = int(ent.get("server_pid") or 0)
+    spid = int(ent.get('server_pid') or 0)
     if spid <= 0 or spid == os.getpid() or not pid_alive(spid):
         return False
-    rec = str(ent.get("server_start") or "")
+    rec = str(ent.get('server_start') or '')
     if rec:
         now = _proc_start(spid)
         if now and now != rec:
@@ -254,13 +281,13 @@ def owner_alive(ent: dict) -> bool:
 
 def _environ_home(pid: int) -> str:
     try:
-        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+        raw = Path(f'/proc/{int(pid)}/environ').read_bytes()
     except OSError:
-        return ""
-    for kv in raw.split(b"\0"):
-        if kv.startswith(b"HOME="):
-            return kv[5:].decode("utf-8", "replace")
-    return ""
+        return ''
+    for kv in raw.split(b'\0'):
+        if kv.startswith(b'HOME='):
+            return kv[5:].decode('utf-8', 'replace')
+    return ''
 
 
 def _same_dir(a: str, b: str) -> bool:
@@ -279,7 +306,7 @@ def reap_same_home(home: str, keep_pgids=()) -> List[int]:
     missed, a crashed update, a copy started by hand), evicts ours: the listener backs off up to five minutes and the
     bot only hears messages in the few seconds after each re-login (seen in practice). Plain CLI commands on
     the same HOME (`msg send-image`, `friend accept`, `login`) are never touched: they do not run `mcp start`."""
-    if os.name == "nt" or not home or not Path("/proc").is_dir():
+    if os.name == 'nt' or not home or not Path('/proc').is_dir():
         return []
     try:
         own = os.getpgid(0)
@@ -287,7 +314,7 @@ def reap_same_home(home: str, keep_pgids=()) -> List[int]:
         return []
     keep = {int(x) for x in keep_pgids if x}
     groups = set()
-    for d in Path("/proc").iterdir():
+    for d in Path('/proc').iterdir():
         if not d.name.isdigit():
             continue
         pid = int(d.name)
@@ -295,8 +322,9 @@ def reap_same_home(home: str, keep_pgids=()) -> List[int]:
             continue
         line = _cmdline_posix(pid)
         words = line.split()
-        if "zalo" not in line.lower() or not any(words[i] == "mcp" and words[i + 1] == "start"
-                                                  for i in range(len(words) - 1)):
+        if 'zalo' not in line.lower() or not any(
+            words[i] == 'mcp' and words[i + 1] == 'start' for i in range(len(words) - 1)
+        ):
             continue
         h = _environ_home(pid)
         if not h or not _same_dir(h, home):
@@ -313,10 +341,12 @@ def reap_same_home(home: str, keep_pgids=()) -> List[int]:
         try:
             if winproc.kill_tree(pg):
                 killed.append(pg)
-                print(f"[mcp orphans] killed a second Zalo `mcp start` on {home} (process group {pg})",
-                      file=sys.stderr)
-        except Exception as e:      # noqa: BLE001
-            print(f"[mcp orphans] {home}: {type(e).__name__}: {e}", file=sys.stderr)
+                print(
+                    f'[mcp orphans] killed a second Zalo `mcp start` on {home} (process group {pg})',
+                    file=sys.stderr,
+                )
+        except Exception as e:  # noqa: BLE001
+            print(f'[mcp orphans] {home}: {type(e).__name__}: {e}', file=sys.stderr)
     return killed
 
 
@@ -332,22 +362,25 @@ def reap_all() -> List[str]:
         old = {}
         for k, v in list(data.items()):
             v = v if isinstance(v, dict) else {}
-            if v.get("owner") == _OWNER:
-                continue                          # recorded by this very server
-            if v.get("owner") and owner_alive(v):
-                continue                          # its server still runs: not an orphan
+            if v.get('owner') == _OWNER:
+                continue  # recorded by this very server
+            if v.get('owner') and owner_alive(v):
+                continue  # its server still runs: not an orphan
             old[k] = data.pop(k)
         _save(data)
     killed = []
     for key, ent in old.items():
         try:
             if still_ours(ent):
-                winproc.kill_tree(int(ent["pid"]))
+                winproc.kill_tree(int(ent['pid']))
                 killed.append(key)
-                print(f"[mcp orphans] {key}: dọn tiến trình MCP còn sót từ lần chạy trước "
-                      f"(pid {ent['pid']})", file=sys.stderr)
-        except Exception as e:      # noqa: BLE001 - one bad entry must not stop the others
-            print(f"[mcp orphans] {key}: {type(e).__name__}: {e}", file=sys.stderr)
+                print(
+                    f"[mcp orphans] {key}: dọn tiến trình MCP còn sót từ lần chạy trước "
+                    f"(pid {ent['pid']})",
+                    file=sys.stderr,
+                )
+        except Exception as e:  # noqa: BLE001 - one bad entry must not stop the others
+            print(f'[mcp orphans] {key}: {type(e).__name__}: {e}', file=sys.stderr)
     return killed
 
 

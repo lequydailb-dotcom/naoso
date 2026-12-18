@@ -7,14 +7,15 @@ real routes: `prepare_token` (rewrite + refuse, before verify), verify `meta` + 
 `clean_settings` on a channel that is not generated-key, `webhook_info`, and in chatbot_runtime the
 `webhook_active` / `naota_bot_id` / `_defer_delivery` contract.
 """
+
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import json
 import os
 import tempfile
 from pathlib import Path
 
-STATE = tempfile.mkdtemp(prefix="naota-chan-hooks-")
-os.environ["NAOTA_STATE_DIR"] = STATE
+STATE = tempfile.mkdtemp(prefix='naota-chan-hooks-')
+os.environ['NAOTA_STATE_DIR'] = STATE
 
 import main  # noqa: E402
 import packs  # noqa: E402
@@ -27,13 +28,17 @@ from fastapi.testclient import TestClient  # noqa: E402
 fails = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(extra)[:400] + "]") if extra and not cond else ""))
+def check(name, cond, extra=''):
+    print(
+        ('ok   ' if cond else 'FAIL ')
+        + name
+        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
+    )
     if not cond:
         fails.append(name)
 
 
-DEMO = '''
+DEMO = """
 from channels import KenhSpec
 SPEC = KenhSpec(id="demo", nhan="Demo", kind="bot")
 PUBLIC_META = ("platform", "who")
@@ -67,67 +72,120 @@ async def webhook_info(base, params):
     if params.get("fail"):
         return {"ok": False, "error": "upstream", "status": 502}
     return {"webhook_url": base + "/ext/demo/webhook", "ws": params.get("ws", "")}
-'''.replace("from channels import", "import json\nfrom channels import")
+""".replace('from channels import', 'import json\nfrom channels import')
 
-d = Path(STATE) / "packs" / "demo-pack"
-(d / "channels").mkdir(parents=True)
-(d / "naota-pack.yaml").write_text(
-    "format: naota-pack\nspec: 1\nid: demo-pack\nversion: 1.0.0\nname: {vi: D, en: D}\ndescription: {vi: D}\n"
-    "compat: {app: \">=0.1.0\"}\nprovides:\n  channels: [channels/demo.py]\n", encoding="utf-8")
-(d / "channels" / "demo.py").write_text(DEMO, encoding="utf-8")
-packs.LEDGER.write_text(json.dumps({"demo-pack": {"enabled": True, "code_digest": _digest_thu_muc(d)}}))
+d = Path(STATE) / 'packs' / 'demo-pack'
+(d / 'channels').mkdir(parents=True)
+(d / 'naota-pack.yaml').write_text(
+    'format: naota-pack\nspec: 1\nid: demo-pack\nversion: 1.0.0\nname: {vi: D, en: D}\ndescription: {vi: D}\n'
+    'compat: {app: ">=0.1.0"}\nprovides:\n  channels: [channels/demo.py]\n',
+    encoding='utf-8',
+)
+(d / 'channels' / 'demo.py').write_text(DEMO, encoding='utf-8')
+packs.LEDGER.write_text(
+    json.dumps({'demo-pack': {'enabled': True, 'code_digest': _digest_thu_muc(d)}})
+)
 packs.invalidate()
 channels.reload_registry()
-check("demo pack channel loaded", channels.spec("demo") is not None, channels.ids())
+check('demo pack channel loaded', channels.spec('demo') is not None, channels.ids())
 
-c = TestClient(main.app, base_url="http://127.0.0.1:8080")
+c = TestClient(main.app, base_url='http://127.0.0.1:8080')
 
 # prepare_token + verify meta + PUBLIC_META
-r = c.post("/channels/accounts", data={"channel": "demo", "token": "bad", "label": "x"})
-check("prepare_token refusal is a 400 with its code", r.status_code == 400 and r.json().get("code") == "missing_api_key", r.text)
-r = c.post("/channels/accounts", data={"channel": "demo", "token": "reject", "label": "x", "bot_username": "forged"})
-check("verify refusal keeps the module's code, even with a username sent", r.status_code == 400
-      and r.json().get("code") == "provider_no", r.text)
-r = c.post("/channels/accounts", data={"channel": "DEMO", "token": "alice", "label": "A"})
+r = c.post('/channels/accounts', data={'channel': 'demo', 'token': 'bad', 'label': 'x'})
+check(
+    'prepare_token refusal is a 400 with its code',
+    r.status_code == 400 and r.json().get('code') == 'missing_api_key',
+    r.text,
+)
+r = c.post(
+    '/channels/accounts',
+    data={'channel': 'demo', 'token': 'reject', 'label': 'x', 'bot_username': 'forged'},
+)
+check(
+    "verify refusal keeps the module's code, even with a username sent",
+    r.status_code == 400 and r.json().get('code') == 'provider_no',
+    r.text,
+)
+r = c.post('/channels/accounts', data={'channel': 'DEMO', 'token': 'alice', 'label': 'A'})
 j = r.json()
-check("account created through prepare + verify", r.status_code == 200 and j.get("ok"), r.text)
-aid = j.get("id", "")
-check("stored token is the prepared one", channel_accounts.get_token(aid) == "P:alice", channel_accounts.get_token(aid))
-acc = j.get("account") or {}
-check("verify meta stored, but only PUBLIC_META leaves", acc.get("meta") == {"platform": "x", "who": "alice"}, acc.get("meta"))
+check('account created through prepare + verify', r.status_code == 200 and j.get('ok'), r.text)
+aid = j.get('id', '')
+check(
+    'stored token is the prepared one',
+    channel_accounts.get_token(aid) == 'P:alice',
+    channel_accounts.get_token(aid),
+)
+acc = j.get('account') or {}
+check(
+    'verify meta stored, but only PUBLIC_META leaves',
+    acc.get('meta') == {'platform': 'x', 'who': 'alice'},
+    acc.get('meta'),
+)
 
 # update: identity guard, settings for a non-generated channel
-r = c.post(f"/channels/accounts/{aid}/update", data={"token": "bob"})
-check("edit to another provider id is refused", r.status_code == 400 and r.json().get("code") == "provider_identity_changed", r.text)
-check("refused edit keeps the old token", channel_accounts.get_token(aid) == "P:alice")
-r = c.post(f"/channels/accounts/{aid}/update", data={"settings": json.dumps({"pause": 7})})
-check("clean_settings applies to a non-generated channel", r.status_code == 200
-      and (channel_accounts.get_account(aid).get("meta") or {}).get("pause") == 7, r.text)
-r = c.post(f"/channels/accounts/{aid}/update", data={"settings": json.dumps({"pause": "x"})})
-check("bad settings are a 400", r.status_code == 400, r.text)
+r = c.post(f'/channels/accounts/{aid}/update', data={'token': 'bob'})
+check(
+    'edit to another provider id is refused',
+    r.status_code == 400 and r.json().get('code') == 'provider_identity_changed',
+    r.text,
+)
+check('refused edit keeps the old token', channel_accounts.get_token(aid) == 'P:alice')
+r = c.post(f'/channels/accounts/{aid}/update', data={'settings': json.dumps({'pause': 7})})
+check(
+    'clean_settings applies to a non-generated channel',
+    r.status_code == 200
+    and (channel_accounts.get_account(aid).get('meta') or {}).get('pause') == 7,
+    r.text,
+)
+r = c.post(f'/channels/accounts/{aid}/update', data={'settings': json.dumps({'pause': 'x'})})
+check('bad settings are a 400', r.status_code == 400, r.text)
 
 # webhook_info
-r = c.get("/channels/webhook-info", params={"channel": "demo", "ws": "w1"})
-check("webhook_info hook answers", r.status_code == 200 and r.json().get("webhook_url", "").endswith("/ext/demo/webhook")
-      and r.json().get("ws") == "w1" and r.json().get("ok") is True, r.text)
-r = c.get("/channels/webhook-info", params={"channel": "demo", "fail": "1"})
-check("webhook_info error keeps its status", r.status_code == 502 and "status" not in r.json(), r.text)
-r = c.get("/channels/webhook-info", params={"channel": "telegram"})
-check("a channel without the hook still says no webhook", r.status_code == 400, r.text)
+r = c.get('/channels/webhook-info', params={'channel': 'demo', 'ws': 'w1'})
+check(
+    'webhook_info hook answers',
+    r.status_code == 200
+    and r.json().get('webhook_url', '').endswith('/ext/demo/webhook')
+    and r.json().get('ws') == 'w1'
+    and r.json().get('ok') is True,
+    r.text,
+)
+r = c.get('/channels/webhook-info', params={'channel': 'demo', 'fail': '1'})
+check(
+    'webhook_info error keeps its status', r.status_code == 502 and 'status' not in r.json(), r.text
+)
+r = c.get('/channels/webhook-info', params={'channel': 'telegram'})
+check('a channel without the hook still says no webhook', r.status_code == 400, r.text)
+
 
 # chatbot_runtime contract
 class Hook:
     webhook_active = True
-    status = "polling"
-    last_error = ""
-check("webhook transport with no task counts as running", chatbot_runtime._trang_thai_poller(Hook()).get("state") == "running",
-      chatbot_runtime._trang_thai_poller(Hook()))
-src = (SERVER / "chatbot_runtime.py").read_text(encoding="utf-8")
-check("runtime hands the Naota bot id as naota_bot_id (never bot_id)", "tb.naota_bot_id = bot_id" in src and "tb.bot_id = bot_id" not in src)
-check("runtime skips its own receipt when the transport defers it", '(meta or {}).get("_defer_delivery")' in src)
-check("no channel-specific branch left for zernio in the core", "zernio" not in src.lower()
-      and "zernio" not in (SERVER / "routes" / "channels.py").read_text(encoding="utf-8").lower())
+    status = 'polling'
+    last_error = ''
+
+
+check(
+    'webhook transport with no task counts as running',
+    chatbot_runtime._trang_thai_poller(Hook()).get('state') == 'running',
+    chatbot_runtime._trang_thai_poller(Hook()),
+)
+src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
+check(
+    'runtime hands the Naota bot id as naota_bot_id (never bot_id)',
+    'tb.naota_bot_id = bot_id' in src and 'tb.bot_id = bot_id' not in src,
+)
+check(
+    'runtime skips its own receipt when the transport defers it',
+    '(meta or {}).get("_defer_delivery")' in src,
+)
+check(
+    'no channel-specific branch left for zernio in the core',
+    'zernio' not in src.lower()
+    and 'zernio' not in (SERVER / 'routes' / 'channels.py').read_text(encoding='utf-8').lower(),
+)
 
 print()
-print("FAILED: " + ", ".join(fails) if fails else "all ok")
+print('FAILED: ' + ', '.join(fails) if fails else 'all ok')
 raise SystemExit(1 if fails else 0)

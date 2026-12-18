@@ -1,4 +1,5 @@
 """Multi-cell preparation never burns a later immutable link on a busy runner."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 import asyncio
 import threading
@@ -23,12 +24,22 @@ class PreparationOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     def counts(self):
         with closing(self.f.assets.store._conn()) as connection:
-            return tuple(connection.execute('SELECT count(*) FROM ' + table).fetchone()[0]
-                for table in ('improvement_preparation_trial_links', 'improvement_trials', 'agent_calls'))
+            return tuple(
+                connection.execute('SELECT count(*) FROM ' + table).fetchone()[0]
+                for table in (
+                    'improvement_preparation_trial_links',
+                    'improvement_trials',
+                    'agent_calls',
+                )
+            )
 
     async def complete_first(self):
-        runner = TrialRunner(self.f.trials, context_loader=self.f.host.context_loader,
-            live_guard=self.f.host.live_guard, adapter_factory=self.f.factory)
+        runner = TrialRunner(
+            self.f.trials,
+            context_loader=self.f.host.context_loader,
+            live_guard=self.f.host.live_guard,
+            adapter_factory=self.f.factory,
+        )
         result = await runner.run(self.f.owner, self.f.admitted.trial_id)
         self.assertEqual(result['status'], 'completed', result)
         return result
@@ -59,7 +70,9 @@ class PreparationOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(entered.wait(), 10)
                 row = self.f.trials.get(self.f.owner, self.f.admitted.trial_id)
                 self.assertEqual(row['status'], 'completed')
-                self.assertIsNotNone(self.f.trials.read_result(self.f.owner, self.f.admitted.trial_id, 1))
+                self.assertIsNotNone(
+                    self.f.trials.read_result(self.f.owner, self.f.admitted.trial_id, 1)
+                )
                 self.assertFalse(task.done())
                 with self.assertRaises(IM.ConflictError):
                     self.next()
@@ -74,6 +87,7 @@ class PreparationOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_next_during_slow_preflight_reserves_only_one_cell(self):
         from concurrent.futures import ThreadPoolExecutor
         from improvement_claude import ClaudeTrialAdapter
+
         # Two owner requests contend for the one remaining pilot cell while
         # the first request is still observing native availability.
         await self.complete_first()
@@ -86,9 +100,14 @@ class PreparationOwnershipTests(unittest.IsolatedAsyncioTestCase):
             return {'supported': True, 'capability_hash': 'c' * 64}
 
         def admit(key):
-            return self.preparation.admit_next(self.f.owner, 'association-experiment', expected_generation=2, event_key=key)
+            return self.preparation.admit_next(
+                self.f.owner, 'association-experiment', expected_generation=2, event_key=key
+            )
 
-        with patch.object(ClaudeTrialAdapter, 'verify', verify), ThreadPoolExecutor(max_workers=2) as executor:
+        with (
+            patch.object(ClaudeTrialAdapter, 'verify', verify),
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
             first = executor.submit(admit, 'owner-concurrent-next-first')
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 5))
@@ -106,8 +125,12 @@ class PreparationOwnershipTests(unittest.IsolatedAsyncioTestCase):
         second = self.next()
         self.f.admitted = second
         await self.complete_first()
-        sealed = self.preparation.complete(self.f.owner, 'association-experiment', expected_generation=2,
-            event_key='owner-complete-two-pilot-results')
+        sealed = self.preparation.complete(
+            self.f.owner,
+            'association-experiment',
+            expected_generation=2,
+            event_key='owner-complete-two-pilot-results',
+        )
         self.assertEqual((sealed['phase'], len(sealed['result_refs'])), ('proposing', 2))
         self.assertEqual(self.counts(), (2, 2, 2))
 

@@ -14,6 +14,7 @@ and closing the dialog left the CLI running until the 3 minute timeout. Checks:
   7. a CLI that prints its success line AND saved its account adds one connection, not two;
   8. closing the dialog cancels the sign-in (it only did for the other QR sign-ins).
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import base64
 import os
@@ -23,9 +24,9 @@ import tempfile
 import time
 import zlib
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-zaloqr-")
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-zaloqr-')
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
@@ -38,27 +39,41 @@ from config import STATE_DIR  # noqa: E402
 _fails = []
 
 
-def check(name, cond, them=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(them)[:300] + "]") if them and not cond else ""))
+def check(name, cond, them=''):
+    print(
+        ('ok   ' if cond else 'FAIL ')
+        + name
+        + (('  [' + str(them)[:300] + ']') if them and not cond else '')
+    )
     if not cond:
         _fails.append(name)
 
 
 def _png():
     def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(b"\x00\x00")) + chunk(b"IEND", b""))
+        return (
+            struct.pack('>I', len(data))
+            + kind
+            + data
+            + struct.pack('>I', zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    return (
+        b'\x89PNG\r\n\x1a\n'
+        + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 0, 0, 0, 0))
+        + chunk(b'IDAT', zlib.compress(b'\x00\x00'))
+        + chunk(b'IEND', b'')
+    )
 
 
 PNG = _png()
-tmp = tempfile.mkdtemp(prefix="fake-cli-")
-png_file = os.path.join(tmp, "qr.png")
-with open(png_file, "wb") as f:
+tmp = tempfile.mkdtemp(prefix='fake-cli-')
+png_file = os.path.join(tmp, 'qr.png')
+with open(png_file, 'wb') as f:
     f.write(PNG)
-fake = os.path.join(tmp, "fake_cli.py")
-with open(fake, "w", encoding="utf-8") as f:
-    f.write(r'''
+fake = os.path.join(tmp, 'fake_cli.py')
+with open(fake, 'w', encoding='utf-8') as f:
+    f.write(r"""
 import json, os, sys, time
 mode, home = os.environ["FAKE_MODE"], os.environ["HOME"]
 base = os.path.join(home, ".zalo-agent-cli")
@@ -90,17 +105,17 @@ elif mode == "both":
     print(json.dumps({"event": "login_success", "ownId": "444", "name": "Shop D"}), flush=True)
     sys.exit(0)
 time.sleep(120)
-''')
+""")
 
-os.environ["FAKE_PNG"] = png_file
+os.environ['FAKE_PNG'] = png_file
 zalo_login._npx_argv = lambda: [sys.executable, fake]
 zalo_login._POLL_S = 0.2
 zalo_login._SAVED_GRACE_S = 0.5
-localefmt.ngon_ngu_giao_dien = lambda: "en"
+localefmt.ngon_ngu_giao_dien = lambda: 'en'
 mcp_hub.invalidate_cache = lambda: None
 mcp_store.resolved = lambda enabled_only=True: []
 saved = []
-mcp_store.add_connection = lambda cid, data: (saved.append(data) or ("conn-%d" % len(saved), None))
+mcp_store.add_connection = lambda cid, data: (saved.append(data) or ('conn-%d' % len(saved), None))
 
 
 def wait_for(pred, seconds=8.0):
@@ -113,16 +128,16 @@ def wait_for(pred, seconds=8.0):
 
 
 def homes():
-    root = STATE_DIR / "connector-home"
+    root = STATE_DIR / 'connector-home'
     return sorted(p.name for p in root.iterdir()) if root.is_dir() else []
 
 
 def start(mode, timeout=180):
-    os.environ["FAKE_MODE"] = mode
+    os.environ['FAKE_MODE'] = mode
     zalo_login._TIMEOUT = timeout
-    r = zalo_login.start(label="Shop")
-    assert r.get("ok"), r
-    return r["sid"]
+    r = zalo_login.start(label='Shop')
+    assert r.get('ok'), r
+    return r['sid']
 
 
 def state(sid):
@@ -131,71 +146,113 @@ def state(sid):
 
 try:
     # 1-3: silent CLI
-    sid = start("silent")
-    home = zalo_login._sessions[sid]["home"]
+    sid = start('silent')
+    home = zalo_login._sessions[sid]['home']
     time.sleep(1.0)
-    check("a half written qr.png is not shown", state(sid)["state"] == "starting", state(sid)["state"])
-    check("the QR shows from the saved picture although the CLI printed nothing",
-          wait_for(lambda: state(sid)["state"] == "qr")
-          and state(sid)["qr"] == "data:image/png;base64," + base64.b64encode(PNG).decode(),
-          state(sid)["state"])
-    again = zalo_login.start(label="Shop 2")
-    check("starting again while the QR waits hands back the same sign-in", again.get("sid") == sid, again)
-    check("one session folder, not one per try", len(homes()) == 1, homes())
-    open(os.path.join(home, "scan"), "w").close()
-    check("an account the CLI saved finishes the sign-in", wait_for(lambda: state(sid)["state"] == "done"), state(sid))
-    check("one connection, named as the CLI saved it, in that folder",
-          len(saved) == 1 and saved[0]["label"] == "Shop C" and saved[0]["config"]["home_dir"] == home, saved)
-    proc = zalo_login._sessions[sid]["proc"]
+    check(
+        'a half written qr.png is not shown', state(sid)['state'] == 'starting', state(sid)['state']
+    )
+    check(
+        'the QR shows from the saved picture although the CLI printed nothing',
+        wait_for(lambda: state(sid)['state'] == 'qr')
+        and state(sid)['qr'] == 'data:image/png;base64,' + base64.b64encode(PNG).decode(),
+        state(sid)['state'],
+    )
+    again = zalo_login.start(label='Shop 2')
+    check(
+        'starting again while the QR waits hands back the same sign-in',
+        again.get('sid') == sid,
+        again,
+    )
+    check('one session folder, not one per try', len(homes()) == 1, homes())
+    open(os.path.join(home, 'scan'), 'w').close()
+    check(
+        'an account the CLI saved finishes the sign-in',
+        wait_for(lambda: state(sid)['state'] == 'done'),
+        state(sid),
+    )
+    check(
+        'one connection, named as the CLI saved it, in that folder',
+        len(saved) == 1
+        and saved[0]['label'] == 'Shop C'
+        and saved[0]['config']['home_dir'] == home,
+        saved,
+    )
+    proc = zalo_login._sessions[sid]['proc']
     zalo_login.cancel(sid, keep=True)
-    check("the folder of a finished sign-in is kept", wait_for(lambda: proc.poll() is not None) and os.path.isdir(home))
+    check(
+        'the folder of a finished sign-in is kept',
+        wait_for(lambda: proc.poll() is not None) and os.path.isdir(home),
+    )
 
     # 4: cancel
-    sid = start("silent")
-    home = zalo_login._sessions[sid]["home"]
-    check("a new sign-in after the last one finished", len(homes()) == 2 and wait_for(lambda: state(sid)["state"] == "qr"),
-          homes())
-    proc = zalo_login._sessions[sid]["proc"]
+    sid = start('silent')
+    home = zalo_login._sessions[sid]['home']
+    check(
+        'a new sign-in after the last one finished',
+        len(homes()) == 2 and wait_for(lambda: state(sid)['state'] == 'qr'),
+        homes(),
+    )
+    proc = zalo_login._sessions[sid]['proc']
     zalo_login.cancel(sid)
-    check("cancel stops the CLI and removes its folder",
-          wait_for(lambda: proc.poll() is not None and not os.path.exists(home)), (proc.poll(), os.path.exists(home)))
-    check("a cancelled sign-in reads as cancelled", state(sid)["state"] == "error" and state(sid)["error"] == "Cancelled",
-          state(sid))
+    check(
+        'cancel stops the CLI and removes its folder',
+        wait_for(lambda: proc.poll() is not None and not os.path.exists(home)),
+        (proc.poll(), os.path.exists(home)),
+    )
+    check(
+        'a cancelled sign-in reads as cancelled',
+        state(sid)['state'] == 'error' and state(sid)['error'] == 'Cancelled',
+        state(sid),
+    )
 
     # 5: no QR at all
-    sid = start("noqr", timeout=2)
-    home = zalo_login._sessions[sid]["home"]
-    check("no QR in time: an error that says no QR came, with the CLI's own reason",
-          wait_for(lambda: state(sid)["state"] == "error")
-          and "no QR code" in state(sid)["error"] and "ENOTFOUND" in state(sid)["error"]
-          and "expired" not in state(sid)["error"], state(sid))
-    check("no QR in time: the folder is removed", wait_for(lambda: not os.path.exists(home)))
+    sid = start('noqr', timeout=2)
+    home = zalo_login._sessions[sid]['home']
+    check(
+        "no QR in time: an error that says no QR came, with the CLI's own reason",
+        wait_for(lambda: state(sid)['state'] == 'error')
+        and 'no QR code' in state(sid)['error']
+        and 'ENOTFOUND' in state(sid)['error']
+        and 'expired' not in state(sid)['error'],
+        state(sid),
+    )
+    check('no QR in time: the folder is removed', wait_for(lambda: not os.path.exists(home)))
 
     # 6: noise before the JSON
-    sid = start("noise")
-    check("a JSON line with a terminal code in front still shows the QR",
-          wait_for(lambda: state(sid)["state"] == "qr") and state(sid)["qr"].endswith("QUFB"), state(sid))
+    sid = start('noise')
+    check(
+        'a JSON line with a terminal code in front still shows the QR',
+        wait_for(lambda: state(sid)['state'] == 'qr') and state(sid)['qr'].endswith('QUFB'),
+        state(sid),
+    )
     zalo_login.cancel(sid)
 
     # 7: stdout and the folder both report the success
     del saved[:]
-    sid = start("both")
-    home = zalo_login._sessions[sid]["home"]
-    wait_for(lambda: state(sid)["state"] == "qr")
-    open(os.path.join(home, "scan"), "w").close()
-    check("success line and saved account: done", wait_for(lambda: state(sid)["state"] == "done"), state(sid))
+    sid = start('both')
+    home = zalo_login._sessions[sid]['home']
+    wait_for(lambda: state(sid)['state'] == 'qr')
+    open(os.path.join(home, 'scan'), 'w').close()
+    check(
+        'success line and saved account: done',
+        wait_for(lambda: state(sid)['state'] == 'done'),
+        state(sid),
+    )
     time.sleep(1.5)
-    check("success line and saved account: one connection, not two", len(saved) == 1, saved)
+    check('success line and saved account: one connection, not two', len(saved) == 1, saved)
     # 8: the dialog stops the Zalo sign-in when it closes, as it already did for the other QR sign-ins
-    console_js = (ROOT / "dashboard" / "console.js").read_text(encoding="utf-8")
-    check("closing the QR dialog cancels the Zalo sign-in too",
-          '\n      _qrCancel = () => postJson(base + "/cancel", { sid: r.sid });' in console_js)
+    console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+    check(
+        'closing the QR dialog cancels the Zalo sign-in too',
+        '\n      _qrCancel = () => postJson(base + "/cancel", { sid: r.sid });' in console_js,
+    )
 finally:
     for s in list(zalo_login._sessions):
         zalo_login.cancel(s, keep=True)
 
 print()
 if _fails:
-    print(f"{len(_fails)} FAIL")
+    print(f'{len(_fails)} FAIL')
     sys.exit(1)
-print("all ok")
+print('all ok')

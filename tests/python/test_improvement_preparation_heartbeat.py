@@ -1,4 +1,5 @@
 """Real lease/runner scheduling with an inert adapter; no native/model calls."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -39,10 +40,12 @@ class PreparationHeartbeatTests(unittest.IsolatedAsyncioTestCase):
             return result
 
         deadline = self.trial['request']['deadline_at']
-        with patch.object(runner_module, 'LEASE_SECONDS', 2), \
-                patch.object(runner_module, 'HEARTBEAT_SECONDS', .05), \
-                patch.object(self.f.trials.workspace, 'prepare', side_effect=slow), \
-                patch.object(self.f.trials, 'heartbeat', side_effect=pulse):
+        with (
+            patch.object(runner_module, 'LEASE_SECONDS', 2),
+            patch.object(runner_module, 'HEARTBEAT_SECONDS', 0.05),
+            patch.object(self.f.trials.workspace, 'prepare', side_effect=slow),
+            patch.object(self.f.trials, 'heartbeat', side_effect=pulse),
+        ):
             result = await self.run_trial()
         self.assertEqual(result['status'], 'completed', result['attempts'])
         self.assertTrue(renewed, 'Filesystem preparation must not monopolize the heartbeat mutex')
@@ -57,9 +60,11 @@ class PreparationHeartbeatTests(unittest.IsolatedAsyncioTestCase):
             time.sleep(2.4)
             return prepare(*args, **kwargs)
 
-        with patch.object(runner_module, 'LEASE_SECONDS', 2), \
-                patch.object(runner_module, 'HEARTBEAT_SECONDS', .05), \
-                patch.object(self.f.trials.workspace, 'prepare', side_effect=revoked):
+        with (
+            patch.object(runner_module, 'LEASE_SECONDS', 2),
+            patch.object(runner_module, 'HEARTBEAT_SECONDS', 0.05),
+            patch.object(self.f.trials.workspace, 'prepare', side_effect=revoked),
+        ):
             result = await self.run_trial()
         self.assertEqual(result['status'], 'not_run')
         self.assertNotIn('ack', self.log)
@@ -83,14 +88,16 @@ class PreparationHeartbeatTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 5))
                 task.cancel()
-                await asyncio.sleep(.02)
+                await asyncio.sleep(0.02)
                 task.cancel()
-                await asyncio.sleep(.02)
+                await asyncio.sleep(0.02)
                 self.assertFalse(task.done())
                 held = self.f.trials.workspace.acquire_brain_execution(self.f.owner.brain_id)
                 if held is not None:
                     held.close()
-                self.assertIsNone(held, 'Cancellation cannot release ownership before filesystem work ends')
+                self.assertIsNone(
+                    held, 'Cancellation cannot release ownership before filesystem work ends'
+                )
             finally:
                 release.set()
                 outcome = await asyncio.gather(task, return_exceptions=True)

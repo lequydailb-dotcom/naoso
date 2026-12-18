@@ -12,26 +12,27 @@ Now:
 The folder name is the key on purpose: it is the brain's address and never changes on a rename, so an order survives
 renaming a brain.
 """
+
 from __future__ import annotations
 
 import re
 import unicodedata
 
-SETTINGS_KEY = "brain_order"
+SETTINGS_KEY = 'brain_order'
 MAX_ITEMS = 500
 MAX_NAME = 255
 
 
 def _fold(s: str) -> str:
     """Lowercase, no accents ("Đ" -> "d"), so "Ảnh" sorts with "anh"."""
-    s = unicodedata.normalize("NFD", str(s or "")).replace("đ", "d").replace("Đ", "d")
-    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn").lower()
+    s = unicodedata.normalize('NFD', str(s or '')).replace('đ', 'd').replace('Đ', 'd')
+    return ''.join(ch for ch in s if unicodedata.category(ch) != 'Mn').lower()
 
 
 def natural_key(label: str):
     """Sort key that reads numbers by value: "2-x" < "10-x"."""
-    parts = re.split(r"(\d+)", _fold(label))
-    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in parts if p != ""]
+    parts = re.split(r'(\d+)', _fold(label))
+    return [(0, int(p), '') if p.isdigit() else (1, 0, p) for p in parts if p != '']
 
 
 def clean(order) -> list:
@@ -40,8 +41,8 @@ def clean(order) -> list:
     if not isinstance(order, (list, tuple)):
         return out
     for x in order:
-        name = str(x or "").strip()
-        if not name or len(name) > MAX_NAME or "/" in name or "\\" in name or name in (".", ".."):
+        name = str(x or '').strip()
+        if not name or len(name) > MAX_NAME or '/' in name or '\\' in name or name in ('.', '..'):
             continue
         if name in seen:
             continue
@@ -55,8 +56,10 @@ def clean(order) -> list:
 def sort(brains: list, order) -> list:
     """Brains (dicts with "name" = folder and "label") in the saved order, the rest by label."""
     pos = {n: i for i, n in enumerate(clean(order))}
-    ranked = [b for b in brains if b.get("name") in pos]
-    rest = [b for b in brains if b.get("name") not in pos]
-    ranked.sort(key=lambda b: pos[b.get("name")])
-    rest.sort(key=lambda b: (natural_key(b.get("label") or b.get("name") or ""), str(b.get("name") or "")))
+    ranked = [b for b in brains if b.get('name') in pos]
+    rest = [b for b in brains if b.get('name') not in pos]
+    ranked.sort(key=lambda b: pos[b.get('name')])
+    rest.sort(
+        key=lambda b: (natural_key(b.get('label') or b.get('name') or ''), str(b.get('name') or ''))
+    )
     return ranked + rest

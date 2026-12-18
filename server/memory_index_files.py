@@ -9,26 +9,27 @@ A secondary index is a Markdown file directly in memory/ that either declares `t
 `muc-luc-*.md` (the convention a real brain already used). Lines in it follow MEMORY.md's format:
 `- [Title](facts/<slug>.md) - hook`. Only MEMORY.md is preloaded; the others are read when needed.
 """
+
 from __future__ import annotations
 
 import re
 from pathlib import Path
 from typing import List
 
-CORE = "MEMORY.md"
+CORE = 'MEMORY.md'
 _TYPE_INDEX = re.compile(r"^type:\s*['\"]?index['\"]?\s*$", re.M | re.I)
-_NAME_PREFIXES = ("muc-luc",)
+_NAME_PREFIXES = ('muc-luc',)
 
 
 def _declares_index(path: Path) -> bool:
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding='utf-8', errors='replace') as fh:
             head = fh.read(800)
     except OSError:
         return False
-    if not head.startswith("---"):
+    if not head.startswith('---'):
         return False
-    end = head.find("\n---", 3)
+    end = head.find('\n---', 3)
     return end > 0 and bool(_TYPE_INDEX.search(head[3:end]))
 
 
@@ -37,7 +38,7 @@ def secondary_indexes(mem_dir) -> List[Path]:
     d = Path(mem_dir)
     out: List[Path] = []
     try:
-        files = sorted(d.glob("*.md")) if d.is_dir() else []
+        files = sorted(d.glob('*.md')) if d.is_dir() else []
     except OSError:
         return out
     for f in files:
@@ -59,12 +60,12 @@ def all_index_text(mem_dir) -> str:
     parts = []
     for f in index_files(mem_dir):
         try:
-            parts.append(f.read_text(encoding="utf-8", errors="replace"))
+            parts.append(f.read_text(encoding='utf-8', errors='replace'))
         except OSError:
             continue
-    return "\n".join(parts)
+    return '\n'.join(parts)
 
 
 def listed(mem_dir, slug: str, text: str | None = None) -> bool:
     """True when facts/<slug>.md is listed in MEMORY.md or any secondary index."""
-    return f"facts/{slug}.md" in (all_index_text(mem_dir) if text is None else text)
+    return f'facts/{slug}.md' in (all_index_text(mem_dir) if text is None else text)

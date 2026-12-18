@@ -1,4 +1,5 @@
 """Real view/source service with an inert synthetic CLI observer; no native query."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import hashlib
@@ -35,7 +36,11 @@ class ViewObservationTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCa
         binary = self.observe_binary()
         with patch.object(selection, '_read_stable', wraps=selection._read_stable) as read:
             resolved = subject.load_current(self.owner, self.comparison['id'], 'baseline')
-        reads = [call for call in read.call_args_list if call.args[0] == binary and call.kwargs.get('digest')]
+        reads = [
+            call
+            for call in read.call_args_list
+            if call.args[0] == binary and call.kwargs.get('digest')
+        ]
         self.assertEqual(len(reads), 2)
         self.assertEqual(self.host.selected_engine.call_count, 12)
         self.assertEqual(hashlib.sha256(resolved.content).hexdigest(), self.proposal['base_hash'])
@@ -45,6 +50,7 @@ class ViewObservationTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCa
         self.freeze(subject)
         binary = self.observe_binary()
         import improvement_views as views
+
         capture, calls = views.capture_sources, 0
 
         def changed(*args, **kwargs):
@@ -55,8 +61,10 @@ class ViewObservationTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCa
                 binary.write_bytes(b'Changed after all ordinary source capture checks')
             return result
 
-        with patch.object(views, 'capture_sources', side_effect=changed), \
-                self.assertRaisesRegex(ValueError, 'source_changed'):
+        with (
+            patch.object(views, 'capture_sources', side_effect=changed),
+            self.assertRaisesRegex(ValueError, 'source_changed'),
+        ):
             subject.load_current(self.owner, self.comparison['id'], 'baseline')
         self.assertEqual(calls, 2)
 

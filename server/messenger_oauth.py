@@ -22,6 +22,7 @@ Pending logins live in memory for 15 minutes and are keyed by an unguessable `st
 token never leaves this module or the server; results carry Page ids, names and pictures only.
 Endpoints are configurable (`NAOTA_FACEBOOK_WEB`) so tests can point the login address elsewhere.
 """
+
 from __future__ import annotations
 
 import os
@@ -36,20 +37,28 @@ import httpx
 import localefmt
 from messenger_bot import GRAPH, GRAPH_VERSION, _explain_error, appsecret_proof
 
-CALLBACK_PATH = "/messenger/oauth/callback"
-PRIVACY_PATH = "/messenger/privacy"
+CALLBACK_PATH = '/messenger/oauth/callback'
+PRIVACY_PATH = '/messenger/privacy'
 TTL = 15 * 60
 # Messaging, the Page list, the webhook subscription, Page comments (read, reply) and posting
 # (`pages_manage_posts`: the Facebook Pages tools reuse this connection). `business_management` lets Pages owned
 # through a Business portfolio show up in the list.
-SCOPES = ("pages_show_list", "pages_messaging", "pages_manage_metadata", "pages_read_engagement",
-          "pages_read_user_content", "pages_manage_engagement", "pages_manage_posts", "business_management")
+SCOPES = (
+    'pages_show_list',
+    'pages_messaging',
+    'pages_manage_metadata',
+    'pages_read_engagement',
+    'pages_read_user_content',
+    'pages_manage_engagement',
+    'pages_manage_posts',
+    'business_management',
+)
 # Instagram, only when the owner ticks it: a Meta app without the Instagram use case refuses the whole
 # login over a scope it does not know, so the Page connection must never depend on it.
-IG_SCOPES = ("instagram_basic", "instagram_manage_messages", "instagram_manage_comments")
+IG_SCOPES = ('instagram_basic', 'instagram_manage_messages', 'instagram_manage_comments')
 # Post and Page insights (reach, saves, clicks), only when the owner ticks it, for the same reason: a Meta
 # app that has not added `read_insights` refuses the whole login over it.
-INSIGHTS_SCOPES = ("read_insights",)
+INSIGHTS_SCOPES = ('read_insights',)
 
 _lock = threading.Lock()
 _pending: Dict[str, Dict[str, Any]] = {}
@@ -60,72 +69,113 @@ def _c(vi: str, en: str) -> str:
 
 
 def _web() -> str:
-    return (os.environ.get("NAOTA_FACEBOOK_WEB") or "https://www.facebook.com").rstrip("/")
+    return (os.environ.get('NAOTA_FACEBOOK_WEB') or 'https://www.facebook.com').rstrip('/')
 
 
 def _purge(now: float = 0.0) -> None:
     now = now or time.time()
     with _lock:
-        for k in [k for k, v in _pending.items() if now - v.get("created", 0) > TTL]:
+        for k in [k for k, v in _pending.items() if now - v.get('created', 0) > TTL]:
             _pending.pop(k, None)
 
 
 def _err(d: dict, fallback: str) -> str:
-    e = (d or {}).get("error") or {}
-    return _explain_error(e.get("code"), e.get("message") or fallback, e.get("error_subcode"))
+    e = (d or {}).get('error') or {}
+    return _explain_error(e.get('code'), e.get('message') or fallback, e.get('error_subcode'))
 
 
 def check_input(app_id: str, app_secret: str) -> str:
     """'' when the App ID and App secret look right, else the error to show."""
-    if not str(app_id or "").strip().isdigit():
-        return _c("App ID phải là dãy số.", "The App ID must be digits.")
-    if len(str(app_secret or "").strip()) != 32:
-        return _c("App secret phải đủ 32 ký tự.", "The App secret must be 32 characters.")
-    return ""
+    if not str(app_id or '').strip().isdigit():
+        return _c('App ID phải là dãy số.', 'The App ID must be digits.')
+    if len(str(app_secret or '').strip()) != 32:
+        return _c('App secret phải đủ 32 ký tự.', 'The App secret must be 32 characters.')
+    return ''
 
 
-def login_url(app_id: str, redirect_uri: str, state: str, instagram: bool = False, insights: bool = False) -> str:
+def login_url(
+    app_id: str, redirect_uri: str, state: str, instagram: bool = False, insights: bool = False
+) -> str:
     scopes = SCOPES + (IG_SCOPES if instagram else ()) + (INSIGHTS_SCOPES if insights else ())
-    q = {"client_id": app_id, "redirect_uri": redirect_uri, "state": state, "response_type": "code",
-         "scope": ",".join(scopes), "auth_type": "rerequest"}
-    return f"{_web()}/{GRAPH_VERSION}/dialog/oauth?" + urlencode(q)
+    q = {
+        'client_id': app_id,
+        'redirect_uri': redirect_uri,
+        'state': state,
+        'response_type': 'code',
+        'scope': ','.join(scopes),
+        'auth_type': 'rerequest',
+    }
+    return f'{_web()}/{GRAPH_VERSION}/dialog/oauth?' + urlencode(q)
 
 
-async def start(app_id: str, app_secret: str, redirect_uri: str, brain: str = "", label: str = "",
-                client=None, instagram: bool = False, insights: bool = False) -> dict:
+async def start(
+    app_id: str,
+    app_secret: str,
+    redirect_uri: str,
+    brain: str = '',
+    label: str = '',
+    client=None,
+    instagram: bool = False,
+    insights: bool = False,
+) -> dict:
     """Check the app credentials, open a pending login. {"ok", "url", "state"} or {"ok": False, "error"}."""
-    app_id, app_secret = str(app_id or "").strip(), str(app_secret or "").strip()
+    app_id, app_secret = str(app_id or '').strip(), str(app_secret or '').strip()
     bad = check_input(app_id, app_secret)
     if bad:
-        return {"ok": False, "error": bad}
-    if not str(redirect_uri or "").startswith("https://"):
-        return {"ok": False, "error": _c(
-            "Naota cần địa chỉ HTTPS (Cài đặt, Truy cập từ xa) và bạn phải mở Naota bằng địa chỉ đó.",
-            "Naota needs an HTTPS address (Settings, Remote access) and you must open Naota through it.")}
+        return {'ok': False, 'error': bad}
+    if not str(redirect_uri or '').startswith('https://'):
+        return {
+            'ok': False,
+            'error': _c(
+                'Naota cần địa chỉ HTTPS (Cài đặt, Truy cập từ xa) và bạn phải mở Naota bằng địa chỉ đó.',
+                'Naota needs an HTTPS address (Settings, Remote access) and you must open Naota through it.',
+            ),
+        }
     own = client is None
     client = client or httpx.AsyncClient(timeout=20)
     try:
-        r = await client.get(f"{GRAPH}/{app_id}", params={"fields": "id,name",
-                                                           "access_token": f"{app_id}|{app_secret}"})
+        r = await client.get(
+            f'{GRAPH}/{app_id}',
+            params={'fields': 'id,name', 'access_token': f'{app_id}|{app_secret}'},
+        )
         d = r.json() or {}
     except Exception as e:
-        return {"ok": False, "error": _c(f"Không nối được Meta: {e}", f"Could not reach Meta: {e}")}
+        return {'ok': False, 'error': _c(f'Không nối được Meta: {e}', f'Could not reach Meta: {e}')}
     finally:
         if own:
             await client.aclose()
-    if d.get("error") or str(d.get("id") or "") != app_id:
-        return {"ok": False, "error": _c("App ID hoặc App secret không đúng. Chép lại cả hai ở Cài đặt ứng dụng, "
-                                         "Thông tin cơ bản của app Meta.",
-                                         "The App ID or App secret is wrong. Copy both again from App settings, "
-                                         "Basic of the Meta app.")}
+    if d.get('error') or str(d.get('id') or '') != app_id:
+        return {
+            'ok': False,
+            'error': _c(
+                'App ID hoặc App secret không đúng. Chép lại cả hai ở Cài đặt ứng dụng, '
+                'Thông tin cơ bản của app Meta.',
+                'The App ID or App secret is wrong. Copy both again from App settings, '
+                'Basic of the Meta app.',
+            ),
+        }
     _purge()
     state = secrets.token_urlsafe(24)
     with _lock:
-        _pending[state] = {"created": time.time(), "status": "pending", "app_id": app_id, "app_secret": app_secret,
-                           "app_name": str(d.get("name") or ""), "redirect_uri": redirect_uri,
-                           "brain": str(brain or ""), "label": str(label or ""), "pages": [], "error": "",
-                           "instagram": bool(instagram), "insights": bool(insights)}
-    return {"ok": True, "state": state, "url": login_url(app_id, redirect_uri, state, bool(instagram), bool(insights))}
+        _pending[state] = {
+            'created': time.time(),
+            'status': 'pending',
+            'app_id': app_id,
+            'app_secret': app_secret,
+            'app_name': str(d.get('name') or ''),
+            'redirect_uri': redirect_uri,
+            'brain': str(brain or ''),
+            'label': str(label or ''),
+            'pages': [],
+            'error': '',
+            'instagram': bool(instagram),
+            'insights': bool(insights),
+        }
+    return {
+        'ok': True,
+        'state': state,
+        'url': login_url(app_id, redirect_uri, state, bool(instagram), bool(insights)),
+    }
 
 
 def _set(state: str, **kw) -> None:
@@ -134,85 +184,139 @@ def _set(state: str, **kw) -> None:
             _pending[state].update(kw)
 
 
-async def callback(state: str, code: str, error: str = "", error_description: str = "", client=None) -> dict:
+async def callback(
+    state: str, code: str, error: str = '', error_description: str = '', client=None
+) -> dict:
     """Facebook sent the browser back. {"ok", "pages"} or {"ok": False, "error"}; the dashboard
     reads the same outcome through `result(state)`."""
     _purge()
     with _lock:
-        p = dict(_pending.get(str(state or "")) or {})
+        p = dict(_pending.get(str(state or '')) or {})
     if not p:
-        return {"ok": False, "error": _c("Phiên đăng nhập đã hết hạn. Quay lại Naota bấm Đăng nhập Facebook lần nữa.",
-                                         "This sign-in expired. Go back to Naota and click Log in with Facebook again.")}
+        return {
+            'ok': False,
+            'error': _c(
+                'Phiên đăng nhập đã hết hạn. Quay lại Naota bấm Đăng nhập Facebook lần nữa.',
+                'This sign-in expired. Go back to Naota and click Log in with Facebook again.',
+            ),
+        }
     if error or not code:
-        msg = error_description or error or _c("Facebook không trả mã đăng nhập.", "Facebook returned no sign-in code.")
-        if error == "access_denied":
-            msg = _c("Bạn đã bấm Huỷ trên Facebook.", "You cancelled on Facebook.")
-        _set(state, status="error", error=msg)
-        return {"ok": False, "error": msg}
+        msg = (
+            error_description
+            or error
+            or _c('Facebook không trả mã đăng nhập.', 'Facebook returned no sign-in code.')
+        )
+        if error == 'access_denied':
+            msg = _c('Bạn đã bấm Huỷ trên Facebook.', 'You cancelled on Facebook.')
+        _set(state, status='error', error=msg)
+        return {'ok': False, 'error': msg}
     own = client is None
     client = client or httpx.AsyncClient(timeout=25)
     try:
-        r = await client.get(f"{GRAPH}/oauth/access_token", params={
-            "client_id": p["app_id"], "client_secret": p["app_secret"], "redirect_uri": p["redirect_uri"],
-            "code": code})
+        r = await client.get(
+            f'{GRAPH}/oauth/access_token',
+            params={
+                'client_id': p['app_id'],
+                'client_secret': p['app_secret'],
+                'redirect_uri': p['redirect_uri'],
+                'code': code,
+            },
+        )
         d = r.json() or {}
-        short = str(d.get("access_token") or "")
+        short = str(d.get('access_token') or '')
         if not short:
-            msg = _c("Không đổi được mã đăng nhập: ", "Could not exchange the sign-in code: ") + _err(d, "exchange failed")
-            _set(state, status="error", error=msg)
-            return {"ok": False, "error": msg}
-        r = await client.get(f"{GRAPH}/oauth/access_token", params={
-            "grant_type": "fb_exchange_token", "client_id": p["app_id"], "client_secret": p["app_secret"],
-            "fb_exchange_token": short})
+            msg = _c(
+                'Không đổi được mã đăng nhập: ', 'Could not exchange the sign-in code: '
+            ) + _err(d, 'exchange failed')
+            _set(state, status='error', error=msg)
+            return {'ok': False, 'error': msg}
+        r = await client.get(
+            f'{GRAPH}/oauth/access_token',
+            params={
+                'grant_type': 'fb_exchange_token',
+                'client_id': p['app_id'],
+                'client_secret': p['app_secret'],
+                'fb_exchange_token': short,
+            },
+        )
         d = r.json() or {}
-        user_token = str(d.get("access_token") or "")
+        user_token = str(d.get('access_token') or '')
         if not user_token:
             # Never fall back to the short-lived token: Page tokens read with it expire within hours.
-            msg = _c("Không đổi được sang mã dài hạn: ", "Could not get a long-lived token: ") + _err(d, "exchange failed")
-            _set(state, status="error", error=msg)
-            return {"ok": False, "error": msg}
-        fields = "id,name,picture{url}" + (",instagram_business_account{id,username}" if p.get("instagram") else "")
-        r = await client.get(f"{GRAPH}/me/accounts", params={
-            "fields": fields, "limit": 100, "access_token": user_token,
-            "appsecret_proof": appsecret_proof(user_token, p["app_secret"])})
+            msg = _c(
+                'Không đổi được sang mã dài hạn: ', 'Could not get a long-lived token: '
+            ) + _err(d, 'exchange failed')
+            _set(state, status='error', error=msg)
+            return {'ok': False, 'error': msg}
+        fields = 'id,name,picture{url}' + (
+            ',instagram_business_account{id,username}' if p.get('instagram') else ''
+        )
+        r = await client.get(
+            f'{GRAPH}/me/accounts',
+            params={
+                'fields': fields,
+                'limit': 100,
+                'access_token': user_token,
+                'appsecret_proof': appsecret_proof(user_token, p['app_secret']),
+            },
+        )
         d = r.json() or {}
     except Exception as e:
-        msg = _c(f"Không nối được Meta: {e}", f"Could not reach Meta: {e}")
-        _set(state, status="error", error=msg)
-        return {"ok": False, "error": msg}
+        msg = _c(f'Không nối được Meta: {e}', f'Could not reach Meta: {e}')
+        _set(state, status='error', error=msg)
+        return {'ok': False, 'error': msg}
     finally:
         if own:
             await client.aclose()
-    if d.get("error"):
-        msg = _err(d, "page list failed")
-        _set(state, status="error", error=msg)
-        return {"ok": False, "error": msg}
-    pages = [{"id": str(x.get("id") or ""), "name": str(x.get("name") or ""),
-              "picture": str(((x.get("picture") or {}).get("data") or {}).get("url") or ""),
-              "ig_username": str((x.get("instagram_business_account") or {}).get("username") or "")}
-             for x in (d.get("data") or []) if str(x.get("id") or "").isdigit()]
+    if d.get('error'):
+        msg = _err(d, 'page list failed')
+        _set(state, status='error', error=msg)
+        return {'ok': False, 'error': msg}
+    pages = [
+        {
+            'id': str(x.get('id') or ''),
+            'name': str(x.get('name') or ''),
+            'picture': str(((x.get('picture') or {}).get('data') or {}).get('url') or ''),
+            'ig_username': str((x.get('instagram_business_account') or {}).get('username') or ''),
+        }
+        for x in (d.get('data') or [])
+        if str(x.get('id') or '').isdigit()
+    ]
     if not pages:
-        msg = _c("Tài khoản này không quản lý Fanpage nào, hoặc bạn chưa tick Trang nào lúc đăng nhập. Bấm Đăng nhập "
-                 "Facebook lại và chọn đúng Trang.",
-                 "This account manages no Page, or no Page was ticked while signing in. Log in with Facebook again "
-                 "and pick the right Pages.")
-        _set(state, status="error", error=msg)
-        return {"ok": False, "error": msg}
-    _set(state, status="ready", pages=pages, user_token=user_token)
-    return {"ok": True, "pages": pages}
+        msg = _c(
+            'Tài khoản này không quản lý Fanpage nào, hoặc bạn chưa tick Trang nào lúc đăng nhập. Bấm Đăng nhập '
+            'Facebook lại và chọn đúng Trang.',
+            'This account manages no Page, or no Page was ticked while signing in. Log in with Facebook again '
+            'and pick the right Pages.',
+        )
+        _set(state, status='error', error=msg)
+        return {'ok': False, 'error': msg}
+    _set(state, status='ready', pages=pages, user_token=user_token)
+    return {'ok': True, 'pages': pages}
 
 
 def result(state: str) -> dict:
     """What the dashboard polls: status pending / ready / error, the Pages, never the token."""
     _purge()
     with _lock:
-        p = _pending.get(str(state or ""))
+        p = _pending.get(str(state or ''))
         if not p:
-            return {"ok": False, "status": "expired",
-                    "error": _c("Phiên đăng nhập đã hết hạn, bấm Đăng nhập Facebook lần nữa.",
-                                "This sign-in expired, click Log in with Facebook again.")}
-        return {"ok": True, "status": p["status"], "error": p.get("error", ""), "app_id": p["app_id"],
-                "app_name": p.get("app_name", ""), "pages": list(p.get("pages") or [])}
+            return {
+                'ok': False,
+                'status': 'expired',
+                'error': _c(
+                    'Phiên đăng nhập đã hết hạn, bấm Đăng nhập Facebook lần nữa.',
+                    'This sign-in expired, click Log in with Facebook again.',
+                ),
+            }
+        return {
+            'ok': True,
+            'status': p['status'],
+            'error': p.get('error', ''),
+            'app_id': p['app_id'],
+            'app_name': p.get('app_name', ''),
+            'pages': list(p.get('pages') or []),
+        }
 
 
 def take(state: str) -> dict:
@@ -220,26 +324,27 @@ def take(state: str) -> dict:
     The login stays until `forget` so a Page that failed can be retried in the same session."""
     _purge()
     with _lock:
-        p = _pending.get(str(state or ""))
-        if not p or p.get("status") != "ready":
+        p = _pending.get(str(state or ''))
+        if not p or p.get('status') != 'ready':
             return {}
         return dict(p)
 
 
 def forget(state: str) -> None:
     with _lock:
-        _pending.pop(str(state or ""), None)
+        _pending.pop(str(state or ''), None)
 
 
-def privacy_html(brand: str = "NAOTA", pages=()) -> str:
+def privacy_html(brand: str = 'NAOTA', pages=()) -> str:
     """A plain privacy policy page Meta accepts as the app's Privacy Policy URL and User data deletion
     instructions URL, served by this Naota itself so the owner can switch the app to Live. Both
     languages on one page: Meta's reviewers and the Page's customers may read either."""
     import html as h
-    b = h.escape(str(brand or "NAOTA"))
-    names = ", ".join(h.escape(str(n)) for n in pages if str(n or "").strip())
-    on_vi = f" của {names}" if names else ""
-    on_en = f" of {names}" if names else ""
+
+    b = h.escape(str(brand or 'NAOTA'))
+    names = ', '.join(h.escape(str(n)) for n in pages if str(n or '').strip())
+    on_vi = f' của {names}' if names else ''
+    on_en = f' of {names}' if names else ''
     return f"""<!doctype html><html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{b} - Privacy</title>
 <style>body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:18px;line-height:1.65;

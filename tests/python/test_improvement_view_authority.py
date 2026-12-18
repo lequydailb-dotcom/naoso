@@ -1,4 +1,5 @@
 """Disposable actual file/owner authority integration for immutable skill views."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import json
@@ -22,9 +23,16 @@ def restore_native_dacl(path, original_hash):
     """Snapshot/restore only this owned temporary file's DACL, without /restore privilege."""
     import ctypes
     from ctypes import wintypes
+
     api = ctypes.WinDLL('advapi32', use_last_error=True)
     get = api.GetFileSecurityW
-    get.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    get.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
     get.restype = wintypes.BOOL
     size = wintypes.DWORD()
     get(str(path), 7, None, 0, ctypes.byref(size))
@@ -35,7 +43,11 @@ def restore_native_dacl(path, original_hash):
         raise ctypes.WinError(ctypes.get_last_error())
     control, revision = wintypes.WORD(), wintypes.DWORD()
     read_control = api.GetSecurityDescriptorControl
-    read_control.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+    read_control.argtypes = [
+        wintypes.LPVOID,
+        ctypes.POINTER(wintypes.WORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
     read_control.restype = wintypes.BOOL
     if not read_control(descriptor, ctypes.byref(control), ctypes.byref(revision)):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -62,7 +74,11 @@ class FileAuthorityTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
         if os.name == 'nt':
             original_acl = _acl_hash(path)
             self.addCleanup(restore_native_dacl(path, original_acl))
-            subprocess.run(['icacls', str(path), '/grant', '*S-1-5-32-545:(R)'], check=True, capture_output=True)
+            subprocess.run(
+                ['icacls', str(path), '/grant', '*S-1-5-32-545:(R)'],
+                check=True,
+                capture_output=True,
+            )
             self.assertNotEqual(_acl_hash(path), original_acl, 'Actual Windows DACL did not change')
         else:
             mode = stat.S_IMODE(path.stat().st_mode)
@@ -72,7 +88,9 @@ class FileAuthorityTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
         with self.assertRaises((IM.ConflictError, PermissionError, IA.SourceError)):
             subject.load_current(self.owner, self.comparison['id'], 'candidate')
 
-    async def test_parent_directory_replacement_is_detected_even_with_same_file_inode_and_bytes(self):
+    async def test_parent_directory_replacement_is_detected_even_with_same_file_inode_and_bytes(
+        self,
+    ):
         subject = self.views_service()
         self.freeze(subject)
         path, root = self.f.f.f.skill, self.f.f.f.root.resolve()
@@ -108,7 +126,11 @@ class FileAuthorityTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
         self.addCleanup(restore)
         if os.name == 'nt':
             with patch.object(subprocess, 'Popen', _REAL_POPEN):
-                _REAL_RUN(['cmd.exe', '/c', 'mklink', '/J', str(directory), str(moved)], check=True, capture_output=True)
+                _REAL_RUN(
+                    ['cmd.exe', '/c', 'mklink', '/J', str(directory), str(moved)],
+                    check=True,
+                    capture_output=True,
+                )
             self.assertTrue(directory.is_junction())
         else:
             directory.symlink_to(moved, target_is_directory=True)
@@ -128,7 +150,9 @@ class FileAuthorityTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
             other_skill.write_bytes(self.f.f.f.skill.read_bytes())
             self.assertNotEqual(other.stat().st_ino, brain.stat().st_ino)
         foreign = Principal('owner', 'owner', str(other))
-        with patch.object(self.assets.blobs, 'read', side_effect=AssertionError('Foreign brain cannot decrypt')):
+        with patch.object(
+            self.assets.blobs, 'read', side_effect=AssertionError('Foreign brain cannot decrypt')
+        ):
             self.assertIsNone(subject.read_existing(foreign, self.comparison['id']))
             with self.assertRaises(PermissionError):
                 subject.load_current(foreign, self.comparison['id'], 'candidate')
@@ -146,24 +170,38 @@ class FileAuthorityTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
                 change()
             return digest
 
-        with patch.object(self.assets.blobs, 'write', side_effect=mutate), \
-                self.assertRaises((IM.ConflictError, PermissionError, IA.SourceError)):
+        with (
+            patch.object(self.assets.blobs, 'write', side_effect=mutate),
+            self.assertRaises((IM.ConflictError, PermissionError, IA.SourceError)),
+        ):
             self.freeze(subject, generation=generation)
         self.assertTrue(changed)
         self.assertEqual(self.counts(), counts)
         self.assertEqual(self.generation(), generation)
 
     async def test_revocation_during_binding_write_leaves_no_pair_or_new_call(self):
-        self.deny_during_binding_write(lambda: self.host.revoke(self.owner, 'association-experiment',
-            expected_generation=1, event_key='views-revoke-during-binding-write'))
+        self.deny_during_binding_write(
+            lambda: self.host.revoke(
+                self.owner,
+                'association-experiment',
+                expected_generation=1,
+                event_key='views-revoke-during-binding-write',
+            )
+        )
 
     async def test_disabling_canonical_source_during_binding_write_leaves_no_pair(self):
-        self.deny_during_binding_write(lambda: (Path(self.owner.brain_id) / 'skills' / '.disabled' / 'report').mkdir(parents=True))
+        self.deny_during_binding_write(
+            lambda: (Path(self.owner.brain_id) / 'skills' / '.disabled' / 'report').mkdir(
+                parents=True
+            )
+        )
 
     async def test_protected_owner_source_change_during_manifest_read_is_rejected(self):
         subject = self.views_service()
         self.freeze(subject)
-        digest = subject.read_existing(self.owner, self.comparison['id'])['views']['baseline']['manifest_hash']
+        digest = subject.read_existing(self.owner, self.comparison['id'])['views']['baseline'][
+            'manifest_hash'
+        ]
         read, changed = self.assets.blobs.read, False
 
         def mutate(brain, reference):
@@ -171,10 +209,15 @@ class FileAuthorityTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
             raw = read(brain, reference)
             if reference == digest and not changed:
                 changed = True
-                self.f.f.f.protected.write_bytes(b'Changed actual owner instructions during view read.\n')
+                self.f.f.f.protected.write_bytes(
+                    b'Changed actual owner instructions during view read.\n'
+                )
             return raw
 
-        with patch.object(self.assets.blobs, 'read', side_effect=mutate), self.assertRaises((IM.ConflictError, PermissionError)):
+        with (
+            patch.object(self.assets.blobs, 'read', side_effect=mutate),
+            self.assertRaises((IM.ConflictError, PermissionError)),
+        ):
             subject.load_current(self.owner, self.comparison['id'], 'candidate')
         self.assertTrue(changed)
 
@@ -182,17 +225,44 @@ class FileAuthorityTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
         from improvement_claude import ClaudeTrialAdapter
         from improvement_experiment_admission import ExperimentAdmission
         from improvement_experiment_protocol import matrix_cell
-        matrix = json.loads(self.assets.blobs.read(self.owner.brain_id, self.comparison['matrix_blob_hash']))
-        position = next(index for index in range(self.comparison['cell_count']) if matrix_cell(matrix, index)['variant'] == 'baseline')
-        with patch.object(ClaudeTrialAdapter, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}):
-            admitted = ExperimentAdmission(self.f.plans).admit(self.owner, self.comparison['experiment_id'], self.comparison['id'],
-                position, expected_generation=self.generation(), event_key='views-actual-legacy-baseline-slot')
+
+        matrix = json.loads(
+            self.assets.blobs.read(self.owner.brain_id, self.comparison['matrix_blob_hash'])
+        )
+        position = next(
+            index
+            for index in range(self.comparison['cell_count'])
+            if matrix_cell(matrix, index)['variant'] == 'baseline'
+        )
+        with patch.object(
+            ClaudeTrialAdapter,
+            'verify',
+            return_value={'supported': True, 'capability_hash': 'c' * 64},
+        ):
+            admitted = ExperimentAdmission(self.f.plans).admit(
+                self.owner,
+                self.comparison['experiment_id'],
+                self.comparison['id'],
+                position,
+                expected_generation=self.generation(),
+                event_key='views-actual-legacy-baseline-slot',
+            )
         with closing(self.assets.store._conn()) as connection:
-            self.assertIsNotNone(connection.execute('SELECT 1 FROM improvement_experiment_trial_links WHERE trial_id=?',
-                (admitted.trial_id,)).fetchone())
+            self.assertIsNotNone(
+                connection.execute(
+                    'SELECT 1 FROM improvement_experiment_trial_links WHERE trial_id=?',
+                    (admitted.trial_id,),
+                ).fetchone()
+            )
         subject, counts = self.views_service(), self.counts()
-        with patch.object(self.assets.blobs, 'read', side_effect=AssertionError('Legacy cell must deny before decryption')), \
-                self.assertRaisesRegex(IM.ConflictError, 'runtime_already_started'):
+        with (
+            patch.object(
+                self.assets.blobs,
+                'read',
+                side_effect=AssertionError('Legacy cell must deny before decryption'),
+            ),
+            self.assertRaisesRegex(IM.ConflictError, 'runtime_already_started'),
+        ):
             self.freeze(subject)
         self.assertEqual(self.counts(), counts)
 
@@ -212,14 +282,23 @@ class OwnerMeaningTests(MeaningFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.counts(), counts)
         evidence = self.semantic_subject.current_evidence(self.owner, self.proposal['id'])
         key = 'views-synthetic-exact-owner-meaning'
-        self.semantic_subject.arbitrate(self.owner, self.proposal['id'], evidence['receipt_id'], verdict='pass',
+        self.semantic_subject.arbitrate(
+            self.owner,
+            self.proposal['id'],
+            evidence['receipt_id'],
+            verdict='pass',
             reason='Synthetic disposable owner meaning fixture; no business or live acceptance.',
-            expected_binding_hash=evidence['binding_hash'], expected_generation=self.generation(), event_key=key)
+            expected_binding_hash=evidence['binding_hash'],
+            expected_generation=self.generation(),
+            event_key=key,
+        )
         self.freeze(subject)
         resolved = subject.load_current(self.owner, self.comparison['id'], 'candidate')
         self.assertEqual(resolved.manifest['semantic']['owner_event_key'], key)
         current = self.semantic_subject.current_evidence(self.owner, self.proposal['id'])
-        self.assertEqual((current['assessment']['verdict'], current['verdict']), ('owner_required', 'unknown'))
+        self.assertEqual(
+            (current['assessment']['verdict'], current['verdict']), ('owner_required', 'unknown')
+        )
         self.assertEqual(self.counts()[-1], counts[-1])
 
 
@@ -229,9 +308,16 @@ class NegativeMeaningTests(MeaningFixture, unittest.IsolatedAsyncioTestCase):
     async def test_actual_negative_model_assessment_cannot_be_erased_by_owner_pass(self):
         subject, counts = self.views_service(), self.counts()
         evidence = self.semantic_subject.current_evidence(self.owner, self.proposal['id'])
-        self.semantic_subject.arbitrate(self.owner, self.proposal['id'], evidence['receipt_id'], verdict='pass',
-            reason='Synthetic disagreement cannot erase a negative model assessment.', expected_binding_hash=evidence['binding_hash'],
-            expected_generation=self.generation(), event_key='views-owner-cannot-erase-model-negative')
+        self.semantic_subject.arbitrate(
+            self.owner,
+            self.proposal['id'],
+            evidence['receipt_id'],
+            verdict='pass',
+            reason='Synthetic disagreement cannot erase a negative model assessment.',
+            expected_binding_hash=evidence['binding_hash'],
+            expected_generation=self.generation(),
+            event_key='views-owner-cannot-erase-model-negative',
+        )
         with self.assertRaisesRegex(PermissionError, 'semantic_rejected'):
             self.freeze(subject)
         self.assertEqual(self.counts(), counts)
@@ -290,6 +376,7 @@ class DependencyFixture(sources.SourceFixture):
     def setUp(self):
         import test_improvement_host_snapshots as host
         from improvement_trial_context import ContextSource, capture_context
+
         capture = host.capture_source
 
         def with_reference(root, kind, slug, **kwargs):
@@ -307,7 +394,13 @@ class DependencyFixture(sources.SourceFixture):
         def context(fixture, principal, surface, targets):
             selected = [ContextSource('owner', Path(principal.brain_id), 'owner.md')]
             if self.grant_dependency:
-                selected.append(ContextSource('declared-checks', Path(principal.brain_id), 'skills/report/' + self.dependency_ref))
+                selected.append(
+                    ContextSource(
+                        'declared-checks',
+                        Path(principal.brain_id),
+                        'skills/report/' + self.dependency_ref,
+                    )
+                )
             return capture_context(selected, surface=surface, complete_plan=True)
 
         self.enterContext(patch.object(host, 'capture_source', side_effect=with_reference))
@@ -316,7 +409,9 @@ class DependencyFixture(sources.SourceFixture):
 
     def body_patch(self, replacement=None):
         if replacement is None:
-            replacement = 'Retain owner rules.\nCheck the subtotal.\nUse ' + self.dependency_ref + '\n'
+            replacement = (
+                'Retain owner rules.\nCheck the subtotal.\nUse ' + self.dependency_ref + '\n'
+            )
         return sources.SourceFixture.body_patch(self, replacement)
 
 
@@ -327,9 +422,13 @@ class GrantedDependencyTests(DependencyFixture, unittest.IsolatedAsyncioTestCase
         resolved = subject.load_current(self.owner, self.comparison['id'], 'candidate')
         evidence = self.semantic_subject.current_evidence(self.owner, self.proposal['id'])
         self.assertEqual(evidence['dependencies']['verdict'], 'pass')
-        self.assertEqual(resolved.manifest['semantic']['dependency_hash'], IM._hash(evidence['dependencies']))
+        self.assertEqual(
+            resolved.manifest['semantic']['dependency_hash'], IM._hash(evidence['dependencies'])
+        )
         self.assertEqual(len(resolved.manifest['assets']), 1)
-        (self.f.f.f.skill.parent / self.dependency_ref).write_bytes(b'Unreviewed dependency data change.\n')
+        (self.f.f.f.skill.parent / self.dependency_ref).write_bytes(
+            b'Unreviewed dependency data change.\n'
+        )
         with self.assertRaises((IM.ConflictError, PermissionError)):
             subject.load_current(self.owner, self.comparison['id'], 'candidate')
 
@@ -346,7 +445,10 @@ class UngrantedDependencyTests(DependencyFixture, unittest.IsolatedAsyncioTestCa
                 raise AssertionError('View resolver cannot follow an ungranted dependency')
             return read(path)
 
-        with patch.object(Path, 'read_bytes', guarded), self.assertRaisesRegex(PermissionError, 'dependencies_unresolved'):
+        with (
+            patch.object(Path, 'read_bytes', guarded),
+            self.assertRaisesRegex(PermissionError, 'dependencies_unresolved'),
+        ):
             self.freeze(subject)
         self.assertEqual(self.counts(), counts)
 

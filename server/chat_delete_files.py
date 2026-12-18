@@ -20,6 +20,7 @@ delete, `remove_unused` runs AFTER it, so "still mentioned" only sees the chats 
 
 Stdlib only. Never raises out of `remove_unused`: when in doubt every file is kept, and the sweep takes it later.
 """
+
 from __future__ import annotations
 
 import os
@@ -29,24 +30,24 @@ from pathlib import Path
 
 # The characters a staged name can hold (main.py `_sanitize_filename`), at most 255 of them. A space is one of them, so
 # a path written inside a sentence may run on into the next words; `_candidates` cuts it back to a real file.
-_NAME = re.compile(r"[\w\-. ()À-ỹ]{1,255}", re.UNICODE)
+_NAME = re.compile(r'[\w\-. ()À-ỹ]{1,255}', re.UNICODE)
 # The file is saved before the message that carries it, so its mtime is a little before the message time. A message
 # older than the file by more than this is about an earlier file that had the same name.
 SLACK_S = 60.0
 
 
 def _nfc(text: str) -> str:
-    return unicodedata.normalize("NFC", text or "")
+    return unicodedata.normalize('NFC', text or '')
 
 
 def _roots(staging) -> list:
     """The staging folder as a message may spell it: as configured and resolved, each with "/" and "\\"."""
     found = set()
     for root in {str(staging), str(Path(staging).resolve())}:
-        root = root.rstrip("/\\")
+        root = root.rstrip('/\\')
         if root:
-            found.add(_nfc(root) + "/")
-            found.add(_nfc(root) + "\\")
+            found.add(_nfc(root) + '/')
+            found.add(_nfc(root) + '\\')
     return sorted(found, key=len, reverse=True)
 
 
@@ -77,12 +78,12 @@ def _candidates(raw: str) -> list:
             out.append(name)
 
     add(raw)
-    add(raw.rstrip(" .)"))
+    add(raw.rstrip(' .)'))
     cut = raw
-    while " " in cut:
-        cut = cut.rsplit(" ", 1)[0]
+    while ' ' in cut:
+        cut = cut.rsplit(' ', 1)[0]
         add(cut)
-        add(cut.rstrip(" .)"))
+        add(cut.rstrip(' .)'))
     return out
 
 
@@ -146,7 +147,7 @@ def remove(found: dict) -> dict:
             continue
         n += 1
         b += st.st_size
-    return {"files": n, "bytes": b}
+    return {'files': n, 'bytes': b}
 
 
 def remove_unused(store, found: dict, staging, pending_texts=None) -> dict:
@@ -155,16 +156,16 @@ def remove_unused(store, found: dict, staging, pending_texts=None) -> dict:
     `store` is the SessionStore (`texts_mentioning`). `pending_texts` is a callable returning the texts of open
     background work (Kanban tasks, reminders, loops). Any error keeps every file. Never raises."""
     if not found:
-        return {"files": 0, "bytes": 0, "kept": 0}
+        return {'files': 0, 'bytes': 0, 'kept': 0}
     try:
         oldest = min(mtime for _path, mtime in found.values())
-        marker = Path(str(staging)).name or ".staging"
+        marker = Path(str(staging)).name or '.staging'
         others = list(store.texts_mentioning(marker, since=oldest - SLACK_S))
         if pending_texts is not None:
             others.extend((None, t) for t in pending_texts())
         keep = still_mentioned(found, others)
     except Exception:  # noqa: BLE001 - when in doubt keep every file; the sweep takes them later
-        return {"files": 0, "bytes": 0, "kept": len(found)}
+        return {'files': 0, 'bytes': 0, 'kept': len(found)}
     gone = remove({n: v for n, v in found.items() if n not in keep})
-    gone["kept"] = len(keep)
+    gone['kept'] = len(keep)
     return gone

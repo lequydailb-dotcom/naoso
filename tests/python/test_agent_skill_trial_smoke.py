@@ -1,4 +1,5 @@
 """Developer smoke gates never discover auth or query a model in these tests."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import json
@@ -9,74 +10,110 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = ROOT / "tools" / "run_agent_skill_trial_smoke.py"
+SCRIPT = ROOT / 'tools' / 'run_agent_skill_trial_smoke.py'
 
 
 class TrialSmokeTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(SCRIPT.is_file(), "Controlled synthetic feasibility smoke is missing")
-        self.root = Path(tempfile.mkdtemp(prefix="trial-smoke-test-"))
-        self.settings = self.root / "settings.json"
-        self.settings.write_text(json.dumps({"model": {"main": {"provider": "anthropic-cli", "model": "selected-model"},
-            "reasoning": "medium", "claude_auth": "subscription", "fast": False}}), encoding="utf-8")
-        self.cli = self.root / "unverified.exe"
-        self.cli.write_bytes(b"not a verified executable")
+        self.assertTrue(SCRIPT.is_file(), 'Controlled synthetic feasibility smoke is missing')
+        self.root = Path(tempfile.mkdtemp(prefix='trial-smoke-test-'))
+        self.settings = self.root / 'settings.json'
+        self.settings.write_text(
+            json.dumps(
+                {
+                    'model': {
+                        'main': {'provider': 'anthropic-cli', 'model': 'selected-model'},
+                        'reasoning': 'medium',
+                        'claude_auth': 'subscription',
+                        'fast': False,
+                    }
+                }
+            ),
+            encoding='utf-8',
+        )
+        self.cli = self.root / 'unverified.exe'
+        self.cli.write_bytes(b'not a verified executable')
 
     def command(self, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=30
+        )
 
     def arguments(self, output=None):
-        return ["--settings", str(self.settings), "--cli", str(self.cli), "--output-root", str(output or self.root / "output")]
+        return [
+            '--settings',
+            str(self.settings),
+            '--cli',
+            str(self.cli),
+            '--output-root',
+            str(output or self.root / 'output'),
+        ]
 
     def test_unverified_binary_is_unavailable_without_auth_query_or_trial_reservation(self):
         result = self.command(*self.arguments())
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
-        self.assertEqual(report["status"], "unavailable")
-        self.assertFalse(report["inference_attempted"])
-        self.assertIsNone(report["trial"])
-        self.assertEqual(report["requested"]["model"], "selected-model")
-        self.assertEqual(report["requested"]["reasoning"], "medium")
-        self.assertFalse((self.root / "output" / "state" / "resonance.sqlite3").exists())
-        self.assertEqual(self.cli.read_bytes(), b"not a verified executable")
+        self.assertEqual(report['status'], 'unavailable')
+        self.assertFalse(report['inference_attempted'])
+        self.assertIsNone(report['trial'])
+        self.assertEqual(report['requested']['model'], 'selected-model')
+        self.assertEqual(report['requested']['reasoning'], 'medium')
+        self.assertFalse((self.root / 'output' / 'state' / 'resonance.sqlite3').exists())
+        self.assertEqual(self.cli.read_bytes(), b'not a verified executable')
 
     def test_cli_is_closed_and_all_host_paths_are_explicit_absolute(self):
-        for extra in (["--model", "override"], ["--reasoning", "max"], ["--provider", "fallback"],
-                      ["--fake"], ["--li"], ["--timeout-seconds", "301"], ["--timeout-seconds", "0"]):
+        for extra in (
+            ['--model', 'override'],
+            ['--reasoning', 'max'],
+            ['--provider', 'fallback'],
+            ['--fake'],
+            ['--li'],
+            ['--timeout-seconds', '301'],
+            ['--timeout-seconds', '0'],
+        ):
             with self.subTest(extra=extra):
                 self.assertNotEqual(self.command(*self.arguments(), *extra).returncode, 0)
         relative = self.arguments()
-        relative[1] = "settings.json"
+        relative[1] = 'settings.json'
         self.assertNotEqual(self.command(*relative).returncode, 0)
-        self.assertFalse((self.root / "output").exists())
+        self.assertFalse((self.root / 'output').exists())
 
     def test_existing_output_is_never_reused_or_overwritten(self):
-        output = self.root / "existing"
+        output = self.root / 'existing'
         output.mkdir()
-        marker = output / "keep.txt"
-        marker.write_text("owned history", encoding="utf-8")
+        marker = output / 'keep.txt'
+        marker.write_text('owned history', encoding='utf-8')
         result = self.command(*self.arguments(output))
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(marker.read_text(encoding="utf-8"), "owned history")
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'owned history')
         self.assertEqual(list(output.iterdir()), [marker])
 
     def test_sensitive_selection_is_unavailable_and_never_echoed_to_report(self):
-        secret = "sk-" + "a" * 40
-        self.settings.write_text(json.dumps({"model": {"main": {"provider": "anthropic-cli", "model": secret},
-            "reasoning": "medium"}}), encoding="utf-8")
+        secret = 'sk-' + 'a' * 40
+        self.settings.write_text(
+            json.dumps(
+                {
+                    'model': {
+                        'main': {'provider': 'anthropic-cli', 'model': secret},
+                        'reasoning': 'medium',
+                    }
+                }
+            ),
+            encoding='utf-8',
+        )
         result = self.command(*self.arguments())
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
-        self.assertEqual(report["status"], "unavailable")
+        self.assertEqual(report['status'], 'unavailable')
         self.assertNotIn(secret, result.stdout)
-        self.assertNotIn(secret, (self.root / "output" / "report.json").read_text(encoding="utf-8"))
+        self.assertNotIn(secret, (self.root / 'output' / 'report.json').read_text(encoding='utf-8'))
 
-    @unittest.skipUnless(os.name == "nt", "Windows legacy path budget")
+    @unittest.skipUnless(os.name == 'nt', 'Windows legacy path budget')
     def test_deep_output_is_rejected_before_creation_selection_or_native_verification(self):
         # The retained developer run failed at this actual output-root depth.
-        units = len(str(self.root).encode("utf-16-le")) // 2
-        output = self.root / ("x" * (153 - units - 1))
-        self.assertEqual(len(str(output).encode("utf-16-le")) // 2, 153)
+        units = len(str(self.root).encode('utf-16-le')) // 2
+        output = self.root / ('x' * (153 - units - 1))
+        self.assertEqual(len(str(output).encode('utf-16-le')) // 2, 153)
         body = """
 def forbidden(*args,**kwargs):raise AssertionError('deep output reached selection or native verification')
 smoke._selection_module=forbidden
@@ -84,12 +121,12 @@ smoke._adapter_type=forbidden
 code=smoke.main(ARGS)
 assert code==2
 assert not Path(OUTPUT).exists()
-""".replace("ARGS", repr(self.arguments(output))).replace("OUTPUT", repr(str(output)))
+""".replace('ARGS', repr(self.arguments(output))).replace('OUTPUT', repr(str(output)))
         report = self.child(body)
-        self.assertEqual(report["reason"], "smoke_output_path_too_long")
-        self.assertFalse(report["engine_start_marked"])
+        self.assertEqual(report['reason'], 'smoke_output_path_too_long')
+        self.assertFalse(report['engine_start_marked'])
 
-    @unittest.skipUnless(os.name == "nt", "Windows UTF-16 path units")
+    @unittest.skipUnless(os.name == 'nt', 'Windows UTF-16 path units')
     def test_windows_path_budget_counts_non_bmp_characters_as_two_units(self):
         body = """
 path=Path('C:/'+chr(0x1F600)*60)
@@ -99,13 +136,17 @@ else:raise AssertionError('UTF-16 path limit was counted as Unicode code points'
 print(json.dumps({'units':smoke._windows_units('x'+chr(0x1F600))}))
 """
         report = self.child(body)
-        self.assertEqual(report["units"], 3)
+        self.assertEqual(report['units'], 3)
 
     def child(self, body):
-        bootstrap = ("import importlib.util,sys,json; from pathlib import Path; "
-                     "spec=importlib.util.spec_from_file_location('smoke'," + repr(str(SCRIPT)) + "); "
-                     "smoke=importlib.util.module_from_spec(spec); spec.loader.exec_module(smoke)\n")
-        result = subprocess.run([sys.executable, "-c", bootstrap + body], capture_output=True, text=True, timeout=45)
+        bootstrap = (
+            'import importlib.util,sys,json; from pathlib import Path; '
+            "spec=importlib.util.spec_from_file_location('smoke'," + repr(str(SCRIPT)) + '); '
+            'smoke=importlib.util.module_from_spec(spec); spec.loader.exec_module(smoke)\n'
+        )
+        result = subprocess.run(
+            [sys.executable, '-c', bootstrap + body], capture_output=True, text=True, timeout=45
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -119,13 +160,13 @@ class Adapter:
 smoke._selection_module=lambda: selection
 smoke._adapter_type=lambda: Adapter
 smoke.main(ARGS)
-""".replace("ARGS", repr(self.arguments()))
+""".replace('ARGS', repr(self.arguments()))
         report = self.child(body)
-        self.assertEqual(report["status"], "dry_run")
-        self.assertEqual(report["pin"]["reasoning"], "medium")
-        self.assertFalse(report["inference_attempted"])
-        self.assertFalse(report["runtime_capability"]["verified"])
-        self.assertIsNone(report["trial"])
+        self.assertEqual(report['status'], 'dry_run')
+        self.assertEqual(report['pin']['reasoning'], 'medium')
+        self.assertFalse(report['inference_attempted'])
+        self.assertFalse(report['runtime_capability']['verified'])
+        self.assertIsNone(report['trial'])
 
     def test_selection_failure_does_not_echo_exception_details(self):
         body = """
@@ -133,15 +174,18 @@ from types import SimpleNamespace
 def denied(path): raise ValueError('PRIVATE SYNTHETIC FAILURE Authorization: Bearer abcdefghijklmnop')
 smoke._selection_module=lambda: SimpleNamespace(read_selection=denied)
 smoke.main(ARGS)
-""".replace("ARGS", repr(self.arguments()))
+""".replace('ARGS', repr(self.arguments()))
         report = self.child(body)
-        self.assertEqual(report["status"], "unavailable")
-        self.assertNotIn("PRIVATE", json.dumps(report))
-        self.assertNotIn("Bearer", json.dumps(report))
+        self.assertEqual(report['status'], 'unavailable')
+        self.assertNotIn('PRIVATE', json.dumps(report))
+        self.assertNotIn('Bearer', json.dumps(report))
 
-    def test_unavailable_preflight_cannot_reserve_even_when_live_branch_is_selected_programmatically(self):
+    def test_unavailable_preflight_cannot_reserve_even_when_live_branch_is_selected_programmatically(
+        self,
+    ):
         # Exercise the gate with only trusted test dependencies; never invoke --live or native auth.
-        body = """
+        body = (
+            """
 from types import SimpleNamespace
 options=SimpleNamespace(settings=Path(SETTINGS),cli=Path(CLI),output_root=Path(OUTPUT),timeout_seconds=300,live=True)
 selection=SimpleNamespace(read_selection=lambda path: {'provider':'anthropic-cli','model':'selected-model','reasoning':'medium','auth_mode':'subscription','fast':False},
@@ -155,15 +199,19 @@ smoke._adapter_type=lambda:Adapter
 def forbidden(*a,**kw):raise AssertionError('unavailable preflight reached stores/reservation')
 smoke._run_one=forbidden
 smoke.main([])
-""".replace("SETTINGS", repr(str(self.settings))).replace("CLI", repr(str(self.cli))).replace("OUTPUT", repr(str(self.root / "unavailable")))
+""".replace('SETTINGS', repr(str(self.settings)))
+            .replace('CLI', repr(str(self.cli)))
+            .replace('OUTPUT', repr(str(self.root / 'unavailable')))
+        )
         report = self.child(body)
-        self.assertEqual(report["status"], "unavailable")
-        self.assertEqual(report["runtime_capability"]["reason"], "native_enforcement_unverified")
-        self.assertIsNone(report["trial"])
-        self.assertFalse(report["inference_attempted"])
+        self.assertEqual(report['status'], 'unavailable')
+        self.assertEqual(report['runtime_capability']['reason'], 'native_enforcement_unverified')
+        self.assertIsNone(report['trial'])
+        self.assertFalse(report['inference_attempted'])
 
     def _synthetic_body(self):
-        body = """
+        body = (
+            """
 import asyncio,hashlib
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -232,19 +280,29 @@ assert report['inference_attempted'] is False
 raw=smoke._write_report(options.output_root,report)
 assert json.loads(Fernet(key).decrypt((options.output_root/'report.json.enc').read_bytes()[4:]))==json.loads(raw)
 print(raw)
-""".replace("SETTINGS", repr(str(self.settings))).replace("CLI", repr(str(self.cli))).replace("OUTPUT", repr(str(self.root / "synthetic")))
+""".replace('SETTINGS', repr(str(self.settings)))
+            .replace('CLI', repr(str(self.cli)))
+            .replace('OUTPUT', repr(str(self.root / 'synthetic')))
+        )
         return body
 
     def test_real_encrypted_stores_runner_ledger_and_usage_with_no_inference_test_adapter(self):
         report = self.child(self._synthetic_body())
-        self.assertEqual(report["surface"], "controlled_synthetic_engine_feasibility")
-        self.assertEqual(report["inference_kind"], "synthetic_no_inference")
+        self.assertEqual(report['surface'], 'controlled_synthetic_engine_feasibility')
+        self.assertEqual(report['inference_kind'], 'synthetic_no_inference')
 
     def _main_recovery_body(self, failure):
-        body = self._synthetic_body().split("with patch('subprocess.Popen',side_effect=no_engine):", 1)[0]
-        body = body.replace("smoke._prepare_root(options.output_root)\n", "").replace("live=False)", "live=True)")
-        if failure == "cancel":
-            body = body.replace("  yield packet(2,'engine_start_requested')", "  yield packet(2,'engine_start_requested')\n  raise asyncio.CancelledError()")
+        body = self._synthetic_body().split(
+            "with patch('subprocess.Popen',side_effect=no_engine):", 1
+        )[0]
+        body = body.replace('smoke._prepare_root(options.output_root)\n', '').replace(
+            'live=False)', 'live=True)'
+        )
+        if failure == 'cancel':
+            body = body.replace(
+                "  yield packet(2,'engine_start_requested')",
+                "  yield packet(2,'engine_start_requested')\n  raise asyncio.CancelledError()",
+            )
         body += """
 smoke.parser=lambda:SimpleNamespace(parse_args=lambda argv:options)
 smoke._selection_module=lambda:SimpleNamespace(read_selection=lambda path:{'provider':'anthropic-cli','model':'selected-model','reasoning':'medium','auth_mode':'subscription','fast':False},create_pin=lambda *args:dict(pin))
@@ -267,26 +325,28 @@ assert 'PRIVATE SYNTHETIC FAILURE' not in json.dumps(report)
 ASSERTIONS
 """
         actions = {
-            "cancel": "return original_run(*args,**kwargs)",
-            "interrupt": "original_run(*args,**kwargs)\n raise KeyboardInterrupt()",
-            "usage": "import improvement_usage\n def unavailable(*a):raise OSError('PRIVATE SYNTHETIC FAILURE')\n improvement_usage.trial_usage=unavailable\n return original_run(*args,**kwargs)",
+            'cancel': 'return original_run(*args,**kwargs)',
+            'interrupt': 'original_run(*args,**kwargs)\n raise KeyboardInterrupt()',
+            'usage': "import improvement_usage\n def unavailable(*a):raise OSError('PRIVATE SYNTHETIC FAILURE')\n improvement_usage.trial_usage=unavailable\n return original_run(*args,**kwargs)",
         }
         assertions = {
-            "cancel": "assert report['status']=='cancelled' and code==130\nassert report['trial']['status']=='unknown'\nassert report['ledger'][0]['status']=='interrupted'\nassert report['usage']['tokens_in'] is None and report['usage']['tokens_out'] is None",
-            "interrupt": "assert report['status']=='cancelled' and code==130\nassert report['trial']['status']=='completed'\nassert report['ledger'][0]['status']=='ok'\nassert report['usage']['tokens_in']==3 and report['usage']['tokens_out']==2",
-            "usage": "assert report['usage'] is None and report['recovery_coverage']=='usage_unavailable'\nassert report['trial']['status']=='unknown'\nassert report['ledger'][0]['status']=='interrupted'",
+            'cancel': "assert report['status']=='cancelled' and code==130\nassert report['trial']['status']=='unknown'\nassert report['ledger'][0]['status']=='interrupted'\nassert report['usage']['tokens_in'] is None and report['usage']['tokens_out'] is None",
+            'interrupt': "assert report['status']=='cancelled' and code==130\nassert report['trial']['status']=='completed'\nassert report['ledger'][0]['status']=='ok'\nassert report['usage']['tokens_in']==3 and report['usage']['tokens_out']==2",
+            'usage': "assert report['usage'] is None and report['recovery_coverage']=='usage_unavailable'\nassert report['trial']['status']=='unknown'\nassert report['ledger'][0]['status']=='interrupted'",
         }[failure]
-        return body.replace("__FAILURE_ACTION__", actions[failure]).replace("ASSERTIONS", assertions)
+        return body.replace('__FAILURE_ACTION__', actions[failure]).replace(
+            'ASSERTIONS', assertions
+        )
 
     def test_actual_marked_call_cancellation_writes_recoverable_report_and_nonzero_exit(self):
-        self.child(self._main_recovery_body("cancel"))
+        self.child(self._main_recovery_body('cancel'))
 
     def test_keyboard_interrupt_after_marked_call_writes_report_and_nonzero_exit(self):
-        self.child(self._main_recovery_body("interrupt"))
+        self.child(self._main_recovery_body('interrupt'))
 
     def test_usage_recovery_failure_cannot_erase_durable_engine_marker_or_synthetic_label(self):
-        self.child(self._main_recovery_body("usage"))
+        self.child(self._main_recovery_body('usage'))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

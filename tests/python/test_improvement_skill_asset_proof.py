@@ -1,4 +1,5 @@
 """Independent immutable-read correlation; synthetic records, no SDK or model execution."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import copy
@@ -27,18 +28,32 @@ class AssetReadProofTests(unittest.TestCase):
 
     def read(self, identifier='native-call-a', session='session-a'):
         response = self.broker.read(self.args)
-        call = {'type': 'tool_call', 'id': identifier, 'name': TOOL,
-                'input': dict(self.args), 'session_id': session}
-        result = {'type': 'tool_result', 'id': identifier, 'content': [
-            {'type': 'text', 'text': _json(response)}], 'is_error': False,
-            'native_is_error': False, 'session_id': session}
-        observation = {'type': 'skill_asset_broker_observation',
-                       'observation': self.broker.observations[-1], 'session_id': session}
+        call = {
+            'type': 'tool_call',
+            'id': identifier,
+            'name': TOOL,
+            'input': dict(self.args),
+            'session_id': session,
+        }
+        result = {
+            'type': 'tool_result',
+            'id': identifier,
+            'content': [{'type': 'text', 'text': _json(response)}],
+            'is_error': False,
+            'native_is_error': False,
+            'session_id': session,
+        }
+        observation = {
+            'type': 'skill_asset_broker_observation',
+            'observation': self.broker.observations[-1],
+            'session_id': session,
+        }
         return [call, result, observation]
 
     def events(self, *reads):
-        return [{'type': 'native_system', 'subtype': 'init', 'data': {'session_id': 'session-a'}}] + [
-            event for read in reads for event in read]
+        return [
+            {'type': 'native_system', 'subtype': 'init', 'data': {'session_id': 'session-a'}}
+        ] + [event for read in reads for event in read]
 
     def check(self, events):
         return correlate_asset_reads(self.manifest, self.workspace, events)
@@ -74,7 +89,9 @@ class AssetReadProofTests(unittest.TestCase):
         read = self.read()
         for extra in read[:2]:
             with self.subTest(extra=extra['type']):
-                self.assertEqual(self.check(self.events(read + [copy.deepcopy(extra)]))['verdict'], 'fail')
+                self.assertEqual(
+                    self.check(self.events(read + [copy.deepcopy(extra)]))['verdict'], 'fail'
+                )
 
     def test_duplicate_broker_observation_or_replayed_response_cannot_pass(self):
         first, second = self.read('call-a'), self.read('call-b')
@@ -95,9 +112,14 @@ class AssetReadProofTests(unittest.TestCase):
 
     def test_valid_read_plus_response_replay_through_other_tool_cannot_pass(self):
         read = self.read()
-        foreign_call = copy.deepcopy(read[0]) | {'id': 'fixture-call', 'name': 'mcp__fixture__fixture_read'}
+        foreign_call = copy.deepcopy(read[0]) | {
+            'id': 'fixture-call',
+            'name': 'mcp__fixture__fixture_read',
+        }
         replay = copy.deepcopy(read[1]) | {'id': 'fixture-call'}
-        self.assertNotEqual(self.check(self.events(read + [foreign_call, replay]))['verdict'], 'pass')
+        self.assertNotEqual(
+            self.check(self.events(read + [foreign_call, replay]))['verdict'], 'pass'
+        )
 
     def test_missing_or_duplicate_init_and_foreign_sessions_do_not_pass(self):
         read = self.read()
@@ -111,8 +133,13 @@ class AssetReadProofTests(unittest.TestCase):
 
     def test_foreign_view_attempt_input_or_asset_in_host_observation_fails(self):
         read = self.read()
-        for key, wrong in (('trial_id', 'trial-b'), ('attempt', 3), ('input_hash', '0' * 64),
-                           ('asset_id', 'asset-b'), ('content_hash', '0' * 64)):
+        for key, wrong in (
+            ('trial_id', 'trial-b'),
+            ('attempt', 3),
+            ('input_hash', '0' * 64),
+            ('asset_id', 'asset-b'),
+            ('content_hash', '0' * 64),
+        ):
             changed = copy.deepcopy(read)
             changed[2]['observation'][key] = wrong
             with self.subTest(key=key):
@@ -134,7 +161,8 @@ class AssetReadProofTests(unittest.TestCase):
                 read[1]['content'][0]['text'] = read[1]['content'][0]['text'][:-3]
             else:
                 read[1]['content'][0]['text'] = read[1]['content'][0]['text'].replace(
-                    read[2]['observation']['observation_id'], '0' * 64)
+                    read[2]['observation']['observation_id'], '0' * 64
+                )
             with self.subTest(change=change):
                 self.assertNotEqual(self.check(self.events(read))['verdict'], 'pass')
 

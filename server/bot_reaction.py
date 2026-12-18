@@ -11,6 +11,7 @@ on, and adds the tool `zalo_add_reaction`. Here:
 
 Naota never decides on its own to answer or to react: the judge (group chats in "Tự đánh giá") or the Agent does.
 """
+
 from __future__ import annotations
 
 import re
@@ -18,19 +19,39 @@ from typing import Any, Optional, Tuple
 
 import localefmt
 
-MARK = "[CAM_XUC:<tên>]"
+MARK = '[CAM_XUC:<tên>]'
 # Same names as naota-zalo `REACTIONS` (src/mcp/reactions.js). The first six are Zalo's quick row; the bot is offered
 # only these, so it never picks an odd one. Any name naota-zalo knows is still shown when a customer uses it.
 EMOJI = {
-    "heart": "❤️", "like": "👍", "haha": "😆", "wow": "😮", "cry": "😭", "angry": "😡",
-    "kiss": "😘", "tears_of_joy": "😂", "rose": "🌹", "broken_heart": "💔", "dislike": "👎", "love": "😍",
-    "confused": "😕", "wink": "😉", "ok": "👌", "peace": "✌️", "thanks": "🙏", "pray": "🙏", "handclap": "👏",
-    "sad": "😞", "big_laugh": "😄", "cool": "😎",
+    'heart': '❤️',
+    'like': '👍',
+    'haha': '😆',
+    'wow': '😮',
+    'cry': '😭',
+    'angry': '😡',
+    'kiss': '😘',
+    'tears_of_joy': '😂',
+    'rose': '🌹',
+    'broken_heart': '💔',
+    'dislike': '👎',
+    'love': '😍',
+    'confused': '😕',
+    'wink': '😉',
+    'ok': '👌',
+    'peace': '✌️',
+    'thanks': '🙏',
+    'pray': '🙏',
+    'handclap': '👏',
+    'sad': '😞',
+    'big_laugh': '😄',
+    'cool': '😎',
 }
-NAMES = ("heart", "like", "haha", "wow", "cry", "angry")
-CHANNELS = ("zalo_personal",)       # channels whose transport can put a reaction (`channels.zalo_personal.Transport._tha`)
+NAMES = ('heart', 'like', 'haha', 'wow', 'cry', 'angry')
+CHANNELS = (
+    'zalo_personal',
+)  # channels whose transport can put a reaction (`channels.zalo_personal.Transport._tha`)
 QUOTE_MAX = 80
-_MARK_RE = re.compile(r"\[\s*cam_xuc\s*:\s*([a-z_]*)\s*\]", re.I)
+_MARK_RE = re.compile(r'\[\s*cam_xuc\s*:\s*([a-z_]*)\s*\]', re.I)
 
 PROMPT_HINT = f"""
 ## Thả cảm xúc vào tin khách
@@ -43,13 +64,13 @@ mọi tin. Tin dạng "[... thả cảm xúc ...]" là khách thả cảm xúc l
 
 
 def emoji_of(name: Any) -> str:
-    return EMOJI.get(str(name or "").strip().lower(), "")
+    return EMOJI.get(str(name or '').strip().lower(), '')
 
 
 def pick(text: Any) -> Tuple[str, Optional[str]]:
     """(answer without the marker, the reaction name or None). Every marker is removed so none reaches a customer;
     the first one naming a reaction the bot may use wins."""
-    s = str(text or "")
+    s = str(text or '')
     chosen = None
     for m in _MARK_RE.finditer(s):
         name = m.group(1).lower()
@@ -57,15 +78,15 @@ def pick(text: Any) -> Tuple[str, Optional[str]]:
             chosen = name
     if chosen is None and not _MARK_RE.search(s):
         return s, None
-    clean = _MARK_RE.sub("", s)
-    clean = re.sub(r"[ \t]+\n", "\n", clean)
-    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    clean = _MARK_RE.sub('', s)
+    clean = re.sub(r'[ \t]+\n', '\n', clean)
+    clean = re.sub(r'\n{3,}', '\n\n', clean).strip()
     return clean, chosen
 
 
 def _quote(text: Any) -> str:
-    t = " ".join(str(text or "").split())
-    return t if len(t) <= QUOTE_MAX else t[:QUOTE_MAX - 1].rstrip() + "…"
+    t = ' '.join(str(text or '').split())
+    return t if len(t) <= QUOTE_MAX else t[: QUOTE_MAX - 1].rstrip() + '…'
 
 
 def describe(who: str, reaction: dict) -> str:
@@ -75,18 +96,26 @@ def describe(who: str, reaction: dict) -> str:
     customer calling the bot). `reaction`: {emoji, name, removed, target_text, target_side} where target_side is
     "ours" (sent by this account: the bot or the owner), "self" (the reactor's own message), or a member's name."""
     r = reaction or {}
-    who = str(who or "").strip() or localefmt.chu("Khách", "The customer")
-    emoji = str(r.get("emoji") or "") or emoji_of(r.get("name")) or str(r.get("code") or "")
-    if r.get("removed"):
-        return localefmt.chu(f"[{who} bỏ cảm xúc {emoji}]", f"[{who} removed the reaction {emoji}]")
-    quote = _quote(r.get("target_text"))
-    side = str(r.get("target_side") or "")
+    who = str(who or '').strip() or localefmt.chu('Khách', 'The customer')
+    emoji = str(r.get('emoji') or '') or emoji_of(r.get('name')) or str(r.get('code') or '')
+    if r.get('removed'):
+        return localefmt.chu(f'[{who} bỏ cảm xúc {emoji}]', f'[{who} removed the reaction {emoji}]')
+    quote = _quote(r.get('target_text'))
+    side = str(r.get('target_side') or '')
     if not quote:
-        return localefmt.chu(f"[{who} thả cảm xúc {emoji} vào một tin nhắn]", f"[{who} reacted {emoji} to a message]")
-    if side == "ours":
-        return localefmt.chu(f'[{who} thả cảm xúc {emoji} vào tin bên mình gửi: "{quote}"]',
-                             f'[{who} reacted {emoji} to our message: "{quote}"]')
-    if side and side != "self":
-        return localefmt.chu(f'[{who} thả cảm xúc {emoji} vào tin của {side}: "{quote}"]',
-                             f'[{who} reacted {emoji} to {side}\'s message: "{quote}"]')
-    return localefmt.chu(f'[{who} thả cảm xúc {emoji} vào tin: "{quote}"]', f'[{who} reacted {emoji} to: "{quote}"]')
+        return localefmt.chu(
+            f'[{who} thả cảm xúc {emoji} vào một tin nhắn]', f'[{who} reacted {emoji} to a message]'
+        )
+    if side == 'ours':
+        return localefmt.chu(
+            f'[{who} thả cảm xúc {emoji} vào tin bên mình gửi: "{quote}"]',
+            f'[{who} reacted {emoji} to our message: "{quote}"]',
+        )
+    if side and side != 'self':
+        return localefmt.chu(
+            f'[{who} thả cảm xúc {emoji} vào tin của {side}: "{quote}"]',
+            f'[{who} reacted {emoji} to {side}\'s message: "{quote}"]',
+        )
+    return localefmt.chu(
+        f'[{who} thả cảm xúc {emoji} vào tin: "{quote}"]', f'[{who} reacted {emoji} to: "{quote}"]'
+    )

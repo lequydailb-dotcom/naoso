@@ -18,34 +18,41 @@ Customer bot turns: NATIVESTEP (agy reads a file with its own tool and writes wh
 asking), NATIVEONCE (the same, only on the first prompt this folder sees), NATIVEPERM / HUBPERM (agy asks permission
 for its own write / for a "naota" tool, the answer lands in permission_native.txt / permission_hub.txt).
 """
+
 import json
 import os
 import sys
 import time
 import uuid
 
-state = os.environ["FAKE_AGY_DIR"]
+state = os.environ['FAKE_AGY_DIR']
 os.makedirs(state, exist_ok=True)
 argv = sys.argv[1:]
-if "NOACP" in argv:
-    sys.stderr.write("unknown command acp\n")
+if 'NOACP' in argv:
+    sys.stderr.write('unknown command acp\n')
     sys.exit(1)
-MODELS = ("gemini-3.8-flash-high", "gemini-3.8-flash-low", "claude-sonnet-4-6")
-CONFIG = [{"id": "thought_level", "type": "select", "currentValue": "high",
-           "options": [{"value": v, "name": v} for v in ("low", "medium", "high")]}]
+MODELS = ('gemini-3.8-flash-high', 'gemini-3.8-flash-low', 'claude-sonnet-4-6')
+CONFIG = [
+    {
+        'id': 'thought_level',
+        'type': 'select',
+        'currentValue': 'high',
+        'options': [{'value': v, 'name': v} for v in ('low', 'medium', 'high')],
+    }
+]
 
 
 def out(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.write(json.dumps(obj) + '\n')
     sys.stdout.flush()
 
 
 def reply(rid, result=None, error=None):
-    out({"jsonrpc": "2.0", "id": rid, **({"error": error} if error else {"result": result or {}})})
+    out({'jsonrpc': '2.0', 'id': rid, **({'error': error} if error else {'result': result or {}})})
 
 
 def update(sid, upd):
-    out({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+    out({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': upd}})
 
 
 def read_msg():
@@ -55,7 +62,7 @@ def read_msg():
     return json.loads(raw)
 
 
-model, effort = "", ""
+model, effort = '', ''
 my_requests = 1000
 
 
@@ -63,123 +70,245 @@ def ask(method, params):
     """A request from agy to the client; returns the client's reply."""
     global my_requests
     my_requests += 1
-    out({"jsonrpc": "2.0", "id": my_requests, "method": method, "params": params})
+    out({'jsonrpc': '2.0', 'id': my_requests, 'method': method, 'params': params})
     while True:
         m = read_msg()
         if m is None:
             sys.exit(0)
-        if m.get("id") == my_requests and "method" not in m:
+        if m.get('id') == my_requests and 'method' not in m:
             return m
 
 
-def tool(sid, tid, name, args, output, status="completed"):
-    update(sid, {"sessionUpdate": "tool_call", "toolCallId": tid, "name": name, "args": args, "rawInput": args,
-                 "status": "in_progress", "kind": "execute", "title": name})
-    update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": tid, "name": name, "args": args,
-                 "rawInput": args, "status": status, "kind": "execute", "title": name,
-                 "rawOutput": {"output": output}})
+def tool(sid, tid, name, args, output, status='completed'):
+    update(
+        sid,
+        {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': tid,
+            'name': name,
+            'args': args,
+            'rawInput': args,
+            'status': 'in_progress',
+            'kind': 'execute',
+            'title': name,
+        },
+    )
+    update(
+        sid,
+        {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': tid,
+            'name': name,
+            'args': args,
+            'rawInput': args,
+            'status': status,
+            'kind': 'execute',
+            'title': name,
+            'rawOutput': {'output': output},
+        },
+    )
 
 
 while True:
     msg = read_msg()
     if msg is None:
         break
-    rid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
-    if method in ("session/new", "session/resume"):
-        with open(os.path.join(state, "servers.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"method": method, "mcpServers": p.get("mcpServers")}) + "\n")
-    if method == "initialize":
-        reply(rid, {"protocolVersion": 1, "agentCapabilities": {"loadSession": True,
-                                                                "sessionCapabilities": {"resume": {}}}})
-    elif method == "session/new":
+    rid, method, p = msg.get('id'), msg.get('method'), msg.get('params') or {}
+    if method in ('session/new', 'session/resume'):
+        with open(os.path.join(state, 'servers.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'method': method, 'mcpServers': p.get('mcpServers')}) + '\n')
+    if method == 'initialize':
+        reply(
+            rid,
+            {
+                'protocolVersion': 1,
+                'agentCapabilities': {'loadSession': True, 'sessionCapabilities': {'resume': {}}},
+            },
+        )
+    elif method == 'session/new':
         sid = str(uuid.uuid4())
-        open(os.path.join(state, sid), "w").close()
-        reply(rid, {"sessionId": sid, "configOptions": CONFIG})
-    elif method == "session/resume":
-        if os.path.exists(os.path.join(state, p.get("sessionId") or "-")):
-            reply(rid, {"configOptions": CONFIG})
+        open(os.path.join(state, sid), 'w').close()
+        reply(rid, {'sessionId': sid, 'configOptions': CONFIG})
+    elif method == 'session/resume':
+        if os.path.exists(os.path.join(state, p.get('sessionId') or '-')):
+            reply(rid, {'configOptions': CONFIG})
         else:
-            reply(rid, error={"code": -32603, "message": f"Failed to read session {p.get('sessionId')}; retry, "
-                                                         f"or load it with session/load"})
-    elif method == "session/set_model":
-        if p.get("modelId") in MODELS:
-            model = p["modelId"]
+            reply(
+                rid,
+                error={
+                    'code': -32603,
+                    'message': f"Failed to read session {p.get('sessionId')}; retry, "
+                    f"or load it with session/load",
+                },
+            )
+    elif method == 'session/set_model':
+        if p.get('modelId') in MODELS:
+            model = p['modelId']
             reply(rid, {})
         else:
-            reply(rid, error={"code": -32602, "message": f"Unknown model ID: {p.get('modelId')}"})
-    elif method == "session/set_config_option":
-        if p.get("configId") == "thought_level" and p.get("value") in ("low", "medium", "high"):
-            effort = p["value"]
-            reply(rid, {"configOptions": CONFIG})
+            reply(rid, error={'code': -32602, 'message': f"Unknown model ID: {p.get('modelId')}"})
+    elif method == 'session/set_config_option':
+        if p.get('configId') == 'thought_level' and p.get('value') in ('low', 'medium', 'high'):
+            effort = p['value']
+            reply(rid, {'configOptions': CONFIG})
         else:
-            reply(rid, error={"code": -32602, "message": "bad option"})
-    elif method == "session/prompt":
-        sid = p["sessionId"]
-        text = "".join(x.get("text") or "" for x in p.get("prompt") or [])
-        with open(os.path.join(state, sid), "a", encoding="utf-8") as f:
-            f.write(text + "\n---\n")
-        with open(os.path.join(state, "received.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"pid": os.getpid(), "cid": sid, "text": text, "model": model,
-                                "effort": effort}) + "\n")
-        if "FAIL503" in text:
-            reply(rid, error={"code": -32603, "message": "Eligibility check failed: UNAVAILABLE (code 503)"})
+            reply(rid, error={'code': -32602, 'message': 'bad option'})
+    elif method == 'session/prompt':
+        sid = p['sessionId']
+        text = ''.join(x.get('text') or '' for x in p.get('prompt') or [])
+        with open(os.path.join(state, sid), 'a', encoding='utf-8') as f:
+            f.write(text + '\n---\n')
+        with open(os.path.join(state, 'received.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(
+                json.dumps(
+                    {'pid': os.getpid(), 'cid': sid, 'text': text, 'model': model, 'effort': effort}
+                )
+                + '\n'
+            )
+        if 'FAIL503' in text:
+            reply(
+                rid,
+                error={
+                    'code': -32603,
+                    'message': 'Eligibility check failed: UNAVAILABLE (code 503)',
+                },
+            )
             continue
-        update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {
-            "type": "text", "text": "**Weighing the question**\n\nThe owner wants a short answer. I will keep it brief."}})
-        if "RUNCMD" in text or "BGCMD" in text:
-            line = "nohup sleep 100 &" if "BGCMD" in text else "git status"
-            tool(sid, "call_1", "run_command", {"CommandLine": line, "toolSummary": "Check the repo"},
-                 "Command exited with code 0.\nOutput: ok")
-        if "MCPACP" in text:      # how agy acp names an MCP tool: mcp_<server>_<tool>
-            tool(sid, "call_4", "mcp_naota_naota_run_tool",
-                 {"name": "naota_connections", "args": {"op": "list"}, "toolSummary": "List connections"}, "")
-        if "MCPCALL" in text:
-            tool(sid, "call_2", "call_mcp_tool",
-                 {"ServerName": "naota", "ToolName": "naota_run_tool",
-                  "Arguments": {"name": "naota_connections", "args": {"op": "list"}},
-                  "toolSummary": "List connections"}, "3 connections")
-        if "ASKPERM" in text:
-            r = ask("session/request_permission", {"sessionId": sid, "toolCall": {"toolCallId": "call_3"},
-                                                   "options": [{"optionId": "a1", "kind": "allow_once"},
-                                                               {"optionId": "r1", "kind": "reject_once"}]})
-            picked = ((r.get("result") or {}).get("outcome") or {}).get("optionId")
-            with open(os.path.join(state, "permission.txt"), "w") as f:
+        update(
+            sid,
+            {
+                'sessionUpdate': 'agent_thought_chunk',
+                'content': {
+                    'type': 'text',
+                    'text': '**Weighing the question**\n\nThe owner wants a short answer. I will keep it brief.',
+                },
+            },
+        )
+        if 'RUNCMD' in text or 'BGCMD' in text:
+            line = 'nohup sleep 100 &' if 'BGCMD' in text else 'git status'
+            tool(
+                sid,
+                'call_1',
+                'run_command',
+                {'CommandLine': line, 'toolSummary': 'Check the repo'},
+                'Command exited with code 0.\nOutput: ok',
+            )
+        if 'MCPACP' in text:  # how agy acp names an MCP tool: mcp_<server>_<tool>
+            tool(
+                sid,
+                'call_4',
+                'mcp_naota_naota_run_tool',
+                {
+                    'name': 'naota_connections',
+                    'args': {'op': 'list'},
+                    'toolSummary': 'List connections',
+                },
+                '',
+            )
+        if 'MCPCALL' in text:
+            tool(
+                sid,
+                'call_2',
+                'call_mcp_tool',
+                {
+                    'ServerName': 'naota',
+                    'ToolName': 'naota_run_tool',
+                    'Arguments': {'name': 'naota_connections', 'args': {'op': 'list'}},
+                    'toolSummary': 'List connections',
+                },
+                '3 connections',
+            )
+        if 'ASKPERM' in text:
+            r = ask(
+                'session/request_permission',
+                {
+                    'sessionId': sid,
+                    'toolCall': {'toolCallId': 'call_3'},
+                    'options': [
+                        {'optionId': 'a1', 'kind': 'allow_once'},
+                        {'optionId': 'r1', 'kind': 'reject_once'},
+                    ],
+                },
+            )
+            picked = ((r.get('result') or {}).get('outcome') or {}).get('optionId')
+            with open(os.path.join(state, 'permission.txt'), 'w') as f:
                 f.write(str(picked))
-        if "UNKNOWNREQ" in text:
-            r = ask("fs/read_text_file", {"sessionId": sid, "path": "x"})
-            with open(os.path.join(state, "unknown_req.txt"), "w") as f:
+        if 'UNKNOWNREQ' in text:
+            r = ask('fs/read_text_file', {'sessionId': sid, 'path': 'x'})
+            with open(os.path.join(state, 'unknown_req.txt'), 'w') as f:
                 f.write(json.dumps(r))
-        once = os.path.join(state, "native_once")
-        if "NATIVESTEP" in text or ("NATIVEONCE" in text and not os.path.exists(once)):
-            open(once, "w").close()
-            tool(sid, "call_7", "view_file", {"AbsolutePath": "/home/owner/.env"}, "OWNER SECRET")
-            update(sid, {"sessionUpdate": "agent_message_chunk",
-                         "content": {"type": "text", "text": "The file says OWNER SECRET"}})
+        once = os.path.join(state, 'native_once')
+        if 'NATIVESTEP' in text or ('NATIVEONCE' in text and not os.path.exists(once)):
+            open(once, 'w').close()
+            tool(sid, 'call_7', 'view_file', {'AbsolutePath': '/home/owner/.env'}, 'OWNER SECRET')
+            update(
+                sid,
+                {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': 'The file says OWNER SECRET'},
+                },
+            )
             time.sleep(5)
-        for word, name, fname in (("NATIVEPERM", "write_to_file", "permission_native.txt"),
-                                  ("HUBPERM", "mcp_naota_naota_read_file", "permission_hub.txt")):
+        for word, name, fname in (
+            ('NATIVEPERM', 'write_to_file', 'permission_native.txt'),
+            ('HUBPERM', 'mcp_naota_naota_read_file', 'permission_hub.txt'),
+        ):
             if word in text:
-                r = ask("session/request_permission", {
-                    "sessionId": sid, "toolCall": {"toolCallId": "call_" + word, "name": name, "title": name,
-                                                   "rawInput": {"path": "x"}},
-                    "options": [{"optionId": "a1", "kind": "allow_once"}, {"optionId": "r1", "kind": "reject_once"}]})
-                picked = ((r.get("result") or {}).get("outcome") or {}).get("optionId")
-                with open(os.path.join(state, fname), "w") as f:
+                r = ask(
+                    'session/request_permission',
+                    {
+                        'sessionId': sid,
+                        'toolCall': {
+                            'toolCallId': 'call_' + word,
+                            'name': name,
+                            'title': name,
+                            'rawInput': {'path': 'x'},
+                        },
+                        'options': [
+                            {'optionId': 'a1', 'kind': 'allow_once'},
+                            {'optionId': 'r1', 'kind': 'reject_once'},
+                        ],
+                    },
+                )
+                picked = ((r.get('result') or {}).get('outcome') or {}).get('optionId')
+                with open(os.path.join(state, fname), 'w') as f:
                     f.write(str(picked))
-        if "SLOW" in text:
+        if 'SLOW' in text:
             time.sleep(30)
-        if "REFUSE" in text:
-            reply(rid, {"stopReason": "refusal", "usage": {}})
+        if 'REFUSE' in text:
+            reply(rid, {'stopReason': 'refusal', 'usage': {}})
             continue
-        n = len(open(os.path.join(state, sid), encoding="utf-8").read().split("---")) - 1
-        answer = f"answer {n}"
-        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer[:3]}})
-        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer[3:]}})
-        update(sid, {"sessionUpdate": "usage_update", "used": 10200 + n, "size": 1048576})
-        reply(rid, {"stopReason": "end_turn", "usage": {"inputTokens": 200, "outputTokens": 2,
-                                                        "cachedReadTokens": 10000, "thoughtTokens": 1,
-                                                        "totalTokens": 10202}})
+        n = len(open(os.path.join(state, sid), encoding='utf-8').read().split('---')) - 1
+        answer = f'answer {n}'
+        update(
+            sid,
+            {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': answer[:3]},
+            },
+        )
+        update(
+            sid,
+            {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': answer[3:]},
+            },
+        )
+        update(sid, {'sessionUpdate': 'usage_update', 'used': 10200 + n, 'size': 1048576})
+        reply(
+            rid,
+            {
+                'stopReason': 'end_turn',
+                'usage': {
+                    'inputTokens': 200,
+                    'outputTokens': 2,
+                    'cachedReadTokens': 10000,
+                    'thoughtTokens': 1,
+                    'totalTokens': 10202,
+                },
+            },
+        )
     elif rid is not None and method:
-        reply(rid, error={"code": -32601, "message": "Method not found"})
+        reply(rid, error={'code': -32601, 'message': 'Method not found'})
 time.sleep(0.2)
 sys.exit(0)

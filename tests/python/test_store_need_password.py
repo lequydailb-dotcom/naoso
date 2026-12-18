@@ -7,12 +7,13 @@ someone else's code in the server) needs a real session. With no password no ses
 Store was shut for good with a bare "Sign in to Naota to manage packs." The refusal now carries
 `need_password` and says where to set one, while an install that has a password keeps the old message.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import json
 import os
 import tempfile
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-store-pw-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-store-pw-'))
 
 import routes.packs as packs_routes  # noqa: E402
 
@@ -20,7 +21,7 @@ fails = []
 
 
 def check(name, cond, extra=None):
-    print(("ok   " if cond else "FAIL ") + name + ("" if cond or extra is None else f"  [{extra}]"))
+    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
     if not cond:
         fails.append(name)
 
@@ -36,20 +37,26 @@ def refusal(password_set):
 
 
 code, body = refusal(False)
-check("no password: still refused with 401", code == 401 and body.get("ok") is False, (code, body))
-check("no password: says need_password", body.get("need_password") is True, body)
-check("no password: the message points at the Account page",
-      "Account" in body.get("error", "") or "Tài khoản" in body.get("error", ""), body.get("error"))
+check('no password: still refused with 401', code == 401 and body.get('ok') is False, (code, body))
+check('no password: says need_password', body.get('need_password') is True, body)
+check(
+    'no password: the message points at the Account page',
+    'Account' in body.get('error', '') or 'Tài khoản' in body.get('error', ''),
+    body.get('error'),
+)
 
 code, body = refusal(True)
-check("password set: still refused with 401", code == 401, code)
-check("password set: no need_password, so the page does not send people to set one again",
-      body.get("need_password") is False, body)
+check('password set: still refused with 401', code == 401, code)
+check(
+    'password set: no need_password, so the page does not send people to set one again',
+    body.get('need_password') is False,
+    body,
+)
 
 
 def test_store_need_password():
     assert not fails, fails
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(1 if fails else 0)

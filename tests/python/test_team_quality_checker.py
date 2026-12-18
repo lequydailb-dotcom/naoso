@@ -1,4 +1,5 @@
 """An unisolated command cannot automatically certify a Quality job."""
+
 from _paths import SERVER  # noqa: F401
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,11 +17,13 @@ class CheckerIsolation(unittest.TestCase):
             runner = object.__new__(team_runner.TeamRunner)
             runner.brain_root = lambda team: root
             runner.quality = SimpleNamespace(policy=lambda tid: {'enabled': True})
-            criterion = runner._pin_checkers({'team_id': 'quality'}, [
-                {'kind': 'command_ok', 'command': 'python checker.py'}])[0]
+            criterion = runner._pin_checkers(
+                {'team_id': 'quality'}, [{'kind': 'command_ok', 'command': 'python checker.py'}]
+            )[0]
             calls = []
-            verdict, evidence = team_acceptance.check_one(criterion, root,
-                lambda *args: calls.append(args) or {'ran': True, 'exit': 0})
+            verdict, evidence = team_acceptance.check_one(
+                criterion, root, lambda *args: calls.append(args) or {'ran': True, 'exit': 0}
+            )
             self.assertEqual('unknown', verdict)
             self.assertEqual('checker_isolation_unavailable', evidence.get('reason'))
             self.assertFalse(calls, 'mutable imports/fixtures cannot produce a trusted pass')
@@ -30,8 +33,11 @@ class CheckerIsolation(unittest.TestCase):
 
     def test_legacy_command_keeps_existing_behavior(self):
         with tempfile.TemporaryDirectory() as folder:
-            verdict, _ = team_acceptance.check_one({'kind': 'command_ok', 'command': 'echo ok'}, Path(folder),
-                lambda *args: {'ran': True, 'exit': 0})
+            verdict, _ = team_acceptance.check_one(
+                {'kind': 'command_ok', 'command': 'echo ok'},
+                Path(folder),
+                lambda *args: {'ran': True, 'exit': 0},
+            )
             self.assertEqual('pass', verdict)
 
 

@@ -7,8 +7,11 @@ learning batch from it and does not move the owner's clock: only the owner writi
 A module of its own, with no imports beyond the standard library, because the code that opens a turn is run on its own
 in tests, without main's globals, and imports it locally.
 """
+
 from __future__ import annotations
 
 import contextvars
 
-SELF_STARTED_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar("naota_self_started_turn", default=False)
+SELF_STARTED_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    'naota_self_started_turn', default=False
+)

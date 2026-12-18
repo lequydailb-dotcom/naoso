@@ -23,9 +23,11 @@ Where it runs: `channel_context.strip_control_blocks`, the step every answer pas
 `main._bot_doc_stream`, so a dedicated bot's own history never keeps the junk and an answer made of nothing else is a
 failed turn rather than an empty message.
 """
+
 import re
 
-ROOTS = tuple("""
+ROOTS = tuple(
+    """
 彩神争霸 神彩争霸 彩争霸 天天中彩票 天天彩票 天天爱彩票 天天乐彩票 天天乐购彩票 天天买彩票 天天好彩票
 天天种彩票 天天购彩票 天天赢彩票 天天送彩票 天天送钱 天天中奖彩票 天天大奖彩票站 全民彩票 人人中彩票
 福利彩票天天 大发快三 大发时时彩 大发分分彩 大发彩票 大发娱乐 大发棋牌 大发扑克 大发游戏 大发极速 大发官网
@@ -42,9 +44,11 @@ ROOTS = tuple("""
 影音先锋 先锋影音 男人天堂 男人的天堂 俺也去 俺去也 俺去啦 手机看片 在线看片 人體藝術 多野结衣 夫妻性生活
 不卡免费 不卡无码 在线不卡 第四色 老熟妇 超碰在线 中文字幕无码 中文字幕在线 在线观看中文字幕 给主人留下
 留下些什么吧 植物百科通 蜘蛛词 娱乐平台注册
-""".split())
+""".split()
+)
 
-TOKENS = tuple("""
+TOKENS = tuple(
+    """
 _日本毛片免费视频观看 微信公众号天天中彩票 ,最新高清无码专区 _日本一级特黄大片 久久免费热在线精品
 天天中彩票大神推荐 微信上的天天中彩票 微信里的天天中彩票 无码不卡高清免费v 给主人留下些什么吧 av不卡免费播放
 qq的天天中彩票 中国福利彩票天天 全民彩票天天送钱 公众号天天中彩票 在线观看中文字幕 大发快三大小单双
@@ -97,29 +101,37 @@ qq的天天中彩票 中国福利彩票天天 全民彩票天天送钱 公众号
 分分彩 刷流水 夜夜啪 大香蕉 天天啪 定位胆 彩争霸 彩娱乐 打一肖 日日啪 时时彩 曾道人 爱彩票 玄机图 现金网
 百家乐 盈彩票 直营网 码中特 种彩票 空彩票 第四色 级毛片 经彩票 综合色 网彩票 老熟妇 肖中特 自产拍 色情网
 色综合 色视频 蜘蛛词 赢彩票 跑狗图 送彩金 香港六 黄网站
-""".split())
+""".split()
+)
 
 # Longest first, so a whole token wins over the root inside it ("彩神争霸电脑版" goes, not just "彩神争霸").
-_ALTS = "|".join(re.escape(t) for t in sorted(set(ROOTS) | set(TOKENS), key=lambda t: (-len(t), t)))
+_ALTS = '|'.join(re.escape(t) for t in sorted(set(ROOTS) | set(TOKENS), key=lambda t: (-len(t), t)))
 # Runs of junk (several tokens, maybe spaced) with the spaces around them, so the sentence closes up cleanly.
-_JUNK_RE = re.compile(rf"(?P<pre>[ \t]*)(?:{_ALTS})(?:[ \t]*(?:{_ALTS}))*(?P<post>[ \t]*)", re.IGNORECASE)
+_JUNK_RE = re.compile(
+    rf'(?P<pre>[ \t]*)(?:{_ALTS})(?:[ \t]*(?:{_ALTS}))*(?P<post>[ \t]*)', re.IGNORECASE
+)
 # After these, a removed run leaves no space behind ("Dạ chị 彩神争霸." becomes "Dạ chị.").
-_CLOSE = ".,!?;:)]}…。，！？；：）」』"
+_CLOSE = '.,!?;:)]}…。，！？；：）」』'
 
 
 def _replace(m: re.Match) -> str:
     text, start, end = m.string, m.start(), m.end()
-    before = text[start - 1] if start > 0 else "\n"
-    after = text[end] if end < len(text) else "\n"
-    keep_space = (m.group("pre") or m.group("post")) and before != "\n" and after != "\n" and after not in _CLOSE
-    return " " if keep_space else ""
+    before = text[start - 1] if start > 0 else '\n'
+    after = text[end] if end < len(text) else '\n'
+    keep_space = (
+        (m.group('pre') or m.group('post'))
+        and before != '\n'
+        and after != '\n'
+        and after not in _CLOSE
+    )
+    return ' ' if keep_space else ''
 
 
 def found(text: str) -> list:
     """The junk strings in `text`, in order (for the log line that says what was removed)."""
     if not text:
         return []
-    return [m.group(0).strip(" \t") for m in _JUNK_RE.finditer(text)]
+    return [m.group(0).strip(' \t') for m in _JUNK_RE.finditer(text)]
 
 
 def strip(text: str) -> str:

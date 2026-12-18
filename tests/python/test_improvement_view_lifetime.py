@@ -1,4 +1,5 @@
 """Retained host reconstruction may replace only fully closed concrete lifetimes."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -31,7 +32,11 @@ class ViewLifetimeTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase)
         await old.close()
         await old.trial_service.close()
         rebuilt = self.rebuild()
-        with patch.object(ClaudeTrialAdapter, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}):
+        with patch.object(
+            ClaudeTrialAdapter,
+            'verify',
+            return_value={'supported': True, 'capability_hash': 'c' * 64},
+        ):
             admitted = self.admit(rebuilt, key='view-lifetime-rebuilt-current-admission')
         self.assertEqual(admitted.request['view']['binding_hash'], metadata['binding_hash'])
         self.assertIsNot(rebuilt.views, previous)
@@ -44,9 +49,19 @@ class ViewLifetimeTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase)
         await old.close()
         self.assertFalse(old.trial_service._closed)
         counts = self.counts()
-        with patch.object(self.assets.blobs, 'read', side_effect=AssertionError('Busy construction cannot decrypt')), \
-                patch.object(ClaudeTrialAdapter, 'verify', side_effect=AssertionError('Busy construction cannot probe')), \
-                self.assertRaisesRegex(IM.ConflictError, 'view_lifetime_unavailable'):
+        with (
+            patch.object(
+                self.assets.blobs,
+                'read',
+                side_effect=AssertionError('Busy construction cannot decrypt'),
+            ),
+            patch.object(
+                ClaudeTrialAdapter,
+                'verify',
+                side_effect=AssertionError('Busy construction cannot probe'),
+            ),
+            self.assertRaisesRegex(IM.ConflictError, 'view_lifetime_unavailable'),
+        ):
             self.rebuild()
         self.assertEqual(self.counts(), counts)
         self.assertIs(self.host._views, old.views)
@@ -58,7 +73,11 @@ class ViewLifetimeTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase)
             self.f.plans.admission.trials.bind_views(fresh)
         await old.trial_service.close()
         rebuilt = self.rebuild()
-        with patch.object(ClaudeTrialAdapter, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}):
+        with patch.object(
+            ClaudeTrialAdapter,
+            'verify',
+            return_value={'supported': True, 'capability_hash': 'c' * 64},
+        ):
             admitted = self.admit(rebuilt, key='view-lifetime-admit-after-explicit-refusal')
         self.assertEqual(admitted.request['view']['binding_hash'], metadata['binding_hash'])
         self.assertIs(rebuilt.views.semantic, rebuilt.semantic)
@@ -97,7 +116,11 @@ class ViewLifetimeTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase)
         self.assertFalse(old.semantic._closed)
         rebuilt = self.rebuild()
         self.assertIs(rebuilt.views, old.views)
-        with patch.object(ClaudeTrialAdapter, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}):
+        with patch.object(
+            ClaudeTrialAdapter,
+            'verify',
+            return_value={'supported': True, 'capability_hash': 'c' * 64},
+        ):
             admitted = self.admit(rebuilt, key='view-lifetime-live-semantic-new-owner')
         self.assertEqual(admitted.request['view']['binding_hash'], metadata['binding_hash'])
 

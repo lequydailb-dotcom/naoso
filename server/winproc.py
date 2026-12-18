@@ -24,6 +24,7 @@ cách khác nhau:
 Nên gom về một chỗ, và có canary (`tests/python/test_windows_no_console.py`) canh rằng KHÔNG
 lời gọi subprocess nào trong repo quên cờ này.
 """
+
 from __future__ import annotations
 
 import os
@@ -31,7 +32,7 @@ import subprocess
 import sys
 
 # 0 trên mọi hệ khác Windows, nên truyền vô điều kiện là an toàn.
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 # Cửa sổ console MỚI, tách hẳn khỏi tiến trình cha. Dùng cho việc CỐ Ý mở terminal cho người
 # dùng nhìn (đăng nhập MCP) hoặc cho tiến trình sống lâu hơn server (trình cập nhật).
@@ -41,7 +42,7 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 def no_window() -> int:
     """Cờ `creationflags` để lệnh con chạy câm trên Windows, 0 ở nơi khác."""
-    return CREATE_NO_WINDOW if os.name == "nt" else 0
+    return CREATE_NO_WINDOW if os.name == 'nt' else 0
 
 
 def kwargs_no_window() -> dict:
@@ -50,7 +51,7 @@ def kwargs_no_window() -> dict:
     Trả dict RỖNG ngoài Windows: truyền `creationflags=0` vào asyncio trên POSIX là hợp lệ,
     nhưng để rỗng thì đọc log lỗi đỡ phải hỏi "cờ này ở đâu ra".
     """
-    return {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
+    return {'creationflags': CREATE_NO_WINDOW} if os.name == 'nt' else {}
 
 
 def kill_tree(pid: int) -> bool:
@@ -69,20 +70,25 @@ def kill_tree(pid: int) -> bool:
     Hai chốt an toàn: không bao giờ đụng nhóm của chính server, và pid không phải leader
     (bản cũ chưa đặt session riêng) thì nhóm mang số đó không tồn tại nên rơi về False.
     """
-    if os.name == "nt":
+    if os.name == 'nt':
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=10, creationflags=no_window())
+            subprocess.run(
+                ['taskkill', '/F', '/T', '/PID', str(pid)],
+                capture_output=True,
+                timeout=10,
+                creationflags=no_window(),
+            )
             return True
         except Exception:
             return False
     try:
         import signal
+
         if pid != os.getpgid(0):
             os.killpg(pid, signal.SIGKILL)
             return True
     except ProcessLookupError:
-        pass   # cả nhóm đã chết sạch, hoặc child không phải leader
+        pass  # cả nhóm đã chết sạch, hoặc child không phải leader
     except Exception:
         pass
     return False
@@ -98,10 +104,16 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 def _kernel32():
     import ctypes
     from ctypes import wintypes
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
     k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     k.CreateJobObjectW.restype = wintypes.HANDLE
-    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
     k.SetInformationJobObject.restype = wintypes.BOOL
     k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     k.AssignProcessToJobObject.restype = wintypes.BOOL
@@ -110,7 +122,7 @@ def _kernel32():
     return k
 
 
-def job_kill_on_close(proc) -> "object | None":
+def job_kill_on_close(proc) -> 'object | None':
     """Windows: put `proc` (a subprocess.Popen) in a new Job object set to kill it when the job's last handle
     closes. That handle lives in THIS process, so the child goes when this process ends, even by a crash or a kill
     from Task Manager, where no shutdown hook runs.
@@ -121,46 +133,69 @@ def job_kill_on_close(proc) -> "object | None":
 
     Returns the job handle: keep it for as long as the child should live, then pass it to close_job(). None off
     Windows, or when Windows refuses (the reason goes to stderr); the caller then works as before."""
-    if os.name != "nt":
+    if os.name != 'nt':
         return None
     job = None
     try:
         import ctypes
 
         class _Basic(ctypes.Structure):
-            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                        ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
-                        ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
-                        ("SchedulingClass", ctypes.c_uint32)]
+            _fields_ = [
+                ('PerProcessUserTimeLimit', ctypes.c_int64),
+                ('PerJobUserTimeLimit', ctypes.c_int64),
+                ('LimitFlags', ctypes.c_uint32),
+                ('MinimumWorkingSetSize', ctypes.c_size_t),
+                ('MaximumWorkingSetSize', ctypes.c_size_t),
+                ('ActiveProcessLimit', ctypes.c_uint32),
+                ('Affinity', ctypes.c_size_t),
+                ('PriorityClass', ctypes.c_uint32),
+                ('SchedulingClass', ctypes.c_uint32),
+            ]
 
         class _Io(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
-                                                       "OtherOperationCount", "ReadTransferCount",
-                                                       "WriteTransferCount", "OtherTransferCount")]
+            _fields_ = [
+                (n, ctypes.c_uint64)
+                for n in (
+                    'ReadOperationCount',
+                    'WriteOperationCount',
+                    'OtherOperationCount',
+                    'ReadTransferCount',
+                    'WriteTransferCount',
+                    'OtherTransferCount',
+                )
+            ]
 
         class _Extended(ctypes.Structure):
-            _fields_ = [("BasicLimitInformation", _Basic), ("IoInfo", _Io), ("ProcessMemoryLimit", ctypes.c_size_t),
-                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            _fields_ = [
+                ('BasicLimitInformation', _Basic),
+                ('IoInfo', _Io),
+                ('ProcessMemoryLimit', ctypes.c_size_t),
+                ('JobMemoryLimit', ctypes.c_size_t),
+                ('PeakProcessMemoryUsed', ctypes.c_size_t),
+                ('PeakJobMemoryUsed', ctypes.c_size_t),
+            ]
 
         k = _kernel32()
         job = k.CreateJobObjectW(None, None)
         if not job:
-            raise OSError(ctypes.get_last_error(), "CreateJobObjectW")
+            raise OSError(ctypes.get_last_error(), 'CreateJobObjectW')
         info = _Extended()
-        info.BasicLimitInformation.LimitFlags = (_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
-                                                 | _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
-        if not k.SetInformationJobObject(job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info),
-                                         ctypes.sizeof(info)):
-            raise OSError(ctypes.get_last_error(), "SetInformationJobObject")
+        info.BasicLimitInformation.LimitFlags = (
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            | _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        )
+        if not k.SetInformationJobObject(
+            job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            raise OSError(ctypes.get_last_error(), 'SetInformationJobObject')
         # Popen keeps the process handle in _handle (Windows only); a pid would need OpenProcess and could be reused.
         if not k.AssignProcessToJobObject(job, int(proc._handle)):  # noqa: SLF001
-            raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject")
+            raise OSError(ctypes.get_last_error(), 'AssignProcessToJobObject')
         held, job = job, None
         return held
     except Exception as e:  # noqa: BLE001 - a job is a safety net, never a reason for the child not to run
-        print(f"[winproc] no job object: {e}", file=sys.stderr)
+        print(f'[winproc] no job object: {e}', file=sys.stderr)
         return None
     finally:
         if job:
@@ -171,7 +206,7 @@ def close_job(job) -> None:
     """Close a handle from job_kill_on_close(), once. The last handle closing kills the process still in the job.
     Windows reuses a closed handle's number at once, so a second close could hit an unrelated handle: callers take
     the job off whatever holds it before calling this."""
-    if not job or os.name != "nt":
+    if not job or os.name != 'nt':
         return
     try:
         _kernel32().CloseHandle(job)

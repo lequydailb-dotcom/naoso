@@ -32,6 +32,7 @@ All of it follows the owner's saving level: choosing Off ("send everything") on 
 result shaping. `mcp.result_repeat_refs` (true/false/"auto") and NAOTA_RESULT_REPEAT_REFS=0|1 switch the first one
 alone, which is how an A/B run measures it (tools/quality_eval.py).
 """
+
 from __future__ import annotations
 
 import contextvars
@@ -52,35 +53,51 @@ COMPACT_MIN_CHARS = 1200
 COMPACT_MIN_GAIN = 0.05
 
 # The content of something the model may quote, copy or edit exactly. Never re-formatted.
-CONTENT_TOOLS = frozenset({
-    "naota_read_file", "naota_write_file", "naota_edit_file", "naota_search_files", "naota_terminal",
-    "naota_process", "naota_run_command", "naota_web_fetch", "naota_web_search", "naota_use_skill",
-    "naota_query",
-})
+CONTENT_TOOLS = frozenset(
+    {
+        'naota_read_file',
+        'naota_write_file',
+        'naota_edit_file',
+        'naota_search_files',
+        'naota_terminal',
+        'naota_process',
+        'naota_run_command',
+        'naota_web_fetch',
+        'naota_web_search',
+        'naota_use_skill',
+        'naota_query',
+    }
+)
 
-REFERENCE_MARK = "[Naota: identical to another result"
-REFERENCE = (REFERENCE_MARK + " of this same {tool} call (same arguments) in this turn, which is kept in full in "
-             "this conversation. Not repeated, to save tokens: use that result.]")
+REFERENCE_MARK = '[Naota: identical to another result'
+REFERENCE = (
+    REFERENCE_MARK
+    + ' of this same {tool} call (same arguments) in this turn, which is kept in full in '
+    'this conversation. Not repeated, to save tokens: use that result.]'
+)
 
 # A CLI engine's own conversation is out of Naota's sight, so its reference also says how to get the text back.
-CLI_REFERENCE = (REFERENCE_MARK + " of this same {tool} call (same arguments) in this turn. Not repeated, to save "
-                 "tokens: use that earlier result. If it is no longer in your context, call again with the same "
-                 "arguments and the full result comes back.]")
-CLI_MAX_TURNS = 256      # turn records kept at once (oldest dropped first)
-CLI_MAX_ENTRIES = 512    # distinct results remembered per turn
+CLI_REFERENCE = (
+    REFERENCE_MARK
+    + ' of this same {tool} call (same arguments) in this turn. Not repeated, to save '
+    'tokens: use that earlier result. If it is no longer in your context, call again with the same '
+    'arguments and the full result comes back.]'
+)
+CLI_MAX_TURNS = 256  # turn records kept at once (oldest dropped first)
+CLI_MAX_ENTRIES = 512  # distinct results remembered per turn
 CLI_TURN_TTL_S = 6 * 3600
 
-_LOG_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="naota-reuse-log")
+_LOG_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='naota-reuse-log')
 # The turn of the hub request being served (set by mcp_hub.handle_http from the X-Naota-Turn header).
-HUB_TURN: contextvars.ContextVar = contextvars.ContextVar("naota_hub_reuse_turn", default=None)
-_switch_cache = {"ts": 0.0, "on": True}
+HUB_TURN: contextvars.ContextVar = contextvars.ContextVar('naota_hub_reuse_turn', default=None)
+_switch_cache = {'ts': 0.0, 'on': True}
 
 
 def _flag(value) -> bool | None:
     s = str(value).strip().lower()
-    if value is True or s in ("1", "true", "on", "yes", "always"):
+    if value is True or s in ('1', 'true', 'on', 'yes', 'always'):
         return True
-    if value is False or s in ("0", "false", "off", "no", "never"):
+    if value is False or s in ('0', 'false', 'off', 'no', 'never'):
         return False
     return None
 
@@ -89,7 +106,8 @@ def _shaping_on() -> bool:
     """The owner's master switch for result savings (Off saving level turns it off)."""
     try:
         import tool_result_shaper
-        return bool(tool_result_shaper.settings().get("on"))
+
+        return bool(tool_result_shaper.settings().get('on'))
     except Exception:  # noqa: BLE001 - unreadable settings: keep the default
         return True
 
@@ -97,19 +115,22 @@ def _shaping_on() -> bool:
 def repeat_refs_on_cached() -> bool:
     """`repeat_refs_on`, re-read at most every few seconds: the hub asks on every tool call."""
     now = time.time()
-    if now - _switch_cache["ts"] > 5:
+    if now - _switch_cache['ts'] > 5:
         _switch_cache.update(ts=now, on=repeat_refs_on())
-    return bool(_switch_cache["on"])
+    return bool(_switch_cache['on'])
 
 
 def repeat_refs_on() -> bool:
     """Whether repeated identical results become references in this turn."""
-    env = _flag(os.getenv("NAOTA_RESULT_REPEAT_REFS", ""))
+    env = _flag(os.getenv('NAOTA_RESULT_REPEAT_REFS', ''))
     if env is not None:
         return env
     try:
         import config
-        own = _flag(((config.read_settings() or {}).get("mcp") or {}).get("result_repeat_refs", "auto"))
+
+        own = _flag(
+            ((config.read_settings() or {}).get('mcp') or {}).get('result_repeat_refs', 'auto')
+        )
     except Exception:  # noqa: BLE001
         own = None
     return own if own is not None else _shaping_on()
@@ -119,23 +140,31 @@ def note_saving(kind: str, tool: str, raw_chars: int, sent_chars: int) -> None:
     """Add one saving to the hub's sizes log, the meter behind the Usage page line on tool results.
 
     Written on a worker thread: this runs inside the tool loop on the event loop."""
-    rec = {"ts": datetime.now().isoformat(timespec="seconds"), "conn_id": "naota-turn",
-           "label": "naota", "tool": str(tool or ""), "raw_chars": int(raw_chars), "sent_chars": int(sent_chars),
-           "shape": kind}
+    rec = {
+        'ts': datetime.now().isoformat(timespec='seconds'),
+        'conn_id': 'naota-turn',
+        'label': 'naota',
+        'tool': str(tool or ''),
+        'raw_chars': int(raw_chars),
+        'sent_chars': int(sent_chars),
+        'shape': kind,
+    }
 
     def write():
         try:
             import mcp_hub
+
             mcp_hub._sizes_append(rec)
         except Exception:  # noqa: BLE001 - a meter never fails a tool call
             pass
+
     try:
         _LOG_POOL.submit(write)
-    except RuntimeError:   # interpreter shutting down
+    except RuntimeError:  # interpreter shutting down
         pass
 
 
-def compact_json(text: str, tool: str = "", on: bool | None = None) -> str:
+def compact_json(text: str, tool: str = '', on: bool | None = None) -> str:
     """`text` with its JSON re-written compactly, or `text` unchanged when that is not safe or not worth it."""
     if not isinstance(text, str) or len(text) < COMPACT_MIN_CHARS or tool in CONTENT_TOOLS:
         return text
@@ -145,17 +174,18 @@ def compact_json(text: str, tool: str = "", on: bool | None = None) -> str:
         return text
     try:
         import tool_result_shaper
+
         parsed = tool_result_shaper.parse_document(text)
     except Exception:  # noqa: BLE001 - an optimisation never breaks a tool call
         return text
     if parsed is None:
         return text
     dumps = tool_result_shaper._dumps
-    body = "\n".join(dumps(v) for v in parsed.data) if parsed.multi else dumps(parsed.data)
+    body = '\n'.join(dumps(v) for v in parsed.data) if parsed.multi else dumps(parsed.data)
     compact = parsed.prefix + body
     if len(compact) > len(text) * (1 - COMPACT_MIN_GAIN):
         return text
-    note_saving("compact", tool, len(text), len(compact))
+    note_saving('compact', tool, len(text), len(compact))
     return compact
 
 
@@ -171,7 +201,7 @@ class RepeatResults:
         # Keyed by the text too: when the same call later returns something else, the references to the earlier
         # text must keep pointing at that text, never at the newer one.
         self._entries: dict[tuple[str, str, str], dict] = {}
-        self._pending = None   # the entry the last reference handed out points to, for `remember`
+        self._pending = None  # the entry the last reference handed out points to, for `remember`
         self.reused = 0
         self.saved_chars = 0
         self.restored = 0
@@ -179,19 +209,28 @@ class RepeatResults:
     @staticmethod
     def args_key(args) -> str:
         try:
-            return json.dumps(args if args is not None else {}, sort_keys=True, ensure_ascii=False,
-                              separators=(",", ":"), default=str)
+            return json.dumps(
+                args if args is not None else {},
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(',', ':'),
+                default=str,
+            )
         except (TypeError, ValueError):
             return repr(args)
 
     @classmethod
     def _key(cls, tool, args, text: str) -> tuple[str, str, str]:
-        return (str(tool or ""), cls.args_key(args), hashlib.sha1(text.encode("utf-8", "replace")).hexdigest())
+        return (
+            str(tool or ''),
+            cls.args_key(args),
+            hashlib.sha1(text.encode('utf-8', 'replace')).hexdigest(),
+        )
 
     @staticmethod
     def _whole(entry: dict) -> bool:
-        current = entry["cell"].get(entry["key"])
-        return isinstance(current, str) and current.startswith(entry["text"])
+        current = entry['cell'].get(entry['key'])
+        return isinstance(current, str) and current.startswith(entry['text'])
 
     def text_for(self, tool: str, args, text: str) -> str:
         """`text` itself, or a reference when an identical earlier result of this call is still whole."""
@@ -200,13 +239,13 @@ class RepeatResults:
             return text
         k = self._key(tool, args, text)
         entry = self._entries.get(k)
-        if entry is None or entry["text"] != text or not self._whole(entry):
+        if entry is None or entry['text'] != text or not self._whole(entry):
             return text
         self._pending = k
         ref = REFERENCE.format(tool=tool)
         self.reused += 1
         self.saved_chars += len(text) - len(ref)
-        note_saving("repeat", tool, len(text), len(ref))
+        note_saving('repeat', tool, len(text), len(ref))
         return ref
 
     def remember(self, tool: str, args, cell: dict, key: str) -> None:
@@ -220,11 +259,16 @@ class RepeatResults:
             entry = self._entries.get(self._pending) if self._pending else None
             self._pending = None
             if entry is not None:
-                entry["refs"].append((cell, key, text))
+                entry['refs'].append((cell, key, text))
             return
         self._pending = None
         if len(text) >= REPEAT_MIN_CHARS:
-            self._entries[self._key(tool, args, text)] = {"cell": cell, "key": key, "text": text, "refs": []}
+            self._entries[self._key(tool, args, text)] = {
+                'cell': cell,
+                'key': key,
+                'text': text,
+                'refs': [],
+            }
 
     def after_trim(self) -> int:
         """Give back the full text where a trim cut an original that references point to. Returns how many."""
@@ -232,16 +276,18 @@ class RepeatResults:
             return 0
         restored = 0
         for entry in self._entries.values():
-            if not entry["refs"] or self._whole(entry):
+            if not entry['refs'] or self._whole(entry):
                 continue
-            cell, key, ref = entry["refs"].pop()   # the newest reference holds the full text from now on
+            cell, key, ref = entry[
+                'refs'
+            ].pop()  # the newest reference holds the full text from now on
             # Older references sit before the restored copy, where a later trim would cut it again: restoring into
             # them would only move the text back and forth. Without this module those copies would be cut too.
-            entry["refs"].clear()
+            entry['refs'].clear()
             current = cell.get(key)
             if not isinstance(current, str) or not current.startswith(ref):
                 continue
-            cell[key] = entry["text"] + current[len(ref):]
+            cell[key] = entry['text'] + current[len(ref) :]
             entry.update(cell=cell, key=key)
             restored += 1
         self.restored += restored
@@ -257,7 +303,9 @@ class CliRepeatResults:
     compacted the conversation without telling us) gets it back with one more call, never a second reference."""
 
     def __init__(self):
-        self._entries: "OrderedDict[tuple, str]" = OrderedDict()   # key -> "full" | "ref" (what went out last)
+        self._entries: 'OrderedDict[tuple, str]' = (
+            OrderedDict()
+        )  # key -> "full" | "ref" (what went out last)
         self.reused = 0
         self.saved_chars = 0
         self.created = time.time()
@@ -267,20 +315,20 @@ class CliRepeatResults:
             return text
         k = RepeatResults._key(tool, args, text)
         last = self._entries.get(k)
-        self._entries[k] = "full" if last in (None, "ref") else "ref"
+        self._entries[k] = 'full' if last in (None, 'ref') else 'ref'
         self._entries.move_to_end(k)
         while len(self._entries) > CLI_MAX_ENTRIES:
             self._entries.popitem(last=False)
-        if self._entries[k] == "full":
+        if self._entries[k] == 'full':
             return text
         ref = CLI_REFERENCE.format(tool=tool)
         self.reused += 1
         self.saved_chars += len(text) - len(ref)
-        note_saving("repeat", tool, len(text), len(ref))
+        note_saving('repeat', tool, len(text), len(ref))
         return ref
 
 
-_CLI_LEDGERS: "OrderedDict[str, CliRepeatResults]" = OrderedDict()
+_CLI_LEDGERS: 'OrderedDict[str, CliRepeatResults]' = OrderedDict()
 _CLI_LOCK = threading.Lock()
 
 
@@ -288,24 +336,26 @@ def turn_id_for_key(key) -> str | None:
     """One turn's identity from an X-Naota-Turn key: the key plus the expiry turn_context stamped when it gave the key
     to that turn. A warm engine keeps one lane key for its whole life and turn_lane re-attaches it to every new turn
     with a new stamp, so two turns of one warm process never share a record. None for a dead or unknown key."""
-    k = str(key or "").strip()
+    k = str(key or '').strip()
     if not k:
         return None
     try:
         import turn_context as tc
+
         with tc._LOCK:
             ent = tc._KEYS.get(k)
     except Exception:  # noqa: BLE001
         return None
     if ent is None or ent[1] < time.time():
         return None
-    return f"{k}:{ent[1]}"
+    return f'{k}:{ent[1]}'
 
 
 def current_turn_ids() -> list[str]:
     """The identities of the turn running in this context, one per live key it issued or attached."""
     try:
         import turn_context as tc
+
         b = tc._CURRENT.get()
         keys = list(b.keys) if b is not None and b.alive else []
     except Exception:  # noqa: BLE001
@@ -322,7 +372,7 @@ def current_turn_id() -> str | None:
 
 def forget_turn(turn_id) -> bool:
     with _CLI_LOCK:
-        return _CLI_LEDGERS.pop(str(turn_id or ""), None) is not None
+        return _CLI_LEDGERS.pop(str(turn_id or ''), None) is not None
 
 
 def forget_current_turn() -> int:
@@ -350,6 +400,6 @@ def cli_text_for(turn_id, tool: str, args, text: str) -> str:
 def lean_for_cli(text, tool: str, args, turn_id=None) -> str:
     """What a CLI engine gets for one result of a Naota tool: compact JSON, then the per-turn repeat check.
     `turn_id` defaults to the turn of the hub request being served."""
-    tool = str(tool or "")
+    tool = str(tool or '')
     text = compact_json(str(text), tool)
     return cli_text_for(turn_id if turn_id is not None else HUB_TURN.get(), tool, args, text)

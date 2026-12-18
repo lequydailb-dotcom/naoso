@@ -10,7 +10,8 @@ key thì trả None và caller giữ nguyên catalog trong config.py. Catalog đ
 (opus/sonnet/haiku/fable) mà chính CLI hiểu, và alias luôn trỏ tới bản mới nhất của từng
 dòng - nên máy không có API key vẫn chọn được model mới, chỉ là không thấy tên đầy đủ.
 """
-MODELS_URL = "https://api.anthropic.com/v1/models"
+
+MODELS_URL = 'https://api.anthropic.com/v1/models'
 
 
 def aliases(ids):
@@ -20,8 +21,8 @@ def aliases(ids):
     """
     out = []
     for i in ids:
-        parts = (i or "").split("-")
-        if len(parts) < 3 or parts[0] != "claude":
+        parts = (i or '').split('-')
+        if len(parts) < 3 or parts[0] != 'claude':
             continue
         fam = parts[1]
         if fam.isalpha() and fam not in out:
@@ -29,20 +30,21 @@ def aliases(ids):
     return out
 
 
-async def fetch_models(api_key=""):
+async def fetch_models(api_key=''):
     """Danh sách model id (alias đứng trước, rồi tên đầy đủ). None = không lấy được.
 
     None là đường bình thường chứ không phải lỗi: phần đông người dùng chạy bằng gói
     subscription và không có API key. Caller giữ catalog cũ, picker vẫn đủ dùng.
     """
     import httpx
-    key = (api_key or "").strip()
+
+    key = (api_key or '').strip()
     if not key:
         return None
-    headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    headers = {'x-api-key': key, 'anthropic-version': '2023-06-01'}
     async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.get(MODELS_URL, params={"limit": 100}, headers=headers)
+        r = await c.get(MODELS_URL, params={'limit': 100}, headers=headers)
         r.raise_for_status()
-        data = r.json().get("data", [])
-    ids = [x.get("id") for x in data if x.get("id")]
+        data = r.json().get('data', [])
+    ids = [x.get('id') for x in data if x.get('id')]
     return (aliases(ids) + ids) or None

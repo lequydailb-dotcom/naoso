@@ -17,35 +17,53 @@
         động lại, và 1.5 giây im lặng sau khi nghe được gì đó là tự gửi.
      2. Barge-in rình suốt đời trang: micStream không bao giờ được đóng, nên mỗi lần Naota đọc
         thành tiếng là bộ rình ngắt lời chạy, và một tiếng động đủ to sẽ TỰ mở mic. */
-const fs = require("fs");
-const path = require("path");
+const fs = require('fs');
+const path = require('path');
 
-const root = path.join(__dirname, "..", "..");
-const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
-const voice = read("dashboard/voice.js");
-const app = read("dashboard/app.js");
-const html = read("dashboard/index.html");
-const server = read("server/main.py");
+const root = path.join(__dirname, '..', '..');
+const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+const voice = read('dashboard/voice.js');
+const app = read('dashboard/app.js');
+const html = read('dashboard/index.html');
+const server = read('server/main.py');
 
 let fails = [];
 function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
+  console.log(
+    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
+  );
   if (!cond) fails.push(name);
 }
 
 // ---- 1. Đua trạng thái: lệnh dừng tới trước khi phiên kịp mở ----
-check("startListening đánh dấu _starting trước khi gọi recognition.start()",
-  /this\._starting = true;\s*\n\s*this\.recognition\.start\(\);/.test(voice));
+check(
+  'startListening đánh dấu _starting trước khi gọi recognition.start()',
+  /this\._starting = true;\s*\n\s*this\.recognition\.start\(\);/.test(voice),
+);
 // Opening-state and deferred-stop behavior execute in test_voice_capture_lifecycle.js.
-check("stopListening ghi nợ khi phiên đang mở dở",
-  /else if \(this\._starting\) \{[\s\S]{0,400}this\._stopPending = true;/.test(voice));
-check("onstart trả nợ: abort ngay, không báo onStart",
-  /if \(this\._stopPending\) \{[\s\S]{0,400}this\.userStopped = true;[\s\S]{0,200}abort\(\)[\s\S]{0,60}return;/.test(voice));
-check("start() ném InvalidStateError thì GIỮ cờ _starting (phiên cũ vẫn sắp mở)",
-  /if \(!e \|\| e\.name !== "InvalidStateError"\) this\._starting = false;/.test(voice));
-check("onstart hạ cờ _starting", /onstart = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice));
-check("onend hạ cờ _starting", /onend = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice));
-check("onerror hạ cờ _starting", /onerror = \(event\) => \{\s*\n\s*this\._starting = false;/.test(voice));
+check(
+  'stopListening ghi nợ khi phiên đang mở dở',
+  /else if \(this\._starting\) \{[\s\S]{0,400}this\._stopPending = true;/.test(voice),
+);
+check(
+  'onstart trả nợ: abort ngay, không báo onStart',
+  /if \(this\._stopPending\) \{[\s\S]{0,400}this\.userStopped = true;[\s\S]{0,200}abort\(\)[\s\S]{0,60}return;/.test(
+    voice,
+  ),
+);
+check(
+  'start() ném InvalidStateError thì GIỮ cờ _starting (phiên cũ vẫn sắp mở)',
+  /if \(!e \|\| e\.name !== "InvalidStateError"\) this\._starting = false;/.test(voice),
+);
+check(
+  'onstart hạ cờ _starting',
+  /onstart = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice),
+);
+check('onend hạ cờ _starting', /onend = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice));
+check(
+  'onerror hạ cờ _starting',
+  /onerror = \(event\) => \{\s*\n\s*this\._starting = false;/.test(voice),
+);
 
 // ---- 2. Barge-in chỉ rình khi người dùng ĐANG nói chuyện bằng giọng ----
 // Bản cũ suy: "_resumeAfterTTS chỉ bật trong _muteRecognition, mà chỗ đó đòi isListening ===
@@ -55,18 +73,26 @@ check("onerror hạ cờ _starting", /onerror = \(event\) => \{\s*\n\s*this\._st
 // bao giờ bật. Ngắt lời vì thế chưa từng chạy một lần nào (đã thử thật).
 // Chốt đúng là cờ `handsFree` do app.js đồng bộ. Ý ĐỊNH của mục này giữ nguyên: rảnh tay tắt
 // thì Naota đọc trong im lặng, không được tự nghe rồi biến tiếng TV thành tin nhắn.
-check("_startBargeMonitor thoát sớm khi KHÔNG trong cuộc nói chuyện bằng giọng",
-  /_startBargeMonitor\(\) \{[\s\S]{0,1800}if \(!this\._resumeAfterTTS && !this\.handsFree\) return;/.test(voice));
-check("app.js đồng bộ handsFree sang voice.js (và tắt ngay khi mic hỏng)",
-  /voice\.handsFree = handsFree && voiceMode !== "live";/.test(app)
-  && /function tatRanhTay\(\) \{[\s\S]{0,700}voice\.handsFree = false;/.test(app));
+check(
+  '_startBargeMonitor thoát sớm khi KHÔNG trong cuộc nói chuyện bằng giọng',
+  /_startBargeMonitor\(\) \{[\s\S]{0,1800}if \(!this\._resumeAfterTTS && !this\.handsFree\) return;/.test(
+    voice,
+  ),
+);
+check(
+  'app.js đồng bộ handsFree sang voice.js (và tắt ngay khi mic hỏng)',
+  /voice\.handsFree = handsFree && voiceMode !== "live";/.test(app) &&
+    /function tatRanhTay\(\) \{[\s\S]{0,700}voice\.handsFree = false;/.test(app),
+);
 // TTS abort during opening/listening is covered by test_voice_capture_lifecycle.js.
 
 // ---- 3. CANARY: mic vẫn là đường TỰ GỬI, nên hai chốt trên phải còn ----
 // Không đổi hành vi này (rảnh tay và bấm-giữ-Space đều cần gửi ngay), chỉ ghi lại cho rõ:
 // hễ ai bỏ chốt ở mục 1-2 thì tin nhắn ma quay lại ngay.
-check("onTranscript vẫn gửi thẳng, không qua bước xác nhận",
-  /onTranscript: \(text\) => \{[\s\S]{0,200}if \(text\) sendMessage\(text\);/.test(app));
+check(
+  'onTranscript vẫn gửi thẳng, không qua bước xác nhận',
+  /onTranscript: \(text\) => \{[\s\S]{0,200}if \(text\) sendMessage\(text\);/.test(app),
+);
 // Chỗ thứ 5 là sendMessage TỰ GỌI LẠI CHÍNH NÓ sau khi file đính kèm tải lên
 // xong - cùng một lượt Enter của người dùng bị hoãn, không phải một đường gửi mới.
 // Chỗ thứ 6 cùng kiểu HOÃN chứ không phải đường mới: người dùng nói chen ngang lúc
@@ -82,24 +108,41 @@ const goiGui = (app.match(/(?<!function )\bsendMessage\(/g) || []).length;
 // được gửi qua đường Cơ bản (chuyenSangCoBan), thay vì mất. Chỉ chạy khi máy chủ báo hết lượt (code quota/use_basic).
 // 19/11/2026: thêm một chỗ HOÃN nữa, không phải đường mới: tin có "/ten" giữa câu mà trang chưa biết (skill, agent,
 // workflow vừa cài) thì nạp lại danh sách một lần rồi mới gửi chính tin đó.
-check("có 12 chỗ gọi sendMessage (giọng nói, Enter, nút gửi, sau khi tải file xong, sau khi dừng lượt cũ, sau khi nối lại mạng, sau khi mở agent/workflow, adaptive commit, câu chờ lượt trong cuộc gọi, bấm Nghe cuộc gọi hẹn giờ, câu dở khi Live hết lượt, sau khi nạp lại danh sách lệnh /)",
-  goiGui === 12, goiGui);
-check("chỗ thứ 12 nằm TRONG sendMessage, chỉ chạy sau khi nạp lại danh sách lệnh, và chỉ một lần",
-  /window\.NaotaSlash\.coLenhLa\(msg\)[\s\S]{0,250}_lenhMoi: true[\s\S]{0,100}sendMessage\(msg, o\);/.test(app));
-check("chỗ thứ 11 chỉ gửi câu đã nói dở, khi chuyển đường Cơ bản",
-  /function chuyenSangCoBan\(cauDangNoi = ""[\s\S]{0,500}if \(cauDangNoi\) sendMessage\(cauDangNoi\);/.test(app));
+check(
+  'có 12 chỗ gọi sendMessage (giọng nói, Enter, nút gửi, sau khi tải file xong, sau khi dừng lượt cũ, sau khi nối lại mạng, sau khi mở agent/workflow, adaptive commit, câu chờ lượt trong cuộc gọi, bấm Nghe cuộc gọi hẹn giờ, câu dở khi Live hết lượt, sau khi nạp lại danh sách lệnh /)',
+  goiGui === 12,
+  goiGui,
+);
+check(
+  'chỗ thứ 12 nằm TRONG sendMessage, chỉ chạy sau khi nạp lại danh sách lệnh, và chỉ một lần',
+  /window\.NaotaSlash\.coLenhLa\(msg\)[\s\S]{0,250}_lenhMoi: true[\s\S]{0,100}sendMessage\(msg, o\);/.test(
+    app,
+  ),
+);
+check(
+  'chỗ thứ 11 chỉ gửi câu đã nói dở, khi chuyển đường Cơ bản',
+  /function chuyenSangCoBan\(cauDangNoi = ""[\s\S]{0,500}if \(cauDangNoi\) sendMessage\(cauDangNoi\);/.test(
+    app,
+  ),
+);
 // Chỗ thứ 11 KHÔNG phải mic tự gửi: người dùng bấm Nghe trên thẻ cuộc gọi hẹn giờ, đường giọng cơ bản
 // gửi câu mở đầu nhờ Naota đọc nhắc hẹn (goiDenTheoLich, test_incoming_call_0203.js).
 // Reconnect sends and cancellation across chats execute in test_voice_app_session.js.
-check("chỗ thứ 5 nằm TRONG sendMessage và chỉ chạy sau Promise.all của file đang tải",
-  /Promise\.all\(dangTai\.map\(a => a\.xong[\s\S]{0,300}sendMessage\(text, opts\);/.test(app));
-check("chỗ thứ 6 là tin hoãn, chỉ gửi sau khi lượt cũ đã dừng",
-  /function guiTinCho\(\) \{[\s\S]{0,550}if \(t\) sendMessage\(t,opts\);/.test(app)
-  && /if \(isActive && _tinChoLuot\) guiTinCho\(\);/.test(app));
+check(
+  'chỗ thứ 5 nằm TRONG sendMessage và chỉ chạy sau Promise.all của file đang tải',
+  /Promise\.all\(dangTai\.map\(a => a\.xong[\s\S]{0,300}sendMessage\(text, opts\);/.test(app),
+);
+check(
+  'chỗ thứ 6 là tin hoãn, chỉ gửi sau khi lượt cũ đã dừng',
+  /function guiTinCho\(\) \{[\s\S]{0,550}if \(t\) sendMessage\(t,opts\);/.test(app) &&
+    /if \(isActive && _tinChoLuot\) guiTinCho\(\);/.test(app),
+);
 
 // ---- 4. Server không tự nhập liệu: việc nền luôn là tin của Naota ----
-check("push_to_chat ghi vai assistant, không bao giờ là user",
-  /def push_to_chat[\s\S]{0,1900}append_message\(sid, "assistant", clean\)/.test(server));
+check(
+  'push_to_chat ghi vai assistant, không bao giờ là user',
+  /def push_to_chat[\s\S]{0,1900}append_message\(sid, "assistant", clean\)/.test(server),
+);
 // Năm chỗ ghi vai "user": bốn đường nhập liệu và một thao tác duyệt quy trình.
 // Bốn đường nhập liệu là: WebSocket của dashboard,
 // tin nhắn đến từ Telegram/Zalo (phiên riêng theo chat_id), và HAI chỗ trong phiên nghe nói
@@ -123,24 +166,46 @@ const ghiUser = (server.match(GHI_USER) || []).length;
 // adds the tenth, main._gate_luu_luot: a Naota Gate note (chat_bridge.ghi_chep) in which ChatGPT or Claude
 // records what the OWNER said in that outside chat. It carries the Gate block naming its source, and no engine runs on
 // it. Written by an outside AI the owner connected and allowed (Draft or Full level), never the mic.
-check("chỉ 10 chỗ ghi vai user (web + bot + 3 Live + duyệt quy trình + nối tiếp việc nền + gửi thêm lúc đang chạy, web và kênh + ghi chép Naota Gate)", ghiUser === 10, ghiUser);
-check("chỗ thứ sáu nằm TRONG _start_followup_turn",
-  /async def _start_followup_turn[\s\S]{0,1600}store\.append_message\(conv_sid, "user", text\)/.test(server));
-const approvalBody = server.slice(server.indexOf('if action == "wf_resume":'), server.indexOf('if action == "resume_now":'));
-check("đường ghi thứ năm chỉ thuộc thao tác duyệt quy trình",
-  (approvalBody.match(GHI_USER) || []).length === 1
-  && approvalBody.includes('store.append_message(_sid, "user", _msg)'));
-const liveBody = (server.match(/async def voice_live_ws\([\s\S]*?\n@app\./) || [""])[0];
-check("ba chỗ nằm TRONG voice_live_ws (gõ chữ, câu đã nói, tin có file)", (liveBody.match(GHI_USER) || []).length === 3);
+check(
+  'chỉ 10 chỗ ghi vai user (web + bot + 3 Live + duyệt quy trình + nối tiếp việc nền + gửi thêm lúc đang chạy, web và kênh + ghi chép Naota Gate)',
+  ghiUser === 10,
+  ghiUser,
+);
+check(
+  'chỗ thứ sáu nằm TRONG _start_followup_turn',
+  /async def _start_followup_turn[\s\S]{0,1600}store\.append_message\(conv_sid, "user", text\)/.test(
+    server,
+  ),
+);
+const approvalBody = server.slice(
+  server.indexOf('if action == "wf_resume":'),
+  server.indexOf('if action == "resume_now":'),
+);
+check(
+  'đường ghi thứ năm chỉ thuộc thao tác duyệt quy trình',
+  (approvalBody.match(GHI_USER) || []).length === 1 &&
+    approvalBody.includes('store.append_message(_sid, "user", _msg)'),
+);
+const liveBody = (server.match(/async def voice_live_ws\([\s\S]*?\n@app\./) || [''])[0];
+check(
+  'ba chỗ nằm TRONG voice_live_ws (gõ chữ, câu đã nói, tin có file)',
+  (liveBody.match(GHI_USER) || []).length === 3,
+);
 
 // ---- 5. cache-bust ----
-const v = (f) => Number((html.match(new RegExp(f.replace(/\./g, "\\.") + "\\?v=(\\d+)")) || [])[1] || 0);
-check("voice.js đã bump ?v= (>= 16)", v("voice.js") >= 16, v("voice.js"));
+const v = (f) =>
+  Number((html.match(new RegExp(f.replace(/\./g, '\\.') + '\\?v=(\\d+)')) || [])[1] || 0);
+check('voice.js đã bump ?v= (>= 16)', v('voice.js') >= 16, v('voice.js'));
 
 console.log();
-check("slash only sends after opening the selected session", /if \(\!opened\) return;[\s\S]{0,150}if \(_slash.message\) sendMessage\(_slash.message\)/.test(app));
+check(
+  'slash only sends after opening the selected session',
+  /if \(\!opened\) return;[\s\S]{0,150}if \(_slash.message\) sendMessage\(_slash.message\)/.test(
+    app,
+  ),
+);
 if (fails.length) {
-  console.log("THAT BAI " + fails.length + ": " + fails.join(", "));
+  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
   process.exit(1);
 }
-console.log("OK - test_mic_khong_tu_gui: tat ca pass");
+console.log('OK - test_mic_khong_tu_gui: tat ca pass');

@@ -25,6 +25,7 @@ change outside the app and ends every signed-in session (config.auth_guard_check
     python tools/reset_auth.py                  # settings.json in server/, or $NAOTA_STATE_DIR
     python tools/reset_auth.py --state-dir /data/state
 """
+
 from __future__ import annotations
 
 import argparse
@@ -35,18 +36,18 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ENV_KEYS = ("NAOTA_ADMIN_PASSWORD", "NAOTA_ADMIN_USER")
+ENV_KEYS = ('NAOTA_ADMIN_PASSWORD', 'NAOTA_ADMIN_USER')
 
 
-def settings_path(state_dir: str = "") -> Path:
-    base = state_dir or os.environ.get("NAOTA_STATE_DIR", "") or str(ROOT / "server")
-    return Path(base) / "settings.json"
+def settings_path(state_dir: str = '') -> Path:
+    base = state_dir or os.environ.get('NAOTA_STATE_DIR', '') or str(ROOT / 'server')
+    return Path(base) / 'settings.json'
 
 
 def clear_auth(data: dict) -> dict:
     """`data` without a login account. Every other key, setup_done included, is kept."""
     out = dict(data)
-    out["auth"] = {}
+    out['auth'] = {}
     return out
 
 
@@ -55,18 +56,18 @@ def strip_env(text: str) -> tuple[str, bool]:
     kept, removed = [], False
     for line in text.splitlines(keepends=True):
         key = line.strip()
-        if key.startswith("export "):
-            key = key[len("export "):].lstrip()
-        if any(key.startswith(k + "=") for k in ENV_KEYS):
+        if key.startswith('export '):
+            key = key[len('export ') :].lstrip()
+        if any(key.startswith(k + '=') for k in ENV_KEYS):
             removed = True
             continue
         kept.append(line)
-    return "".join(kept), removed
+    return ''.join(kept), removed
 
 
 def write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(f".{path.name}.reset.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp = path.with_name(f'.{path.name}.reset.{os.getpid()}.tmp')
+    tmp.write_text(text, encoding='utf-8')
     os.replace(tmp, path)
     try:
         os.chmod(path, 0o600)
@@ -76,56 +77,69 @@ def write_atomic(path: Path, text: str) -> None:
 
 def reopen_setup(settings: Path) -> None:
     """Let any device create the next account for a day (config.setup_reopen_valid reads this file)."""
-    write_atomic(settings.with_name(".setup_reopen"), json.dumps({"ts": time.time()}))
+    write_atomic(settings.with_name('.setup_reopen'), json.dumps({'ts': time.time()}))
 
 
 def say(vi: str, en: str) -> None:
-    print(f"  {vi}\n  {en}")
+    print(f'  {vi}\n  {en}')
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Forget the Naota login password on this machine.")
-    ap.add_argument("--state-dir", default="", help="folder that holds settings.json")
-    ap.add_argument("--env-file", default=str(ROOT / ".env"), help="the install's .env")
+    ap = argparse.ArgumentParser(description='Forget the Naota login password on this machine.')
+    ap.add_argument('--state-dir', default='', help='folder that holds settings.json')
+    ap.add_argument('--env-file', default=str(ROOT / '.env'), help="the install's .env")
     args = ap.parse_args(argv)
     path = settings_path(args.state_dir)
-    print("")
-    print("  ==========================================")
-    print("  NAOTA - xoá mật khẩu / reset password")
-    print("  ==========================================")
-    print("")
+    print('')
+    print('  ==========================================')
+    print('  NAOTA - xoá mật khẩu / reset password')
+    print('  ==========================================')
+    print('')
     if not path.is_file():
-        say(f"Không thấy {path}. Naota đã chạy lần nào trên máy này chưa?",
-            f"{path} not found. Has Naota run on this computer yet?")
+        say(
+            f'Không thấy {path}. Naota đã chạy lần nào trên máy này chưa?',
+            f'{path} not found. Has Naota run on this computer yet?',
+        )
         return 1
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding='utf-8'))
         if not isinstance(data, dict):
-            raise ValueError("not an object")
+            raise ValueError('not an object')
     except Exception as e:  # noqa: BLE001 - never overwrite a file we could not read
-        say(f"Không đọc được {path} ({e}). Không sửa gì cả.", f"Could not read {path} ({e}). Nothing changed.")
+        say(
+            f'Không đọc được {path} ({e}). Không sửa gì cả.',
+            f'Could not read {path} ({e}). Nothing changed.',
+        )
         return 1
     write_atomic(path, json.dumps(clear_auth(data), ensure_ascii=False, indent=2))
     try:
         reopen_setup(path)
     except OSError as e:
-        say(f"Chưa mở được trang tạo tài khoản ({e}). Hãy đặt mật khẩu mới ngay trên máy chủ (http://127.0.0.1).",
-            f"Could not reopen the account form ({e}). Set the new password on the server itself (http://127.0.0.1).")
+        say(
+            f'Chưa mở được trang tạo tài khoản ({e}). Hãy đặt mật khẩu mới ngay trên máy chủ (http://127.0.0.1).',
+            f'Could not reopen the account form ({e}). Set the new password on the server itself (http://127.0.0.1).',
+        )
     env = Path(args.env_file)
     if env.is_file():
         try:
-            text, removed = strip_env(env.read_text(encoding="utf-8"))
+            text, removed = strip_env(env.read_text(encoding='utf-8'))
             if removed:
                 write_atomic(env, text)
         except Exception as e:  # noqa: BLE001 - the account is already cleared; say what is left to do
-            say(f"Chưa xoá được mật khẩu cũ trong {env} ({e}). Hãy xoá dòng NAOTA_ADMIN_PASSWORD bằng tay.",
-                f"Could not remove the old password from {env} ({e}). Delete the NAOTA_ADMIN_PASSWORD line by hand.")
-    say("Xong, mật khẩu cũ đã bị xoá. Mọi thiết bị đang đăng nhập bị đăng xuất.",
-        "Done, the old password is gone. Every signed-in device is signed out.")
-    say("Mở lại Naota rồi đặt mật khẩu mới trong vòng 24 giờ.",
-        "Open Naota again and set a new password within 24 hours.")
+            say(
+                f'Chưa xoá được mật khẩu cũ trong {env} ({e}). Hãy xoá dòng NAOTA_ADMIN_PASSWORD bằng tay.',
+                f'Could not remove the old password from {env} ({e}). Delete the NAOTA_ADMIN_PASSWORD line by hand.',
+            )
+    say(
+        'Xong, mật khẩu cũ đã bị xoá. Mọi thiết bị đang đăng nhập bị đăng xuất.',
+        'Done, the old password is gone. Every signed-in device is signed out.',
+    )
+    say(
+        'Mở lại Naota rồi đặt mật khẩu mới trong vòng 24 giờ.',
+        'Open Naota again and set a new password within 24 hours.',
+    )
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

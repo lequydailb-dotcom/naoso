@@ -14,39 +14,45 @@
         CÙNG lượt không đọc lại nữa.
      2. Cả khối TTS (docCum + speak) phải bị bỏ qua khi data.tts === false, giống hệt cách
         nhánh "stream" đã tôn trọng data.tts !== false. */
-const fs = require("fs");
-const path = require("path");
+const fs = require('fs');
+const path = require('path');
 
 // app.js có byte NUL (icon SVG nhúng) - đọc "utf8" thường vẫn ra text được (Node bỏ qua NUL
 // trong so sánh chuỗi/regex), đúng cách các test khác trong tests/js/ đang làm.
-const APP = fs.readFileSync(path.join(__dirname, "../../dashboard/app.js"), "utf8");
+const APP = fs.readFileSync(path.join(__dirname, '../../dashboard/app.js'), 'utf8');
 
 let fails = [];
 function check(name, cond) {
-  console.log((cond ? "ok   " : "FAIL ") + name);
+  console.log((cond ? 'ok   ' : 'FAIL ') + name);
   if (!cond) fails.push(name);
 }
 
 const iResp = APP.indexOf('else if (data.type === "response")');
-check("tìm được nhánh xử lý data.type === \"response\"", iResp !== -1);
+check('tìm được nhánh xử lý data.type === "response"', iResp !== -1);
 const iErr = APP.indexOf('else if (data.type === "error")', iResp);
-check("tìm được điểm kết thúc nhánh (nhánh error kế tiếp)", iErr !== -1 && iErr > iResp);
+check('tìm được điểm kết thúc nhánh (nhánh error kế tiếp)', iErr !== -1 && iErr > iResp);
 const than = APP.slice(iResp, iErr);
 
 // ---- 1. Khối TTS phải bỏ qua khi data.tts === false, như nhánh "stream" đã làm ----
-check("CANARY: khối TTS của nhánh response bị chặn bởi data.tts === false",
-      /voice\.ttsEnabled\s*&&\s*t\s*&&\s*data\.tts\s*!==\s*false/.test(than));
+check(
+  'CANARY: khối TTS của nhánh response bị chặn bởi data.tts === false',
+  /voice\.ttsEnabled\s*&&\s*t\s*&&\s*data\.tts\s*!==\s*false/.test(than),
+);
 
 // ---- 2. Sau lần gọi voice.speak() dự phòng phải set t.spoke = true ngay ----
 // Bắt đúng câu if (!t.spoke && finalText) ... voice.speak(finalText) ... t.spoke = true,
 // không quan tâm nó nằm trong khối {..} hay nối bằng "&&" - chỉ cần t.spoke = true đứng
 // SAU lời gọi voice.speak(finalText) trong đúng câu lệnh đó.
-const mSpeak = than.match(/if\s*\(!t\.spoke\s*&&\s*finalText\)\s*\{?\s*voice\.speak\(finalText\);[^\n]*?t\.spoke\s*=\s*true;/);
-check("CANARY: sau voice.speak(finalText) dự phòng có set t.spoke = true ngay trong câu đó",
-      mSpeak !== null);
+const mSpeak = than.match(
+  /if\s*\(!t\.spoke\s*&&\s*finalText\)\s*\{?\s*voice\.speak\(finalText\);[^\n]*?t\.spoke\s*=\s*true;/,
+);
+check(
+  'CANARY: sau voice.speak(finalText) dự phòng có set t.spoke = true ngay trong câu đó',
+  mSpeak !== null,
+);
 
 if (fails.length) {
-  console.log("\nFAIL - test_response_tts_resend: " + fails.length + " lỗi: " + fails.join(", "));
+  console.log('\nFAIL - test_response_tts_resend: ' + fails.length + ' lỗi: ' + fails.join(', '));
   process.exit(1);
 }
-console.log("\nOK - test_response_tts_resend: tất cả pass");
+console.log('\nOK - test_response_tts_resend: tất cả pass');

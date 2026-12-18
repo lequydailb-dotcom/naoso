@@ -1,4 +1,5 @@
 """Pure v4 identity; fixture shapes are never grants, Trial rows or readiness."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import copy
@@ -11,25 +12,67 @@ from improvement_experiment_protocol import validate_request_v2, logical_key_v2
 
 
 def request(variant='baseline'):
-    engine = {'version': 1, 'provider': 'anthropic-cli', 'engine_id': 'claude-sdk', 'model': 'shape-only-model',
-        'reasoning': 'medium', 'cli_path': 'C:/synthetic/never.exe', 'cli_hash': 'a' * 64,
-        'cli_version': 'shape-only', 'sdk_version': 'shape-only', 'profile_version': 'shape-only', 'profile_hash': 'b' * 64}
-    return {'version': 4, 'pins': {'experiment_id': 'view_experiment', 'base_bundle_hash': 'c' * 64,
-        'candidate_bundle_hash': 'd' * 64, 'contract_hash': 'e' * 64, 'case_set_hash': 'f' * 64,
-        'engine_config_hash': IM._hash(engine), 'grant_hash': '0' * 64, 'scope_hash': '1' * 64, 'policy_version': 0},
-        'case_set_id': 'view_cases', 'case_id': 'case_tuning', 'variant': variant, 'repeat': 1,
-        'engine_config': engine, 'baseline_context_hash': '2' * 64, 'target_generations': {'view_target': 1},
-        'deadline_at': 2_000_000_000.0, 'lineage': {'version': 1, 'context_id': 'view_context',
-            'definition_hash': '3' * 64, 'comparison_id': 'view_comparison', 'comparison_hash': '4' * 64,
-            'matrix_hash': '5' * 64, 'arm_ordinal': 1, 'arm_hash': 'd' * 64, 'candidate_id': 'view_candidate',
-            'pair_id': '6' * 64, 'cell_position': 0 if variant == 'baseline' else 1},
-        'view': {'view_id': 'view_' + variant, 'view_hash': ('7' if variant == 'baseline' else '8') * 64,
-            'binding_hash': '9' * 64}}
+    engine = {
+        'version': 1,
+        'provider': 'anthropic-cli',
+        'engine_id': 'claude-sdk',
+        'model': 'shape-only-model',
+        'reasoning': 'medium',
+        'cli_path': 'C:/synthetic/never.exe',
+        'cli_hash': 'a' * 64,
+        'cli_version': 'shape-only',
+        'sdk_version': 'shape-only',
+        'profile_version': 'shape-only',
+        'profile_hash': 'b' * 64,
+    }
+    return {
+        'version': 4,
+        'pins': {
+            'experiment_id': 'view_experiment',
+            'base_bundle_hash': 'c' * 64,
+            'candidate_bundle_hash': 'd' * 64,
+            'contract_hash': 'e' * 64,
+            'case_set_hash': 'f' * 64,
+            'engine_config_hash': IM._hash(engine),
+            'grant_hash': '0' * 64,
+            'scope_hash': '1' * 64,
+            'policy_version': 0,
+        },
+        'case_set_id': 'view_cases',
+        'case_id': 'case_tuning',
+        'variant': variant,
+        'repeat': 1,
+        'engine_config': engine,
+        'baseline_context_hash': '2' * 64,
+        'target_generations': {'view_target': 1},
+        'deadline_at': 2_000_000_000.0,
+        'lineage': {
+            'version': 1,
+            'context_id': 'view_context',
+            'definition_hash': '3' * 64,
+            'comparison_id': 'view_comparison',
+            'comparison_hash': '4' * 64,
+            'matrix_hash': '5' * 64,
+            'arm_ordinal': 1,
+            'arm_hash': 'd' * 64,
+            'candidate_id': 'view_candidate',
+            'pair_id': '6' * 64,
+            'cell_position': 0 if variant == 'baseline' else 1,
+        },
+        'view': {
+            'view_id': 'view_' + variant,
+            'view_hash': ('7' if variant == 'baseline' else '8') * 64,
+            'binding_hash': '9' * 64,
+        },
+    }
 
 
 class ViewTrialProtocolTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(importlib.util.find_spec('improvement_view_trial_protocol'), 'Explicit v4 trial protocol is absent')
+        self.assertIsNotNone(
+            importlib.util.find_spec('improvement_view_trial_protocol'),
+            'Explicit v4 trial protocol is absent',
+        )
         self.protocol = importlib.import_module('improvement_view_trial_protocol')
 
     def reject(self, value):
@@ -47,7 +90,13 @@ class ViewTrialProtocolTests(unittest.TestCase):
             self.assertEqual(value, before)
 
     def test_closed_view_and_root_fields_never_accept_readiness_or_approval_flags(self):
-        for field in ('allow_unknown', 'owner_approved', 'candidate_ready', 'native_ready', 'trial_id'):
+        for field in (
+            'allow_unknown',
+            'owner_approved',
+            'candidate_ready',
+            'native_ready',
+            'trial_id',
+        ):
             self.reject({**request(), field: True})
             value = request()
             value['view'][field] = True
@@ -72,10 +121,22 @@ class ViewTrialProtocolTests(unittest.TestCase):
                 self.reject(value)
 
     def test_shared_pins_types_and_lineage_keep_existing_exact_validation(self):
-        for changes in ({'version': True}, {'version': 2}, {'version': 3}, {'repeat': True}, {'variant': 'live'},
-                {'deadline_at': float('inf')}, {'deadline_at': True}):
+        for changes in (
+            {'version': True},
+            {'version': 2},
+            {'version': 3},
+            {'repeat': True},
+            {'variant': 'live'},
+            {'deadline_at': float('inf')},
+            {'deadline_at': True},
+        ):
             self.reject({**request(), **changes})
-        for changes in ({'cell_position': 4000}, {'cell_position': True}, {'arm_ordinal': 4}, {'arm_hash': 'a' * 64}):
+        for changes in (
+            {'cell_position': 4000},
+            {'cell_position': True},
+            {'arm_ordinal': 4},
+            {'arm_hash': 'a' * 64},
+        ):
             value = request()
             value['lineage'].update(changes)
             self.reject(value)
@@ -85,7 +146,11 @@ class ViewTrialProtocolTests(unittest.TestCase):
         projected = {key: child for key, child in value.items() if key != 'view'} | {'version': 2}
         expected = self.protocol.logical_key_v4(value)
         self.assertNotEqual(expected, logical_key_v2(projected))
-        for changes in ({'view_id': 'different_view'}, {'view_hash': 'a' * 64}, {'binding_hash': 'b' * 64}):
+        for changes in (
+            {'view_id': 'different_view'},
+            {'view_hash': 'a' * 64},
+            {'binding_hash': 'b' * 64},
+        ):
             changed = copy.deepcopy(value)
             changed['view'].update(changes)
             self.assertNotEqual(expected, self.protocol.logical_key_v4(changed))

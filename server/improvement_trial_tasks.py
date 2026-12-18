@@ -4,6 +4,7 @@ The owner service verifies host context/capability before start. This component
 retains a committing reservation independently of its HTTP caller, and lifespan
 shutdown must await close before closing the underlying source/store lifetimes.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -17,8 +18,10 @@ from improvement_sandbox import WorkspaceCleanupError
 
 class TrialTasks:
     def __init__(self, trials, runner):
-        if getattr(runner, "trials", None) is not trials or not callable(getattr(runner, "run", None)):
-            raise ValueError("trial_runner_store_mismatch")
+        if getattr(runner, 'trials', None) is not trials or not callable(
+            getattr(runner, 'run', None)
+        ):
+            raise ValueError('trial_runner_store_mismatch')
         self.trials, self.runner = trials, runner
         self._loop = None
         self._operations = set()
@@ -35,7 +38,7 @@ class TrialTasks:
         if self._loop is None:
             self._loop = loop
         elif self._loop is not loop:
-            raise RuntimeError("trial_tasks_loop_changed")
+            raise RuntimeError('trial_tasks_loop_changed')
 
     @staticmethod
     def _consume(task):
@@ -69,21 +72,28 @@ class TrialTasks:
         self._bind()
         brain = IM._brain(principal)
         if self._closed:
-            raise RuntimeError("trial_tasks_closed")
+            raise RuntimeError('trial_tasks_closed')
         request = IC._frozen(request)
         reservation = (brain, IM._hash(request))
-        return await self._operation(self._reserve_and_start(principal, brain, request, event_key), reservation=reservation)
+        return await self._operation(
+            self._reserve_and_start(principal, brain, request, event_key), reservation=reservation
+        )
 
     async def _reserve_and_start(self, principal, brain, request, event_key):
         row = await _settled_call(self.trials.reserve, principal, request, event_key=event_key)
-        identifier = row["trial_id"]
+        identifier = row['trial_id']
         # An idempotency replay may describe the original reserved generation.
         try:
             current = await asyncio.to_thread(self.trials.get, principal, identifier)
         except (Exception, asyncio.CancelledError):
             try:
-                await _settled_call(self.trials.reject_unclaimed, principal, identifier,
-                    expected_generation=row["generation"], reason="runner_failed")
+                await _settled_call(
+                    self.trials.reject_unclaimed,
+                    principal,
+                    identifier,
+                    expected_generation=row['generation'],
+                    reason='runner_failed',
+                )
             except IM.ConflictError:
                 pass  # A replay/foreign host owns this generation, not this pending start.
             except Exception:
@@ -98,7 +108,7 @@ class TrialTasks:
             except Exception:
                 self._cleanup_failed = True
                 raise
-        if row["status"] == "reserved" and key not in self._started:
+        if row['status'] == 'reserved' and key not in self._started:
             self._started.add(key)
             task = asyncio.create_task(self._run(principal, row))
             self._tasks[key] = principal, task
@@ -113,13 +123,13 @@ class TrialTasks:
         return row
 
     async def _run(self, principal, reserved):
-        key = IM._brain(principal), reserved["trial_id"]
+        key = IM._brain(principal), reserved['trial_id']
 
         def claimed(row):
-            self._leases[key] = row["lease_token"]
+            self._leases[key] = row['lease_token']
 
         try:
-            return await self.runner.run(principal, reserved["trial_id"], on_claimed=claimed)
+            return await self.runner.run(principal, reserved['trial_id'], on_claimed=claimed)
         except (Exception, asyncio.CancelledError) as error:
             # Unexpected pre-claim errors cannot leave a refundable reservation
             # outstanding. A foreign or acquired lease never grants this CAS.
@@ -127,13 +137,24 @@ class TrialTasks:
                 self._cleanup_failed = True
             try:
                 if key in self._leases:
-                    row = await asyncio.to_thread(self.trials.get, principal, reserved["trial_id"])
-                    if row["status"] not in TERMINAL:
-                        await _settled_call(self.trials.abort, principal, reserved["trial_id"],
-                            expected_generation=row["generation"], lease_token=self._leases[key], reason="runner_failed")
+                    row = await asyncio.to_thread(self.trials.get, principal, reserved['trial_id'])
+                    if row['status'] not in TERMINAL:
+                        await _settled_call(
+                            self.trials.abort,
+                            principal,
+                            reserved['trial_id'],
+                            expected_generation=row['generation'],
+                            lease_token=self._leases[key],
+                            reason='runner_failed',
+                        )
                 else:
-                    await _settled_call(self.trials.reject_unclaimed, principal, reserved["trial_id"],
-                        expected_generation=reserved["generation"], reason="runner_failed")
+                    await _settled_call(
+                        self.trials.reject_unclaimed,
+                        principal,
+                        reserved['trial_id'],
+                        expected_generation=reserved['generation'],
+                        reason='runner_failed',
+                    )
             except (IM.ConflictError, PermissionError):
                 if key in self._leases:
                     self._cleanup_failed = True
@@ -147,11 +168,16 @@ class TrialTasks:
         self._bind()
         IM._brain(principal)
         if self._closed:
-            raise RuntimeError("trial_tasks_closed")
+            raise RuntimeError('trial_tasks_closed')
 
         async def cancel_and_wait():
-            row = await _settled_call(self.trials.cancel, principal, identifier,
-                expected_generation=expected_generation, event_key=event_key)
+            row = await _settled_call(
+                self.trials.cancel,
+                principal,
+                identifier,
+                expected_generation=expected_generation,
+                event_key=event_key,
+            )
             await self._cancel_owned(principal, identifier)
             return row
 
@@ -176,10 +202,17 @@ class TrialTasks:
         self._bind()
         brain = IM._brain(principal)
         from improvement_execution_limits import MAX_TRIALS
-        if (type(trial_ids) is not list or len(trial_ids) > MAX_TRIALS
-                or any(type(identifier) is not str or not IC._ID.fullmatch(identifier) for identifier in trial_ids)
-                or len(set(trial_ids)) != len(trial_ids)):
-            raise ValueError("invalid_trial_drain_selection")
+
+        if (
+            type(trial_ids) is not list
+            or len(trial_ids) > MAX_TRIALS
+            or any(
+                type(identifier) is not str or not IC._ID.fullmatch(identifier)
+                for identifier in trial_ids
+            )
+            or len(set(trial_ids)) != len(trial_ids)
+        ):
+            raise ValueError('invalid_trial_drain_selection')
         identifiers = tuple(trial_ids)
 
         async def drain():
@@ -189,7 +222,9 @@ class TrialTasks:
             for identifier in identifiers:
                 row = await asyncio.to_thread(self.trials.get, principal, identifier)
                 selected.add((brain, IM._hash(row['request'])))
-            pending = tuple(task for task in self._operations if self._reservations.get(task) in selected)
+            pending = tuple(
+                task for task in self._operations if self._reservations.get(task) in selected
+            )
             if pending:
                 await _drain(asyncio.gather(*pending, return_exceptions=True))
             for identifier in identifiers:
@@ -203,23 +238,34 @@ class TrialTasks:
             # A failed CAS must refresh; it cannot cancel a different generation.
             for _ in range(4):
                 row = await asyncio.to_thread(self.trials.get, principal, identifier)
-                if row["status"] in TERMINAL:
+                if row['status'] in TERMINAL:
                     return row
                 lease = self._leases.get((IM._brain(principal), identifier))
                 if lease is None:
                     try:
-                        return await _settled_call(self.trials.reject_unclaimed, principal, identifier,
-                            expected_generation=row["generation"], reason="cancelled")
+                        return await _settled_call(
+                            self.trials.reject_unclaimed,
+                            principal,
+                            identifier,
+                            expected_generation=row['generation'],
+                            reason='cancelled',
+                        )
                     except IM.ConflictError:
                         # An opaque lease belongs to another host, or our runner
                         # is still acquiring it and will close its own claim.
                         return row
                 try:
-                    return await _settled_call(self.trials.abort, principal, identifier,
-                        expected_generation=row["generation"], lease_token=lease, reason="cancelled")
+                    return await _settled_call(
+                        self.trials.abort,
+                        principal,
+                        identifier,
+                        expected_generation=row['generation'],
+                        lease_token=lease,
+                        reason='cancelled',
+                    )
                 except IM.ConflictError:
                     continue
-            raise RuntimeError("trial_shutdown_cas_unsettled")
+            raise RuntimeError('trial_shutdown_cas_unsettled')
         finally:
             # Even if storage is unavailable, lifespan must terminate its owned
             # processes. Runner then attempts its own writer-bound abort.
@@ -241,8 +287,11 @@ class TrialTasks:
         if pending:
             await _drain(asyncio.gather(*pending, return_exceptions=True))
         entries = tuple(self._tasks.items())
-        results, _ = await _drain(asyncio.gather(*(
-            self._stop(principal, key[1], shutdown=True) for key, (principal, _) in entries
-        ), return_exceptions=True))
+        results, _ = await _drain(
+            asyncio.gather(
+                *(self._stop(principal, key[1], shutdown=True) for key, (principal, _) in entries),
+                return_exceptions=True,
+            )
+        )
         if self._cleanup_failed or any(isinstance(value, BaseException) for value in results):
-            raise RuntimeError("trial_shutdown_incomplete")
+            raise RuntimeError('trial_shutdown_incomplete')

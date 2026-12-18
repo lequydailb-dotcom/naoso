@@ -23,6 +23,7 @@ the way a chat app shows it: no Markdown, no mention markup, spaces folded, case
 Memory only and bounded: an entry lives TTL_S seconds and at most MAX_ENTRIES are kept. A restart forgets, and the
 worst case is the old behaviour (one duplicate). Never raises: recording or checking must never cost a send.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -35,47 +36,50 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Tuple
 
-TTL_S = 1800                 # a turn that runs longer than this does not exist in practice (tool timeouts are shorter)
+TTL_S = (
+    1800  # a turn that runs longer than this does not exist in practice (tool timeouts are shorter)
+)
 MAX_ENTRIES = 2000
-MAX_VALUES = 40              # chat ids, files or texts taken from one tool call
-MAX_DEPTH = 3                # how deep the arguments of a tool call are searched
-MAX_CHAT_ID = 200            # a value longer than this is not a chat id
-MAX_HASH_BYTES = 50 * 1024 * 1024   # files above this are matched by path only
+MAX_VALUES = 40  # chat ids, files or texts taken from one tool call
+MAX_DEPTH = 3  # how deep the arguments of a tool call are searched
+MAX_CHAT_ID = 200  # a value longer than this is not a chat id
+MAX_HASH_BYTES = 50 * 1024 * 1024  # files above this are matched by path only
 
 _lock = threading.Lock()
 _entries: deque = deque(maxlen=MAX_ENTRIES)
-_CONTROL = re.compile(r"<!--[\s\S]*?-->")
-_SPLIT_MARK = re.compile(r"\[\s*tach_tin\s*\]", re.I)
+_CONTROL = re.compile(r'<!--[\s\S]*?-->')
+_SPLIT_MARK = re.compile(r'\[\s*tach_tin\s*\]', re.I)
 
 
 def chat_keys(chat: Any) -> frozenset:
     """The forms one chat id takes: as given, and without the prefix Naota puts in front of it (`zalo:`, `slack:`, the
     page of a Messenger chat), since a tool names the chat by the platform's raw id."""
-    s = str(chat if chat is not None else "").strip()
+    s = str(chat if chat is not None else '').strip()
     if not s or len(s) > MAX_CHAT_ID or any(c.isspace() for c in s):
         return frozenset()
     out = {s}
-    if ":" in s:
-        out.add(s.split(":", 1)[1])
-        out.add(s.rsplit(":", 1)[1])
+    if ':' in s:
+        out.add(s.split(':', 1)[1])
+        out.add(s.rsplit(':', 1)[1])
     return frozenset(x for x in out if x)
 
 
 def norm_text(text: Any) -> str:
     """A text the way a chat app shows it, for comparing two sends: no control block, no split marker, no Markdown,
     no Zalo mention markup, spaces folded, case ignored."""
-    s = _SPLIT_MARK.sub("\n", _CONTROL.sub(" ", str(text or "")))
+    s = _SPLIT_MARK.sub('\n', _CONTROL.sub(' ', str(text or '')))
     try:
         import zalo_markup
+
         s = zalo_markup.plain_text(zalo_markup.strip_mention_markup(s))
-    except Exception:      # noqa: BLE001 - compare the raw text rather than nothing
+    except Exception:  # noqa: BLE001 - compare the raw text rather than nothing
         pass
-    return " ".join(s.split()).casefold()
+    return ' '.join(s.split()).casefold()
 
 
 def _text_key(text: Any) -> str:
     n = norm_text(text)
-    return hashlib.sha256(n.encode("utf-8")).hexdigest() if n else ""
+    return hashlib.sha256(n.encode('utf-8')).hexdigest() if n else ''
 
 
 def _path_key(path: str) -> str:
@@ -86,32 +90,32 @@ def _file_hash(path: str) -> str:
     try:
         p = Path(path)
         if not p.is_file() or p.stat().st_size > MAX_HASH_BYTES:
-            return ""
+            return ''
         h = hashlib.sha256()
-        with p.open("rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
+        with p.open('rb') as f:
+            for block in iter(lambda: f.read(1 << 20), b''):
                 h.update(block)
         return h.hexdigest()
     except OSError:
-        return ""
+        return ''
 
 
 def _as_file(value: str, base_dir: Optional[str]) -> str:
     """The existing file a string argument points to (absolute, `file://`, or relative to `base_dir`), or ""."""
-    s = str(value or "").strip()
-    if not s or len(s) > 4096 or "\n" in s:
-        return ""
-    if s.startswith("file://"):
-        s = s[len("file://"):]
+    s = str(value or '').strip()
+    if not s or len(s) > 4096 or '\n' in s:
+        return ''
+    if s.startswith('file://'):
+        s = s[len('file://') :]
     try:
         p = Path(s).expanduser()
         if not p.is_absolute():
             if not base_dir:
-                return ""
+                return ''
             p = Path(base_dir) / p
-        return os.path.abspath(str(p)) if p.is_file() else ""
+        return os.path.abspath(str(p)) if p.is_file() else ''
     except (OSError, ValueError):
-        return ""
+        return ''
 
 
 def _scalars(value: Any, depth: int = 0) -> Iterable[str]:
@@ -129,7 +133,9 @@ def _scalars(value: Any, depth: int = 0) -> Iterable[str]:
             yield from _scalars(v, depth + 1)
 
 
-def _entry(chats: Iterable[str], files: Iterable[str], texts: Iterable[str], at: Optional[float]) -> Optional[dict]:
+def _entry(
+    chats: Iterable[str], files: Iterable[str], texts: Iterable[str], at: Optional[float]
+) -> Optional[dict]:
     keys: set = set()
     for c in chats:
         keys |= chat_keys(c)
@@ -143,8 +149,13 @@ def _entry(chats: Iterable[str], files: Iterable[str], texts: Iterable[str], at:
     said = {k for k in (_text_key(t) for t in texts) if k}
     if not keys or not (paths or hashes or said):
         return None
-    return {"at": time.time() if at is None else float(at), "chats": frozenset(keys),
-            "paths": frozenset(paths), "hashes": frozenset(hashes), "texts": frozenset(said)}
+    return {
+        'at': time.time() if at is None else float(at),
+        'chats': frozenset(keys),
+        'paths': frozenset(paths),
+        'hashes': frozenset(hashes),
+        'texts': frozenset(said),
+    }
 
 
 def _keep(entry: Optional[dict]) -> None:
@@ -153,38 +164,53 @@ def _keep(entry: Optional[dict]) -> None:
     with _lock:
         _entries.append(entry)
         now = time.time()
-        while _entries and now - _entries[0]["at"] > TTL_S:
+        while _entries and now - _entries[0]['at'] > TTL_S:
             _entries.popleft()
 
 
-def note(chat: Any, files: Iterable[str] = (), texts: Iterable[str] = (), at: Optional[float] = None) -> None:
+def note(
+    chat: Any, files: Iterable[str] = (), texts: Iterable[str] = (), at: Optional[float] = None
+) -> None:
     """Record that `files` (paths) and `texts` just reached `chat`. For a send path that knows its chat."""
     try:
-        _keep(_entry([str(chat or "")], [str(f) for f in files or () if f], [str(t) for t in texts or () if t], at))
-    except Exception:      # noqa: BLE001 - a record that fails only means the old behaviour
+        _keep(
+            _entry(
+                [str(chat or '')],
+                [str(f) for f in files or () if f],
+                [str(t) for t in texts or () if t],
+                at,
+            )
+        )
+    except Exception:  # noqa: BLE001 - a record that fails only means the old behaviour
         pass
 
 
 def failed(result: Any) -> bool:
     """True when a tool's result says nothing went out: `ERROR: ...`, or a JSON object with `ok`/`success` false or
     an `error`."""
-    s = result if isinstance(result, str) else ""
-    if s.lstrip().startswith("ERROR"):
+    s = result if isinstance(result, str) else ''
+    if s.lstrip().startswith('ERROR'):
         return True
     data = result
     if isinstance(result, str):
         t = result.strip()
-        if not t.startswith("{"):
+        if not t.startswith('{'):
             return False
         try:
             data = json.loads(t)
         except ValueError:
             return False
-    return isinstance(data, dict) and (data.get("ok") is False or data.get("success") is False
-                                       or bool(data.get("error")) and data.get("ok") is not True)
+    return isinstance(data, dict) and (
+        data.get('ok') is False
+        or data.get('success') is False
+        or bool(data.get('error'))
+        and data.get('ok') is not True
+    )
 
 
-def note_call(args: Any, result: Any = "", base_dir: Optional[str] = None, at: Optional[float] = None) -> None:
+def note_call(
+    args: Any, result: Any = '', base_dir: Optional[str] = None, at: Optional[float] = None
+) -> None:
     """Record what one tool call that may act outside delivered, if it did not fail: every short scalar argument may
     be the chat it went to, every argument that points to an existing file is a file it carried, every text argument
     a text it carried. Read nothing into it beyond that: the end of a turn only drops a file or a text when the SAME
@@ -200,9 +226,9 @@ def note_call(args: Any, result: Any = "", base_dir: Optional[str] = None, at: O
             if f:
                 files.append(f)
             elif v.strip():
-                texts.append(v)       # a one-word reply ("ok") is chat-id shaped too: it counts as both
+                texts.append(v)  # a one-word reply ("ok") is chat-id shaped too: it counts as both
         _keep(_entry(chats, files[:MAX_VALUES], texts[:MAX_VALUES], at))
-    except Exception:      # noqa: BLE001
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -213,18 +239,18 @@ def _since(chat: Any, since: float) -> Tuple[set, set, set]:
         return paths, hashes, texts
     with _lock:
         for e in _entries:
-            if e["at"] >= since and e["chats"] & keys:
-                paths |= e["paths"]
-                hashes |= e["hashes"]
-                texts |= e["texts"]
+            if e['at'] >= since and e['chats'] & keys:
+                paths |= e['paths']
+                hashes |= e['hashes']
+                texts |= e['texts']
     return paths, hashes, texts
 
 
 def _file_path(f: Any) -> str:
-    return str((f.get("path") if isinstance(f, dict) else f) or "")
+    return str((f.get('path') if isinstance(f, dict) else f) or '')
 
 
-def trim_reply(chat: Any, since: float, text: Any = "", files: Any = None) -> Tuple[bool, list]:
+def trim_reply(chat: Any, since: float, text: Any = '', files: Any = None) -> Tuple[bool, list]:
     """`(text_already_sent, files_left)` for the reply a turn that started at `since` is about to send to `chat`.
 
     `files` keeps its shape (paths or `{"path", ...}` dicts); a file goes when the same file, or the same bytes, was
@@ -243,7 +269,7 @@ def trim_reply(chat: Any, since: float, text: Any = "", files: Any = None) -> Tu
             left.append(f)
         key = _text_key(text)
         return bool(key and key in texts), left
-    except Exception:      # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return False, items
 
 

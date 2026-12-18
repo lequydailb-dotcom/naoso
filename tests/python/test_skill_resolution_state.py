@@ -1,4 +1,5 @@
 """Discovery, actual hub reads and warm lazy cache share disabled-source state."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -29,7 +30,12 @@ class SkillResolutionStateTests(unittest.TestCase):
     def write(self, base, marker):
         path = self.root / base / self.slug / 'SKILL.md'
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(('---\nname: reconcile\ndescription: Reconcile authorized amount rows.\n---\n' + marker).encode())
+        path.write_bytes(
+            (
+                '---\nname: reconcile\ndescription: Reconcile authorized amount rows.\n---\n'
+                + marker
+            ).encode()
+        )
         return path
 
     def assert_off(self):
@@ -63,7 +69,11 @@ class SkillResolutionStateTests(unittest.TestCase):
         self.assert_off()
 
     def test_enabled_source_precedence_and_legacy_only_fallback_are_preserved(self):
-        for base, marker in (('.agents', 'LEGACY'), ('.claude/skills', 'CLAUDE'), ('skills', 'CANONICAL')):
+        for base, marker in (
+            ('.agents', 'LEGACY'),
+            ('.claude/skills', 'CLAUDE'),
+            ('skills', 'CANONICAL'),
+        ):
             expected = self.write(base, marker)
             self.assertEqual(skill_router.resolve_skill_file(self.root, self.slug), expected)
             self.assertEqual(skill_router.list_enabled_meta(self.root)[0]['source'], base)

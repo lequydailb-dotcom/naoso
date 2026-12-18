@@ -3,6 +3,7 @@
 `run_io` vốn nằm ở `team_runner` (T1). Tách ra đây (T3 hiệu năng) để bộ phán xử (`agent_judge`) và nhịp lớp 3 dùng chung
 mà không import chéo `team_runner`; `team_runner.run_io` vẫn là cùng hàm này.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -64,7 +65,9 @@ async def run_io_quiet(fn: Callable, *args, **kwargs) -> Any:
 async def call_hook(fn: Callable, *args, **kwargs) -> Any:
     """Gọi hàm móc của host (người gửi, bộ xử lý) mà không chặn event loop: coroutine function chạy trên loop; hàm
     thường (thường làm I/O) chạy ở luồng phụ. Hàm thường trả coroutine thì coroutine đó được chờ trên loop."""
-    if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
+    if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
+        getattr(fn, '__call__', None)
+    ):
         return await fn(*args, **kwargs)
     got = await run_io(fn, *args, **kwargs)
     if inspect.isawaitable(got):

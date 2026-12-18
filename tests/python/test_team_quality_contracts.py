@@ -1,4 +1,5 @@
 """Quality contracts use real scratch stores and fake engines only."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 import asyncio
 import os
@@ -32,14 +33,22 @@ class QualityContracts(unittest.TestCase):
         self.tm = team_store.TeamStore(self.root / 'team.db')
         self.calls = []
         self.notifications = []
+
         def factory(team, key, role):
             async def execute(req):
                 self.calls.append(req)
                 return {'text': 'Actual stored deliverable', 'tokens_in': 1, 'tokens_out': 1}
+
             return 'fake', 'fake', execute
-        self.runner = team_runner.TeamRunner(teams=self.tm, tasks=self.ts, sessions=self.ss,
-            engine_for=factory, agent_info=lambda b, k: {'slug': 'maker', 'name': 'Maker', 'system': ''},
-            notify=lambda *args: self.notifications.append(args))
+
+        self.runner = team_runner.TeamRunner(
+            teams=self.tm,
+            tasks=self.ts,
+            sessions=self.ss,
+            engine_for=factory,
+            agent_info=lambda b, k: {'slug': 'maker', 'name': 'Maker', 'system': ''},
+            notify=lambda *args: self.notifications.append(args),
+        )
         self.tid = team_store.new_team_id()
         self.sid = self.ss.create_session(brain=str(self.brain), channel='team:' + self.tid)
         self.tm.create_team(str(self.brain), 'Quality', '', self.sid, team_id=self.tid)
@@ -49,26 +58,38 @@ class QualityContracts(unittest.TestCase):
         self.team = self.tm.get(self.tid)
 
     def enable(self, migration='observe'):
-        return self.runner.quality.set_policy(self.tid, {'enabled': True, 'limit_migration': migration})
+        return self.runner.quality.set_policy(
+            self.tid, {'enabled': True, 'limit_migration': migration}
+        )
 
     def submit(self, key='one'):
-        return self.runner.submit(self.tid, 'Prepare result', as_job=True, mentions=['ag_maker'],
-                                  client_msg_id=key)['task_id']
+        return self.runner.submit(
+            self.tid, 'Prepare result', as_job=True, mentions=['ag_maker'], client_msg_id=key
+        )['task_id']
 
     def settle(self):
         async def execute():
             for _ in range(5):
                 await self.runner.dispatch_once()
                 await self.runner.wait_background()
+
         asyncio.run(execute())
 
     def view(self, task):
         return self.runner.acceptance_view(self.team, task)
 
     def decide(self, task, view, key='decision-one', decision='accept'):
-        return self.runner.decide_acceptance(self.tid, task, decision,
-            note='Please improve' if decision == 'reject' else '', revision=view['revision'], round_=view['rounds'],
-            contract_version=view['contract_version'], output_manifest_hash=view['output_manifest_hash'], decision_key=key)
+        return self.runner.decide_acceptance(
+            self.tid,
+            task,
+            decision,
+            note='Please improve' if decision == 'reject' else '',
+            revision=view['revision'],
+            round_=view['rounds'],
+            contract_version=view['contract_version'],
+            output_manifest_hash=view['output_manifest_hash'],
+            decision_key=key,
+        )
 
     def test_feature_off_is_legacy(self):
         self.assertFalse(self.runner.quality.policy(self.tid)['enabled'])
@@ -93,31 +114,45 @@ class QualityContracts(unittest.TestCase):
 
     def test_raw_enqueue_repairs_before_claim_and_disabled_retains_contract(self):
         self.enable()
-        job, _ = self.ts.enqueue_team(str(self.brain), self.tid, 'Raw', 'Raw', source_ref='raw:1',
-                                     assignee_key='ag_maker')
+        job, _ = self.ts.enqueue_team(
+            str(self.brain), self.tid, 'Raw', 'Raw', source_ref='raw:1', assignee_key='ag_maker'
+        )
         claimed = self.ts.claim_team_next(self.tid, self.runner.worker_id)
         self.assertEqual(job, claimed['id'])
         self.assertTrue(self.runner.acceptance.get(job))
         self.runner.quality.set_policy(self.tid, {'enabled': False})
         self.runner.start_job_steps(job)
+
         async def execute():
             await self.runner.run_job(job)
             await self.runner.wait_background()
+
         asyncio.run(execute())
         self.assertEqual('acceptance_review', self.ts.get_task(job)['block_kind'])
 
     def test_template_snapshot_and_compare_and_swap(self):
         self.enable()
-        template = self.runner.quality.set_template(self.tid, {'expected_version': 0,
-            'criteria': [{'kind': 'owner_confirm', 'target': 'message', 'label': 'Original'}]})
+        template = self.runner.quality.set_template(
+            self.tid,
+            {
+                'expected_version': 0,
+                'criteria': [{'kind': 'owner_confirm', 'target': 'message', 'label': 'Original'}],
+            },
+        )
         job = self.submit()
-        self.runner.quality.set_template(self.tid, {'expected_version': template['version'],
-            'criteria': [{'kind': 'owner_confirm', 'target': 'message', 'label': 'Changed'}]})
+        self.runner.quality.set_template(
+            self.tid,
+            {
+                'expected_version': template['version'],
+                'criteria': [{'kind': 'owner_confirm', 'target': 'message', 'label': 'Changed'}],
+            },
+        )
         self.assertEqual('Original', self.runner.acceptance.get(job)['criteria'][0]['label'])
         self.assertEqual(template['version'], self.runner.acceptance.get(job)['template_version'])
         with self.assertRaises(ValueError):
-            self.runner.quality.set_template(self.tid, {'expected_version': 0,
-                'criteria': [{'kind': 'owner_confirm'}]})
+            self.runner.quality.set_template(
+                self.tid, {'expected_version': 0, 'criteria': [{'kind': 'owner_confirm'}]}
+            )
 
     def test_decision_replay_and_changed_message(self):
         self.enable()
@@ -130,7 +165,10 @@ class QualityContracts(unittest.TestCase):
         self.assertFalse(self.decide(job, seen, key='other-tab')['ok'])
         acc = self.runner.acceptance.get(job)
         with self.ss._lock:
-            self.ss._conn.execute('UPDATE messages SET content=? WHERE id=?', ('Changed after acceptance', acc['result_msg_id']))
+            self.ss._conn.execute(
+                'UPDATE messages SET content=? WHERE id=?',
+                ('Changed after acceptance', acc['result_msg_id']),
+            )
             self.ss._conn.commit()
         self.assertFalse(self.view(job)['completion_valid'])
         self.assertEqual('done', self.ts.get_task(job)['status'])
@@ -138,7 +176,7 @@ class QualityContracts(unittest.TestCase):
     def test_policy_requires_migration_and_valid_reference(self):
         with self.assertRaises(ValueError):
             self.runner.quality.set_policy(self.tid, {'enabled': True})
-        for value in [float('nan'), float('inf'), -1, True, '3', 10 ** 1000]:
+        for value in [float('nan'), float('inf'), -1, True, '3', 10**1000]:
             with self.assertRaises(ValueError):
                 self.runner.quality.set_policy(self.tid, {'reference_usd': value})
 
@@ -168,8 +206,15 @@ class QualityContracts(unittest.TestCase):
         self.assertEqual('cap_reached', self.ts.get_task(job)['block_kind'])
         self.runner.cancel_job(job)
         self.enable('observe')
-        autonomous, _ = self.ts.enqueue_team(str(self.brain), self.tid, 'Autonomous', 'Autonomous',
-            source_ref='mandate:one', created_by='mandate', assignee_key='ag_maker')
+        autonomous, _ = self.ts.enqueue_team(
+            str(self.brain),
+            self.tid,
+            'Autonomous',
+            'Autonomous',
+            source_ref='mandate:one',
+            created_by='mandate',
+            assignee_key='ag_maker',
+        )
         self.settle()
         self.assertEqual('cap_reached', self.ts.get_task(autonomous)['block_kind'])
         self.assertFalse(self.calls)
@@ -177,8 +222,10 @@ class QualityContracts(unittest.TestCase):
     def test_same_metadata_file_change_invalidates_accepted_result(self):
         self.enable()
         product = self.brain / 'report.txt'
-        self.runner.quality.set_template(self.tid, {'expected_version': 0,
-            'criteria': [{'kind': 'owner_confirm', 'path': 'report.txt'}]})
+        self.runner.quality.set_template(
+            self.tid,
+            {'expected_version': 0, 'criteria': [{'kind': 'owner_confirm', 'path': 'report.txt'}]},
+        )
         job = self.submit()
         product.write_text('first', encoding='utf-8')
         self.settle()
@@ -203,19 +250,41 @@ class QualityContracts(unittest.TestCase):
 
     def test_raw_enqueue_snapshots_template_before_owner_edits_it(self):
         self.enable()
-        self.runner.quality.set_template(self.tid, {'expected_version': 0,
-            'criteria': [{'kind': 'owner_confirm', 'target': 'message', 'label': 'At creation'}]})
-        job, _ = self.ts.enqueue_team(str(self.brain), self.tid, 'Raw', 'Raw', source_ref='template:raw')
+        self.runner.quality.set_template(
+            self.tid,
+            {
+                'expected_version': 0,
+                'criteria': [
+                    {'kind': 'owner_confirm', 'target': 'message', 'label': 'At creation'}
+                ],
+            },
+        )
+        job, _ = self.ts.enqueue_team(
+            str(self.brain), self.tid, 'Raw', 'Raw', source_ref='template:raw'
+        )
         self.assertIsNotNone(self.runner.acceptance.get(job))
-        self.runner.quality.set_template(self.tid, {'expected_version': 1,
-            'criteria': [{'kind': 'owner_confirm', 'target': 'message', 'label': 'Edited later'}]})
+        self.runner.quality.set_template(
+            self.tid,
+            {
+                'expected_version': 1,
+                'criteria': [
+                    {'kind': 'owner_confirm', 'target': 'message', 'label': 'Edited later'}
+                ],
+            },
+        )
         self.settle()
         self.assertEqual('At creation', self.runner.acceptance.get(job)['criteria'][0]['label'])
 
     def test_approval_blocked_raw_enqueue_still_has_contract(self):
         self.enable()
-        job, _ = self.ts.enqueue_team(str(self.brain), self.tid, 'Raw', 'Raw', source_ref='approval:raw',
-                                     blocked_kind='waiting_user')
+        job, _ = self.ts.enqueue_team(
+            str(self.brain),
+            self.tid,
+            'Raw',
+            'Raw',
+            source_ref='approval:raw',
+            blocked_kind='waiting_user',
+        )
         self.assertIsNotNone(self.runner.acceptance.get(job))
         self.assertTrue(self.ts.get_task(job)['acceptance_ready'])
 
@@ -226,17 +295,35 @@ class QualityContracts(unittest.TestCase):
         self.ts.team_block(job, 'acceptance_checking', 'Checking')
         acc = self.runner.acceptance.get(job)
         self.runner.acceptance.set_state(job, status='checking', revision=task['team_rev'])
-        snap = {'rev': task['team_rev'], 'criteria': acc['criteria'], 'msg_id': None,
-                'contract_version': acc['contract_version'], 'source_snapshot_hash': acc['source_snapshot_hash']}
-        changed = self.runner.set_acceptance(self.tid, job, [{'kind': 'owner_confirm', 'target': 'message', 'label': 'Amended'}])
+        snap = {
+            'rev': task['team_rev'],
+            'criteria': acc['criteria'],
+            'msg_id': None,
+            'contract_version': acc['contract_version'],
+            'source_snapshot_hash': acc['source_snapshot_hash'],
+        }
+        changed = self.runner.set_acceptance(
+            self.tid, job, [{'kind': 'owner_confirm', 'target': 'message', 'label': 'Amended'}]
+        )
         self.assertGreater(changed['contract_version'], acc['contract_version'])
-        self.assertIsNone(self.runner._apply_checks(self.tid, job, snap, [(acc['criteria'][0], 'pass', {})]))
+        self.assertIsNone(
+            self.runner._apply_checks(self.tid, job, snap, [(acc['criteria'][0], 'pass', {})])
+        )
         self.assertNotEqual('done', self.ts.get_task(job)['status'])
 
     def test_objective_failure_cannot_be_overridden_with_confirmation(self):
         self.enable()
-        self.runner.quality.set_template(self.tid, {'expected_version': 0, 'fix_rounds': 0,
-            'criteria': [{'kind': 'file_exists', 'path': 'missing.txt'}, {'kind': 'owner_confirm', 'target': 'message'}]})
+        self.runner.quality.set_template(
+            self.tid,
+            {
+                'expected_version': 0,
+                'fix_rounds': 0,
+                'criteria': [
+                    {'kind': 'file_exists', 'path': 'missing.txt'},
+                    {'kind': 'owner_confirm', 'target': 'message'},
+                ],
+            },
+        )
         job = self.submit()
         self.settle()
         self.assertEqual('objective_failed', self.decide(job, self.view(job))['error'])
@@ -246,9 +333,14 @@ class QualityContracts(unittest.TestCase):
         (self.brain / 'checker.py').write_text('print("first")', encoding='utf-8')
         (self.brain / 'fixture.json').write_text('{"value":1}', encoding='utf-8')
         self.runner.check_command = lambda cmd, root: {'ran': True, 'exit': 0}
-        self.runner.quality.set_template(self.tid, {'expected_version': 0,
-            'criteria': [{'kind': 'command_ok', 'command': 'python checker.py'}],
-            'source_refs': [{'path': 'fixture.json'}]})
+        self.runner.quality.set_template(
+            self.tid,
+            {
+                'expected_version': 0,
+                'criteria': [{'kind': 'command_ok', 'command': 'python checker.py'}],
+                'source_refs': [{'path': 'fixture.json'}],
+            },
+        )
         job = self.submit()
         self.assertTrue(self.runner.acceptance.get(job)['source_refs'][0].get('sha256'))
         (self.brain / 'fixture.json').write_text('{"value":2}', encoding='utf-8')
@@ -267,8 +359,13 @@ class QualityContracts(unittest.TestCase):
         acc = self.runner.acceptance.get(job)
         results = team_acceptance.run_checks(acc, self.brain)
         (self.brain / 'product.txt').write_text('new', encoding='utf-8')
-        snap = {'rev': task['team_rev'], 'criteria': acc['criteria'], 'msg_id': None,
-                'contract_version': acc['contract_version'], 'source_snapshot_hash': acc['source_snapshot_hash']}
+        snap = {
+            'rev': task['team_rev'],
+            'criteria': acc['criteria'],
+            'msg_id': None,
+            'contract_version': acc['contract_version'],
+            'source_snapshot_hash': acc['source_snapshot_hash'],
+        }
         self.runner._apply_checks(self.tid, job, snap, results)
         self.assertNotEqual('done', self.ts.get_task(job)['status'])
 
@@ -287,11 +384,19 @@ class QualityContracts(unittest.TestCase):
         job = self.submit()
         self.settle()
         view = self.view(job)
-        result = self.runner.decide_acceptance(self.tid, job, 'accept',
-            contract_version=view['contract_version'], output_manifest_hash=view['output_manifest_hash'], decision_key='incomplete')
+        result = self.runner.decide_acceptance(
+            self.tid,
+            job,
+            'accept',
+            contract_version=view['contract_version'],
+            output_manifest_hash=view['output_manifest_hash'],
+            decision_key='incomplete',
+        )
         self.assertEqual('snapshot_required', result['error'])
         self.assertTrue(self.decide(job, view)['ok'])
-        self.assertEqual('decision_key_conflict', self.decide(job, view, decision='reject')['error'])
+        self.assertEqual(
+            'decision_key_conflict', self.decide(job, view, decision='reject')['error']
+        )
 
     def test_missing_contract_cannot_escape_when_feature_disabled_after_binding(self):
         self.enable()
@@ -306,8 +411,14 @@ class QualityContracts(unittest.TestCase):
     def test_legacy_leader_source_is_not_an_owner_obligation(self):
         self.tm.set_caps(self.tid, {'task_turns': 0})
         self.enable()
-        job, _ = self.ts.enqueue_team(str(self.brain), self.tid, 'Leader job', 'Leader job',
-            source_ref='leader:existing-host-source', assignee_key='ag_maker')
+        job, _ = self.ts.enqueue_team(
+            str(self.brain),
+            self.tid,
+            'Leader job',
+            'Leader job',
+            source_ref='leader:existing-host-source',
+            assignee_key='ag_maker',
+        )
         self.settle()
         self.assertEqual('cap_reached', self.ts.get_task(job)['block_kind'])
         self.assertFalse(self.calls)
@@ -316,8 +427,13 @@ class QualityContracts(unittest.TestCase):
         self.enable()
         checker = self.brain / 'checker.py'
         checker.write_text('print("trusted")', encoding='utf-8')
-        self.runner.quality.set_template(self.tid, {'expected_version': 0,
-            'criteria': [{'kind': 'command_ok', 'command': 'python checker.py'}]})
+        self.runner.quality.set_template(
+            self.tid,
+            {
+                'expected_version': 0,
+                'criteria': [{'kind': 'command_ok', 'command': 'python checker.py'}],
+            },
+        )
         job = self.submit()
         checker.write_text('print("tampered")', encoding='utf-8')
         called = []
@@ -331,8 +447,10 @@ class QualityContracts(unittest.TestCase):
         path = self.root / 'legacy.db'
         with closing(sqlite3.connect(path)) as c:
             c.executescript(team_acceptance.SCHEMA)
-            c.execute("INSERT INTO team_acceptance(task_id,team_id,criteria_json,status,created_at,updated_at) "
-                      "VALUES('old','old-team','[]','accepted',1,1)")
+            c.execute(
+                'INSERT INTO team_acceptance(task_id,team_id,criteria_json,status,created_at,updated_at) '
+                "VALUES('old','old-team','[]','accepted',1,1)"
+            )
             c.commit()
         store = team_acceptance.AcceptanceStore(path)
         backup = path.with_name(path.name + '.pre-acceptance')
@@ -348,27 +466,40 @@ class QualityContracts(unittest.TestCase):
 
     def restart(self):
         old = self.runner
-        self.runner = team_runner.TeamRunner(teams=self.tm, tasks=self.ts, sessions=self.ss,
-            engine_for=old.engine_for, agent_info=old.agent_info, notify=old._notify_fn)
+        self.runner = team_runner.TeamRunner(
+            teams=self.tm,
+            tasks=self.ts,
+            sessions=self.ss,
+            engine_for=old.engine_for,
+            agent_info=old.agent_info,
+            notify=old._notify_fn,
+        )
         return self.runner.recover()
 
     def decision_messages(self, job):
-        return [m for m in self.ss.get_team_messages_page(self.sid, limit=300)['messages']
-                if m.get('task_id') == job and (m.get('meta') or {}).get('kind') == 'acceptance_decided']
+        return [
+            m
+            for m in self.ss.get_team_messages_page(self.sid, limit=300)['messages']
+            if m.get('task_id') == job and (m.get('meta') or {}).get('kind') == 'acceptance_decided'
+        ]
 
-    def check_decision_crash(self, target, method, decision='accept', after=False, status_filter=None):
+    def check_decision_crash(
+        self, target, method, decision='accept', after=False, status_filter=None
+    ):
         self.enable()
         job = self.submit()
         self.settle()
         seen = self.view(job)
         before_notifications = len(self.notifications)
         original = getattr(target, method)
+
         def crash(*args, **kwargs):
             if status_filter and kwargs.get('status') != status_filter:
                 return original(*args, **kwargs)
             if after:
                 original(*args, **kwargs)
             raise RuntimeError('simulated process interruption')
+
         with patch.object(target, method, crash):
             with self.assertRaises(RuntimeError):
                 self.decide(job, seen, decision=decision)
@@ -380,7 +511,11 @@ class QualityContracts(unittest.TestCase):
         self.assertEqual(replay, self.decide(job, seen, decision=decision))
         self.restart()
         self.assertEqual(1, len(self.decision_messages(job)))
-        self.assertEqual(before_notifications, len(self.notifications), 'reconciliation never resends owner notifications')
+        self.assertEqual(
+            before_notifications,
+            len(self.notifications),
+            'reconciliation never resends owner notifications',
+        )
         if decision == 'accept':
             self.assertEqual('done', self.ts.get_task(job)['status'])
             self.assertEqual('accepted', self.runner.acceptance.get(job)['status'])
@@ -420,7 +555,9 @@ class QualityContracts(unittest.TestCase):
         self.check_decision_crash(self.runner.acceptance, 'begin_decision', after=True)
 
     def test_reject_recovers_after_atomic_repair_commit(self):
-        self.check_decision_crash(self.runner.acceptance, 'apply_rejection', decision='reject', after=True)
+        self.check_decision_crash(
+            self.runner.acceptance, 'apply_rejection', decision='reject', after=True
+        )
 
     def test_pending_accept_refuses_changed_output_before_task_commit(self):
         self.enable()
@@ -428,15 +565,19 @@ class QualityContracts(unittest.TestCase):
         self.settle()
         seen = self.view(job)
         original = self.runner.acceptance.begin_decision
+
         def crash(*args):
             original(*args)
             raise RuntimeError('intent committed')
+
         with patch.object(self.runner.acceptance, 'begin_decision', crash):
             with self.assertRaises(RuntimeError):
                 self.decide(job, seen)
         message_id = self.runner.acceptance.get(job)['result_msg_id']
         with self.ss._lock:
-            self.ss._conn.execute('UPDATE messages SET content=? WHERE id=?', ('Changed after intent', message_id))
+            self.ss._conn.execute(
+                'UPDATE messages SET content=? WHERE id=?', ('Changed after intent', message_id)
+            )
             self.ss._conn.commit()
         self.restart()
         self.assertEqual('product_changed', self.decide(job, seen)['error'])
@@ -449,7 +590,9 @@ class QualityContracts(unittest.TestCase):
         job = self.submit()
         self.settle()
         seen = self.view(job)
-        with patch.object(self.runner.acceptance, 'save_decision', side_effect=RuntimeError('result not written')):
+        with patch.object(
+            self.runner.acceptance, 'save_decision', side_effect=RuntimeError('result not written')
+        ):
             with self.assertRaises(RuntimeError):
                 self.decide(job, seen, decision='reject')
         self.restart()
@@ -466,7 +609,9 @@ class QualityContracts(unittest.TestCase):
         job = self.submit()
         self.settle()
         seen = self.view(job)
-        with patch.object(self.runner.acceptance, 'save_decision', side_effect=RuntimeError('result not written')):
+        with patch.object(
+            self.runner.acceptance, 'save_decision', side_effect=RuntimeError('result not written')
+        ):
             with self.assertRaises(RuntimeError):
                 self.decide(job, seen)
         self.assertTrue(self.decide(job, seen)['ok'])
@@ -489,23 +634,40 @@ class QualityContracts(unittest.TestCase):
         self.enable()
         job = self.submit()
         task = self.ts.claim_team_next(self.tid, self.runner.worker_id)
-        self.runner.set_acceptance(self.tid, job, [{'kind': 'file_exists', 'path': 'objective.txt'}])
+        self.runner.set_acceptance(
+            self.tid, job, [{'kind': 'file_exists', 'path': 'objective.txt'}]
+        )
         (self.brain / 'objective.txt').write_text('Checked product', encoding='utf-8')
-        message_id, _ = self.ss.append_team_message(self.sid, 'assistant', 'Objective result',
-            author_kind='agent', author_ref='ag_maker', task_id=job)
-        self.runner.acceptance.set_state(job, status='checking', revision=task['team_rev'], result_msg_id=message_id)
+        message_id, _ = self.ss.append_team_message(
+            self.sid,
+            'assistant',
+            'Objective result',
+            author_kind='agent',
+            author_ref='ag_maker',
+            task_id=job,
+        )
+        self.runner.acceptance.set_state(
+            job, status='checking', revision=task['team_rev'], result_msg_id=message_id
+        )
         self.ts.team_block(job, 'acceptance_checking', 'Checking')
         acc = self.runner.acceptance.get(job)
-        snap = {'rev': task['team_rev'], 'criteria': acc['criteria'], 'msg_id': message_id,
-                'contract_version': acc['contract_version'], 'source_snapshot_hash': acc['source_snapshot_hash']}
+        snap = {
+            'rev': task['team_rev'],
+            'criteria': acc['criteria'],
+            'msg_id': message_id,
+            'contract_version': acc['contract_version'],
+            'source_snapshot_hash': acc['source_snapshot_hash'],
+        }
         results = team_acceptance.run_checks(acc, self.brain)
         original = getattr(target, method)
+
         def crash(*args, **kwargs):
             if status_filter and kwargs.get('status') != status_filter:
                 return original(*args, **kwargs)
             if after:
                 original(*args, **kwargs)
             raise RuntimeError('automatic pass interrupted')
+
         with patch.object(target, method, crash):
             with self.assertRaises(RuntimeError):
                 self.runner._apply_checks(self.tid, job, snap, results)
@@ -516,12 +678,18 @@ class QualityContracts(unittest.TestCase):
         self.assertTrue(self.view(job)['completion_valid'])
         self.assertEqual([], self.runner.acceptance.pending_decisions(job))
         with closing(sqlite3.connect(self.tm.path)) as c:
-            intents = c.execute('SELECT status FROM team_acceptance_intents WHERE task_id=?', (job,)).fetchall()
+            intents = c.execute(
+                'SELECT status FROM team_acceptance_intents WHERE task_id=?', (job,)
+            ).fetchall()
         self.assertEqual([('complete',)], intents)
         self.assertEqual(1, len(self.runner.acceptance.history(job)))
-        passed = [m for m in self.ss.get_team_messages_page(self.sid, limit=300)['messages']
-                  if m.get('task_id') == job and (m.get('meta') or {}).get('kind') == 'acceptance_result'
-                  and (m.get('meta') or {}).get('verdict') == 'pass']
+        passed = [
+            m
+            for m in self.ss.get_team_messages_page(self.sid, limit=300)['messages']
+            if m.get('task_id') == job
+            and (m.get('meta') or {}).get('kind') == 'acceptance_result'
+            and (m.get('meta') or {}).get('verdict') == 'pass'
+        ]
         self.assertEqual(1, len(passed))
         self.assertEqual([], self.calls)
         self.assertEqual([], self.notifications)
@@ -545,16 +713,33 @@ class QualityContracts(unittest.TestCase):
         self.enable()
         job = self.submit()
         task = self.ts.claim_team_next(self.tid, self.runner.worker_id)
-        message_id, _ = self.ss.append_team_message(self.sid, 'assistant', 'Requires owner confirmation',
-            author_kind='agent', author_ref='ag_maker', task_id=job)
-        self.runner.acceptance.set_state(job, status='checking', revision=task['team_rev'], result_msg_id=message_id)
+        message_id, _ = self.ss.append_team_message(
+            self.sid,
+            'assistant',
+            'Requires owner confirmation',
+            author_kind='agent',
+            author_ref='ag_maker',
+            task_id=job,
+        )
+        self.runner.acceptance.set_state(
+            job, status='checking', revision=task['team_rev'], result_msg_id=message_id
+        )
         self.ts.team_block(job, 'acceptance_checking', 'Checking')
         acc = self.runner.acceptance.get(job)
-        snap = {'rev': task['team_rev'], 'criteria': acc['criteria'], 'msg_id': message_id,
-                'contract_version': acc['contract_version'], 'source_snapshot_hash': acc['source_snapshot_hash']}
+        snap = {
+            'rev': task['team_rev'],
+            'criteria': acc['criteria'],
+            'msg_id': message_id,
+            'contract_version': acc['contract_version'],
+            'source_snapshot_hash': acc['source_snapshot_hash'],
+        }
         message = self.ss.team_message(self.sid, message_id)
-        self.runner._apply_checks(self.tid, job, snap,
-            [(acc['criteria'][0], 'pass', team_acceptance.message_evidence(message))])
+        self.runner._apply_checks(
+            self.tid,
+            job,
+            snap,
+            [(acc['criteria'][0], 'pass', team_acceptance.message_evidence(message))],
+        )
         self.assertEqual('acceptance_review', self.ts.get_task(job)['block_kind'])
         self.assertFalse(self.view(job)['completion_valid'])
 

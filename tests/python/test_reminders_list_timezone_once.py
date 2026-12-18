@@ -15,6 +15,7 @@ Expected:
 Run:
     python tests/run.py reminders_list_timezone_once
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import os
 import sys
@@ -22,7 +23,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-reminders-tz-state-")
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-reminders-tz-state-')
 
 from fastapi import FastAPI  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
@@ -31,12 +32,12 @@ import localefmt  # noqa: E402
 import reminders  # noqa: E402
 
 fails = []
-brain = Path(tempfile.mkdtemp(prefix="naota-reminders-tz-brain-"))
+brain = Path(tempfile.mkdtemp(prefix='naota-reminders-tz-brain-'))
 B = str(brain)
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
         fails.append(name)
 
@@ -44,38 +45,65 @@ def check(name, cond):
 def atomic_write(path, text):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding="utf-8")
+    p.write_text(text, encoding='utf-8')
 
 
-async def fake_send(chat_id, text, viec=None, web="", brain="", dedup=""):
-    return True, ""
+async def fake_send(chat_id, text, viec=None, web='', brain='', dedup=''):
+    return True, ''
 
 
-feature = reminders.RemindersFeature(reminders.RemindersDeps(
-    brain_root=lambda _brain: B,
-    atomic_write_text=atomic_write,
-    send_telegram=fake_send,
-    build_system_prompt=lambda _brain: "",
-    aux_model=lambda: None,
-    safe_tools=[],
-    readonly_tools=[],
-    scheduler_brains=lambda: [],
-))
+feature = reminders.RemindersFeature(
+    reminders.RemindersDeps(
+        brain_root=lambda _brain: B,
+        atomic_write_text=atomic_write,
+        send_telegram=fake_send,
+        build_system_prompt=lambda _brain: '',
+        aux_model=lambda: None,
+        safe_tools=[],
+        readonly_tools=[],
+        scheduler_brains=lambda: [],
+    )
+)
 
 PENDING, PAUSED, DONE = 24, 3, 80
 now = reminders._now()
 items = []
 for i in range(PENDING):
-    items.append({"id": f"p{i}", "mode": "notify", "text": f"pending {i}", "label": "", "chat_id": "",
-                  "status": "pending", "due_at": now + 600 + i,
-                  "cron": "0 7 * * *" if i % 2 == 0 else ""})
+    items.append(
+        {
+            'id': f'p{i}',
+            'mode': 'notify',
+            'text': f'pending {i}',
+            'label': '',
+            'chat_id': '',
+            'status': 'pending',
+            'due_at': now + 600 + i,
+            'cron': '0 7 * * *' if i % 2 == 0 else '',
+        }
+    )
 for i in range(PAUSED):
-    items.append({"id": f"z{i}", "mode": "notify", "text": f"paused {i}", "status": "paused",
-                  "due_at": now + 50 + i, "cron": "30 8 * * 1"})
+    items.append(
+        {
+            'id': f'z{i}',
+            'mode': 'notify',
+            'text': f'paused {i}',
+            'status': 'paused',
+            'due_at': now + 50 + i,
+            'cron': '30 8 * * 1',
+        }
+    )
 for i in range(DONE):
-    items.append({"id": f"d{i}", "mode": "notify", "text": f"done {i}", "status": "done",
-                  "due_at": now - 10_000 + i, "fired_at": now - 10_000 + i})
-feature._save(B, {"reminders": items})
+    items.append(
+        {
+            'id': f'd{i}',
+            'mode': 'notify',
+            'text': f'done {i}',
+            'status': 'done',
+            'due_at': now - 10_000 + i,
+            'fired_at': now - 10_000 + i,
+        }
+    )
+feature._save(B, {'reminders': items})
 
 lookups = []
 real_tz = localefmt.tz
@@ -91,7 +119,7 @@ real_view = feature._view
 
 
 def counting_view(r, *args, **kwargs):
-    rendered.append(r.get("id"))
+    rendered.append(r.get('id'))
     return real_view(r, *args, **kwargs)
 
 
@@ -102,44 +130,69 @@ client = TestClient(app)
 localefmt.tz = counting_tz
 feature._view = counting_view
 try:
-    res = client.get("/reminders", params={"brain": B})
+    res = client.get('/reminders', params={'brain': B})
     body = res.json()
     n_list = len(lookups)
-    check("GET /reminders answers 200", res.status_code == 200)
-    check(f"the timezone is looked up a fixed few times for {len(items)} reminders ({n_list} lookups)", 1 <= n_list <= 3)
-    check(f"all {PENDING} pending reminders are listed", len(body["pending"]) == PENDING)
-    check(f"all {PAUSED} paused reminders are listed", len(body["paused"]) == PAUSED)
-    check("the history is cut to the 30 most recent", [h["id"] for h in body["history"]] == [f"d{i}" for i in range(DONE - 30, DONE)])
-    check(f"only what is returned gets rendered ({len(rendered)} rendered, {PENDING + PAUSED + 30} returned)",
-          len(rendered) == PENDING + PAUSED + 30)
+    check('GET /reminders answers 200', res.status_code == 200)
+    check(
+        f'the timezone is looked up a fixed few times for {len(items)} reminders ({n_list} lookups)',
+        1 <= n_list <= 3,
+    )
+    check(f'all {PENDING} pending reminders are listed', len(body['pending']) == PENDING)
+    check(f'all {PAUSED} paused reminders are listed', len(body['paused']) == PAUSED)
+    check(
+        'the history is cut to the 30 most recent',
+        [h['id'] for h in body['history']] == [f'd{i}' for i in range(DONE - 30, DONE)],
+    )
+    check(
+        f'only what is returned gets rendered ({len(rendered)} rendered, {PENDING + PAUSED + 30} returned)',
+        len(rendered) == PENDING + PAUSED + 30,
+    )
 
     zone = real_tz()
-    first = body["pending"][0]
-    check("a pending reminder keeps its human due time in the owner's timezone",
-          first["due_human"] == datetime.fromtimestamp(first["due_at"], zone).strftime("%H:%M %d/%m/%Y"))
-    cron_item = next(p for p in body["pending"] if p["cron"])
-    check("a cron reminder still lists its next runs", len(cron_item["next_runs"]) == reminders.NEXT_RUNS_SHOWN)
-    check("each next run is at 07:00 in the owner's timezone",
-          all(r["human"].startswith("07:00 ") for r in cron_item["next_runs"]))
-    check("next runs agree with next_runs() called on its own",
-          [r["human"] for r in cron_item["next_runs"]] == [r["human"] for r in reminders.next_runs(cron_item["cron"])])
-    check("a paused reminder lists no next runs, as before", body["paused"][0]["next_runs"] == [])
-    check("the counts block is unchanged", body["counts"] == {"pending": PENDING})
+    first = body['pending'][0]
+    check(
+        "a pending reminder keeps its human due time in the owner's timezone",
+        first['due_human']
+        == datetime.fromtimestamp(first['due_at'], zone).strftime('%H:%M %d/%m/%Y'),
+    )
+    cron_item = next(p for p in body['pending'] if p['cron'])
+    check(
+        'a cron reminder still lists its next runs',
+        len(cron_item['next_runs']) == reminders.NEXT_RUNS_SHOWN,
+    )
+    check(
+        "each next run is at 07:00 in the owner's timezone",
+        all(r['human'].startswith('07:00 ') for r in cron_item['next_runs']),
+    )
+    check(
+        'next runs agree with next_runs() called on its own',
+        [r['human'] for r in cron_item['next_runs']]
+        == [r['human'] for r in reminders.next_runs(cron_item['cron'])],
+    )
+    check('a paused reminder lists no next runs, as before', body['paused'][0]['next_runs'] == [])
+    check('the counts block is unchanged', body['counts'] == {'pending': PENDING})
 
     del lookups[:]
     live = feature.live_views(B)
-    check(f"live_views returns pending and paused ({len(live)})", len(live) == PENDING + PAUSED)
-    check(f"live_views looks the timezone up a fixed few times ({len(lookups)} lookups)", 1 <= len(lookups) <= 3)
+    check(f'live_views returns pending and paused ({len(live)})', len(live) == PENDING + PAUSED)
+    check(
+        f'live_views looks the timezone up a fixed few times ({len(lookups)} lookups)',
+        1 <= len(lookups) <= 3,
+    )
 
     # A view rendered on its own (after an edit, a pause) still works without being handed a timezone.
     one = real_view(items[0])
-    check("a single view without a timezone argument still renders", one["due_human"] == first["due_human"] or bool(one["due_human"]))
+    check(
+        'a single view without a timezone argument still renders',
+        one['due_human'] == first['due_human'] or bool(one['due_human']),
+    )
 finally:
     localefmt.tz = real_tz
     feature._view = real_view
 
 print()
 if fails:
-    print(f"FAIL {len(fails)}: " + ", ".join(fails))
+    print(f'FAIL {len(fails)}: ' + ', '.join(fails))
     sys.exit(1)
-print("ALL PASS")
+print('ALL PASS')

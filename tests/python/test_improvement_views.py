@@ -1,4 +1,5 @@
 """Pure view identity only; these metadata fixtures grant no runtime authority."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import copy
@@ -10,28 +11,66 @@ import improvement_store as IM
 
 
 def manifest(variant='baseline'):
-    target = {'target_id': 'target_view', 'base_revision_id': 'revision_base',
-        'base_hash': 'a' * 64, 'base_generation': 1, 'canonical_ref': 'skills/reconcile/SKILL.md',
-        'identity': 'b' * 64, 'protected_hash': 'd' * 64, 'ownership': 'user_protected'}
-    return {'version': 1, 'evidence_class': 'technical', 'brain_id': 'synthetic-brain',
-        'experiment_id': 'experiment_view', 'context_id': 'context_view', 'context_generation': 1,
-        'comparison_id': 'comparison_view', 'comparison_hash': '1' * 64, 'definition_hash': '2' * 64,
-        'arm_ordinal': 1, 'arm_hash': '3' * 64, 'candidate_id': 'candidate_view', 'variant': variant,
-        'target': target, 'engine_config_hash': '4' * 64, 'baseline_context_hash': '5' * 64,
-        'contract_hash': '6' * 64, 'case_set_hash': '7' * 64, 'grant_hash': '8' * 64,
-        'scope_hash': '9' * 64, 'policy_version': 0, 'source_authority_hash': 'e' * 64,
-        'semantic': {'receipt_id': 'semantic_view', 'binding_hash': 'f' * 64,
-            'assessment_hash': '0' * 64, 'dependency_hash': '1' * 64, 'owner_event_key': None},
-        'assets': [{'id': 'revision_base' if variant == 'baseline' else 'candidate_view',
-            'canonical_ref': target['canonical_ref'], 'before_hash': target['base_hash'],
-            'content_hash': target['base_hash'] if variant == 'baseline' else 'c' * 64,
-            'identity': target['identity'], 'authority_hash': 'e' * 64, 'origin': variant}]}
+    target = {
+        'target_id': 'target_view',
+        'base_revision_id': 'revision_base',
+        'base_hash': 'a' * 64,
+        'base_generation': 1,
+        'canonical_ref': 'skills/reconcile/SKILL.md',
+        'identity': 'b' * 64,
+        'protected_hash': 'd' * 64,
+        'ownership': 'user_protected',
+    }
+    return {
+        'version': 1,
+        'evidence_class': 'technical',
+        'brain_id': 'synthetic-brain',
+        'experiment_id': 'experiment_view',
+        'context_id': 'context_view',
+        'context_generation': 1,
+        'comparison_id': 'comparison_view',
+        'comparison_hash': '1' * 64,
+        'definition_hash': '2' * 64,
+        'arm_ordinal': 1,
+        'arm_hash': '3' * 64,
+        'candidate_id': 'candidate_view',
+        'variant': variant,
+        'target': target,
+        'engine_config_hash': '4' * 64,
+        'baseline_context_hash': '5' * 64,
+        'contract_hash': '6' * 64,
+        'case_set_hash': '7' * 64,
+        'grant_hash': '8' * 64,
+        'scope_hash': '9' * 64,
+        'policy_version': 0,
+        'source_authority_hash': 'e' * 64,
+        'semantic': {
+            'receipt_id': 'semantic_view',
+            'binding_hash': 'f' * 64,
+            'assessment_hash': '0' * 64,
+            'dependency_hash': '1' * 64,
+            'owner_event_key': None,
+        },
+        'assets': [
+            {
+                'id': 'revision_base' if variant == 'baseline' else 'candidate_view',
+                'canonical_ref': target['canonical_ref'],
+                'before_hash': target['base_hash'],
+                'content_hash': target['base_hash'] if variant == 'baseline' else 'c' * 64,
+                'identity': target['identity'],
+                'authority_hash': 'e' * 64,
+                'origin': variant,
+            }
+        ],
+    }
 
 
 class ViewProtocolTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(importlib.util.find_spec('improvement_view_protocol'),
-            'The exact immutable view protocol is absent')
+        self.assertIsNotNone(
+            importlib.util.find_spec('improvement_view_protocol'),
+            'The exact immutable view protocol is absent',
+        )
         self.protocol = importlib.import_module('improvement_view_protocol')
 
     def reject(self, value):
@@ -61,7 +100,14 @@ class ViewProtocolTests(unittest.TestCase):
         self.assertNotEqual(self.protocol.view_hash(value), self.protocol.view_hash(changed))
 
     def test_runtime_flags_and_self_referential_identity_are_not_manifest_fields(self):
-        for key in ('native_ready', 'semantic_ok', 'owner_approved', 'view_id', 'view_hash', 'manifest_blob_hash'):
+        for key in (
+            'native_ready',
+            'semantic_ok',
+            'owner_approved',
+            'view_id',
+            'view_hash',
+            'manifest_blob_hash',
+        ):
             with self.subTest(key=key):
                 self.reject({**manifest(), key: True})
 
@@ -71,12 +117,17 @@ class ViewProtocolTests(unittest.TestCase):
             del value[key]
             with self.subTest(key=key):
                 self.reject(value)
-        for key, bad in (('version', True), ('version', 2), ('evidence_class', 'business'), ('variant', 'live')):
+        for key, bad in (
+            ('version', True),
+            ('version', 2),
+            ('evidence_class', 'business'),
+            ('variant', 'live'),
+        ):
             self.reject({**manifest(), key: bad})
 
     def test_generations_policy_and_ordinal_are_bounded_integers(self):
         for key in ('context_generation', 'policy_version', 'arm_ordinal'):
-            for bad in (True, 1.0, -1, 2 ** 63):
+            for bad in (True, 1.0, -1, 2**63):
                 with self.subTest(key=key, bad=bad):
                     self.reject({**manifest(), key: bad})
         self.reject({**manifest(), 'arm_ordinal': 4})
@@ -99,9 +150,15 @@ class ViewProtocolTests(unittest.TestCase):
         self.reject(value)
 
     def test_only_canonical_user_skill_paths_and_ownership_are_valid(self):
-        for path in ('../skills/reconcile/SKILL.md', '.claude/skills/reconcile/SKILL.md',
-                     'agents/reconcile.md', 'skills/CON/SKILL.md', 'skills/con/SKILL.md',
-                     'skills/com1/SKILL.md', 'skills/reconcile/helper.py'):
+        for path in (
+            '../skills/reconcile/SKILL.md',
+            '.claude/skills/reconcile/SKILL.md',
+            'agents/reconcile.md',
+            'skills/CON/SKILL.md',
+            'skills/con/SKILL.md',
+            'skills/com1/SKILL.md',
+            'skills/reconcile/helper.py',
+        ):
             value = manifest()
             value['target']['canonical_ref'] = path
             value['assets'][0]['canonical_ref'] = path
@@ -113,9 +170,15 @@ class ViewProtocolTests(unittest.TestCase):
             self.reject(value)
 
     def test_variant_asset_and_original_target_must_match_exactly(self):
-        for key, bad in (('id', 'other_revision'), ('canonical_ref', 'skills/other/SKILL.md'),
-                         ('before_hash', 'f' * 64), ('identity', 'f' * 64),
-                         ('authority_hash', 'f' * 64), ('origin', 'candidate'), ('content_hash', 'f' * 64)):
+        for key, bad in (
+            ('id', 'other_revision'),
+            ('canonical_ref', 'skills/other/SKILL.md'),
+            ('before_hash', 'f' * 64),
+            ('identity', 'f' * 64),
+            ('authority_hash', 'f' * 64),
+            ('origin', 'candidate'),
+            ('content_hash', 'f' * 64),
+        ):
             value = manifest()
             value['assets'][0][key] = bad
             with self.subTest(key=key):

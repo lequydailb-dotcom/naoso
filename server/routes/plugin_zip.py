@@ -13,6 +13,7 @@ A full store pack zip dropped here is not turned away: `inspect` reports it with
 and the result of the PACK inspector, so the dashboard opens the pack confirmation screen and
 installs it through `/packs/install`. One pack installer, one set of rules.
 """
+
 from dataclasses import dataclass
 from typing import Callable
 
@@ -38,9 +39,15 @@ _DEPS: PluginZipDeps = None
 
 
 def _deny():
-    return JSONResponse({"ok": False, "error": localefmt.chu("Cần đăng nhập vào Naota để cài plugin.",
-                                                         "Sign in to Naota to install plugins.")},
-                        status_code=401)
+    return JSONResponse(
+        {
+            'ok': False,
+            'error': localefmt.chu(
+                'Cần đăng nhập vào Naota để cài plugin.', 'Sign in to Naota to install plugins.'
+            ),
+        },
+        status_code=401,
+    )
 
 
 async def read_capped(file: UploadFile):
@@ -54,42 +61,52 @@ async def read_capped(file: UploadFile):
         if total > MAX_UPLOAD:
             return None
         parts.append(b)
-    return b"".join(parts)
+    return b''.join(parts)
 
 
 def _make_router() -> APIRouter:
     router = APIRouter()
 
-    @router.post("/plugins/inspect")
-    async def plugins_inspect(request: Request, file: UploadFile = File(...),
-                              brain: str = Form("brain")):
+    @router.post('/plugins/inspect')
+    async def plugins_inspect(
+        request: Request, file: UploadFile = File(...), brain: str = Form('brain')
+    ):
         """Check and stage a plugin zip. Nothing lands in the plugins folder yet."""
         if not _DEPS.co_phien(request):
             return _deny()
         data = await read_capped(file)
         if data is None:
-            return JSONResponse({"ok": False, "stage": "verify",
-                                 "error": localefmt.chu(f"tệp quá lớn, trần {MAX_UPLOAD // 1024 // 1024}MB",
-                                                        f"file too large, limit {MAX_UPLOAD // 1024 // 1024}MB")},
-                                status_code=413)
-        name = (file.filename or "").strip()
-        r = plugin_install.inspect(data, name, vault_root=_DEPS.brain_root(brain or "brain"))
-        if r.get("ok") and r.get("kind") == "pack":
+            return JSONResponse(
+                {
+                    'ok': False,
+                    'stage': 'verify',
+                    'error': localefmt.chu(
+                        f'tệp quá lớn, trần {MAX_UPLOAD // 1024 // 1024}MB',
+                        f'file too large, limit {MAX_UPLOAD // 1024 // 1024}MB',
+                    ),
+                },
+                status_code=413,
+            )
+        name = (file.filename or '').strip()
+        r = plugin_install.inspect(data, name, vault_root=_DEPS.brain_root(brain or 'brain'))
+        if r.get('ok') and r.get('kind') == 'pack':
             r = pack_install.soi(data, name)
-            r["kind"] = "pack"
+            r['kind'] = 'pack'
         return r
 
-    @router.post("/plugins/install")
+    @router.post('/plugins/install')
     async def plugins_install(request: Request):
         if not _DEPS.co_phien(request):
             return _deny()
         d = await request.json()
-        r = plugin_install.install(str(d.get("staging_id") or ""),
-                                   str(d.get("consent_sha256") or ""),
-                                   replace=d.get("replace") is True)
-        if r.get("ok"):
-            _DEPS.after_install(str(d.get("brain") or "brain"))
-        return r if r.get("ok") else JSONResponse(r, status_code=400)
+        r = plugin_install.install(
+            str(d.get('staging_id') or ''),
+            str(d.get('consent_sha256') or ''),
+            replace=d.get('replace') is True,
+        )
+        if r.get('ok'):
+            _DEPS.after_install(str(d.get('brain') or 'brain'))
+        return r if r.get('ok') else JSONResponse(r, status_code=400)
 
     return router
 

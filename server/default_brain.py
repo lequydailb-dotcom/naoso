@@ -18,6 +18,7 @@ No file, an unreadable file or a bad name: the default is `Brain Default`, exact
 The chosen folder is NOT required to exist: like `Brain Default` before, the default brain's folder is created again
 when it is missing (main._default_brain_dir), instead of silently falling back to the old folder and bringing it back.
 """
+
 from __future__ import annotations
 
 import json
@@ -28,8 +29,8 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple
 
-FALLBACK_FOLDER = "Brain Default"
-POINTER_FILE = ".naota-default-brain.json"
+FALLBACK_FOLDER = 'Brain Default'
+POINTER_FILE = '.naota-default-brain.json'
 
 _BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -41,8 +42,8 @@ _cache: dict = {}
 
 def valid_folder(name) -> bool:
     """A folder name that can be the default brain: one plain path segment, not hidden, no path tricks."""
-    n = str(name or "")
-    if not n or n != n.strip() or n in (".", "..") or n.startswith("."):
+    n = str(name or '')
+    if not n or n != n.strip() or n in ('.', '..') or n.startswith('.'):
         return False
     if len(n) > 200 or _BAD_CHARS.search(n):
         return False
@@ -66,9 +67,9 @@ def _read_pointer(p: Path) -> Optional[str]:
             return hit[1]
     folder = None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and valid_folder(data.get("folder")):
-            folder = str(data["folder"])
+        data = json.loads(p.read_text(encoding='utf-8'))
+        if isinstance(data, dict) and valid_folder(data.get('folder')):
+            folder = str(data['folder'])
     except (OSError, ValueError):
         folder = None
     with _lock:
@@ -88,7 +89,7 @@ def path(brains_dir) -> Path:
 
 def brains_dir_from_env() -> Path:
     """BRAINS_DIR the way main.py derives it, for modules that must not import main."""
-    return Path(os.getenv("BRAINS_DIR", str(Path(__file__).resolve().parent.parent / "brains")))
+    return Path(os.getenv('BRAINS_DIR', str(Path(__file__).resolve().parent.parent / 'brains')))
 
 
 def set_folder(brains_dir, name: str) -> Tuple[bool, str]:
@@ -96,18 +97,20 @@ def set_folder(brains_dir, name: str) -> Tuple[bool, str]:
 
     Choosing `Brain Default` again still writes the file (rather than removing it): a removal would not reach the
     other synced machines as clearly as a new value does."""
-    n = str(name or "")
+    n = str(name or '')
     if not valid_folder(n):
-        return False, "invalid"
+        return False, 'invalid'
     base = Path(brains_dir)
     if not (base / n).is_dir():
-        return False, "missing"
+        return False, 'missing'
     p = pointer_path(base)
-    data = {"folder": n, "set_at": int(time.time()), "v": 1}
-    tmp = p.with_name(p.name + ".tmp")   # ".tmp" is skipped by the backup, so a half-written file never syncs
+    data = {'folder': n, 'set_at': int(time.time()), 'v': 1}
+    tmp = p.with_name(
+        p.name + '.tmp'
+    )  # ".tmp" is skipped by the backup, so a half-written file never syncs
     try:
         base.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
         os.replace(str(tmp), str(p))
     finally:
         try:
@@ -116,4 +119,4 @@ def set_folder(brains_dir, name: str) -> Tuple[bool, str]:
             pass
     with _lock:
         _cache.pop(str(p), None)
-    return True, ""
+    return True, ''

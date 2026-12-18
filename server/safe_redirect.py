@@ -15,16 +15,20 @@ from __future__ import annotations
 import urllib.parse
 import urllib.request
 
-SAFE_CROSS_ORIGIN_HEADERS = frozenset({"accept", "user-agent"})
-_DEFAULT_PORTS = {"http": 80, "https": 443}
+SAFE_CROSS_ORIGIN_HEADERS = frozenset({'accept', 'user-agent'})
+_DEFAULT_PORTS = {'http': 80, 'https': 443}
 
 
 def url_origin(url: str) -> tuple:
     """Normalized (scheme, host, effective port). A malformed port raises ValueError (fail closed)."""
     p = urllib.parse.urlsplit(url)
-    scheme = (p.scheme or "").lower()
+    scheme = (p.scheme or '').lower()
     port = p.port
-    return scheme, (p.hostname or "").lower().rstrip("."), port if port is not None else _DEFAULT_PORTS.get(scheme)
+    return (
+        scheme,
+        (p.hostname or '').lower().rstrip('.'),
+        port if port is not None else _DEFAULT_PORTS.get(scheme),
+    )
 
 
 def same_origin_or_upgrade(old_url: str, new_url: str) -> bool:
@@ -35,7 +39,7 @@ def same_origin_or_upgrade(old_url: str, new_url: str) -> bool:
         return False
     if a == b:
         return True
-    return a[1] == b[1] and a == ("http", a[1], 80) and b == ("https", b[1], 443)
+    return a[1] == b[1] and a == ('http', a[1], 80) and b == ('https', b[1], 443)
 
 
 def _strip_headers(request: urllib.request.Request) -> None:

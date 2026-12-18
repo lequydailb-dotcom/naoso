@@ -15,13 +15,14 @@ Cách chữa đã áp dụng: handler chỉ còn là lớp vỏ HTTP mỏng bọ
 
 Test này quét bằng AST nên bắt được cả các khối khác, không chỉ Telegram.
 """
+
 import ast
 import sys
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
 
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
@@ -29,16 +30,16 @@ _fails = []
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
         _fails.append(name)
 
 
-HTTP = {"get", "post", "put", "delete", "patch", "websocket"}
+HTTP = {'get', 'post', 'put', 'delete', 'patch', 'websocket'}
 
 
 def cay(path):
-    return ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+    return ast.parse(path.read_text(encoding='utf-8', errors='replace'), filename=str(path))
 
 
 def handlers_cua(tree):
@@ -57,7 +58,7 @@ def handlers_cua(tree):
 
 # Quét TOÀN BỘ server/, không riêng main.py + routes/: bản trước chỉ soi hai chỗ đó nên
 # `bench_hotpath.py` gọi `main.list_brains()` lọt lưới suốt.
-FILES = sorted(SERVER.rglob("*.py"))
+FILES = sorted(SERVER.rglob('*.py'))
 TREES = {}
 for f in FILES:
     try:
@@ -78,41 +79,47 @@ for f, tree in TREES.items():
         if not isinstance(node, ast.Call):
             continue
         fn = node.func
-        if isinstance(fn, ast.Name):                      # gọi trần: list_brains()
+        if isinstance(fn, ast.Name):  # gọi trần: list_brains()
             if fn.id in cua_minh:
-                vi_pham.append(f"{f.name}:{node.lineno} gọi {fn.id}() "
-                               f"(khai báo dòng {cua_minh[fn.id]})")
+                vi_pham.append(
+                    f'{f.name}:{node.lineno} gọi {fn.id}() ' f'(khai báo dòng {cua_minh[fn.id]})'
+                )
         elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
             # qua module khác: main.list_brains(). Chỉ tính khi module ĐÓ thật sự khai báo
             # handler tên đó -> không dính hàm thường trùng tên ở module không có route nào.
             khac = H_THEO_MODULE.get(fn.value.id)
             if khac and fn.attr in khac:
-                vi_pham.append(f"{f.name}:{node.lineno} gọi {fn.value.id}.{fn.attr}() "
-                               f"(handler khai báo ở {fn.value.id}.py dòng {khac[fn.attr]})")
+                vi_pham.append(
+                    f'{f.name}:{node.lineno} gọi {fn.value.id}.{fn.attr}() '
+                    f'(handler khai báo ở {fn.value.id}.py dòng {khac[fn.attr]})'
+                )
 
-check(f"quét được {tong_h} route handler trong {len(TREES)} file", tong_h > 100)
-check("không chỗ nào gọi route handler như hàm thường"
-      + ("\n       " + "\n       ".join(vi_pham) if vi_pham else ""), not vi_pham)
+check(f'quét được {tong_h} route handler trong {len(TREES)} file', tong_h > 100)
+check(
+    'không chỗ nào gọi route handler như hàm thường'
+    + ('\n       ' + '\n       '.join(vi_pham) if vi_pham else ''),
+    not vi_pham,
+)
 
 # ---- Các hàm lõi phải tồn tại và gọi được KHÔNG cần đối số kiểu FastAPI ----
 import main  # noqa: E402
 
-for ten in ("agents_index", "workflows_index", "skills_index", "_list_brains_sync"):
-    check(f"main.{ten} tồn tại (lõi thuần cho nội bộ dùng)", callable(getattr(main, ten, None)))
-check("main.provider_models_index tồn tại", callable(getattr(main, "provider_models_index", None)))
+for ten in ('agents_index', 'workflows_index', 'skills_index', '_list_brains_sync'):
+    check(f'main.{ten} tồn tại (lõi thuần cho nội bộ dùng)', callable(getattr(main, ten, None)))
+check('main.provider_models_index tồn tại', callable(getattr(main, 'provider_models_index', None)))
 
 # Gọi thật với chuỗi thường - đây chính là thứ trước đây sẽ nổ nếu ai đó gọi handler thiếu đối số.
-for ten in ("agents_index", "workflows_index", "skills_index"):
+for ten in ('agents_index', 'workflows_index', 'skills_index'):
     try:
-        getattr(main, ten)("brain")
+        getattr(main, ten)('brain')
         ok = True
     except Exception as e:
         ok = False
-        print(f"       {ten} lỗi: {type(e).__name__}: {e}")
+        print(f'       {ten} lỗi: {type(e).__name__}: {e}')
     check(f"{ten}('brain') chạy được với chuỗi thường", ok)
 
 print()
 if _fails:
-    print(f"FAIL {len(_fails)} test: " + ", ".join(_fails))
+    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
     sys.exit(1)
-print("TẤT CẢ PASS")
+print('TẤT CẢ PASS')
