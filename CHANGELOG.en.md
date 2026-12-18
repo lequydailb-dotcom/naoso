@@ -4,6 +4,10 @@
 
 NAOTA release history. Newest first.
 
+## [1.160.1] - 2026-12-19
+### Fixed
+- **Share pages no longer hang when a note has a line starting with |.** That line now shows as plain text and the page opens normally.
+
 ## [1.160.0] - 2026-12-19
 ### Added
 - **Go back to a pack's previous version in the Store.** After an update, Naota keeps the old version on the machine. If the new one misbehaves, press **Back to ...** on the pack card. Press it again to return to the newer version.

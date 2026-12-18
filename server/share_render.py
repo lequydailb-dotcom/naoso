@@ -308,7 +308,10 @@ def md_to_html(src: str, goc_asset: str = "") -> str:
             i += 1
             continue
         dong_ds()
-        gom = []                                                 # đoạn văn: gộp các dòng liền nhau
+        # Paragraph: join adjacent lines. The current line is always taken, so a line no branch above
+        # claimed (a lone "| a" that is not a table, a bare "# ") still advances the loop.
+        gom = [t]
+        i += 1
         while i < len(dong) and dong[i].strip() and not re.match(
                 r"^\s*(#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\||\x01\d+\x01$|-{3,}$|\*{3,}$)", dong[i]):
             gom.append(dong[i].strip())
