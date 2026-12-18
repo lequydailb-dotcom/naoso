@@ -6,6 +6,12 @@ Lịch sử phiên bản NAOTA. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.160.0] - 2026-12-19
+### Thêm mới
+- **Quay lại bản trước của một gói trong Chợ ứng dụng.** Cập nhật gói xong, Naota cất bản cũ trên máy. Bản mới chạy không ổn thì bấm **Quay lại bản ...** ngay trên thẻ gói. Bấm lần nữa là lên lại bản mới.
+- Cài đặt, dữ liệu và công tắc bật tắt của gói giữ nguyên khi quay lại. Bản cũ bị sửa trên máy hoặc không hợp với bản Naota đang chạy thì Naota nói rõ và không chạy nó.
+- **Bản mới không chạy được thì Naota tự giữ bản đang dùng**, không để gói đứng im.
+
 ## [1.159.0] - 2026-12-19
 ### Sửa lỗi
 - **Gửi tin từ khung Bàn với Agent không còn làm bot nghỉ.** Trước đây bấm "Gửi khách" trên thẻ tin Agent soạn thì bot dừng trả lời khách đó như khi bạn tự nhắn. Giờ bot vẫn trực, và tin này được tính là việc Naota làm ở tab Thống kê.

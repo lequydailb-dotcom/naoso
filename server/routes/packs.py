@@ -198,8 +198,10 @@ def _make_router() -> APIRouter:
     async def packs_list(request: Request):
         if not _DEPS.co_phien(request):
             return _tu_choi()
+        import pack_rollback
         return {"packs": packs.installed(), "dir": str(packs.PACKS_DIR),
                 "disabled": packs.tat_het(), "ledger": pack_install.doc_so(),
+                "previous": pack_rollback.all_previous(),
                 "max_mb": MAX_UPLOAD // 1024 // 1024}
 
     @router.post("/packs/inspect")
@@ -257,6 +259,19 @@ def _make_router() -> APIRouter:
         if r.get("ok"):
             _DEPS.lam_moi_hub()
         return r if r.get("ok") else JSONResponse(r, status_code=400)
+
+    @router.post("/packs/restore-previous")
+    async def packs_restore_previous(request: Request):
+        """Swap a pack with the version that ran before its last update (pack_rollback). Pressed
+        again, it goes forward to the newer version."""
+        if not _DEPS.co_phien(request):
+            return _tu_choi()
+        d = await request.json()
+        import pack_rollback
+        r = await asyncio.to_thread(pack_rollback.restore, str(d.get("id") or ""))
+        if r.get("ok"):
+            _DEPS.lam_moi_hub()
+        return r if r.get("ok") else JSONResponse(r, status_code=409)
 
     @router.post("/packs/add-to-brain")
     async def packs_add_to_brain(request: Request):
@@ -348,6 +363,8 @@ def _make_router() -> APIRouter:
         # chuyển dữ liệu sang mã mới (pack_install._thay_the).
         bi_thay = {o for g in d.get("packs") or [] for o in (g.get("replaces") or [])}
         d["packs"] = [g for g in d.get("packs") or [] if g["id"] not in bi_thay]
+        import pack_rollback
+        kept = pack_rollback.all_previous()
         for g in d.get("packs") or []:
             hang = da_cai.get(g["id"])
             if not hang:
@@ -357,6 +374,9 @@ def _make_router() -> APIRouter:
                     g["replaces_installed"] = cu
             g["installed"] = bool(hang)
             g["installed_version"] = (hang or {}).get("version", "")
+            # The version that ran before the last update, when one is kept: "Back to <version>".
+            if hang and kept.get(g.get("replaces_installed") or g["id"]):
+                g["previous_version"] = kept[g.get("replaces_installed") or g["id"]].get("version") or ""
             # a pack that only brings agents/workflows/skills, whose items the
             # user deleted from the app, kept saying "Installed" with only an Uninstall button. Nothing of
             # it is left in the brain, so it is not installed: the card offers Install again.

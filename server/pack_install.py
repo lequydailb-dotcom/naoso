@@ -451,6 +451,10 @@ def cai(staging_id: str, consent_sha256: str, *, enable: bool = False,
     dich = packs.PACKS_DIR / pid
     rac = packs.PACKS_DIR / f".trash-{pid}-{int(_now())}"
     da_doi = False
+    # The row of the version this install replaces: an update keeps that version aside so the
+    # owner can go back to it from the Store (pack_rollback).
+    old_row = doc_so().get(pid)
+    kept = False
     try:
         if dich.exists():
             # os.replace lên một thư mục KHÔNG rỗng ném lỗi trên cả Windows lẫn POSIX, nên
@@ -468,7 +472,10 @@ def cai(staging_id: str, consent_sha256: str, *, enable: bool = False,
         return {"ok": False, "stage": "commit", "error": f"{type(e).__name__}: {e}"}
     finally:
         if da_doi and rac.exists() and dich.exists():
-            shutil.rmtree(rac, ignore_errors=True)
+            import pack_rollback
+            kept = pack_rollback.keep(pid, rac, old_row, sha)
+            if not kept:
+                shutil.rmtree(rac, ignore_errors=True)
 
     # gói này THAY gói cũ (đổi mã). Chuyển những gì gói cũ để lại sang mã mới rồi gỡ
     # nó. Làm TRƯỚC khi đọc lại danh sách gói (connector của gói cũ còn nằm đó thì connector cùng
@@ -478,6 +485,15 @@ def cai(staging_id: str, consent_sha256: str, *, enable: bool = False,
 
     packs.invalidate()
     ban = next((p for p in packs.installed() if p["id"] == pid), None)
+    if kept and not (ban or {}).get("ok"):
+        # The new version does not load here: the version that ran before goes back in place,
+        # rather than leaving the owner with a pack that does nothing.
+        import pack_rollback
+        why = (ban or {}).get("error") or ""
+        if pack_rollback.undo_failed_update(pid):
+            return {"ok": False, "stage": "validate", "code": "update_rolled_back",
+                    "error": localefmt.chu(f"Bản mới không chạy được ({why}). Naota giữ bản đang dùng.",
+                                           f"The new version does not run ({why}). Naota kept the version in use.")}
 
     # Ghi agent/workflow/skill vào brain. Làm SAU khi thư mục gói đã yên vị, để nếu bước này
     # hỏng thì gói vẫn ở trạng thái cài được chứ không nửa vời.
@@ -783,6 +799,11 @@ async def go(pid: str, *, purge_data: bool = False, purge_audit: bool = False) -
     so = doc_so()
     so.pop(pid, None)
     _ghi_so(so)
+    try:
+        import pack_rollback
+        pack_rollback.forget(pid)
+    except Exception as e:
+        bao["errors"].append(f"packs-previous: {e}")
 
     try:
         import mcp_hub

@@ -675,8 +675,19 @@
             + '">' + (g.enabled === false ? tw("cb.bat") : tw("cb.tat")) + '</button>'
           : "")
       + '<button class="' + n.lop + '" data-kho-act="' + n.act + '" data-kho-id="' + esc(g.id) + '">'
-      + n.nhan + '</button></div>'
+      + n.nhan + '</button>'
+      + backButton(g)
+      + '</div>'
       + '</div>';
+  }
+
+  // "Back to <version>": the version that ran before the last update is kept on the machine
+  // (pack_rollback.py). Pressed again after going back, the same button goes forward.
+  function backButton(g) {
+    if (!g.installed || !g.previous_version || g.nguon === "app") return "";
+    return '<button class="kho-btn kho-btn-phu" data-kho-act="back" data-kho-id="' + esc(g.id) + '"'
+      + ' title="' + esc(tw("store.btn.back_hint")) + '">'
+      + esc(tw("store.btn.back_to", { ver: g.previous_version })) + '</button>';
   }
 
   // Trạng thái lưới kho. Để ở module vì mọi lần bấm tab, bấm nhóm hay đổi trang đều chỉ VẼ LẠI
@@ -1052,6 +1063,15 @@
         }).then(r => {
           if (r && r.ok) veKho(el, host, false, _kho.loai);
           else { b.disabled = false; alert((r && r.error) || tw("store.add_to_brain_failed")); }
+        });
+      }
+      if (act === "back") {
+        const id = g.replaces_installed || g.id;
+        if (!confirm(tw("store.back_confirm", { name: nn(g.name, g.id), ver: g.previous_version }))) return;
+        b.disabled = true;
+        return postJson("/packs/restore-previous", { id: id }).then(r => {
+          if (r && r.ok) veKho(el, host, false, _kho.loai);
+          else { b.disabled = false; alert((r && r.error) || tw("store.back_failed")); }
         });
       }
       if (act === "tat") {
